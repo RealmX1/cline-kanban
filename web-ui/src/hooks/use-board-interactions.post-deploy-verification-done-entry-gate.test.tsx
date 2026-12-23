@@ -132,7 +132,6 @@ const NOOP_RUN_AUTO_REVIEW_GIT_ACTION = async (): Promise<boolean> => false;
 
 function HookHarness({
 	board,
-	setBoard,
 	activeGroup,
 	refreshPostDeployVerification,
 	initialSessions,
@@ -152,7 +151,6 @@ function HookHarness({
 	const [, setIsGitHistoryOpen] = useState(false);
 	const actions = useBoardInteractions({
 		board,
-		setBoard,
 		sessions,
 		setSessions,
 		selectedCard: null,

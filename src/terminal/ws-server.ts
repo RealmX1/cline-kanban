@@ -12,6 +12,7 @@ import {
 } from "../core/api-contract";
 import { parseTerminalWsClientMessage } from "../core/api-validation";
 import { projectTaskSessionSummaryForBrowser } from "../core/browser-task-session-summary-projection";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
 import {
 	WEBSOCKET_CLOSE_CODE_SERVICE_RESTART,
 	WEBSOCKET_CLOSE_REASON_KANBAN_RUNTIME_HANDOVER_RESTART,
@@ -741,6 +742,13 @@ export function createTerminalWebSocketBridge({
 		socket.on("error", () => {
 			if (!socket.destroyed) socket.destroy();
 		});
+		if (isHomeAgentSessionId(taskId)) {
+			socket.end(
+				"HTTP/1.1 410 Gone\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" +
+					HOME_AGENT_RETIRED_EXECUTION_ERROR,
+			);
+			return;
+		}
 		const completeUpgradeWithManager = (terminalManager: TerminalSessionService | null) => {
 			if (socket.destroyed) return;
 			if (!terminalManager) {

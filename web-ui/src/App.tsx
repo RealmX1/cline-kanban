@@ -106,7 +106,6 @@ import { useDocumentVisibility } from "@/hooks/use-document-visibility";
 import { useExplorationThreadGraph } from "@/hooks/use-exploration-thread-graph";
 import { useExploratoryFindings } from "@/hooks/use-exploratory-findings";
 import { useGitActions } from "@/hooks/use-git-actions";
-import { useHomeSidebarAgentPanel } from "@/hooks/use-home-sidebar-agent-panel";
 import { useInitiatives } from "@/hooks/use-initiatives";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useLocalPersistentKanbanInstanceId } from "@/hooks/use-local-persistent-kanban-instance-id";
@@ -225,7 +224,6 @@ export default function App(): ReactElement {
 	const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 	const [settingsOpeningRequestSequence, setSettingsOpeningRequestSequence] = useState(0);
 	const [settingsInitialSection, setSettingsInitialSection] = useState<RuntimeSettingsSection | null>(null);
-	const [homeSidebarSection, setHomeSidebarSection] = useState<"projects" | "agent">("projects");
 	const sidebarLayout = useProjectNavigationLayout();
 	const sidebarVisibility = useSidebarVisibilityLayout();
 	const isMobile = useIsMobile();
@@ -1375,41 +1373,15 @@ export default function App(): ReactElement {
 		sendTaskSessionInput,
 	});
 	const homeTerminalSummary = sessions[homeTerminalTaskId] ?? null;
-	// 侧边栏 agent 的懒启动门控：Kanban agent 分段此刻真的渲染在屏幕上时，才允许为当前 workspace 首次
-	// spawn 终端会话。默认视图是 "projects"，agent 面板从未渲染，而 useHomeAgentSession 的终端启动
-	// effect 过去无条件 startTaskSession，于是每个打开的标签页都为一个没人在看的面板拉起一个 agent 进程。
-	// 判据必须是「此刻可见」而非「曾经打开过」：曾经打开过是 App 级单向闩锁，用户在 workspace A 打开一次
-	// 之后，每切到一个新 workspace 都会为其静默 spawn 一个隐藏进程，懒启动对多项目用户即告失效。
-	// 这里只门控「首次启动」——已启动的会话由 useHomeAgentSession 内部按 workspace+taskId 记住，切走分段、
-	// 折叠侧边栏、进入任务详情、切换项目都不会停止它（侧边栏会话的对话内容零持久化，停掉即不可恢复）。
-	// 切入远端项目时，侧边栏 Kanban Agent 与 Findings 均仅服务本机项目，自动回切至 Projects 并关闭 Findings。
+	// Findings 仅服务本机项目。
 	useEffect(() => {
 		if (!isCurrentProjectRemoteByIdentity) {
 			return;
 		}
-		if (homeSidebarSection === "agent") {
-			setHomeSidebarSection("projects");
-		}
 		if (isFindingsOpen) {
 			setIsFindingsOpen(false);
 		}
-	}, [homeSidebarSection, isCurrentProjectRemoteByIdentity, isFindingsOpen]);
-	const isHomeSidebarAgentSectionCurrentlyVisible =
-		!isCurrentProjectRemoteByIdentity &&
-		!selectedCard &&
-		!sidebarLayout.isCollapsed &&
-		(isMobile || !sidebarVisibility.isHomeProjectSidebarHidden) &&
-		homeSidebarSection === "agent";
-	const homeSidebarAgentPanel = useHomeSidebarAgentPanel({
-		currentProjectId: isCurrentProjectRemoteByIdentity ? null : projectRuntimeWorkspaceId,
-		hasNoProjects,
-		runtimeProjectConfig,
-		taskSessions: sessions,
-		workspaceGit,
-		latestTaskChatMessage,
-		taskChatMessagesByTaskId,
-		isHomeSidebarAgentSectionCurrentlyVisible,
-	});
+	}, [isCurrentProjectRemoteByIdentity, isFindingsOpen]);
 	const { runningShortcutStage, handleSelectShortcutLabel, handleRunShortcut, handleCreateShortcut } =
 		useShortcutActions({
 			currentProjectId: projectRuntimeWorkspaceId,
@@ -1723,7 +1695,6 @@ export default function App(): ReactElement {
 	} = useBoardInteractions({
 		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 		board,
-		setBoard,
 		sessions,
 		setSessions,
 		selectedCard,
@@ -2363,13 +2334,6 @@ export default function App(): ReactElement {
 						isLoadingProjects={isProjectListLoading}
 						currentProjectId={navigationCurrentProjectId}
 						permanentlyDeletingProjectId={permanentlyDeletingProjectId}
-						activeSection={homeSidebarSection}
-						onActiveSectionChange={setHomeSidebarSection}
-						canShowAgentSection={
-							!hasNoProjects && projectRuntimeWorkspaceId !== null && !isCurrentProjectRemoteByIdentity
-						}
-						agentSectionContent={homeSidebarAgentPanel}
-						selectedAgentId={settingsRuntimeProjectConfig?.selectedAgentId ?? null}
 						onSelectProject={(projectId) => {
 							handleSelectProjectNarrowingToSingleProjectScope(projectId);
 						}}

@@ -51,7 +51,7 @@ export type TaskSessionStartOrigin =
 	// 前端 persistent-terminal-manager 的 maybeAutoResumeStaleSession：聚焦到一张 pid 为空且快照为空的
 	// 卡片时自动续跑。它是前端唯一由「会话已退出」驱动的自动创建路径，也是成环嫌疑最大的一条。
 	| "stale_session_client_auto_resume"
-	// 前端 Home 侧栏会话的启动 effect。
+	// 仅为旧侧栏自动启动的历史诊断保留。
 	| "home_agent_panel_auto_start"
 	// 服务端从 durable board + runtime config 重建续跑请求（Kanban 整进程重启后内存态 restartRequest 已丢失）。
 	// 刻意不复用 resume_reclaimed_task_session_for_pending_user_decision_answer_delivery：那会抹掉

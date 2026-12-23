@@ -6,6 +6,7 @@ import {
 } from "../agent-session-history/codex-user-question-transcript-recovery";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import type { CodexReplacedQuestionSelectorEvidence } from "../core/codex-native-direct-input-readiness";
+import { isHomeAgentSessionId } from "../core/home-agent-session";
 import {
 	readAgentRaisedPendingUserDecisions,
 	recordAgentRaisedPendingUserDecision,
@@ -101,7 +102,7 @@ export async function reconcileCodexUserQuestionTranscriptForTask(input: {
 	const latestSourceId = latest ? sourceIdForExchange(latest) : null;
 
 	// 覆盖不足时可以展示已验证的历史，但不能据此创建待答记录或推断旧问题已解决。
-	if (recovered.coverage === "complete" && latest) {
+	if (!isHomeAgentSessionId(input.taskId) && recovered.coverage === "complete" && latest) {
 		// 先按调用身份回填已有问题的结局，再创建后继；否则入库后继会覆盖旧问题的 pending 状态。
 		for (const exchange of recovered.exchanges) {
 			const decisionSourceId = sourceIdForExchange(exchange);

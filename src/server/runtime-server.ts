@@ -180,6 +180,8 @@ import {
 	validatePasscode,
 	validateSession,
 } from "../security/passcode-manager";
+import { codexReflectionProvider } from "../self-reflection/codex";
+import { ReflectionService } from "../self-reflection/service";
 import { observePendingUserDecisionAnswerDeliveryStateChanges } from "../state/agent-raised-pending-user-decision-store";
 import {
 	isLiveAgentSessionReclamationState,
@@ -323,6 +325,7 @@ import { createQueuedTaskPromptDeliveryDispatcher } from "./queued-task-prompt-d
 import type { RuntimeStateHub } from "./runtime-state-hub";
 import { parseWorkspaceMetadataProbeScopeFromRuntimeStateStreamUrl } from "./runtime-state-stream-workspace-metadata-probe-scope-url-parameter";
 import { startRuntimeSystemLoadAndRuntimeStatusSampler } from "./runtime-system-load-and-runtime-status-sampler";
+import { createSessionColumnAutoflow, resolveColumnSessionSummary } from "./session-column-autoflow";
 import { scheduleQueuedTaskPromptDeliverySweepsAfterRuntimeRestart } from "./stale-queued-task-prompt-delivery-startup-sweep";
 import { createTaskMainSessionHandoverCoordinator } from "./task-main-session-handover-coordinator";
 import {
@@ -932,6 +935,32 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 		cockpit.invalidate();
 	});
+	// 卡片生命周期、普通自动落位与原生纠偏必须共用同一按卡队列。
+	const taskCardActionPerTaskCommandSerializer =
+		deps.runtimeStateHub.taskCardActionSerializer ?? createTaskCardActionPerTaskCommandSerializer();
+	const columnAutoflow = createSessionColumnAutoflow({
+		serializer: taskCardActionPerTaskCommandSerializer,
+		live: (workspaceId, id) =>
+			resolveColumnSessionSummary(
+				id,
+				acpTaskSessionServiceByWorkspaceId.get(workspaceId),
+				deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId),
+			),
+		broadcast: async (workspaceId, repoPath) => {
+			await deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, repoPath);
+			await deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
+		},
+		warn: deps.warn,
+	});
+	const stopColumnObserver = deps.runtimeStateHub.registerTaskSessionSummaryObserver?.(columnAutoflow.observe);
+	const stopColumnLifecycleObserver = deps.runtimeStateHub.registerWorkspaceSessionLifecycleObserver?.(columnAutoflow);
+	let columnShutdown: Promise<void> | undefined;
+	function stopColumnAutoflow() {
+		stopColumnObserver?.();
+		stopColumnLifecycleObserver?.();
+		columnShutdown ??= columnAutoflow.stop();
+		return columnShutdown;
+	}
 	const reviewStates = new Map<string, string>();
 	const stopReviewObserver = deps.runtimeStateHub.registerTaskSessionSummaryObserver?.((workspaceId, summary) => {
 		const observed = trial?.installation.trial?.task;
@@ -1011,6 +1040,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		workspaceId: string,
 		summary: RuntimeTaskSessionSummary,
 		preloaded?: {
+			forReflection?: boolean;
 			board?: Awaited<ReturnType<typeof loadWorkspaceBoardById>> | null;
 			queuedSnapshotRead?: Awaited<
 				ReturnType<typeof readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus>
@@ -1100,20 +1130,43 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			hasBackgroundAgentExecutionRequiringRetention,
 		};
 		const taskTitle = card?.title?.trim() || null;
-		latestIdleCompactionCandidateContextByKey.set(`${workspaceId}:${summary.taskId}`, {
-			taskTitle,
-			cardContext,
-			reclamationEligibleAtEpochMs,
-		});
+		if (!preloaded?.forReflection)
+			latestIdleCompactionCandidateContextByKey.set(`${workspaceId}:${summary.taskId}`, {
+				taskTitle,
+				cardContext,
+				reclamationEligibleAtEpochMs,
+			});
 		return {
 			workspaceId,
 			taskId: summary.taskId,
 			taskTitle,
+			cardId: card?.id ?? null,
+			createdAt: card?.createdAt ?? null,
 			summary,
 			cardContext,
 			reclamationEligibleAtEpochMs,
 		};
 	};
+	const liveReclamationDeadlines = async (workspaceId: string) => {
+		const deadlines = new Map<string, number>();
+		for (const record of await readAgentSessionReclamationDeadlineRecords(workspaceId)) {
+			if (
+				record.retentionAnchorKind === "agent_response_generation_stopped" &&
+				isLiveAgentSessionReclamationState(record.reclamationState) &&
+				record.reclamationEligibleAt !== null
+			)
+				deadlines.set(record.taskId, record.reclamationEligibleAt);
+		}
+		return deadlines;
+	};
+	const reflection = new ReflectionService({
+		deadlines: liveReclamationDeadlines,
+		list: listProjectRuntimeSessionSummaries,
+		current: findRuntimeSessionSummary,
+		inspect: (workspaceId, summary) =>
+			buildFreshIdleCompactionCandidateForSession(workspaceId, summary, { forReflection: true }),
+		provider: codexReflectionProvider(findRuntimeSessionSummary),
+	});
 	const agentSessionIdleCompactionScheduler = createAgentSessionIdleCompactionScheduler({
 		listCandidateSessions: async () => {
 			const candidates = [];
@@ -1233,6 +1286,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					detail: `Terminal manager unavailable for workspace ${request.workspaceId}.`,
 				};
 			}
+			await reflection.beforeCompact(request.workspaceId, request.summary);
 			if (request.executionChannel === "codex_app_server_thread_compact_start") {
 				const expectedIncarnationId = request.summary.runtimeSessionIncarnationId;
 				const expectedThreadId = request.summary.agentNativeConversationSessionIdentity?.nativeSessionId ?? null;
@@ -1576,6 +1630,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		});
 	};
 	const disposeProjectRuntime = async (workspaceId: string) => {
+		reflection.cancelWorkspace(workspaceId);
 		const disposalFailureMessages: string[] = [];
 		try {
 			disposeAcpTaskSessionService(workspaceId);
@@ -1647,6 +1702,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const stopAllActiveRuntimeSessionsForShutdown = async (
 		hostedAgentSessionDisposition: HostedAgentSessionDispositionForRuntimeShutdown,
 	) => {
+		await stopColumnAutoflow();
 		const workspacePathByWorkspaceId = new Map<string, string | null>();
 		for (const { workspaceId, workspacePath } of deps.workspaceRegistry.listManagedWorkspaces()) {
 			workspacePathByWorkspaceId.set(workspaceId, workspacePath);
@@ -1826,6 +1882,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			workspaceIds.add(activeWorkspaceId);
 		}
 		for (const workspaceId of workspaceIds) {
+			reflection.cancelWorkspace(workspaceId);
 			disposeAcpTaskSessionService(workspaceId);
 			deps.disposeWorkspace(workspaceId, {
 				stopTerminalSessions: true,
@@ -1886,8 +1943,6 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 	};
 
-	// taskCardAction.* 的按卡串行器：必须是 runtime 级单例——api 对象按请求新建，串行器若也按请求新建就串不住任何东西。
-	const taskCardActionPerTaskCommandSerializer = createTaskCardActionPerTaskCommandSerializer();
 	// 整板保存的 Post-Deploy Verification 门禁兜底（浏览器 / 旧 bundle 的 saveState 不能把受门禁、未结案的卡带进 Done）。
 	registerWorkspaceBoardSaveStatePostDeployVerificationDoneEntryGuard((input) =>
 		listTaskIdsBlockedFromEnteringDoneWithoutPostDeployVerificationClosure({
@@ -2110,6 +2165,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		// Stop 边沿 → exploration thread graph 维护（B.2）。触发器自带四道闸，这里只交出边沿事实；
 		// 绝不 await，判图要 fork 一个分身，压进 hook 响应路径会触发客户端硬超时。
 		notifyExplorationThreadGraphAgentTurnStopped: explorationThreadGraphMaintenanceTrigger.notifyAgentTurnStopped,
+		beforeContextCompaction: reflection.beforeHook.bind(reflection),
 	};
 	// spool 重放走同一套 hooks ingest，只是不再「先排空 spool」（它自己就是排空）。
 	const hooksApiForHookEventsSpooledInAgentSessionPtyHost = createHooksApi({
@@ -2238,6 +2294,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	});
 	// 单飞恢复扫描只处理已登记的会话操作；无需浏览器保持打开。
 	const reconcileConversationSessions = () => {
+		void reflection.sweep(deps.workspaceRegistry.listManagedWorkspaces()).catch(() => undefined);
 		void runtimeApi
 			.reconcileTaskConversationSessionOperations()
 			.catch((error: unknown) => logTuiFreezeError("侧会话恢复扫描失败", error));
@@ -2246,7 +2303,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	conversationSessionRecoveryTimer.unref();
 	reconcileConversationSessions();
 	const taskCommandExecutionApi = createTaskCommandExecutionService({
-		onOwnedBackgroundWorkWaitingProjectionChanged: () => {
+		onOwnedBackgroundWorkWaitingProjectionChanged: (workspaceId, taskId) => {
+			columnAutoflow.reconsider(workspaceId, taskId);
 			void deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
 		},
 		readOwner: async (workspaceId, taskId, execution) => {
@@ -3002,6 +3060,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				? dailyWorkProgressStatisticsService
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
+			reflection,
 			cockpit,
 			registerCockpitSource:
 				(chair || deps.cockpitWriteGrant) && deps.cockpitProviders
@@ -3853,6 +3912,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return httpServerStoppedAcceptingConnections;
 	};
 	const stopStartingNewBackgroundWork = (preserveAlreadyStartedQueueDispatches = false) => {
+		void stopColumnAutoflow();
 		trialClose ??= trial?.close();
 		clearInterval(workspaceLifecycleOperationRecoveryTimer);
 		clearInterval(conversationSessionRecoveryTimer);
@@ -3860,6 +3920,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		stalePendingTaskMessageInjectionSweepsForRuntimeLifetime.stop();
 		stopObservingPendingUserDecisionAnswerDeliveryChanges();
 		agentSessionIdleCompactionScheduler.stop();
+		reflection.stop();
 		agentSessionInactivityReclamationScheduler.stop();
 		// 计划内 handover 先停止新认领，给已进入写链的投递保留同一个有界排空窗口。
 		// 窗口结束后必须硬停，防止尚在 await 身份复核的操作在 detach 后写入。
@@ -3877,10 +3938,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const beginRuntimeOwnedBackgroundServicesShutdown = (): Promise<void> => {
 		// 同时调用各关闭入口：同步部分先关准入闸，不让排空期间又起创建、交接、结案恢复或查卡作业。
 		runtimeOwnedBackgroundServicesShutdown ??= Promise.all([
+			stopColumnAutoflow(),
 			recoverableHookReviewLifecycleEventDeliveries.close(),
 			postDeployVerificationRecovery?.stop() ?? Promise.resolve(),
 			verificationExecutionRecoveryLifecycle?.stop() ?? Promise.resolve(),
 			runtimeApi.closeTaskConversationSessionOperations(),
+			reflection.drain(),
 			taskClosureRecoveryMonitor.close(),
 			taskEditorCreationSubmissionApi.close(),
 			backlogTaskStartReadinessRecovery.close(),
@@ -4080,6 +4143,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	taskLookupConversationApi.start();
 	queuedTaskPromptDeliveryDispatcher.start();
 	taskCommandExecutionApi.startRecovery();
+	columnAutoflow.start();
 	postDeployVerificationRecovery = startPostDeployVerificationRecovery(readVerificationBoard);
 	verificationExecutionRecoveryLifecycle = startVerificationExecutionRecoveryLifecycle({
 		readCurrentTaskIncarnationCreatedAtEpochMs: async (workspaceId, taskId) => {

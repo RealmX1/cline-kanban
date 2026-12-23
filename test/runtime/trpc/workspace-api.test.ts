@@ -9,6 +9,7 @@ import type {
 	RuntimeWorkspaceChangesResponse,
 	RuntimeWorkspaceStateResponse,
 } from "../../../src/core/api-contract";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR } from "../../../src/core/home-agent-session";
 import { addTaskToColumn } from "../../../src/core/task-board-mutations";
 import { registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { withTaskClosureLifecycleLocks } from "../../../src/task-closure/task-closure-operation-store";
@@ -778,6 +779,30 @@ describe("createWorkspaceApi ensureWorktree", () => {
 	beforeEach(() => {
 		ensureTaskWorktreeMocks.ensureTaskWorktreeIfDoesntExist.mockReset();
 		taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic.mockClear();
+	});
+
+	it.each(["branch", "inplace"] as const)("在任何工作树操作前拒绝旧侧栏身份（%s）", async (worktreeMode) => {
+		const api = createWorkspaceApiForTest();
+		const taskId = " __home_agent__:workspace-1:codex ";
+		const request = { taskId, baseRef: "main", worktreeMode };
+		const refusal = { ok: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
+		workspaceTaskWorktreeMocks.deleteTaskWorktree.mockClear();
+		workspaceTaskWorktreeMocks.getTaskWorkspacePathInfo.mockClear();
+		workspaceTaskWorktreeMocks.resolveTaskCwd.mockReset().mockRejectedValue(new Error("不应解析工作目录"));
+		workspaceStateMocks.loadWorkspaceBoardById.mockClear();
+
+		await expect(api.ensureWorktree(workspaceScope, request)).resolves.toMatchObject({ ...refusal, path: null });
+		await expect(api.deleteWorktree(workspaceScope, { taskId, worktreeMode })).resolves.toMatchObject({
+			...refusal,
+			removed: false,
+		});
+		await expect(api.discardGitChanges(workspaceScope, request)).resolves.toMatchObject(refusal);
+		expect(ensureTaskWorktreeMocks.ensureTaskWorktreeIfDoesntExist).not.toHaveBeenCalled();
+		expect(taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic).not.toHaveBeenCalled();
+		expect(workspaceStateMocks.loadWorkspaceBoardById).not.toHaveBeenCalled();
+		expect(workspaceTaskWorktreeMocks.getTaskWorkspacePathInfo).not.toHaveBeenCalled();
+		expect(workspaceTaskWorktreeMocks.deleteTaskWorktree).not.toHaveBeenCalled();
+		expect(workspaceTaskWorktreeMocks.resolveTaskCwd).not.toHaveBeenCalled();
 	});
 
 	it("records a start diagnostic when worktree setup fails, because startTaskSession is never reached", async () => {

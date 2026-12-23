@@ -18,6 +18,7 @@ import {
 	isTaskNotificationOrphanedByPreviousAgentSessionIncarnation,
 } from "../core/harness-generated-restoration-prompt";
 import { classifyHookUserTurnKind } from "../core/harness-user-turn-kind-collection";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
 import { classifyHookEventAsMainAgentConversationModelRequestDispatch } from "../core/main-agent-conversation-model-request-dispatch-hook-event-classification";
 import { resolveHookReviewLifecyclePromptSubmissionOrdering } from "../core/recoverable-hook-review-lifecycle-event";
 import {
@@ -64,6 +65,12 @@ import type { RuntimeTrpcContext } from "./app-router";
 import { canTransitionTaskForHookEvent } from "./hook-event-task-transition-gate";
 
 export interface CreateHooksApiDependencies {
+	beforeContextCompaction?: (
+		workspaceId: string,
+		summary: RuntimeTaskSessionSummary,
+		request: RuntimeHookIngestRequest,
+		replayed: boolean,
+	) => Promise<void>;
 	recoverableHookReviewLifecycleEventDeliveries?: RecoverableHookReviewLifecycleEventDeliveries;
 	resolveCurrentTaskConversationSessionSummaryForLifecycle?: (
 		workspaceId: string,
@@ -252,6 +259,12 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 		let hookNotificationAlreadyProcessed = false;
 		try {
 			const body = withClaudeCodePastedContentWrappersRemovedFromSubmittedPrompt(parseHookIngestRequest(input));
+			if (isHomeAgentSessionId(body.taskId))
+				return {
+					ok: false,
+					failureKind: "permanent_business_rejection",
+					error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+				};
 			// 旧 CLI 与 host spool 也可能送来污染事件；必须先于通知归档、身份持久化与任何主会话写入。
 			if (
 				body.agentNativeConversationSessionIdentity &&
@@ -402,8 +415,19 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 						body.agentNativeConversationSessionIdentity.transcriptPath)
 			)
 				return respondAfterRememberingAppliedHookDelivery({ ok: true });
-			if (event === "main_agent_conversation_context_compaction_started")
+			if (event === "main_agent_conversation_context_compaction_started") {
+				try {
+					await deps.beforeContextCompaction?.(
+						workspaceId,
+						summary,
+						body,
+						deps.ingestsHookEventsReplayedFromAgentSessionPtyHostSpool === true,
+					);
+				} catch {
+					/* 反思与主会话的压缩决策无关。 */
+				}
 				return respondAfterRememberingAppliedHookDelivery({ ok: true });
+			}
 
 			// 身份先落盘再确认 hook；内存已更新但保存失败时，下次仍须比较磁盘并重试。
 			let nativeIdentityPersistenceError: Error | null = null;
@@ -1233,6 +1257,9 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 		ingestRecoverableLifecycleEvent: ingestHookEventOnce,
 		ingest: async (input) => {
 			const looselyReadHookIngestRequest = input as Partial<RuntimeHookIngestRequest> | null;
+			// 在排空 spool 和持久受理前走同一拒绝路径，避免为已退役会话生成新事件。
+			if (typeof looselyReadHookIngestRequest?.taskId === "string" && isHomeAgentSessionId(input.taskId))
+				return ingestHookEventOnce(input);
 			if (
 				deps.drainPendingHookSpoolEntriesBeforeDirectHookIngest &&
 				typeof looselyReadHookIngestRequest?.workspaceId === "string" &&

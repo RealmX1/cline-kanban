@@ -85,6 +85,24 @@ afterEach(async () => {
 	await rm(isolatedRuntimeHome.path, { recursive: true, force: true });
 });
 describe("自动恢复意图的持久重建", () => {
+	it("旧侧栏的会话或宿主身份只保留历史，重启不发布摘要也不调度续跑", async () => {
+		const taskId = "__home_agent__:isolated:codex";
+		await persistAutomaticAgentFailureContinuation(episode(taskId));
+		await persistAutomaticAgentFailureContinuation({ ...episode("conversation"), taskId });
+		const before = await readAutomaticAgentFailureContinuations("isolated");
+		expect(before).toHaveLength(2);
+		const restored = manager();
+		const publish = vi.fn();
+		restored.onSummary(publish);
+		const timersBefore = vi.getTimerCount();
+		await restored.restoreAutomaticFailureContinuationsAfterRuntimeRestart();
+		expect(vi.getTimerCount()).toBe(timersBefore);
+		await restored.flushAutomaticFailureContinuationPersistence();
+		expect(restored.listSummaries()).toEqual([]);
+		expect(publish).not.toHaveBeenCalled();
+		expect(await readAutomaticAgentFailureContinuations("isolated")).toEqual(before);
+	});
+
 	it("当前投递的真实待交棒跨写盘和重建保留，重启后的工具活动仍等待原生完工证据", async () => {
 		const saved = episode();
 		saved.activeDeliveryId = "submitted-delivery";

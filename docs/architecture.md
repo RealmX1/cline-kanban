@@ -118,7 +118,7 @@ These terms come up everywhere in the codebase.
 | Task card | a board item with a prompt, base ref, and review settings | a task is the unit of work the board cares about |
 | Worktree | a per-task git worktree | most task agents run inside one |
 | Task session | the live runtime attached to a task card | this may be a PTY process, a native Cline session, or an ACP stdio subprocess |
-| Home agent session | a synthetic, project-scoped session used by the sidebar agent surface | this lets the sidebar reuse existing runtime primitives without creating a real task card |
+| 旧项目侧栏会话 | 无卡片的历史合成身份 | 只读识别，禁止启动、接回和投递 |
 | Runtime summary | the small state object the board uses to know whether a session is idle, running, awaiting review, interrupted, or failed | this is the bridge between long-running agent work and the UI |
 
 ## Who Owns What
@@ -189,7 +189,7 @@ The frontend is also easier to navigate if you think in responsibilities instead
 
 `App.tsx` is the composition root. It wires together the major hooks, determines which high-level surfaces are visible, and hands state down into the board, detail view, dialogs, and terminal areas. It should not become a second runtime orchestrator.
 
-Hooks in `web-ui/src/hooks/` are where most domain logic lives. This includes project navigation, workspace synchronization, task-session actions, review behavior, 结构化聊天状态, and the home sidebar agent lifecycle. If you are looking for "how does this behavior actually work?", the answer is usually in a hook, not a component.
+Hooks in `web-ui/src/hooks/` are where most domain logic lives. This includes project navigation, workspace synchronization, task-session actions, review behavior, and structured chat state. If you are looking for "how does this behavior actually work?", the answer is usually in a hook, not a component.
 
 Components in `web-ui/src/components/` are mostly rendering and composition. Good frontend changes often mean moving runtime-aware logic into hooks and leaving the component to render a view model.
 
@@ -220,7 +220,12 @@ Focus View 的 Pinned 固定区与普通分组共用 `FocusViewGroupHeaderRails`
 
 卡片按钮可能满足自身 `columnId` 渲染条件，却因宿主未传入 handler 而点击无效；此类问题曾多次发生（旧 `BoardCard` 双宿主链时代），新动作要在两条 handler 链与 `buildTaskCardBusinessProps` 里一起核对。
 
-**per-card 动作的唯一实现在服务端 `taskCardAction.*`**（`src/trpc/task-card-action-api.ts`，契约与错误语义在 `src/core/api-contract.ts` 的 taskCardAction 一节）：启动（`startTaskCardAgentSessionMovingItIntoInProgress`）、移到 review（`moveTaskCardIntoReviewByHandingTurnToUser`）、进出 validation / in_progress 列内重排（`moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffects`）、移入 Done（`moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree`）、从 Done 恢复（`restoreTaskCardFromDoneIntoReviewResumingAgentSession`）、永久删除（`permanentlyDeleteTaskCardsWithFullResourceCleanup`）、改字段（`updateTaskCardFieldValues`）、置顶（`setTaskPinboardPinStateOfTaskCard`）、Initiative 归属（`setTaskInitiativeMembershipOfTaskCard`），外加只读的 `readTaskCardWithBoardColumn`。统一任务视图（首页与 Focus View 左栏）、Focus View 焦点卡与 kanban CLI 都只调它们，不在浏览器里「改内存 board → 整板 saveState」、也不在 CLI 进程里编排停会话 / 删 worktree。新增卡片动作时直接加在 `taskCardAction.*`，不要再往浏览器 setBoard 路径上加。仍留在浏览器整板保存路径上的只有：建卡（cf427 的「乐观插入 + 先落盘」，见下）、列自动流转（facet 驱动与 auto-review；会话中断保留原列）与 in_progress 列内重排。要点：
+**普通自动移列由运行时执行**。PTY、ACP 主会话摘要与已提交看板变化触发 `src/server/session-column-autoflow.ts`。开始监听后，对已登记的项目做一次补扫，未打开的项目只读持久快照并按无进程状态重建，不启动会话。按项目合并待处理卡片，与人工动作、输入接受和 Codex 误判纠偏共用按卡串行器。在看板锁内按当前卡实例、主会话和最新列重判，真实变化才提交、记账和广播。旧页面的自动跨列整板保存不能覆盖运行时位置。
+
+- 已启动的 Backlog 卡归入进行中，主会话正常交棒或模态待答后归入 Review。退出码和静默时长本身不决定移列。Review 或 Validation 仅在卡片最后更新时间以来有距今不足五秒的有效持续活动时回进行中，单次输入接受仍走专门路径。
+- 交接暂停、搁置、跨实例执行受阻、等待后台及中断均保持原列。解搁前的旧活动不重放。自动对账不执行结案、Git 操作或清理工作树。页面只发起明确的卡片动作并展示最新落点。
+
+**per-card 动作的唯一实现在服务端 `taskCardAction.*`**（`src/trpc/task-card-action-api.ts`，契约与错误语义在 `src/core/api-contract.ts` 的 taskCardAction 一节）：启动（`startTaskCardAgentSessionMovingItIntoInProgress`）、移到 review（`moveTaskCardIntoReviewByHandingTurnToUser`）、进出 validation / in_progress 列内重排（`moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffects`）、移入 Done（`moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree`）、从 Done 恢复（`restoreTaskCardFromDoneIntoReviewResumingAgentSession`）、永久删除（`permanentlyDeleteTaskCardsWithFullResourceCleanup`）、改字段（`updateTaskCardFieldValues`）、置顶（`setTaskPinboardPinStateOfTaskCard`）、Initiative 归属（`setTaskInitiativeMembershipOfTaskCard`），外加只读的 `readTaskCardWithBoardColumn`。统一任务视图（首页与 Focus View 左栏）、Focus View 焦点卡与 kanban CLI 都只调它们，不在浏览器里「改内存 board → 整板 saveState」、也不在 CLI 进程里编排停会话 / 删 worktree。新增卡片动作时直接加在 `taskCardAction.*`，不要再往浏览器 setBoard 路径上加。建卡仍使用浏览器整板保存路径（cf427 的「乐观插入 + 先落盘」，见下）。要点：
 
 - 全部 workspace-scoped：作用于 `x-kanban-workspace-id` 指向的**任意**已注册项目，跨项目执行动作不切换浏览器当前项目。
 - 形状统一：board 锁内对最新 board 做纯变更（`mutateWorkspaceState`，写成后广播 `workspace_state_updated` + `projects_updated`）→ 锁外复用 `runtimeApi` / `workspaceApi` 的起停会话与 ensure / 删 worktree。会话 / worktree 的执行期失败回传在响应的 outcome 字段里，不抛错。
@@ -259,25 +264,9 @@ One very important rule falls out of that table:
 
 Do not put Cline provider secrets or OAuth tokens back into `runtime-config.ts`.
 
-## The Home Sidebar Agent Surface
+## 旧项目侧栏会话已退役
 
-The home sidebar agent surface is one of the less obvious parts of the architecture.
-
-It looks like a task panel, but it is not backed by a real task card and it does not create a task worktree. Instead, the system creates a synthetic home agent session id and runs a project-scoped session behind that identity.
-
-That design is a deliberate compromise.
-
-It lets the sidebar reuse the same runtime primitives that already exist for task-scoped chat and terminal panels, but without pretending the sidebar is a normal task with a prompt card and a worktree-backed lifecycle.
-
-The current behavior is:
-
-- 结构化会话使用共享聊天面板，CLI 会话使用终端面板
-- when the selected sidebar agent is another provider, the sidebar renders a terminal panel
-- the home session is keyed to the current workspace and relevant agent descriptor
-- switching between Projects and Agent in the sidebar should not restart the session
-- switching to a different project or materially different agent configuration should rotate the session
-
-This is one of the places where the architecture still has a little intentional weirdness. It is not a first-class workspace-native session type yet, but it is now documented and contained.
+首页项目栏只负责项目导航。旧客户端传入的合成身份由运行时识别，启动、恢复、消息投递和终端接入均被拒绝。旧会话摘要、转录、队列与关系保留原有归属。共享能力和兼容边界见[侧栏会话退役说明](home-agent-retirement.md)。
 
 ## Main Flows
 
@@ -289,7 +278,7 @@ This is the "classic Kanban" path.
 
 ### 发送 ACP 聊天消息
 
-详情与侧栏共用 `useAgentConversationChatRuntimeActions`、`AgentConversationChatPanel` 和任务消息 API。运行时将 ACP 消息交给对应 service；PTY 消息继续经过原生投递与接受确认。已退役身份在进入执行层之前被拒绝。
+任务详情使用 `useAgentConversationChatRuntimeActions`、`AgentConversationChatPanel` 和任务消息 API。运行时将 ACP 消息交给对应 service；PTY 消息继续经过原生投递与接受确认。已退役身份在进入执行层之前被拒绝。
 
 ## Design Rules
 
@@ -299,7 +288,6 @@ These are the architectural rules that are most important to preserve.
 - ACP SDK 只通过 ACP protocol boundary 接入
 - keep `runtime-api.ts` as a coordinator, not a god file
 - 已退役 Cline 的凭据与原始数据保留在原位置，不再读取或导入运行时配置
-- prefer sharing runtime-aware hooks between detail view and sidebar instead of letting the two diverge
 - treat the browser as a client of streamed runtime state, not the source of truth for long-running sessions
 - when adding new agent behavior, prefer capability-oriented reasoning over sprinkling more `selectedAgentId === "cline"` checks
 - because this feature area currently has zero users to migrate, prefer clean replacement over backward-compatibility scaffolding
@@ -317,7 +305,6 @@ These rules are intentionally narrow. They exist to protect the seams that are e
 
 Not everything is perfectly generalized, and that is okay. Some current tradeoffs are intentional.
 
-- the home sidebar uses a synthetic session identity instead of a first-class workspace-native session type
 - some agent-selection code still branches on `"cline"` directly, even though the long-term direction is more capability-based routing
 
 The important thing is that these tradeoffs are now explicit. They are not random accidents spread through the codebase.
@@ -330,7 +317,7 @@ When you are making a change, this table is often more useful than a file list.
 | --- | --- | --- |
 | task startup for Claude Code, Codex, Cursor, Gemini, OpenCode, Droid, Kiro, or Kimi | the PTY runtime and agent launch path | accidentally adding special logic to the Cline path |
 | live board updates | the runtime state hub and browser stream consumers | falling back to polling or duplicating summary logic |
-| home sidebar agent behavior | the synthetic home session lifecycle | treating the sidebar like a normal task with a real worktree |
+| 旧侧栏历史 | 合成身份、归属和只读判断 | 为历史会话创建卡片或补启动参数 |
 | new architectural boundaries | the existing lint rules and ownership model | adding a rule that is too broad and becomes a nuisance |
 
 ## What A New Engineer Should Expect

@@ -198,10 +198,17 @@ describe.sequential("agent-raised-pending-user-decision answer delivery", () => 
 			expect(decisions[0]?.lastAnswerDeliveryFailureReason).toBe("无法恢复该任务的 agent 会话运行时");
 			expect(deliver).not.toHaveBeenCalled();
 
+			// 遗留失败记录排在前面时，不能中断后面普通任务的重试。
+			const retired = { ...decisions[0], taskId: "__home_agent__:workspace:claude", decisionId: "retired" };
+			await writeFile(
+				join(getWorkspaceDirectoryPath(workspaceId), "agent-raised-pending-user-decisions.json"),
+				JSON.stringify([retired, ...decisions]),
+			);
 			sessionReady = true;
 			expect(await delivery.retryUndeliveredAnswers(workspaceId)).toBe(1);
 			decisions = await readAgentRaisedPendingUserDecisions(workspaceId);
-			expect(decisions[0]?.answerDeliveryState).toBe("delivered");
+			expect(decisions.find((item) => item.decisionId === "retired")).toEqual(retired);
+			expect(decisions.find((item) => item.decisionId === DECISION_ID)?.answerDeliveryState).toBe("delivered");
 			expect(deliver).toHaveBeenCalledTimes(1);
 
 			// 已送达之后再重试是彻底的 no-op。

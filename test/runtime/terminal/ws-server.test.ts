@@ -385,6 +385,14 @@ describe("createTerminalWebSocketBridge – passcode gate", () => {
 		expect(statusLine).toContain("401");
 	});
 
+	it.each(["io", "control"])("旧侧栏 %s 终端升级先鉴权，再以 410 拒绝已退役会话", async (channel) => {
+		const taskId = encodeURIComponent(`__home_agent__:${WORKSPACE_ID}:codex`);
+		const url = `${runtimeUrl}/api/terminal/${channel}?taskId=${taskId}&workspaceId=${WORKSPACE_ID}`;
+		expect((await attemptUpgradeAndReadResponse(url)).statusLine).toContain("401");
+		const { statusLine } = await attemptUpgradeAndReadResponse(url, "kanban_session=valid-token");
+		expect(statusLine).toContain("410 Gone");
+	});
+
 	it("allows /api/terminal/io upgrade when a valid session cookie is present", async () => {
 		const url = `${runtimeUrl}/api/terminal/io?taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}`;
 		const { statusLine } = await attemptUpgradeAndReadResponse(url, "kanban_session=valid-token");

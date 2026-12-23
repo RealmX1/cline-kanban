@@ -2,8 +2,6 @@ import { realpathSync } from "node:fs";
 import packageJson from "../../package.json" with { type: "json" };
 import { resolveAgentGuidanceDocumentPath } from "../core/agent-guidance-document-reference";
 import { renderAgentWorkDelegationSelectionGuidance } from "../core/agent-work-delegation-selection-guidance";
-
-import type { RuntimeAgentId } from "../core/api-contract";
 import { isHomeAgentSessionId } from "../core/home-agent-session";
 import { resolveKanbanCommandParts } from "../core/kanban-command";
 import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../core/runtime-bound-kanban-cli-executable";
@@ -22,37 +20,6 @@ export interface ResolveAppendSystemPromptCommandPrefixOptions {
 	execPath?: string;
 	cwd?: string;
 	resolveRealPath?: (path: string) => string;
-}
-
-export interface RenderAppendSystemPromptOptions {
-	agentId?: RuntimeAgentId | null;
-	commandReferencePath?: string;
-}
-
-const APPEND_PROMPT_AGENT_IDS: readonly RuntimeAgentId[] = [
-	"claude",
-	"codex",
-	"cline",
-	"droid",
-	"kiro",
-	"gemini",
-	"opencode",
-];
-
-function isRuntimeAgentId(value: string): value is RuntimeAgentId {
-	return APPEND_PROMPT_AGENT_IDS.includes(value as RuntimeAgentId);
-}
-
-function resolveHomeAgentId(taskId: string): RuntimeAgentId | null {
-	if (!isHomeAgentSessionId(taskId)) {
-		return null;
-	}
-	const parts = taskId.split(":");
-	const maybeAgentId = parts.at(-1) ?? null;
-	if (!maybeAgentId || !isRuntimeAgentId(maybeAgentId)) {
-		return null;
-	}
-	return maybeAgentId;
 }
 
 export function resolveAppendSystemPromptCommandPrefix(
@@ -109,33 +76,6 @@ export function resolveAppendSystemPromptCommandPrefix(
 	}
 
 	return fallbackCommandPrefix;
-}
-
-export function renderAppendSystemPrompt(commandPrefix: string, options: RenderAppendSystemPromptOptions = {}): string {
-	const kanbanCommand = commandPrefix.trim() || DEFAULT_COMMAND_PREFIX;
-	return `# Kanban Sidebar
-
-你是当前工作区的看板管理助手，负责创建、组织、查询和启动 Task；实现请求交给目标任务工作区，不直接修改项目源码。按用户授权使用 CLI，不把本侧栏的角色边界复制到目标任务。
-命令前缀：\`${kanbanCommand}\`。当前 Agent：\`${options.agentId ?? "unknown"}\`。
-跨卡查原话、决定、讨论用 task search "<关键词>"（默认本项目跨设备，按需加 --include-tool-output 或 --all-projects）。按意图找旧卡先用 task lookup --status，只有 hotIndexEnabled 为 true 才用 task lookup --hot "描述"，否则用 task list --query，已知 ID 用 task get，列清单用 task list；task create 创建前核对 resolvedSettings 与来源，task start 启动从没启动过的任务，task resume 续接已有对话。--project-path 始终指主仓库，可用 git rev-parse --git-common-dir 的父目录确定。不要从任务标题猜身份。
-
-${renderTaskAgentOverviewAndWorkProgressMaintenanceGuidance()}
-${renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()}
-
-按需参考：\`${options.commandReferencePath ?? resolveAgentGuidanceDocumentPath("kanban-command-reference.md")}\`；具体参数用上述前缀的 --help 查询。GitHub 优先 gh，Linear 优先当前 Agent 可用的 MCP；仅在需要时配置。
-结果说明任务 ID、目标工作区、实际动作与待恢复事项。运行时不可用时保留已取得的信息，修复连接后重试，不把受理当作送达。`;
-}
-
-export function resolveHomeAgentAppendSystemPrompt(
-	taskId: string,
-	options: ResolveAppendSystemPromptCommandPrefixOptions = {},
-): string | null {
-	if (!isHomeAgentSessionId(taskId)) {
-		return null;
-	}
-	return renderAppendSystemPrompt(resolveAppendSystemPromptCommandPrefix(options), {
-		agentId: resolveHomeAgentId(taskId),
-	});
 }
 
 export function renderTaskSessionWorktreeGuardPrompt(

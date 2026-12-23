@@ -2,11 +2,10 @@
 //
 // 存在理由（本模块修的是一个真实事故）：终端 agent 的续跑历史上一律走「工作目录下最近一段对话」——
 // Claude 的 `--continue`、Codex 的 `resume --last`。这个寻址在「一个 cwd 只住着一条会话」时恰好正确，
-// 而 Kanban 里有三种情形会让多条会话共用同一个 cwd：
+// 而 Kanban 里有两种情形会让多条会话共用同一个 cwd：
 //   ① 主会话与它的 By the way 侧问会话（按设计共用同一个 worktree）；
-//   ② 同一仓库下多个 `worktreeMode: "inplace"` 的任务（全部解析到仓库根目录）；
-//   ③ 侧边栏 home agent 会话（cwd = workspace 根）撞上任意 inplace 任务。
-// 这三种情形下 cwd-latest 必然抢错对话：重启 A 会把 B 的对话接过来，两条会话就此纠缠。
+//   ② 同一仓库下多个 `worktreeMode: "inplace"` 的任务（全部解析到仓库根目录）。
+// 这两种情形下 cwd-latest 必然抢错对话：重启 A 会把 B 的对话接过来，两条会话就此纠缠。
 //
 // 正确的 key 其实早就记下来了但没被用起来：summary 的加性 sidecar
 // `agentNativeConversationSessionIdentity`（来自 hook、托管扩展或 ACP 协议），由各 adapter 转为各自的按-ID 恢复参数。

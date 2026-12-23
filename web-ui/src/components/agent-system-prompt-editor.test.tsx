@@ -24,7 +24,7 @@ let previousActEnvironment: boolean | undefined;
 function editorData(revision = 0, guidance = "下一次启动的指导"): SystemPromptEditorData {
 	return {
 		settings: { revision, taskGuidance: null, sidebarGuidance: null, extraAppend: null, nativeBase: null },
-		templates: { taskGuidance: "默认任务指导", sidebarGuidance: "默认 Sidebar 指导" },
+		templates: { taskGuidance: "默认任务指导" },
 		nextLaunch: {
 			kanbanGuidance: guidance,
 			generatedGuidance: [],

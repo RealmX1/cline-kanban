@@ -1,5 +1,6 @@
 import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
-import { isRetiredRvfAutomaticMessageSource } from "../core/retired-rvf-automatic-message-history";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
+import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
 import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../core/runtime-bound-kanban-cli-executable";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
@@ -137,6 +138,13 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 	workspaceScope: RuntimeTrpcWorkspaceScope,
 	input: RuntimeTaskChatSendRequest,
 ): Promise<RuntimeTaskChatSendResponse> {
+	if (isHomeAgentSessionId(input.taskId) || isHomeAgentSessionId(input.targetTaskConversationSessionId))
+		return {
+			ok: false,
+			summary: null,
+			error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+			terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+		};
 	const origin = input.deliveryOrigin;
 	if (origin?.messageType === "task_action" && (await publicMainRef(workspaceScope.workspacePath))) {
 		// 统一看板会给标签添加设备及发起人前缀。仅接受已知的提交动作，旧模板正文一律不透传。

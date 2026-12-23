@@ -27,6 +27,7 @@ import {
 	mergeSummaryWithFacets,
 	resolveSessionFacets,
 } from "../core/session-activity";
+import { SESSION_COLUMN_AUTOFLOW_COMPONENT } from "../core/session-column-autoflow";
 import { getTaskColumnId, moveTaskToColumn } from "../core/task-board-mutations";
 import { preserveRuntimeOwnedTaskClosureState } from "../core/task-closure-protected-board-state";
 import { preservePersistedTaskInitiativeMembershipAgainstIncomingBoardSnapshot } from "../core/task-initiative-membership";
@@ -59,6 +60,7 @@ import {
 } from "./duplicate-project-consolidation-status";
 import { initiativeStore } from "./initiative-store";
 import { createParsedPersistedJsonFileReadCache } from "./parsed-persisted-json-file-read-cache";
+import { preserveRuntimeSessionColumnPlacement, sameBoardSnapshot } from "./preserve-runtime-session-column-placement";
 
 import { getRuntimeHomePath } from "./runtime-home-path";
 import {
@@ -628,9 +630,9 @@ async function readWorkspaceSessions(
 	return backfillSessionFacets(parsed);
 }
 
-async function readWorkspaceMeta(workspaceId: string): Promise<WorkspaceStateMeta> {
+async function readWorkspaceMeta(workspaceId: string, requireCompleteRead = false): Promise<WorkspaceStateMeta> {
 	const metaPath = getWorkspaceMetaPath(workspaceId);
-	const rawMeta = await readJsonFile(metaPath);
+	const rawMeta = await readJsonFile(metaPath, { requireCompleteRead });
 	return parsePersistedStateFile(metaPath, META_FILENAME, rawMeta, workspaceStateMetaSchema, {
 		revision: 0,
 		updatedAt: 0,
@@ -1418,7 +1420,7 @@ export async function saveWorkspaceState(
 	cwd: string,
 	taskMutationIntentWithResolvedActor: TaskMutationIntentWithResolvedActor,
 	payload: RuntimeWorkspaceStateSaveRequest,
-): Promise<RuntimeWorkspaceStateResponse> {
+): Promise<RuntimeWorkspaceStateResponse & { ignoredLegacyColumnWrite?: true }> {
 	const parsedPayload = parseWorkspaceStateSavePayload(payload);
 	const context = await loadWorkspaceContext(cwd);
 	return await lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(context.workspaceId), async () => {
@@ -1436,6 +1438,7 @@ export async function saveWorkspaceState(
 		) {
 			throw new WorkspaceStateConflictError(expectedRevision, currentMeta.revision);
 		}
+		const requestedBoard = parsedPayload.board;
 		parsedPayload.board = preserveTaskNameVersionsAgainstIncomingBoardSnapshot(persistedBoard, parsedPayload.board);
 		// 简介与外部 Run 引用经显式字段操作写入；整板快照只保留当前代次的服务端事实。
 		const persistedTaskCardsById = new Map(
@@ -1548,6 +1551,27 @@ export async function saveWorkspaceState(
 			board,
 		);
 		board = preserveBacklogTaskStartReadinessAgainstClientBoardSnapshot(persistedBoard, board);
+		// 旧页面可能没有带回服务端管理的字段。全部恢复之后再区分纯移列与真实编辑。
+		const normalized = board;
+		board = preserveRuntimeSessionColumnPlacement(
+			persistedBoard,
+			requestedBoard,
+			normalized,
+			taskMutationIntentWithResolvedActor,
+		);
+		if (board !== normalized && sameBoardSnapshot(persistedBoard, board)) {
+			// 无效回写直接返回真实快照，避免新版本广播诱发旧页反复保存。
+			return {
+				...toWorkspaceStateResponse(
+					context,
+					persistedBoard,
+					removeTaskSessionSummariesOwnedByOtherWorkspacesFromWorkspaceSessions(context, persistedSessions)
+						.sessionsWithoutSummariesOwnedByOtherWorkspaces,
+					currentMeta.revision,
+				),
+				ignoredLegacyColumnWrite: true,
+			};
+		}
 		const nextRevision = currentMeta.revision + 1;
 		const nextMeta: WorkspaceStateMeta = {
 			revision: nextRevision,
@@ -1608,19 +1632,31 @@ export interface RuntimeWorkspaceAtomicMutationResponse<T> {
 }
 
 export async function mutateWorkspaceState<T>(
-	cwd: string,
+	cwd: string | RuntimeWorkspaceIndexEntry,
 	taskMutationIntentWithResolvedActor: TaskMutationIntentWithResolvedActor,
 	mutate: (
 		state: RuntimeWorkspaceStateResponse,
 	) => RuntimeWorkspaceAtomicMutationResult<T> | Promise<RuntimeWorkspaceAtomicMutationResult<T>>,
 ): Promise<RuntimeWorkspaceAtomicMutationResponse<T>> {
-	const context = await loadWorkspaceContext(cwd);
+	const registered = typeof cwd === "string" ? null : cwd;
+	const context =
+		typeof cwd === "string"
+			? await loadWorkspaceContext(cwd)
+			: await loadWorkspaceContext(cwd.repoPath, { autoCreateIfMissing: false });
+	if (registered && registered.workspaceId !== context.workspaceId)
+		throw new Error("项目归属已变更，不能写入原任务。");
 	return await lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(context.workspaceId), async () => {
+		if (
+			registered &&
+			(await readWorkspaceIndex({ requireCompleteRead: true })).entries[context.workspaceId]?.repoPath !==
+				registered.repoPath
+		)
+			throw new Error("项目已不在原登记路径，停止写入。");
 		const {
 			board: currentBoard,
 			sessions: currentSessions,
 			meta: currentMeta,
-		} = await prepareWorkspaceStateSnapshotForWriteWithinLock(context.workspaceId);
+		} = await prepareWorkspaceStateSnapshotForWriteWithinLock(context.workspaceId, !!registered);
 		await reconcileTaskMutationEventLedgerWithPersistedBoardWithinBoardLock(
 			context,
 			currentBoard,
@@ -1669,10 +1705,15 @@ export async function mutateWorkspaceState<T>(
 				mutatedSessionsRemoval.sessionsWithoutSummariesOwnedByOtherWorkspaces,
 			),
 		);
+		// 自动对账本身已经按当前主会话筛选；不能顺带挪动未持有生命周期锁的其他 Backlog 卡。
+		const actor = taskMutationIntentWithResolvedActor.resolvedKanbanActor;
+		const columnAutoflow =
+			actor.kanbanActorKind === "kanban_runtime_system_component" &&
+			actor.kanbanRuntimeSystemComponentName === SESSION_COLUMN_AUTOFLOW_COMPONENT;
 		let nextBoard = reconcileIncomingBoardToPreventStartedTasksFromReenteringBacklog(
 			currentBoard,
 			mutation.board,
-			nextSessions,
+			columnAutoflow ? {} : nextSessions,
 		);
 		if (!taskMutationIntentWithResolvedActor.backlogTaskProjectTransfer)
 			nextBoard = await captureRepositoryBaselinesForNewBacklogTaskCards(
@@ -1751,6 +1792,7 @@ type CommittedBoardColumnsListener = (
 	workspaceId: string,
 	previous: RuntimeBoardData,
 	current: RuntimeBoardData,
+	sessions: Record<string, RuntimeTaskSessionSummary>,
 ) => void;
 const committedBoardColumnsListeners = new Set<CommittedBoardColumnsListener>();
 
@@ -1815,7 +1857,7 @@ export async function writeWorkspaceStateFilesWithinBoardLockCapturingTaskMutati
 		});
 	}
 	for (const listener of committedBoardColumnsListeners)
-		listener(context.workspaceId, input.previousBoard, input.nextBoard);
+		listener(context.workspaceId, input.previousBoard, input.nextBoard, input.nextSessions);
 }
 
 function parseWorkspaceSnapshotBoard(
@@ -2084,12 +2126,18 @@ async function commitWorkspaceStateSnapshotWithinLock(
 }
 
 // 首次迁移只记录当前观测，保留原始字节，不推断旧协议下三个文件曾属于同一次提交。
-export async function prepareWorkspaceStateSnapshotForWriteWithinLock(workspaceId: string) {
+export async function prepareWorkspaceStateSnapshotForWriteWithinLock(
+	workspaceId: string,
+	requireCompleteRead = false,
+) {
 	await recoverWorkspaceStateSnapshotProjectionWithinLock(workspaceId);
 	const directoryPath = getWorkspaceDirectoryPath(workspaceId);
-	const meta = await readWorkspaceMeta(workspaceId);
-	const board = await readWorkspaceBoard(workspaceId);
-	const sessions = await readWorkspaceSessions(workspaceId);
+	const meta = await readWorkspaceMeta(workspaceId, requireCompleteRead);
+	const board = await readWorkspaceBoard(workspaceId, {
+		requireCompleteRead,
+		requireExistingBoard: requireCompleteRead,
+	});
+	const sessions = await readWorkspaceSessions(workspaceId, { requireCompleteRead });
 	if (!meta.workspaceStateSnapshotCommitId) {
 		const [boardJsonText, sessionsJsonText, metaJsonText] = await Promise.all(
 			[BOARD_FILENAME, SESSIONS_FILENAME, META_FILENAME].map((filename) =>

@@ -48,7 +48,7 @@ Run this from the root of any git repo. Kanban will detect your installed CLI ag
 Building from source instead? Prerequisites, the three-project dependency install, and linking the global `kanban` command are all in [`installation.md`](./installation.md).
 
 ### 2. Create tasks
-Create a task card manually, or open the sidebar chat and ask your agent to break work down into tasks for you. Kanban injects board-management instructions into that session so you can simply ask it to add tasks or start work on your board.
+Press <kbd>C</kbd> to create a task card. Describe the work, select a project and a coding agent, then save the card.
 
 ### 3. Task linking (retired)
 Task linking (<kbd>⌘</kbd> + click / `kanban task link`) and auto-starting linked tasks when a card moves to done have been retired; they will be superseded by task Relations and wait gates.

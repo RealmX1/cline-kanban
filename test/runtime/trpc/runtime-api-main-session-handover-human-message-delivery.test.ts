@@ -371,23 +371,20 @@ describe("真人消息确认提交后才解除主会话交接 hold", () => {
 		return outcomes;
 	}
 
-	it.each(["main", "task_collaborator", "home"] as const)(
+	it.each(["main", "task_collaborator"] as const)(
 		"真人面板以会话 ID 直寻址可发送给未落盘的 ACP %s 会话",
 		async (role) => {
-			const sessionId = role === "home" ? `__home_agent__:${scope.workspaceId}:omp` : `omp-${role}`;
+			const sessionId = `omp-${role}`;
 			const baseSummary = createSession(sessionId, "codex");
 			if (!baseSummary.taskConversationSessionMetadata) throw new Error("测试会话缺少任务归属");
 			const summary: RuntimeTaskSessionSummary = {
 				...baseSummary,
 				agentId: "omp",
 				sessionTransport: "acp_stdio_subprocess",
-				taskConversationSessionMetadata:
-					role === "home"
-						? undefined
-						: {
-								...baseSummary.taskConversationSessionMetadata,
-								taskConversationSessionRole: role,
-							},
+				taskConversationSessionMetadata: {
+					...baseSummary.taskConversationSessionMetadata,
+					taskConversationSessionRole: role,
+				},
 			};
 			const { api, acpService } = createSendingApi(new TerminalSessionManager(), summary);
 			expect(
@@ -448,6 +445,8 @@ describe("真人消息确认提交后才解除主会话交接 hold", () => {
 	it.each([
 		"unknown-session",
 		"deleted-host",
+		"local-home",
+		"implicit-home",
 		"foreign-workspace-home",
 		"programmatic-home",
 		"different-explicit-target",
@@ -471,13 +470,16 @@ describe("真人消息确认提交后才解除主会话交接 hold", () => {
 				scope,
 				{
 					taskId: scenario === "different-explicit-target" ? "another-session" : sessionId,
-					targetTaskConversationSessionId: sessionId,
+					targetTaskConversationSessionId: scenario === "implicit-home" ? undefined : sessionId,
 					text: humanPrompt,
 					...(scenario === "programmatic-home" || scenario === "deleted-host" ? { source: "rvf" } : {}),
 				},
 				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
 			),
-		).toMatchObject({ ok: false });
+		).toMatchObject({
+			ok: false,
+			...(scenario.includes("home") ? { error: expect.stringContaining("旧侧栏 Agent 已退役") } : {}),
+		});
 		expect(acpService.sendTaskSessionInput).not.toHaveBeenCalled();
 		expect(submit).not.toHaveBeenCalled();
 	});

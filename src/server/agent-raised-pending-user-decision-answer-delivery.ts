@@ -16,6 +16,7 @@ import type {
 	RuntimeAgentSessionTransport,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR } from "../core/home-agent-session";
 import {
 	logAgentSessionRetentionInfo,
 	logAgentSessionRetentionWarning,
@@ -24,6 +25,7 @@ import {
 	type AgentRaisedPendingUserDecisionAnswer,
 	type AgentRaisedPendingUserDecisionAnswerDeliveryAttempt,
 	confirmAgentRaisedPendingUserDecisionAnswerHandled,
+	isHomeAgentUserDecision,
 	type PersistedAgentRaisedPendingUserDecision,
 	readAgentRaisedPendingUserDecisions,
 	recordAgentRaisedPendingUserDecisionAnswer,
@@ -102,7 +104,13 @@ export function createAgentRaisedPendingUserDecisionAnswerDelivery(
 		suppliedDecision: PersistedAgentRaisedPendingUserDecision,
 	): Promise<boolean> => {
 		const decision = await reconcile({ workspaceId, decisionId: suppliedDecision.decisionId });
-		if (!decision?.answer || decision.answerHandledConfirmation || decision.status !== "answered") return false;
+		if (
+			!decision?.answer ||
+			isHomeAgentUserDecision(decision) ||
+			decision.answerHandledConfirmation ||
+			decision.status !== "answered"
+		)
+			return false;
 		if (decision.answerDeliveryState === "delivered") return true;
 		if (decision.answerDeliveryState !== "answer_recorded" && decision.answerDeliveryState !== "delivery_failed")
 			return false;
@@ -253,7 +261,8 @@ export function createAgentRaisedPendingUserDecisionAnswerDelivery(
 	return {
 		reconcileAgentRaisedPendingUserDecisionAnswerDelivery: reconcile,
 		async confirmAgentRaisedPendingUserDecisionAnswerHandled(input: { workspaceId: string; decisionId: string }) {
-			await reconcile(input);
+			if (isHomeAgentUserDecision(await reconcile(input)))
+				return { ok: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 			const confirmed = await confirmAgentRaisedPendingUserDecisionAnswerHandled(
 				input.workspaceId,
 				input.decisionId,
@@ -274,6 +283,8 @@ export function createAgentRaisedPendingUserDecisionAnswerDelivery(
 			);
 			if (!existing)
 				return { ok: false, delivered: false, error: `Pending decision "${input.decisionId}" not found` };
+			if (isHomeAgentUserDecision(existing))
+				return { ok: false, delivered: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 			if (dependencies.submission && (existing.decisionId !== input.decisionId || existing.status !== "pending"))
 				return { ok: false, delivered: false };
 			if (
@@ -316,6 +327,7 @@ export function createAgentRaisedPendingUserDecisionAnswerDelivery(
 		async retryUndeliveredAnswers(workspaceId: string): Promise<number> {
 			let delivered = 0;
 			for (const decision of await readAgentRaisedPendingUserDecisions(workspaceId)) {
+				if (isHomeAgentUserDecision(decision)) continue;
 				if (
 					decision.status === "answered" &&
 					!decision.answerHandledConfirmation &&

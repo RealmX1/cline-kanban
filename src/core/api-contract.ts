@@ -1,6 +1,7 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
 export * from "./claude-account-usage-monitor-contract";
 export * from "./device-account-usage-contract";
+export * from "./self-reflection-contract";
 
 import { z } from "zod";
 import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";
@@ -1373,7 +1374,7 @@ export const runtimeAgentResponseGenerationStopSignalConfidenceSchema = z.enum([
 	// interrupted / needs_input 皆算）——结构化的「球在人这边」，等价于 agent 不再生成。
 	"structured_user_turn",
 	// 会话已就绪但从未收到过任何用户提交（turnSequence === 0）⇒ 锚点 = 就绪时刻。
-	// 这一条精确覆盖「空闲侧栏项目会话」，且不伪造任何「曾经输出过」的语义。
+	// 空闲会话也不伪造任何「曾经输出过」的语义。
 	"session_ready_never_prompted",
 	// 最低置信度兜底：scanForStalls 的 idle_stall 自愈（停在交互提示符 + 实质静默 5 分钟）翻入
 	// 人回合时顺带产生。harness 漏发 hook 时靠它兜底。
@@ -2500,7 +2501,7 @@ export type RuntimeTaskCardActionResumeMainAgentSessionResponse = z.infer<
 
 // --- moveTaskCardIntoReviewByHandingTurnToUser ---
 // 只允许 in_progress 的卡。先把会话回合翻给用户（runtime.transitionTaskToReview），成功后**显式**移列到 review——
-// 跨项目时没有浏览器在跑列自动流转（Rule A），不能指望它把卡挪过去。翻回合失败则不移列。
+// 手动动作在按卡队列中完成，自动流转会等命令落定。翻回合失败则不移列。
 export const runtimeTaskCardActionMoveIntoReviewRequestSchema = z.object({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
@@ -2517,7 +2518,7 @@ export const runtimeTaskCardAgentTurnHandoffToUserOutcomeSchema = z.enum([
 export const runtimeTaskCardActionMoveIntoReviewResponseSchema = z.object({
 	agentTurnHandoffToUserOutcome: runtimeTaskCardAgentTurnHandoffToUserOutcomeSchema,
 	agentTurnHandoffToUserFailureMessage: z.string().nullable(),
-	// false = 翻回合失败没有移列，或卡片在翻回合期间已被别处（例如浏览器的列自动流转）挪进 review。
+	// false = 翻回合失败没有移列，或卡片在翻回合期间已被别处挪进 review。
 	taskCardWasMovedIntoReviewColumnByThisAction: z.boolean(),
 	taskCardSnapshotAfterAction: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
 });
@@ -2866,7 +2867,7 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 		.array(runtimeTaskConversationSessionActivityObservationSchema)
 		.optional(),
 	// 卡片当前所在的 board 列。面板的区归属**不读**它（只用来排除 Done 与显示 stage 标签）——
-	// 列自动流转只在打开着该项目的浏览器里跑，没人看的项目列会滞后。
+	// 自动移列由所属运行时异步完成，阶段展示与回合判定分开。
 	columnId: runtimeBoardColumnIdSchema,
 	// 第三个 facet。缓存倒计时区的判据 isNotifiableUserTurn 要用完整三元组。
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
@@ -5453,6 +5454,7 @@ export type RuntimeConfigSaveRequest = z.infer<typeof runtimeConfigSaveRequestSc
 export const runtimeTaskSessionStartOriginDeclaredByClientSchema = z.enum([
 	"external_entry_point",
 	"stale_session_client_auto_resume",
+	// 保留旧客户端的来源值，以便在启动前返回退役说明。
 	"home_agent_panel_auto_start",
 ]);
 export type RuntimeTaskSessionStartOriginDeclaredByClient = z.infer<
@@ -5550,7 +5552,7 @@ export const runtimeTaskSessionStartRequestSchema = z
 		parentSessionId: z.string().optional(),
 		worktreeMode: runtimeTaskWorktreeModeSchema.optional(),
 		prepFilePath: z.string().optional(),
-		// 纯归因，不参与任何业务判定。省略时服务端按 external_entry_point 记账，故老客户端行为不变。
+		// 退役来源会被拒绝。省略时服务端按 external_entry_point 记账，故老客户端行为不变。
 		taskSessionStartOriginDeclaredByClient: runtimeTaskSessionStartOriginDeclaredByClientSchema.optional(),
 	})
 	.superRefine((request, ctx) => {
@@ -5859,7 +5861,7 @@ export const runtimeTaskTerminalRefreshRequestSchema = z.object({
 		.optional(),
 	cols: z.number().int().positive().optional(),
 	rows: z.number().int().positive().optional(),
-	// 纯归因，不参与任何业务判定。省略时服务端按 refresh_task_terminal 记账（即「人点的刷新」），
+	// 退役来源会被拒绝。省略时服务端按 refresh_task_terminal 记账（即「人点的刷新」），
 	// 故老客户端行为不变；前端的自动续跑路径必须显式声明 stale_session_client_auto_resume。
 	taskSessionStartOriginDeclaredByClient: runtimeTaskSessionStartOriginDeclaredByClientSchema.optional(),
 	// 「从既有 agent 对话迁入」：先把这段对话复制进本会话的执行工作目录、钉成本会话的原生身份，再按 id 续跑

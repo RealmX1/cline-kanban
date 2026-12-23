@@ -15,12 +15,13 @@ import {
 	getMatchingCodexNativePromptHistoricalAcceptance,
 	getOwnedCommandResultReadinessTimeout,
 } from "../core/codex-native-prompt-delivery-journal";
+import { assertNotHomeAgentSession, isHomeAgentSessionId } from "../core/home-agent-session";
 import { isManagedTaskPromptDeliveryScheduledAfterAgentTurn } from "../core/managed-task-prompt-delivery";
 import {
 	formatQuotaBlindPromptEgressRejectionMessage,
 	scanOutboundWorkingAgentPromptForQuotaLeakage,
 } from "../core/quota-blind-prompt-egress-firewall";
-import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
+import { isReadOnlyHistoricalQueuedDelivery } from "../core/retired-message-delivery-history";
 import {
 	applyTerminalDeliveryOutcomeToRecord,
 	createPendingTaskMessageInjectionRecord,
@@ -118,6 +119,7 @@ async function announceManagedDeliveryChange(workspaceId: string, taskId: string
 export async function registerManagedTaskPromptDeliveryBeforeDispatch(
 	input: ManagedTaskPromptDeliveryRegistration,
 ): Promise<{ entry: QueuedTaskPromptDeliveryEntry; newlyRegistered: boolean }> {
+	assertNotHomeAgentSession(input.taskId, input.workspaceTaskId, input.injectionLedgerTaskId);
 	// Quota-Blind 防线 L4（f5026 + R10）：所有后续程序化/自动化出站投递（含 report、后台命令结果、
 	// 队列调度）在登记进入 Working Agent 投递漏斗前必须经过统一出口扫描；
 	// `human_message` 为人工直输，`session_startup` 的任务初始提示词已在建卡/改卡/启动的 tRPC 入口按调用者真实身份校验
@@ -281,6 +283,7 @@ export async function settleManagedTaskPromptDelivery(
 		expectedRegisteredEntry?: QueuedTaskPromptDeliveryEntry;
 	} & ManagedDeliveryRecoveryEvidence,
 ): Promise<boolean> {
+	if (isHomeAgentSessionId(input.taskId)) return false;
 	if (input.receipt.status === "accepted_pending_submit_confirmation") return false;
 	const nowEpochMs = Date.now();
 	const expectedIdentity = input.expectedRegisteredEntry
@@ -434,7 +437,7 @@ export async function reconcileManagedTaskPromptDeliveryReceipts(
 		.flat()
 		.filter(
 			(entry) =>
-				!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+				!isReadOnlyHistoricalQueuedDelivery(entry) &&
 				!isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry) &&
 				(isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState) ||
 					entry.deliveryState === "settled_failed"),

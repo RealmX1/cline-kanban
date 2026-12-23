@@ -9,6 +9,7 @@ import {
 	projectTaskSessionSummaryForBrowser,
 	projectWorkspaceStateForBrowser,
 } from "../core/browser-task-session-summary-projection";
+import { isHomeAgentSessionId } from "../core/home-agent-session";
 import {
 	applyRuntimeStateEntityUpdate,
 	buildRuntimeStateEntityUpdate,
@@ -118,6 +119,10 @@ import {
 	moveTaskCardIntoInProgressAfterAcceptedMainConversationInput,
 	moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification,
 } from "../trpc/task-card-action-api";
+import {
+	createTaskCardActionPerTaskCommandSerializer,
+	type TaskCardActionPerTaskCommandSerializer,
+} from "../trpc/task-card-action-per-task-command-serializer";
 import { createAgentSessionResponseGenerationStopObserver } from "./agent-session-response-generation-stop-observer";
 import { reconcileAntigravityUserQuestionTranscriptForTask } from "./antigravity-user-question-transcript-reconciliation";
 import { readCodexReplacedQuestionSelectorEvidence } from "./codex-user-question-transcript-reconciliation";
@@ -245,6 +250,8 @@ export interface CreateRuntimeStateHubDependencies {
 }
 
 export interface RuntimeStateHub {
+	taskCardActionSerializer?: TaskCardActionPerTaskCommandSerializer;
+	registerWorkspaceSessionLifecycleObserver?: (observer: WorkspaceSessionLifecycleObserver) => () => void;
 	broadcastSystemLoadAndRuntimeStatusUpdated: (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot) => void;
 	broadcastSubscriptionQuotaForecastUpdated?: (revision: number) => void;
 	broadcastClaudeAccountUsageMonitorUpdated?: () => void;
@@ -369,7 +376,14 @@ export interface QueuedTaskPromptDeliveryDispatchObserver {
 // 迟到改判的尝试时刻：立即一次；实时回执可能尚未把失败写盘（15 秒确认窗口边界），20 秒后再试一次。
 const LATE_NATIVE_ACCEPTANCE_CONFIRMATION_ATTEMPT_DELAYS_MS = [0, 20_000] as const;
 
+interface WorkspaceSessionLifecycleObserver {
+	scan(workspaceId: string): void;
+	forget(workspaceId: string): void;
+}
+
 export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): RuntimeStateHub {
+	const taskCardActionSerializer = createTaskCardActionPerTaskCommandSerializer();
+	const workspaceSessionObservers = new Set<WorkspaceSessionLifecycleObserver>();
 	const broadcastCostRecorder =
 		deps.runtimeStateBroadcastCostRecorder === undefined
 			? createRuntimeStateBroadcastCostRecorder()
@@ -1210,7 +1224,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 	};
 
-	// 仅外发归属到具体任务卡的资源遥测，严格过滤 attributedTaskCardId === null（首页个人 shell / 侧栏 home agent）。
+	// 仅外发归属到具体任务卡的资源遥测，严格过滤 attributedTaskCardId === null（首页个人 shell / 历史侧栏会话）。
 	const sanitizeTaskCardOnlyResourceUsageSnapshotsForPeer = (
 		snapshots: readonly RuntimeLiveTaskResourceUsageSnapshot[],
 	): RuntimeLiveTaskResourceUsageSnapshot[] =>
@@ -1657,11 +1671,17 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				transitionKey,
 				(acceptedTransitionAttemptCount.get(transitionKey) ?? 0) + 1,
 			);
-			void moveTaskCardIntoInProgressAfterAcceptedMainConversationInput({
-				workspaceId,
-				summary,
-				getCurrentSummary: () => latestNotificationSummaries.get(sessionKey) ?? null,
-			})
+			void taskCardActionSerializer
+				.runTaskCardActionCommandSeriallyForTaskCards(
+					workspaceId,
+					[summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId],
+					() =>
+						moveTaskCardIntoInProgressAfterAcceptedMainConversationInput({
+							workspaceId,
+							summary,
+							getCurrentSummary: () => latestNotificationSummaries.get(sessionKey) ?? null,
+						}),
+				)
 				.then(async (result) => {
 					if (
 						latestNotificationSummaries.get(sessionKey)?.agentConversationPromptSubmissionAcceptance?.eventId ===
@@ -1778,12 +1798,14 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		const previousSummariesByTaskId = new Map<string, RuntimeTaskSessionSummary>();
 		conversationPreviousSummariesBySubscriptionKey.set(subscriptionKey, previousSummariesByTaskId);
 		for (const summary of service.listSummaries()) {
+			if (isHomeAgentSessionId(summary.taskId)) continue;
 			previousSummariesByTaskId.set(summary.taskId, summary);
 			// 这些是服务里已有的会话（含从盘上恢复的）：只建告警边沿基线，与终端管理器的水合循环同理。
 			taskIncidentSummaryEdgeObserver.seedBaseline(workspaceId, summary);
 			queueTaskSessionSummaryBroadcast(workspaceId, summary);
 		}
 		const unsubscribe = service.onSummary((summary) => {
+			if (isHomeAgentSessionId(summary.taskId)) return;
 			const previousSummary = previousSummariesByTaskId.get(summary.taskId);
 			previousSummariesByTaskId.set(summary.taskId, summary);
 			queueTaskSessionSummaryBroadcast(workspaceId, summary);
@@ -1890,6 +1912,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	};
 
 	const disposeWorkspace = (workspaceId: string) => {
+		for (const observer of workspaceSessionObservers) observer.forget(workspaceId);
 		for (const key of latestNotificationSummaries.keys())
 			if (key.startsWith(`${workspaceId}:`)) latestNotificationSummaries.delete(key);
 		for (const key of latestNotificationAssistantMessages.keys())
@@ -3559,25 +3582,51 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				return;
 			}
 			terminalManagersByWorkspaceId.set(workspaceId, manager);
-			manager.setCodexReviewMisclassificationPersistenceHandler(async (before, observation, applyCorrection) => {
-				const getCurrentSummary = () =>
-					terminalManagersByWorkspaceId.get(workspaceId) === manager
-						? manager.getSummary(observation.conversationSessionId)
-						: null;
-				const result = await moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification({
-					workspaceId,
-					summaryBeforeRead: before,
-					observation,
-					getCurrentSummary,
-				});
-				const corrected = result.sessionCorrectionAllowed && getCurrentSummary() ? applyCorrection() : null;
-				if (result.saved) {
-					await broadcastRuntimeWorkspaceStateUpdated(workspaceId, result.workspacePath);
-					await broadcastRuntimeProjectsUpdated(null);
+			// 写板后才撤销内存误判。整个窗口内不能让普通自动移列按旧交棒再把卡推回 Review。
+			const deferredNativeChecks = new Set<string>();
+			manager.setCodexReviewMisclassificationPersistenceHandler((before, observation, applyCorrection) => {
+				const taskId = before.taskConversationSessionMetadata?.workspaceTaskId ?? before.taskId;
+				// 扫描器不等忙卡。命令落定后重新取证，不能拿排队前的观察直接纠偏。
+				const pending = taskCardActionSerializer.pendingForTask?.(workspaceId, taskId);
+				if (pending) {
+					const id = before.taskId;
+					if (!deferredNativeChecks.has(id)) {
+						deferredNativeChecks.add(id);
+						void pending
+							.then(async () => {
+								deferredNativeChecks.delete(id);
+								if (terminalManagersByWorkspaceId.get(workspaceId) !== manager) return;
+								await manager.inspectCodexNativeTurnBeforeReviewSessionReclamation(id);
+							})
+							.catch(() => logAgentSessionRetentionWarning(`codex-review-recheck-deferred taskId=${id}`));
+					}
+					return Promise.resolve(null);
 				}
-				return corrected;
+				return taskCardActionSerializer.runTaskCardActionCommandSeriallyForTaskCards(
+					workspaceId,
+					[taskId],
+					async () => {
+						const getCurrentSummary = () =>
+							terminalManagersByWorkspaceId.get(workspaceId) === manager
+								? manager.getSummary(observation.conversationSessionId)
+								: null;
+						const result = await moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification({
+							workspaceId,
+							summaryBeforeRead: before,
+							observation,
+							getCurrentSummary,
+						});
+						const corrected = result.sessionCorrectionAllowed && getCurrentSummary() ? applyCorrection() : null;
+						if (result.saved) {
+							await broadcastRuntimeWorkspaceStateUpdated(workspaceId, result.workspacePath);
+							await broadcastRuntimeProjectsUpdated(null);
+						}
+						return corrected;
+					},
+				);
 			});
 			const unsubscribe = manager.onSummary((summary) => {
+				if (isHomeAgentSessionId(summary.taskId)) return;
 				void nativeActivityObserver.observeTaskSessionSummary(workspaceId, summary, () =>
 					manager.getSummary(summary.taskId),
 				);
@@ -3658,7 +3707,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			// 故此刻 listSummaries() 已经是完整的历史会话集合。
 			// 这个循环的条数 = 该 project 下的全部历史任务（数百条量级），但它**不是**同等数量的瞬时读盘：
 			// 观察器的闸门④把整个进程的在途探测压到常数，这里只是把条目一次性喂进它的队列。
+			for (const observer of workspaceSessionObservers) observer.scan(workspaceId);
 			for (const hydratedSummary of manager.listSummaries()) {
+				// 只读历史没有活跃条目可接受补证，不能为它建立文件监听或重试。
+				if (isHomeAgentSessionId(hydratedSummary.taskId)) continue;
 				// 水合的 summary 只建告警边沿基线：盘上残留的 warningMessage 等不是「此刻发生」的事件。
 				taskIncidentSummaryEdgeObserver.seedBaseline(workspaceId, hydratedSummary);
 				acceptedEdgeBySession.set(
@@ -3678,6 +3730,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 			// Claude 中断不发 hook：按键后的读取请求走与 summary 广播相同的观察入口（判据仍是转录中断标记）。
 			const unsubscribeInterruptionProbe = manager.onClaudeCodeUserInterruptionProbeRequested?.((summary) => {
+				if (isHomeAgentSessionId(summary.taskId)) return;
 				void nativeActivityObserver.observeTaskSessionSummary(workspaceId, summary, () =>
 					manager.getSummary(summary.taskId),
 				);
@@ -3897,6 +3950,11 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		broadcastSubscriptionQuotaForecastUpdated,
 		broadcastClaudeAccountUsageMonitorUpdated,
 		registerTaskSessionSummaryObserver,
+		taskCardActionSerializer,
+		registerWorkspaceSessionLifecycleObserver: (observer) => {
+			workspaceSessionObservers.add(observer);
+			return () => workspaceSessionObservers.delete(observer);
+		},
 		closeBrowserConnectionsBecauseRuntimeIsRestarting: () => {
 			for (const client of runtimeStateClients) {
 				try {

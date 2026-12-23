@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeHookIngestResponse, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR } from "../../../src/core/home-agent-session";
 import * as agentSessionRetentionLogger from "../../../src/diagnostics/agent-session-retention-logger";
 import {
 	DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR,
@@ -82,6 +83,46 @@ const LIVE_INCARNATION_BACKGROUND_WORK_COMPLETION_NOTIFICATION = [
 ].join("\n");
 
 describe("createHooksApi", () => {
+	it("旧侧栏迟到的 hook、host spool 和已受理事件回放均在归档和应用前拒绝", async () => {
+		const drain = vi.fn();
+		const lookup = vi.fn();
+		const broadcast = vi.fn();
+		const confirmApplication = vi.fn();
+		const deps = {
+			getWorkspacePathById: lookup,
+			ensureTerminalManagerForWorkspace: vi.fn(),
+			broadcastRuntimeWorkspaceStateUpdated: broadcast,
+			broadcastTaskReadyForReview: broadcast,
+		};
+		const direct = createHooksApi({ ...deps, drainPendingHookSpoolEntriesBeforeDirectHookIngest: drain });
+		const spool = createHooksApi({ ...deps, ingestsHookEventsReplayedFromAgentSessionPtyHostSpool: true });
+		const hook = {
+			workspaceId: "project",
+			taskId: "__home_agent__:project:claude",
+			event: "to_review" as const,
+			metadata: { source: "claude", hookEventName: "Stop" },
+			hookEventDeliveryIdempotencyKey: "late-stop",
+		};
+		const rejection = {
+			ok: false,
+			failureKind: "permanent_business_rejection",
+			error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+		};
+		expect(await direct.ingest(hook)).toEqual(rejection);
+		expect(await spool.ingest(hook)).toEqual(rejection);
+		expect(
+			await spool.ingestRecoverableLifecycleEvent(hook, {
+				isRecovery: true,
+				canRecordHistoricalAgentTurnCompletion: false,
+				confirmApplication,
+			}),
+		).toEqual(rejection);
+		expect(drain).not.toHaveBeenCalled();
+		expect(lookup).not.toHaveBeenCalled();
+		expect(broadcast).not.toHaveBeenCalled();
+		expect(confirmApplication).not.toHaveBeenCalled();
+	});
+
 	it("Claude 清单慢读取不阻塞 hook 响应与 activity，幂等重投只投影一次", async () => {
 		const current = createSummary({
 			runtimeSessionIncarnationId: "incarnation-1",

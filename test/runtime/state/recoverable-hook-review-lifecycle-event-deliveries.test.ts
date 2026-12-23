@@ -103,6 +103,24 @@ describe("生命周期事件的持久受理与恢复对账", () => {
 		});
 	});
 	afterEach(async () => rm(directory, { recursive: true, force: true }));
+	it("重启对账保留已退役侧栏的历史事件，继续处理普通任务", async () => {
+		const service = createService();
+		const taskId = "__home_agent__:project:claude";
+		const unavailable = async () => {
+			throw new Error("等待恢复");
+		};
+		await service.ingest({ ...request("retired"), taskId }, unavailable);
+		await service.ingest(request("active"), unavailable);
+		const before = (await service.list("project")).find((entry) => entry.request.taskId === taskId);
+		expect(before).toBeDefined();
+		now += 15_000;
+		target.recoveryEvidenceFingerprint = "ready";
+		await service.reconcileWorkspace("project", application);
+		expect(application).toHaveBeenCalledOnce();
+		expect(application.mock.calls[0][0].taskId).toBe("task");
+		expect((await service.list("project")).find((entry) => entry.request.taskId === taskId)).toEqual(before);
+	});
+
 	it.each([false, true])("只认原执行代次已应用的回合完成回执（请求带原生身份=%s）", async (withNativeIdentity) => {
 		const service = createService();
 		const evidence = {

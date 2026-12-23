@@ -2,7 +2,6 @@ import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { TRPCError } from "@trpc/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RUNTIME_LAUNCH_SUPPORTED_AGENT_IDS } from "../../../src/core/agent-catalog";
 import {
 	runtimeLiveTaskResourceUsageSnapshotSchema,
 	runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema,
@@ -23,10 +22,7 @@ import {
 	isKanbanWebUiPageLoadRequestOriginNonceBrowserSessionBound,
 	issueKanbanWebUiPageLoadRequestOriginNonce,
 } from "../../../src/inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
-import {
-	renderAppendSystemPrompt,
-	renderTaskSessionWorktreeGuardPrompt,
-} from "../../../src/prompts/append-system-prompt";
+import { renderTaskSessionWorktreeGuardPrompt } from "../../../src/prompts/append-system-prompt";
 import { registerManagedTaskPromptDeliveryBeforeDispatch } from "../../../src/state/managed-task-prompt-delivery-coordinator";
 import { SubscriptionQuotaControlPlaneStorage } from "../../../src/subscription-quota/quota-control-plane-storage";
 import { QuotaObserverCapabilityTokenManager } from "../../../src/subscription-quota/quota-observer-capability-token";
@@ -708,16 +704,10 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 		expect(restrictedGroups.some((g) => g.includes("workspace-state"))).toBe(true);
 		expect(restrictedGroups.some((g) => g.includes("subscription-quota"))).toBe(true);
 
-		// System prompt rendered for Working Agents & Sidebar across all launchable agents contains zero quota observer commands or quota telemetry
+		// System prompt rendered for Working Agents contains zero quota observer commands or quota telemetry
 		const workerGuardPrompt = renderTaskSessionWorktreeGuardPrompt("t-worker", "/tmp/worktree", "/tmp/kanban");
 		expect(workerGuardPrompt).not.toMatch(
 			/quota-observer|KANBAN_QUOTA_OBSERVER_TOKEN|kanban-quota-control-plane|rateLimitResetCredits/i,
 		);
-		for (const agentId of RUNTIME_LAUNCH_SUPPORTED_AGENT_IDS) {
-			const sidebarPrompt = renderAppendSystemPrompt("/tmp/kanban", { agentId });
-			expect(sidebarPrompt).not.toMatch(
-				/quota-observer|KANBAN_QUOTA_OBSERVER_TOKEN|kanban-quota-control-plane|rateLimitResetCredits/i,
-			);
-		}
 	});
 });

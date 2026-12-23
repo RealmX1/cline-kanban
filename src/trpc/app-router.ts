@@ -641,6 +641,11 @@ import {
 	duplicateProjectConsolidationResultSchema,
 } from "../core/duplicate-project-consolidation-contract";
 import {
+	HOME_AGENT_RETIRED_EXECUTION_ERROR,
+	isHomeAgentSessionId,
+	isRetiredHomeAgentLaunch,
+} from "../core/home-agent-session";
+import {
 	independentTaskCreationDraftEditSchema,
 	independentTaskCreationDraftRequestSchema,
 	independentTaskCreationDraftSchema,
@@ -786,6 +791,13 @@ import {
 	formatQuotaBlindPromptEgressRejectionMessage,
 	scanOutboundWorkingAgentPromptForQuotaLeakage,
 } from "../core/quota-blind-prompt-egress-firewall";
+import {
+	reflectionApprovalSchema,
+	reflectionConfigSchema,
+	reflectionPageRequestSchema,
+	reflectionPageSchema,
+	reflectionStatusSchema,
+} from "../core/self-reflection-contract";
 import type { InactivityReclaimedTaskSessionProgrammaticWakeOutcome } from "../core/session-activity";
 import {
 	type ClaudeStatusLineRateLimitsIngestInput,
@@ -1103,6 +1115,7 @@ import {
 } from "../prompts/agent-system-prompt-editor-query";
 import { SystemPromptSettingsConflictError, saveSystemPromptSetting } from "../prompts/agent-system-prompt-settings";
 import { getTaskRvfHistory } from "../rvf-task-review-history/task-rvf-history-query-service";
+import type { ReflectionService } from "../self-reflection/service";
 import { buildConditionalWorkspaceChangesResponse } from "../server/conditional-workspace-changes";
 import type { TaskSessionStartAuthorization } from "../server/task-main-session-handover-start-eligibility";
 import { assertWorkspaceHasNotBeenConsolidated } from "../state/duplicate-project-consolidation-status";
@@ -1138,6 +1151,7 @@ export interface RuntimeTrpcWorkspaceScope {
 }
 
 export interface RuntimeTrpcContext {
+	reflection?: Pick<ReflectionService, "status" | "configure" | "read" | "approvals" | "resumeProfile">;
 	taskEditorCreationSubmissionApi?: TaskEditorCreationSubmissionService;
 	taskCommandExecutionApi?: TaskCommandExecutionService;
 	dailyWorkProgressStatisticsApi?: Pick<
@@ -2198,6 +2212,23 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 // 裸 tRPC 调用方，而 live 事件写入后不能改写。签发 nonce 的 procedure 本身不过这道闸（它就是重取的入口）。
 const procedureRejectingUnknownWebUiPageLoadRequestOriginNonce = peerKanbanInstanceIngressGuardedBaseProcedure.use(
 	async ({ ctx, next, type }) => {
+		if (type === "mutation") {
+			const { peerKanbanInstanceRequestOrigin, decodedCliActorClaimsRequestHeader: decoded } =
+				ctx.kanbanRequestOriginActorEvidence;
+			if (
+				peerKanbanInstanceRequestOrigin?.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind ===
+				"kanban_home_sidebar_agent_session_not_a_work_unit"
+			)
+				throw new TRPCError({ code: "FORBIDDEN", message: HOME_AGENT_RETIRED_EXECUTION_ERROR });
+			if (decoded.cliActorClaimsRequestHeaderStatus === "present") {
+				const claims = decoded.claims.claimedEnvironmentVariableValuesByName;
+				if (
+					isHomeAgentSessionId(claims.KANBAN_TASK_ID) ||
+					isHomeAgentSessionId(claims.KANBAN_TASK_CONVERSATION_SESSION_ID)
+				)
+					throw new TRPCError({ code: "FORBIDDEN", message: HOME_AGENT_RETIRED_EXECUTION_ERROR });
+			}
+		}
 		if (ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "unknown") {
 			throw new TRPCError({
 				code: "PRECONDITION_FAILED",
@@ -2413,6 +2444,49 @@ const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNo
 		});
 	},
 );
+
+// 报告和实验预算均为本项目私有，不进入项目广播、通用设置或跨实例白名单。
+const reflectionProcedure = workspaceProcedure.use(({ ctx, next }) => {
+	if (
+		!isVerifiedHumanBrowserSession(ctx) ||
+		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin ||
+		ctx.browserViewingPeerKanbanInstanceProjectId ||
+		ctx.requestedWorkspaceId !== ctx.workspaceScope.workspaceId
+	)
+		throw new TRPCError({ code: "FORBIDDEN", message: "请从本机项目的看板页面查看反思。" });
+	if (!ctx.reflection) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "反思服务暂不可用。" });
+	return next({ ctx: { reflection: ctx.reflection } });
+});
+const reflectionRouter = t.router({
+	resumeProfile: reflectionProcedure
+		.input(z.strictObject({ profile: z.string().regex(/^[0-9a-f]{64}$/u), at: z.int().positive() }))
+		.output(z.boolean())
+		.mutation(({ ctx, input }) =>
+			ctx.reflection.resumeProfile(ctx.workspaceScope.workspaceId, input.profile, input.at),
+		),
+	listApprovals: reflectionProcedure
+		.output(z.array(reflectionApprovalSchema))
+		.query(({ ctx }) => ctx.reflection.approvals.list(ctx.workspaceScope.workspaceId)),
+	decide: reflectionProcedure
+		.input(z.strictObject({ id: z.uuid(), accepted: z.boolean() }))
+		.output(z.boolean())
+		.mutation(({ ctx, input }) =>
+			ctx.reflection.approvals.decide(ctx.workspaceScope.workspaceId, input.id, input.accepted),
+		),
+	status: reflectionProcedure
+		.output(reflectionStatusSchema)
+		.query(({ ctx }) => ctx.reflection.status(ctx.workspaceScope.workspaceId)),
+	configure: reflectionProcedure
+		.input(z.strictObject({ revision: z.int().nonnegative(), config: reflectionConfigSchema }))
+		.output(reflectionStatusSchema)
+		.mutation(({ ctx, input }) =>
+			ctx.reflection.configure(ctx.workspaceScope.workspaceId, input.revision, input.config),
+		),
+	read: reflectionProcedure
+		.input(reflectionPageRequestSchema)
+		.output(reflectionPageSchema)
+		.query(({ ctx, input }) => ctx.reflection.read(ctx.workspaceScope.workspaceId, input)),
+});
 
 const optionalTaskWorkspaceInfoRequestSchema = runtimeTaskWorkspaceInfoRequestSchema.nullable().optional();
 const gitSyncActionInputSchema = z.object({
@@ -3559,6 +3633,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskSessionStartRequestSchema)
 		.output(runtimeTaskSessionStartResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			// 显式启动会清除 Stop 记录，须先拒绝历史身份。
+			if (isRetiredHomeAgentLaunch(input, input.taskSessionStartOriginDeclaredByClient))
+				return { ok: false, summary: null, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 			await assertOrdinaryOperation(ctx, input);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.prompt);
 			const isExplicitStart =
@@ -3694,6 +3771,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskTerminalRefreshRequestSchema)
 		.output(runtimeTaskTerminalRefreshResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			// 显式启动会清除 Stop 记录，须先拒绝历史身份。
+			if (isRetiredHomeAgentLaunch(input, input.taskSessionStartOriginDeclaredByClient))
+				return { ok: false, summary: null, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 			if (
 				!input.taskSessionStartOriginDeclaredByClient ||
 				input.taskSessionStartOriginDeclaredByClient === "external_entry_point"
@@ -6197,6 +6277,8 @@ const runtimeApplicationTaskConversationHistoryCacheProcedureRouter = t.router({
 		.input(runtimeTaskConversationHistoryCacheClearSessionRequestSchema)
 		.output(runtimeTaskConversationHistoryCacheClearSessionResponseSchema)
 		.mutation(async ({ input }) => {
+			if (isHomeAgentSessionId(input.workspaceTaskId) || isHomeAgentSessionId(input.taskConversationSessionId))
+				throw new TRPCError({ code: "FORBIDDEN", message: HOME_AGENT_RETIRED_EXECUTION_ERROR });
 			if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)) {
 				const peerTarget = parsePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId);
 				if (!peerTarget) {
@@ -6388,6 +6470,7 @@ type RuntimeAppRouterProcedureRecord = {
 	chiefTrial: typeof trialRouter;
 	chiefConversation: typeof conversationRouter;
 	cockpit: typeof cockpitRouter;
+	reflection: typeof reflectionRouter;
 	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
 	notificationIntelligence: typeof runtimeApplicationNotificationIntelligenceProcedureRouter;
 	support: typeof runtimeApplicationSupportProcedureRouter;
@@ -6426,6 +6509,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	chiefTrial: trialRouter,
 	chiefConversation: conversationRouter,
 	cockpit: cockpitRouter,
+	reflection: reflectionRouter,
 	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,
 	notificationIntelligence: runtimeApplicationNotificationIntelligenceProcedureRouter,
 	support: runtimeApplicationSupportProcedureRouter,

@@ -1,0 +1,10 @@
+{"live":true,"task":true,"verified":false,"version":"codex-cli 0.172.0","model":"gpt-6.3-astra","effort":"xhigh","mode":"managed-remote-tui","policy":"dangerFullAccess/never","firstTool":true}
+{"observed":"empty","thread":"5601cf6cc7c3ecf7","turn":"74f73d2d6b9c5dd5","policy":"never","tier":"default","effort":"xhigh","provider":"openai","model":"gpt-6.3-astra","context":"default","hasRequest":true,"input":14883,"read":0,"output":5,"matched":true,"complete":true}
+{"inventory":"builtin+codex_tui+codex_apps/fe4b9091e223fb998194a2e2497cf786dc2b760be9a81748435db46ec2e5e3a2","window":258400}
+{"role":"empty","thread":"5601cf6cc7c3ecf7","turn":"74f73d2d6b9c5dd5","requests":[{"inputTokens":14883,"cachedInputTokens":0,"outputTokens":5}]}
+{"observed":"seed","thread":"32e2e0334d58e5ad","turn":"cc0cd9df2b48b676","policy":"never","tier":"default","effort":"xhigh","provider":"openai","model":"gpt-6.3-astra","context":"default","hasRequest":true,"input":28944,"read":0,"output":5,"matched":true,"complete":true}
+{"inventory":"builtin+codex_tui+codex_apps/fe4b9091e223fb998194a2e2497cf786dc2b760be9a81748435db46ec2e5e3a2","window":258400}
+{"role":"seed","thread":"32e2e0334d58e5ad","turn":"cc0cd9df2b48b676","requests":[{"inputTokens":28944,"cachedInputTokens":0,"outputTokens":5}]}
+{"observed":"before","thread":"32e2e0334d58e5ad","turn":"935cb52f72de80d8","policy":"never","tier":"default","effort":"xhigh","provider":"openai","model":"gpt-6.3-astra","context":"default","hasRequest":true,"input":29080,"read":28982,"output":28,"matched":true,"complete":true}
+{"inventory":"builtin+codex_tui+codex_apps/fe4b9091e223fb998194a2e2497cf786dc2b760be9a81748435db46ec2e5e3a2","window":258400}
+{"role":"before","thread":"32e2e0334d58e5ad","turn":"935cb52f72de80d8","requests":[{"inputTokens":28985,"cachedInputTokens":28941,"outputTokens":47},{"inputTokens":29080,"cachedInputTokens":28982,"outputTokens":28}]}

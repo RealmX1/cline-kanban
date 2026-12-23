@@ -13,7 +13,7 @@ import {
 	type LateNativeAcceptanceOfManagedPromptDelivery,
 	selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance,
 } from "../core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
-import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
+import { isReadOnlyHistoricalQueuedDelivery } from "../core/retired-message-delivery-history";
 import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../core/submitted-prompt-text-receipt-equality";
 import {
 	findTaskMessageInjectionRecord,
@@ -96,7 +96,7 @@ export async function reconcileLateClaudeInboxDeliveries(
 		.flat()
 		.filter(
 			(entry) =>
-				!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+				!isReadOnlyHistoricalQueuedDelivery(entry) &&
 				entry.deliveryState === "settled_failed" &&
 				injectionReference(entry) &&
 				now - (entry.lastAttemptedAt ?? entry.enqueuedAt) <=
