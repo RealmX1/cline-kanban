@@ -675,4 +675,34 @@ describe("ViewingSystemHomePage", () => {
 			"静默 20.0m",
 		);
 	});
+
+	it("因错误停下的卡片写明原因：触限单独说明，其余带错误类型", () => {
+		const failedEntry = (taskId: string, agentTurnFailureType?: string) =>
+			makeEntry(taskId, {
+				columnId: "in_progress",
+				turnOwner: "user",
+				liveness: "live",
+				userTurnKind: "error",
+				agentTurnFailureType,
+			});
+		renderBoard(
+			makeHost({
+				projects: [
+					makeProject("project-a", [
+						failedEntry("limited", "rate_limit"),
+						failedEntry("server", "server_error"),
+						failedEntry("unknown-reason"),
+					]),
+				],
+			}),
+		);
+		const notice = (taskId: string) =>
+			container.querySelector(
+				`[data-cross-project-task-switcher-task-id="${taskId}"] [data-task-card-interrupted-notice]`,
+			);
+		expect(notice("limited")?.textContent).toBe("触限");
+		expect(notice("limited")?.getAttribute("title")).toContain("已达到使用上限");
+		expect(notice("server")?.getAttribute("aria-label")).toBe("执行出错中断（server_error）");
+		expect(notice("unknown-reason")?.getAttribute("aria-label")).toBe("执行出错中断");
+	});
 });

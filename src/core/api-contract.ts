@@ -1934,7 +1934,16 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 // 护栏直接挂在 canonical schema 上，故持久化加载 / 保存请求 / 广播 / tRPC 响应所有校验边界自动硬化。
 const LIVENESS_FOR_AGENT_TURN: readonly RuntimeTaskSessionLiveness[] = ["starting", "live", "retrying"];
 const LIVENESS_FOR_USER_TURN: readonly RuntimeTaskSessionLiveness[] = ["live", "exited", "failed", "interrupted"];
-export const runtimeTaskSessionSummarySchema = runtimeTaskSessionSummaryObjectSchema
+// 输出类型写成具名接口：摘要在推流消息的类型里出现很多次，逐份展开会让 runtimeStateStreamMessageSchema 超出编译器能
+// 序列化的长度（TS7056），给摘要多加几个字段就会编译不过。
+export interface RuntimeTaskSessionSummary
+	extends Omit<z.output<typeof runtimeTaskSessionSummaryObjectSchema>, "state"> {
+	state: z.output<typeof runtimeTaskSessionStateSchema>;
+}
+export const runtimeTaskSessionSummarySchema: z.ZodType<
+	RuntimeTaskSessionSummary,
+	z.input<typeof runtimeTaskSessionSummaryObjectSchema>
+> = runtimeTaskSessionSummaryObjectSchema
 	.superRefine((summary, ctx) => {
 		const allFacetsPresent =
 			summary.turnOwner !== undefined && summary.liveness !== undefined && summary.userTurnKind !== undefined;
@@ -2011,7 +2020,6 @@ export const runtimeTaskSessionSummarySchema = runtimeTaskSessionSummaryObjectSc
 			});
 		return { ...summary, state };
 	});
-export type RuntimeTaskSessionSummary = z.infer<typeof runtimeTaskSessionSummarySchema>;
 
 export const runtimeWorkspaceStateResponseSchema = z.object({
 	repoPath: z.string(),
@@ -2898,6 +2906,8 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	columnId: runtimeBoardColumnIdSchema,
 	// 第三个 facet。缓存倒计时区的判据 isNotifiableUserTurn 要用完整三元组。
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
+	// 上一轮因错误停下时 harness 报告的错误类型原文（agentTurnFailureReportedByHarness.failureType）。
+	agentTurnFailureType: z.string().optional(),
 	// 停止证明和所属执行处置齐备时，投影独立的后台等待分组。
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
 	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),

@@ -527,6 +527,25 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 		);
 		expect(entry).toMatchObject(inProgressDetail ?? {});
 		expect(entry?.userTurnKind).toBe("review");
+		expect(entry).not.toHaveProperty("agentTurnFailureType");
+	});
+
+	it("上一轮因错误停下时带上错误类型，供卡片说明原因", () => {
+		const [entry] = collect(
+			makeBoard({ in_progress: [makeCard("a", { taskDescriptionLastUpdatedAt: NOW_MS })] }),
+			new Map([
+				[
+					"a",
+					makeFacts({
+						turnOwner: "user",
+						liveness: "live",
+						userTurnKind: "error",
+						agentTurnFailureType: "rate_limit",
+					}),
+				],
+			]),
+		);
+		expect(entry?.agentTurnFailureType).toBe("rate_limit");
 	});
 });
 

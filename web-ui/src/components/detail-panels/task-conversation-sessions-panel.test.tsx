@@ -347,8 +347,10 @@ describe("TaskConversationSessionsPanel", () => {
 			createSideSessionWithCompletedAnswer({ userTurnKind: "error" }),
 		);
 		expect(container.textContent).toContain("Error");
+		expect(container.querySelector("svg.text-status-red")).not.toBeNull();
 		await renderSessionsPanelForUnreadAnswerAssertion(createSideSessionWithCompletedAnswer());
 		expect(container.textContent).not.toContain("Error");
+		expect(container.querySelector("svg.text-status-red")).toBeNull();
 		expect(container.textContent).toContain("Ready");
 	});
 

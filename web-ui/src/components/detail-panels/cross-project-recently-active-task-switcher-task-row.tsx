@@ -61,9 +61,33 @@ import type { CrossProjectTaskSwitcherRowHoverExpansionTriggerProps } from "@/ho
 import { useCallbackRefHandingOffInListExpansionToggleKeyboardFocusWhenElementIsRemoved } from "@/hooks/use-cross-project-task-switcher-row-in-list-expansion-toggle-keyboard-focus-handoff";
 import { useLocalPersistentKanbanInstanceId } from "@/hooks/use-local-persistent-kanban-instance-id";
 import { useSharedFineClockTimestampMs } from "@/hooks/use-shared-fine-clock";
-import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
+import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 import { describePeerInstanceReleaseDestination } from "@/utils/peer-task-claim-card-presentation";
+
+function describeInterruptedMidWorkNotice(entry: RuntimeCrossProjectTaskSwitcherEntry): {
+	shortLabel: string;
+	label: string;
+	explanation: string;
+} {
+	if (entry.userTurnKind === "error" && entry.agentTurnFailureType === "rate_limit")
+		return {
+			shortLabel: "触限",
+			label: "已达到使用上限",
+			explanation: "这一轮因用量限额停下，尚未交付审查；限制解除后可继续",
+		};
+	if (entry.userTurnKind === "error" || entry.liveness === "failed")
+		return {
+			shortLabel: "出错",
+			label: entry.agentTurnFailureType ? `执行出错中断（${entry.agentTurnFailureType}）` : "执行出错中断",
+			explanation: "任务在代理工作到一半时出错中断，尚未交付审查；打开任务可恢复继续执行",
+		};
+	return {
+		shortLabel: "中断",
+		label: "工作中途被打断",
+		explanation: "任务在代理工作到一半时被打断，尚未交付审查；打开任务可恢复继续执行",
+	};
+}
 
 function describeActiveLegalBackgroundWorkNotice(
 	entry: CrossProjectTaskSwitcherEntryInProject["entry"],
@@ -253,6 +277,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			: null;
 	const isEntryInterruptedMidWork =
 		!isShownAsMovedOutToPeerInstance && isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry);
+	const interruptedNotice = describeInterruptedMidWorkNotice(entry);
 	const rowContainerAttributes = {
 		"data-cross-project-task-switcher-section": isOutsideSectionsFocusedTaskCopy ? undefined : sectionId,
 		"data-cross-project-task-switcher-workspace-id": workspaceId,
@@ -467,21 +492,11 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									role="img"
 									className="pointer-events-auto inline-flex shrink-0 items-center gap-0.5 text-status-red"
 									data-task-card-interrupted-notice=""
-									aria-label={
-										entry.userTurnKind === "error" || entry.liveness === "failed"
-											? "执行出错中断"
-											: "工作中途被打断"
-									}
-									title={
-										entry.userTurnKind === "error" || entry.liveness === "failed"
-											? "执行出错中断：任务在代理工作到一半时出错中断，尚未交付审查；打开任务可恢复继续执行"
-											: "工作中途被打断：任务在代理工作到一半时被打断，尚未交付审查；打开任务可恢复继续执行"
-									}
+									aria-label={interruptedNotice.label}
+									title={`${interruptedNotice.label}：${interruptedNotice.explanation}`}
 								>
 									<AlertOctagon size={10} className="shrink-0" aria-hidden="true" />
-									<span>
-										{entry.userTurnKind === "error" || entry.liveness === "failed" ? "出错" : "中断"}
-									</span>
+									<span>{interruptedNotice.shortLabel}</span>
 								</span>
 							) : null}
 							{isCrossProjectTaskSwitcherEntryRunning(entry, nowMs) &&
