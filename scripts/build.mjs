@@ -51,6 +51,37 @@ const shared = {
 	banner: { js: cjsShimBanner },
 };
 
+const hookBuildOptions = {
+	...shared,
+	entryPoints: ["src/kanban-agent-hook-cli.ts"],
+	outfile: join(distributionDirectoryPath, "kanban-agent-hook-cli.js"),
+	metafile: true,
+	banner: { js: `#!/usr/bin/env node\n${cjsShimBanner}` },
+};
+
+function verifyHookBundle(result) {
+	const forbidden = Object.keys(result.metafile.inputs).filter((path) =>
+		path.includes("node_modules/@sentry/") ||
+		path.startsWith("src/server/") ||
+		path.startsWith("src/trpc/") ||
+		path === "src/core/api-contract.ts" ||
+		path === "src/core/task-message-injection-ledger.ts" ||
+		path === "src/terminal/claude-inbox-delivery.ts" ||
+		path === "src/terminal/session-manager.ts",
+	);
+	if (forbidden.length > 0) throw new Error(`轻量 hook 入口引入了服务依赖：${forbidden.join(", ")}`);
+	const javascript = result.outputFiles.find((file) => file.path.endsWith("kanban-agent-hook-cli.js"));
+	if (!javascript || javascript.contents.length > 2_500_000) throw new Error("轻量 hook 入口超过 2.5 MB 构建预算");
+	return javascript.contents.length;
+}
+
+// 日常验证与生产构建使用同一套选项和断言。先于任何输出目录操作，仅检查内存产物。
+if (process.argv[2] === "--check-agent-hook") {
+	const bytes = verifyHookBundle(await esbuild.build({ ...hookBuildOptions, write: false }));
+	console.log(JSON.stringify({ hookBytes: bytes }));
+	process.exit(0);
+}
+
 // 全部产物先写进 dist 内的暂存目录（同一文件系统，换入时 rename 才是原子的），再逐文件换入。
 // 构建或上传失败时 dist 保持原样。
 if (!existsSync(join(builtWebUiDirectoryPath, "index.html"))) {
@@ -113,23 +144,7 @@ try {
 			banner: { js: `#!/usr/bin/env node\n${cjsShimBanner}` },
 		}),
 		// Hook 独立入口：依赖闭包本身就是每次工具调用的固定成本。
-		buildBundleIntoStagingDirectory({
-			...shared,
-			entryPoints: ["src/kanban-agent-hook-cli.ts"],
-			outfile: join(distributionDirectoryPath, "kanban-agent-hook-cli.js"),
-			metafile: true,
-			banner: { js: `#!/usr/bin/env node\n${cjsShimBanner}` },
-		}).then((result) => {
-			const forbidden = Object.keys(result.metafile.inputs).filter((path) =>
-				path.includes("node_modules/@sentry/") ||
-				path.startsWith("src/server/") ||
-				path.startsWith("src/trpc/") ||
-				path === "src/terminal/session-manager.ts",
-			);
-			if (forbidden.length > 0) throw new Error(`轻量 hook 入口引入了服务依赖：${forbidden.join(", ")}`);
-			const javascript = result.outputFiles.find((file) => file.path.endsWith("kanban-agent-hook-cli.js"));
-			if (!javascript || javascript.contents.length > 2_500_000) throw new Error("轻量 hook 入口超过 2.5 MB 构建预算");
-		}),
+		buildBundleIntoStagingDirectory(hookBuildOptions).then(verifyHookBundle),
 		// 独立部署执行器不依赖被替换的 runtime 或 Agent 进程。
 		buildBundleIntoStagingDirectory({
 			...shared,

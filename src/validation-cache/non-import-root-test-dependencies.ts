@@ -46,6 +46,17 @@ export const EXPLICIT_NON_IMPORT_ROOT_TEST_RULES: readonly ExplicitNonImportRoot
 		],
 	},
 	{
+		id: "agent-hook-bundle",
+		// 处理器的依赖由测试直接导入。入口、构建参数和高扇出契约另列，避免受影响预算截断。
+		pathGlobs: [
+			"scripts/build.mjs",
+			"src/kanban-agent-hook-cli.ts",
+			"src/core/task-long-running-progress-contract.ts",
+		],
+		testFiles: ["test/runtime/kanban-agent-hook-command-entrypoint.test.ts"],
+		supplementary: true,
+	},
+	{
 		id: "model-host-worker-fixture",
 		pathGlobs: ["test/runtime/chief-of-staff/model-worker.fixture.ts"],
 		testFiles: ["test/runtime/chief-of-staff/host.test.ts"],
