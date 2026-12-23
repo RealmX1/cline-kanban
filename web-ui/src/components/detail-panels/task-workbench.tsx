@@ -1,5 +1,5 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Check, PanelsTopLeft } from "lucide-react";
+import { Check, Columns2, PanelsTopLeft, Rows2, Sparkles } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -215,20 +215,25 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 												>
 													{(
 														[
-															["automatic", "自动"],
-															["agent_left_workbench_right", "左右"],
-															["agent_above_workbench_below", "上下"],
+															["automatic", "自动", Sparkles],
+															["agent_left_workbench_right", "左右", Columns2],
+															["agent_above_workbench_below", "上下", Rows2],
 														] as const
-													).map(([value, label]) => (
+													).map(([value, label, LayoutIcon]) => (
 														<DropdownMenu.RadioItem
 															key={value}
 															value={value}
-															className="relative flex cursor-pointer items-center rounded-sm py-1.5 pl-7 pr-3 outline-none data-[highlighted]:bg-surface-3"
+															className="relative flex cursor-pointer items-center gap-1.5 rounded-sm py-1.5 pl-7 pr-3 outline-none data-[highlighted]:bg-surface-3"
 														>
 															<DropdownMenu.ItemIndicator className="absolute left-2">
 																<Check size={12} />
 															</DropdownMenu.ItemIndicator>
-															{label}
+															<LayoutIcon
+																size={12}
+																className="shrink-0 text-text-secondary"
+																aria-hidden="true"
+															/>
+															<span>{label}</span>
 														</DropdownMenu.RadioItem>
 													))}
 												</DropdownMenu.RadioGroup>

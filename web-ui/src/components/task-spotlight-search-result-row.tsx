@@ -1,5 +1,5 @@
-import { TASK_CLOSURE_OUTCOME_LABELS } from "@runtime-task-closure-contract";
-import { Activity, Clock, PencilLine } from "lucide-react";
+import { TASK_CLOSURE_OUTCOME_LABELS, type TaskClosureOutcome } from "@runtime-task-closure-contract";
+import { Activity, ArchiveX, Ban, CheckCircle2, Clock, GitMerge, HelpCircle, Laptop, PencilLine } from "lucide-react";
 import type { CSSProperties } from "react";
 import { getAgentVisual } from "@/components/agent-visual";
 import type { CardSessionActivity } from "@/components/board-card-session-activity";
@@ -8,6 +8,7 @@ import { renderFuzzyHighlightedText } from "@/components/shared/render-fuzzy-hig
 import type { TaskSpotlightSearchResultRowFieldVisibility } from "@/components/task-spotlight-search-result-row-field-visibility";
 import { cn } from "@/components/ui/cn";
 import { ColumnIndicator } from "@/components/ui/column-indicator";
+import { Tooltip } from "@/components/ui/tooltip";
 import { resolveSpotlightStageLabel } from "@/hooks/use-task-spotlight-search-controller";
 import type { RuntimeAgentId } from "@/runtime/types";
 import type { SpotlightTaskNotice } from "@/search/spotlight-device-tasks";
@@ -76,6 +77,15 @@ const TIME_PILL_TITLE_BY_KIND: Readonly<Record<TaskSpotlightSearchResultRowTimeP
 	created: "Created",
 	last_modified: "Last modified (created, moved, or edited — not agent activity)",
 	agent_conversation_progress: "Conversation last advanced",
+};
+
+const CLOSURE_OUTCOME_VISUAL: Readonly<Record<TaskClosureOutcome, { Icon: typeof CheckCircle2; className: string }>> = {
+	delivery_accepted: { Icon: CheckCircle2, className: "text-status-green" },
+	plan_retired: { Icon: ArchiveX, className: "text-text-secondary" },
+	implementation_unnecessary: { Icon: Ban, className: "text-text-secondary" },
+	merged_into_successor_task: { Icon: GitMerge, className: "text-status-purple" },
+	cancelled_by_user: { Icon: Ban, className: "text-status-orange" },
+	closure_outcome_unspecified: { Icon: HelpCircle, className: "text-text-tertiary" },
 };
 
 export function TaskSpotlightSearchResultRow({
@@ -162,13 +172,27 @@ export function TaskSpotlightSearchResultRow({
 				isActive ? "bg-surface-3" : "hover:bg-surface-2",
 			)}
 		>
-			<span className="mt-0.5 inline-flex shrink-0 items-center">
+			<span className="mt-0.5 inline-flex shrink-0 items-center gap-1">
 				<ColumnIndicator columnId={document.columnId} size={14} />
-				{document.closureOutcome ? (
-					<span className="text-xs text-text-secondary">
-						{TASK_CLOSURE_OUTCOME_LABELS[document.closureOutcome]}
-					</span>
-				) : null}
+				{document.closureOutcome
+					? (() => {
+							const outcomeLabel = TASK_CLOSURE_OUTCOME_LABELS[document.closureOutcome];
+							const { Icon: OutcomeIcon, className: outcomeClassName } =
+								CLOSURE_OUTCOME_VISUAL[document.closureOutcome];
+							return (
+								<Tooltip content={outcomeLabel} side="top">
+									<span
+										role="img"
+										aria-label={outcomeLabel}
+										data-spotlight-closure-outcome={document.closureOutcome}
+										className={cn("inline-flex shrink-0 items-center", outcomeClassName)}
+									>
+										<OutcomeIcon size={12} aria-hidden="true" />
+									</span>
+								</Tooltip>
+							);
+						})()
+					: null}
 			</span>
 			<span className="min-w-0 flex-1">
 				<span className="flex items-center gap-2">
@@ -216,6 +240,7 @@ export function TaskSpotlightSearchResultRow({
 								)}
 							>
 								<ProjectIcon workspaceId={document.projectId} projectName={document.projectName} size={14} />
+								{deviceName ? <Laptop size={10} className="shrink-0" aria-hidden="true" /> : null}
 								<span
 									className="truncate"
 									title={deviceName ? `${deviceName} · ${document.projectName}` : document.projectName}

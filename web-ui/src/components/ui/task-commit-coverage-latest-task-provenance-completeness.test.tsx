@@ -31,7 +31,7 @@ describe("最新提交归属不完整时的部署指标", () => {
 		};
 		act(() => root.render(<TaskCommitCoverageInCurrentDeploymentIndicator coverage={previousCoverage} />));
 		if (previousCommitCount === 0) expect(container.querySelector("button")).toBeNull();
-		else expect(container.querySelector("button")?.textContent).toBe("部署 1/1");
+		else expect(container.querySelector("button")?.textContent).toBe("1/1");
 		act(() =>
 			root.render(
 				<TaskCommitCoverageInCurrentDeploymentIndicator
@@ -47,7 +47,7 @@ describe("最新提交归属不完整时的部署指标", () => {
 			),
 		);
 		const button = container.querySelector("button");
-		expect(button?.textContent).toBe("部署 ?");
+		expect(button?.textContent).toBe("?");
 		expect(button?.getAttribute("aria-label")).toBe("部署覆盖：无法判断");
 		await act(async () => button?.click());
 		const details = document.querySelector('[role="dialog"][aria-label="当前部署的提交覆盖"]');

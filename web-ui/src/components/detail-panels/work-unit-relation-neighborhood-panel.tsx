@@ -367,9 +367,19 @@ function RelationNeighborhoodHeaderSummaryBadge({
 				return null;
 			}
 			return (
-				<span className="ml-auto shrink-0 text-[11px] text-text-tertiary">
-					{listedRelationCount}
-					{mutedRelationCount > 0 ? ` · 已静音 ${mutedRelationCount}` : ""}
+				<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 text-[11px] text-text-tertiary tabular-nums">
+					<span>{listedRelationCount}</span>
+					{mutedRelationCount > 0 ? (
+						<span
+							role="img"
+							className="inline-flex items-center gap-0.5"
+							title={`已静音 ${mutedRelationCount} 条`}
+							aria-label={`已静音 ${mutedRelationCount} 条`}
+						>
+							<BellOff size={10} aria-hidden="true" />
+							<span>{mutedRelationCount}</span>
+						</span>
+					) : null}
 				</span>
 			);
 		}

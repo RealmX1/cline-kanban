@@ -1,12 +1,61 @@
-import { Download, FileText, Folder, FolderOpen } from "lucide-react";
+import {
+	Download,
+	FileDiff,
+	FileMinus,
+	FileOutput,
+	FilePlus,
+	FileQuestion,
+	FileText,
+	Folder,
+	FolderOpen,
+} from "lucide-react";
 import { useMemo } from "react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
+import { Tooltip } from "@/components/ui/tooltip";
 import type { RuntimeWorkspaceFileChange } from "@/runtime/types";
 import { buildFileTree, type FileTreeNode } from "@/utils/file-tree";
+
+const FILE_STATUS_VISUAL: Readonly<Record<string, { Icon: typeof FileText; label: string; className: string }>> = {
+	added: { Icon: FilePlus, label: "新增", className: "text-status-green" },
+	modified: { Icon: FileDiff, label: "修改", className: "text-status-gold" },
+	deleted: { Icon: FileMinus, label: "删除", className: "text-status-red" },
+	renamed: { Icon: FileOutput, label: "重命名", className: "text-status-purple" },
+	untracked: { Icon: FileQuestion, label: "未跟踪", className: "text-status-cyan" },
+};
+
+export function FileChangeStatusIcon({
+	status,
+	size = 14,
+	isSelected = false,
+}: {
+	status?: string | null;
+	size?: number;
+	isSelected?: boolean;
+}): React.ReactElement {
+	const visual = status ? FILE_STATUS_VISUAL[status] : undefined;
+	if (!visual) {
+		return <FileText size={size} className="shrink-0" aria-hidden="true" />;
+	}
+	const { Icon, label, className } = visual;
+	return (
+		<Tooltip content={`文件状态：${label}`} side="top">
+			<span
+				className={cn("inline-flex shrink-0 items-center", isSelected ? "text-accent-fg" : className)}
+				role="img"
+				aria-label={label}
+				data-file-change-status={status}
+			>
+				<Icon size={size} aria-hidden="true" />
+			</span>
+		</Tooltip>
+	);
+}
 
 interface FileDiffStats {
 	added: number;
 	removed: number;
+	status?: string;
 }
 
 function FileTreeRow({
@@ -44,7 +93,11 @@ function FileTreeRow({
 						}
 					}}
 				>
-					{isDirectory ? <Folder size={14} /> : <FileText size={14} />}
+					{isDirectory ? (
+						<Folder size={14} />
+					) : (
+						<FileChangeStatusIcon status={fileStats?.status} size={14} isSelected={isSelected} />
+					)}
 					<span className="truncate">{node.name}</span>
 					{fileStats ? (
 						<span className="font-mono" style={{ marginLeft: "auto", fontSize: 10, display: "flex", gap: 4 }}>
@@ -106,6 +159,7 @@ export function FileTreePanel({
 			stats[file.path] = {
 				added: file.additions,
 				removed: file.deletions,
+				status: file.status,
 			};
 		}
 		return stats;

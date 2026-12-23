@@ -2780,7 +2780,7 @@ describe("CardDetailView", () => {
 			});
 			const expandBtn = container.querySelector<HTMLButtonElement>('button[aria-label="展开任务卡"]');
 			await act(async () => expandBtn?.click());
-			expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Claude Code");
+			expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("默认 · Claude Code");
 
 			// 所属设备未通告 defaultAgentId（null）时，应保持中性未知态，不得回退到本机 Antigravity。
 			await act(async () => {
@@ -2947,7 +2947,7 @@ describe("CardDetailView", () => {
 				</TooltipProvider>,
 			);
 		});
-		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Claude Code");
+		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("默认 · Claude Code");
 
 		await act(async () => {
 			root.render(
@@ -2973,7 +2973,9 @@ describe("CardDetailView", () => {
 				</TooltipProvider>,
 			);
 		});
-		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Google Antigravity");
+		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe(
+			"默认 · Google Antigravity",
+		);
 	});
 
 	it("renders distinct icons for Prompts (FileText) and Commands (SquareTerminal) tabs and CirclePause on contention banner", async () => {

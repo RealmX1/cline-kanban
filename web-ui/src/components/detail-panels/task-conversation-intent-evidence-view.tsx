@@ -2,6 +2,7 @@ import { coalesceDecisionAndPlanMessages } from "@runtime-agent-conversation-tim
 import { ArrowUpRight, Bot, CheckCircle2, Filter, Info, ShieldAlert, Sparkles, UserCheck } from "lucide-react";
 import { useMemo, useState } from "react";
 
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import type {
 	RuntimeTaskChatMessage,
@@ -573,7 +574,7 @@ function renderConfidenceBadge(confidence: ResolvedIntentEvidenceEntry["channelC
 	return <span className="rounded bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-text-tertiary">低置信</span>;
 }
 
-function renderAuthorshipBadge(entry: ResolvedIntentEvidenceEntry) {
+function renderAuthorshipBadge(entry: ResolvedIntentEvidenceEntry, agentId?: string | null) {
 	if (
 		entry.channel === "programmatic_prompt_injection_declared_by_delivery_layer" ||
 		entry.isRecommendedForRemovalByDefault
@@ -605,7 +606,7 @@ function renderAuthorshipBadge(entry: ResolvedIntentEvidenceEntry) {
 				data-intent-authorship="agent"
 				className="inline-flex items-center gap-0.5 rounded border border-status-orange/35 bg-status-orange/10 px-1.5 py-0.5 text-[10px] text-status-orange"
 			>
-				<Bot size={10} aria-hidden />
+				{agentId ? <AgentBrandIcon agentId={agentId} size={10} /> : <Bot size={10} aria-hidden />}
 				Agent 拟定
 			</span>
 		);
@@ -623,6 +624,7 @@ function renderAuthorshipBadge(entry: ResolvedIntentEvidenceEntry) {
 
 export function TaskConversationIntentEvidenceView({
 	messages,
+	agentId,
 	isLoading = false,
 	onLocateMessage,
 	hasOlderPages = false,
@@ -630,6 +632,7 @@ export function TaskConversationIntentEvidenceView({
 	isLoadingOlder = false,
 }: {
 	messages: readonly RuntimeTaskChatMessage[];
+	agentId?: string | null;
 	isLoading?: boolean;
 	onLocateMessage?: (messageId: string) => void;
 	hasOlderPages?: boolean;
@@ -748,7 +751,7 @@ export function TaskConversationIntentEvidenceView({
 						>
 							<div className="flex flex-wrap items-center gap-1.5">
 								<span className="font-mono text-[10px] text-text-tertiary">#{index + 1}</span>
-								{renderAuthorshipBadge(entry)}
+								{renderAuthorshipBadge(entry, agentId)}
 								<span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-text-primary">
 									{CHANNEL_LABELS[entry.channel]}
 								</span>

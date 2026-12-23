@@ -254,7 +254,7 @@ describe("PromptLibraryPanel", () => {
 			renderPanel(root, <PromptLibraryPanel taskId="task-1" projectId="project-1" onFillInput={() => {}} />);
 		});
 
-		expect(container.textContent).toContain("Auto-stashed");
+		expect(container.querySelector('[aria-label="Auto-stashed"]')).not.toBeNull();
 	});
 
 	it("手写条目不打来源徽标——给每一条都挂一个等于给整列表加一列永远为真的噪音", async () => {
@@ -266,8 +266,8 @@ describe("PromptLibraryPanel", () => {
 			renderPanel(root, <PromptLibraryPanel taskId="task-1" projectId="project-1" onFillInput={() => {}} />);
 		});
 
-		expect(container.textContent).not.toContain("Auto-stashed");
-		expect(container.textContent).not.toContain("Stashed");
+		expect(container.querySelector('[aria-label="Auto-stashed"]')).toBeNull();
+		expect(container.querySelector('[aria-label="Stashed"]')).toBeNull();
 	});
 
 	it("有还原不了的折叠粘贴时常驻警告：第二天翻面板也要看得见，不能只在暂存那一刻弹一次 toast", async () => {

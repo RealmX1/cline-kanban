@@ -22,10 +22,16 @@ import {
 	ChevronUp,
 	Copy,
 	FileText,
+	FileWarning,
+	Hourglass,
 	Link2,
 	Link2Off,
+	Paperclip,
+	Play,
+	Repeat,
 	RotateCcw,
 	X,
+	Zap,
 } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
@@ -456,9 +462,12 @@ function QueuedPromptSourceBadge({
 }): React.ReactElement | null {
 	const source = projection.managedDelivery?.sourceLabel ?? projection.programmaticInjectionSource;
 	const strategy = projection.managedDelivery?.deliveryStrategy ?? "after_agent_turn";
+	const strategyLabel = strategy === "immediate" ? "即时" : strategy === "session_startup" ? "启动时提交" : "等待空闲";
+	const StrategyIcon = strategy === "immediate" ? Zap : strategy === "session_startup" ? Play : Hourglass;
+	const attachmentCount = projection.managedDelivery?.imageAttachmentCount ?? 0;
 	return (
 		<span
-			className="inline-flex min-w-0 flex-wrap items-center gap-x-1 text-[11px] leading-4 text-text-secondary"
+			className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] leading-4 text-text-secondary"
 			data-delivery-message-type={projection.managedDelivery?.messageType}
 		>
 			{isProgrammaticInjectionProjection(projection) ? (
@@ -468,13 +477,28 @@ function QueuedPromptSourceBadge({
 			)}
 			<span>{describeTaskPromptDeliveryMessageType(projection)}</span>
 			{source ? <span className="break-all">· {source}</span> : null}
-			<span>· {strategy === "immediate" ? "即时" : strategy === "session_startup" ? "启动时提交" : "等待空闲"}</span>
-			{(projection.managedDelivery?.imageAttachmentCount ?? 0) > 0 ? (
-				<span>· {projection.managedDelivery?.imageAttachmentCount} 个附件</span>
+			<Tooltip content={`投递策略：${strategyLabel}`}>
+				<span className="inline-flex items-center" role="img" aria-label={strategyLabel}>
+					<StrategyIcon size={10} className="shrink-0" aria-hidden="true" />
+				</span>
+			</Tooltip>
+			{attachmentCount > 0 ? (
+				<Tooltip content={`${attachmentCount} 个附件`}>
+					<span
+						role="img"
+						className="inline-flex items-center gap-0.5 tabular-nums"
+						aria-label={`${attachmentCount} 个附件`}
+					>
+						<Paperclip size={10} className="shrink-0" aria-hidden="true" />
+						<span>{attachmentCount}</span>
+					</span>
+				</Tooltip>
 			) : null}
 			{projection.sourcePromptLibraryEntryTextChangedSinceEnqueue ? (
 				<Tooltip content="库中正文已修改，本次投递仍使用登记时的版本。">
-					<span className="text-status-orange">· 库条目已修改</span>
+					<span className="inline-flex items-center text-status-orange" role="img" aria-label="库条目已修改">
+						<FileWarning size={11} className="shrink-0" aria-hidden="true" />
+					</span>
 				</Tooltip>
 			) : null}
 		</span>
@@ -521,9 +545,16 @@ function PendingQueuedPromptRow({
 				) : null}
 				<QueuedPromptStatusChip projection={projection} />
 				<QueuedPromptSourceBadge projection={projection} />
-				<span className="text-[11px] leading-4 tabular-nums text-text-secondary">
-					尝试次数：{projection.deliveryAttemptCount}
-				</span>
+				<Tooltip content={`尝试次数：${projection.deliveryAttemptCount}`}>
+					<span
+						role="img"
+						className="inline-flex items-center gap-0.5 text-[11px] leading-4 tabular-nums text-text-secondary"
+						aria-label={`尝试次数：${projection.deliveryAttemptCount}`}
+					>
+						<Repeat size={10} className="shrink-0" aria-hidden="true" />
+						<span>{projection.deliveryAttemptCount}</span>
+					</span>
+				</Tooltip>
 				<div className="ml-auto flex items-center gap-0.5">
 					{allowDeliveryOrderEditing && isTaskPromptDeliveryWaitingForAgentTurn(projection) ? (
 						<>
@@ -665,9 +696,16 @@ function SettledQueuedPromptRow({
 			<div className="mb-1 flex flex-wrap items-center gap-1.5">
 				<QueuedPromptStatusChip projection={projection} />
 				<QueuedPromptSourceBadge projection={projection} />
-				<span className="text-[11px] leading-4 tabular-nums text-text-secondary">
-					尝试次数：{projection.deliveryAttemptCount}
-				</span>
+				<Tooltip content={`尝试次数：${projection.deliveryAttemptCount}`}>
+					<span
+						role="img"
+						className="inline-flex items-center gap-0.5 text-[11px] leading-4 tabular-nums text-text-secondary"
+						aria-label={`尝试次数：${projection.deliveryAttemptCount}`}
+					>
+						<Repeat size={10} className="shrink-0" aria-hidden="true" />
+						<span>{projection.deliveryAttemptCount}</span>
+					</span>
+				</Tooltip>
 				<div className="ml-auto flex items-center gap-0.5">
 					{canRequeue ? (
 						<Tooltip

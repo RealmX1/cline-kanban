@@ -8,12 +8,15 @@ import {
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import {
 	Activity,
+	AlertOctagon,
 	AlertTriangle,
 	Archive,
 	ArrowUpRight,
 	Flame,
 	History,
 	Hourglass,
+	LoaderCircle,
+	Moon,
 	Pin,
 	TimerReset,
 } from "lucide-react";
@@ -85,19 +88,43 @@ function describeRunningSectionCount(
 	if (quietCount > 0) {
 		return (
 			<span
+				className="inline-flex items-center gap-1.5"
 				title={`${activeCount} 活跃运行，${quietCount} 静默（超过 15 分钟无有效对话推进），${startupCount} 正在启动`}
 			>
-				{entries.length}
-				{` · ${activeCount} 活跃`}
-				{` · ${quietCount} 静默`}
-				{startupCount > 0 ? ` · 启动 ${startupCount}` : ""}
+				<span>{entries.length}</span>
+				<span className="inline-flex items-center gap-0.5 text-status-blue">
+					<Activity size={10} aria-hidden="true" />
+					<span className="sr-only"> 活跃 </span>
+					<span>{activeCount}</span>
+				</span>
+				<span className="inline-flex items-center gap-0.5 text-status-orange">
+					<Moon size={10} aria-hidden="true" />
+					<span className="sr-only"> 静默 </span>
+					<span>{quietCount}</span>
+				</span>
+				{startupCount > 0 ? (
+					<span className="inline-flex items-center gap-0.5 text-text-secondary">
+						<LoaderCircle size={10} aria-hidden="true" />
+						<span className="sr-only"> 启动中 </span>
+						<span>{startupCount}</span>
+					</span>
+				) : null}
 			</span>
 		);
 	}
 	return (
-		<span title={`${entries.length - startupCount} 运行中，${startupCount} 正在启动`}>
-			{entries.length}
-			{startupCount > 0 ? ` · 启动 ${startupCount}` : ""}
+		<span
+			className="inline-flex items-center gap-1.5"
+			title={`${entries.length - startupCount} 运行中，${startupCount} 正在启动`}
+		>
+			<span>{entries.length}</span>
+			{startupCount > 0 ? (
+				<span className="inline-flex items-center gap-0.5 text-text-secondary">
+					<LoaderCircle size={10} aria-hidden="true" />
+					<span className="sr-only"> 启动中 </span>
+					<span>{startupCount}</span>
+				</span>
+			) : null}
 		</span>
 	);
 }
@@ -139,16 +166,26 @@ function describeStageSectionCountWithRuntimeBreakdown(
 		tooltipParts.push(`${interruptedCount} 个工作中途被打断`);
 	}
 	return (
-		<span className="inline-flex items-center gap-1" title={tooltipParts.join("，")}>
+		<span className="inline-flex items-center gap-1.5" title={tooltipParts.join("，")}>
 			<span>{entries.length}</span>
 			{runningCount > 0 ? (
-				<span className="text-status-blue" data-stage-section-running-count={runningCount}>
-					{`· ${runningCount} live`}
+				<span
+					className="inline-flex items-center gap-0.5 text-status-blue"
+					data-stage-section-running-count={runningCount}
+				>
+					<Activity size={10} aria-hidden="true" />
+					<span className="sr-only"> 运行中 </span>
+					<span>{runningCount}</span>
 				</span>
 			) : null}
 			{interruptedCount > 0 ? (
-				<span className="text-status-red" data-stage-section-interrupted-count={interruptedCount}>
-					{`· ${interruptedCount} 中断`}
+				<span
+					className="inline-flex items-center gap-0.5 text-status-red"
+					data-stage-section-interrupted-count={interruptedCount}
+				>
+					<AlertOctagon size={10} aria-hidden="true" />
+					<span className="sr-only"> 中断 </span>
+					<span>{interruptedCount}</span>
 				</span>
 			) : null}
 		</span>

@@ -1,17 +1,22 @@
 import {
 	AlertTriangle,
+	Archive,
 	BookmarkPlus,
 	Check,
+	CheckCircle2,
 	ChevronDown,
 	ChevronUp,
+	Clock,
 	CornerDownLeft,
 	FileText,
 	GitBranch,
 	Globe,
 	ListPlus,
+	Pencil,
 	Plus,
 	Trash2,
 	Undo2,
+	Zap,
 } from "lucide-react";
 import { Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
@@ -94,16 +99,18 @@ function formatPromptMetadataTimestamp(timestamp: number): string {
 // 整个列表加一列永远为真的噪音；而这两种来源恰恰是用户**没有主动创建**、事后需要认出来的那些
 // ——尤其抢占那一种：它是在用户不在场时由运行时替他写进来的。
 const PROMPT_ORIGIN_BADGE_META: Partial<
-	Record<NonNullable<StoredPrompt["origin"]>, { label: string; tooltip: string }>
+	Record<NonNullable<StoredPrompt["origin"]>, { label: string; tooltip: string; Icon: typeof Archive }>
 > = {
 	terminal_stash_by_user: {
 		label: "Stashed",
 		tooltip: "You pressed Ctrl+S in this task's terminal — the unsent input box text was saved here",
+		Icon: Archive,
 	},
 	terminal_stash_preempted_by_programmatic_delivery: {
 		label: "Auto-stashed",
 		tooltip:
 			"A programmatic delivery needed this terminal's input box while you were away. Your unsent text was saved here first, then the box was cleared — fill it back in with the ↵ button.",
+		Icon: Zap,
 	},
 };
 
@@ -144,37 +151,73 @@ function PromptOriginBadge({
 	if (!originMeta) {
 		return null;
 	}
+	const OriginIcon = originMeta.Icon;
 	return (
-		<Tooltip content={originMeta.tooltip}>
+		<Tooltip content={`${originMeta.label} — ${originMeta.tooltip}`}>
 			<span
-				className={cn("pointer-events-auto shrink-0 rounded-full px-1.5 font-medium text-text-primary", className)}
+				role="img"
+				aria-label={originMeta.label}
+				className={cn(
+					"pointer-events-auto inline-flex shrink-0 items-center gap-0.5 rounded-full px-1 py-0.5 font-medium text-text-primary",
+					className,
+				)}
 			>
-				{originMeta.label}
+				<OriginIcon size={10} aria-hidden="true" />
 			</span>
 		</Tooltip>
 	);
 }
 
+const PROMPT_SCOPE_PILL_ICON: Record<PromptScope, typeof FileText> = {
+	task: FileText,
+	repo: GitBranch,
+	global: Globe,
+};
+
 function PromptMetadataPill({ prompt }: { prompt: StoredPrompt }): React.ReactElement {
 	const scopeMeta = PROMPT_SCOPE_META[prompt.scope];
+	const ScopePillIcon = PROMPT_SCOPE_PILL_ICON[prompt.scope];
+	const createdText = formatPromptMetadataTimestamp(prompt.createdAt);
+	const editedText = formatPromptMetadataTimestamp(prompt.textLastEditedAtEpochMs ?? prompt.updatedAt);
 	return (
-		<div className="pointer-events-none absolute -top-[7px] -left-2 z-10 flex max-w-[calc(100%+0.5rem)] items-center gap-1 overflow-hidden rounded-full border border-border-bright bg-surface-3 px-2 py-0.5 text-[10px] leading-4 text-text-secondary shadow-sm">
-			<span className="shrink-0 font-medium text-text-primary">{scopeMeta.label}</span>
+		<div className="pointer-events-none absolute -top-[7px] -left-2 z-10 flex max-w-[calc(100%+0.5rem)] items-center gap-1.5 overflow-hidden rounded-full border border-border-bright bg-surface-3 px-2 py-0.5 text-[10px] leading-4 text-text-secondary shadow-sm">
+			<Tooltip content={`${scopeMeta.label} · ${scopeMeta.tooltip}`}>
+				<span
+					role="img"
+					aria-label={scopeMeta.label}
+					className="pointer-events-auto inline-flex shrink-0 items-center text-text-primary"
+				>
+					<ScopePillIcon size={10} aria-hidden="true" />
+				</span>
+			</Tooltip>
 			<PromptOriginBadge prompt={prompt} className="bg-surface-1" />
-			<span className="truncate">Created {formatPromptMetadataTimestamp(prompt.createdAt)}</span>
-			<span className="shrink-0 text-text-tertiary">·</span>
-			<span className="truncate">
-				Edited {formatPromptMetadataTimestamp(prompt.textLastEditedAtEpochMs ?? prompt.updatedAt)}
-			</span>
+			<Tooltip content={`Created ${createdText}`}>
+				<span className="pointer-events-auto inline-flex min-w-0 items-center gap-0.5 truncate">
+					<Clock size={9} className="shrink-0 opacity-75" aria-hidden="true" />
+					<span className="truncate">{createdText}</span>
+				</span>
+			</Tooltip>
+			<Tooltip content={`Edited ${editedText}`}>
+				<span className="pointer-events-auto inline-flex min-w-0 items-center gap-0.5 truncate">
+					<Pencil size={9} className="shrink-0 opacity-75" aria-hidden="true" />
+					<span className="truncate">{editedText}</span>
+				</span>
+			</Tooltip>
 			{prompt.draftUsage?.markedUsedAtEpochMs != null ? (
 				<Tooltip
 					content={
 						prompt.draftUsage.matchEvidence
-							? `已匹配任务 ${prompt.draftUsage.matchEvidence.taskId} 的用户提示（${prompt.draftUsage.matchEvidence.matchKind}）；会话 ${prompt.draftUsage.matchEvidence.nativeSessionId ?? "未提供"}`
+							? `已使用：已匹配任务 ${prompt.draftUsage.matchEvidence.taskId} 的用户提示（${prompt.draftUsage.matchEvidence.matchKind}）；会话 ${prompt.draftUsage.matchEvidence.nativeSessionId ?? "未提供"}`
 							: "已手动标记为使用"
 					}
 				>
-					<span className="pointer-events-auto shrink-0 text-status-green">已使用</span>
+					<span
+						role="img"
+						aria-label="已使用"
+						className="pointer-events-auto inline-flex shrink-0 items-center text-status-green"
+					>
+						<CheckCircle2 size={11} aria-hidden="true" />
+					</span>
 				</Tooltip>
 			) : null}
 		</div>

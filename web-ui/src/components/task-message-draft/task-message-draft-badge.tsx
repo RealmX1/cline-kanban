@@ -1,14 +1,26 @@
-import { PenLine } from "lucide-react";
+import { AlertTriangle, PenLine, Send } from "lucide-react";
 import type { ReactElement } from "react";
 import { cn } from "@/components/ui/cn";
+import { Tooltip } from "@/components/ui/tooltip";
 import { useTaskMessageDraftIndicator } from "@/hooks/use-task-message-draft";
 
 const INDICATOR_PRESENTATION = {
-	unsent_text: { label: "草稿", title: "有写了还没发的消息，打开任务可以接着写", className: "text-accent" },
-	awaiting_delivery: { label: "发送中", title: "有消息已点发送，还没确认送达", className: "text-text-secondary" },
+	unsent_text: {
+		Icon: PenLine,
+		label: "草稿",
+		title: "草稿：有写了还没发的消息，打开任务可以接着写",
+		className: "text-accent",
+	},
+	awaiting_delivery: {
+		Icon: Send,
+		label: "发送中",
+		title: "发送中：有消息已点发送，还没确认送达",
+		className: "text-text-secondary",
+	},
 	needs_attention: {
+		Icon: AlertTriangle,
 		label: "消息未确认",
-		title: "有消息不确定是否送达，打开任务处理",
+		title: "消息未确认：有消息不确定是否送达，打开任务处理",
 		className: "text-status-orange",
 	},
 } as const;
@@ -25,15 +37,17 @@ export function TaskMessageDraftBadge({
 }): ReactElement | null {
 	const indicator = useTaskMessageDraftIndicator(workspaceId, taskId, taskCreatedAtEpochMs);
 	if (indicator === "none") return null;
-	const { label, title, className } = INDICATOR_PRESENTATION[indicator];
+	const { Icon, label, title, className } = INDICATOR_PRESENTATION[indicator];
 	return (
-		<span
-			className={cn("inline-flex shrink-0 items-center gap-0.5", className)}
-			data-task-message-draft-indicator={indicator}
-			title={title}
-		>
-			<PenLine size={10} />
-			{label}
-		</span>
+		<Tooltip content={title} side="top">
+			<span
+				className={cn("pointer-events-auto inline-flex shrink-0 items-center", className)}
+				data-task-message-draft-indicator={indicator}
+				role="img"
+				aria-label={label}
+			>
+				<Icon size={10} aria-hidden="true" />
+			</span>
+		</Tooltip>
 	);
 }

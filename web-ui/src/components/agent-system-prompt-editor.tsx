@@ -4,14 +4,15 @@ import {
 	usesStartupUserPromptForSystemPromptAppend,
 } from "@runtime-agent-system-prompt-contract";
 import { FileSliders } from "lucide-react";
-import { type MouseEvent, useEffect, useId, useState } from "react";
+import { type KeyboardEvent, type MouseEvent, useEffect, useId, useRef, useState } from "react";
 import {
 	useNonModalFloatingFormWindowHost,
 	useNonModalFloatingFormWindowSession,
 } from "@/components/non-modal-floating-form-window-host-provider";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
 import { DialogBody, DialogHeader } from "@/components/ui/dialog";
-import { NativeSelect } from "@/components/ui/native-select";
 import { NonModalFormDialog } from "@/components/ui/non-modal-form-dialog";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
@@ -543,7 +544,30 @@ function SystemPromptDialogForm({ open, onOpenChange, workspaceId, initialHarnes
 	const floatingFormSession = useNonModalFloatingFormWindowSession();
 	const requestedHarness = (floatingFormSession?.revealDetail as SystemPromptHarness | undefined) ?? initialHarness;
 	const [harness, setHarness] = useState(requestedHarness);
+	const radioButtonRefs = useRef<Partial<Record<SystemPromptHarness, HTMLButtonElement | null>>>({});
 	useEffect(() => setHarness(requestedHarness), [requestedHarness]);
+	const handleHarnessRadioKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+		let nextIndex: number | null = null;
+		if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+			nextIndex = (currentIndex + 1) % harnesses.length;
+		} else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+			nextIndex = (currentIndex - 1 + harnesses.length) % harnesses.length;
+		} else if (event.key === "Home") {
+			nextIndex = 0;
+		} else if (event.key === "End") {
+			nextIndex = harnesses.length - 1;
+		}
+		if (nextIndex === null) {
+			return;
+		}
+		event.preventDefault();
+		const nextHarness = harnesses[nextIndex]?.[0];
+		if (!nextHarness) {
+			return;
+		}
+		setHarness(nextHarness);
+		radioButtonRefs.current[nextHarness]?.focus();
+	};
 	return (
 		<NonModalFormDialog open={open} onOpenChange={onOpenChange} contentClassName="!max-w-[740px]">
 			<DialogHeader title="系统提示词" icon={<FileSliders size={16} />} />
@@ -553,22 +577,40 @@ function SystemPromptDialogForm({ open, onOpenChange, workspaceId, initialHarnes
 					data-verification-anchor={task ? `task-system-prompt:${task.taskId}` : undefined}
 				>
 					{task ? (
-						<h2 className="text-sm font-semibold">{harnesses.find(([id]) => id === harness)?.[1]}</h2>
+						<h2 className="inline-flex items-center gap-1.5 text-sm font-semibold">
+							<AgentBrandIcon agentId={harness} size={15} />
+							<span>{harnesses.find(([id]) => id === harness)?.[1]}</span>
+						</h2>
 					) : (
-						<NativeSelect
-							aria-label="Harness"
-							value={harness}
-							onChange={(event) => {
-								const selected = harnesses.find(([id]) => id === event.currentTarget.value);
-								if (selected) setHarness(selected[0]);
-							}}
-						>
-							{harnesses.map(([id, label]) => (
-								<option key={id} value={id}>
-									{label}
-								</option>
-							))}
-						</NativeSelect>
+						<div role="radiogroup" aria-label="Harness" className="flex flex-wrap gap-1.5">
+							{harnesses.map(([id, label], index) => {
+								const selected = harness === id;
+								return (
+									<button
+										key={id}
+										ref={(element) => {
+											radioButtonRefs.current[id] = element;
+										}}
+										type="button"
+										role="radio"
+										data-harness={id}
+										aria-checked={selected}
+										tabIndex={selected ? 0 : -1}
+										onClick={() => setHarness(id)}
+										onKeyDown={(event) => handleHarnessRadioKeyDown(event, index)}
+										className={cn(
+											"inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+											selected
+												? "border-accent bg-accent/15 text-text-primary"
+												: "border-border bg-surface-1 text-text-secondary hover:bg-surface-2 hover:text-text-primary",
+										)}
+									>
+										<AgentBrandIcon agentId={id} size={13} />
+										<span>{label}</span>
+									</button>
+								);
+							})}
+						</div>
 					)}
 					<SystemPromptHarnessEditor key={harness} workspaceId={workspaceId} harness={harness} task={task} />
 				</div>

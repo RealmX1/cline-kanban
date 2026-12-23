@@ -1,7 +1,5 @@
 import type { ReactElement, ReactNode } from "react";
-
-import { getAgentVisual } from "@/components/agent-visual";
-import { cn } from "@/components/ui/cn";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import type { RuntimeCrossProjectTaskSwitcherEntry } from "@/runtime/types";
 
 /**
@@ -16,11 +14,10 @@ export function CrossProjectTaskSwitcherRowAgentAndTitle({
 	trailingStatus?: ReactNode;
 }): ReactElement {
 	// 摘要可能只记录了上次失败的 Agent。首启前等展开拿到原卡再显示图标。
-	const visual =
-		entry.columnId === "backlog" && !entry.backlogTaskHasLaunchHistory ? null : getAgentVisual(entry.agentId);
+	const showAgentIcon = !(entry.columnId === "backlog" && !entry.backlogTaskHasLaunchHistory);
 	return (
 		<span className="flex min-w-0 items-start gap-1.5">
-			{visual && <visual.Icon size={13} className={cn("mt-[3px] shrink-0", visual.className)} />}
+			{showAgentIcon && <AgentBrandIcon agentId={entry.agentId} size={13} className="mt-[3px]" />}
 			<span
 				data-cross-project-task-switcher-row-title=""
 				className="min-w-0 flex-1 truncate text-[13px] font-medium leading-snug text-text-primary"

@@ -3,6 +3,7 @@ import {
 	formatDailyWorkProgressCostUsd,
 	formatDailyWorkProgressTokenCount,
 } from "@/components/daily-work-progress-token-usage-heatmap";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import type {
 	DailyWorkProgressTokenUsageController,
@@ -244,6 +245,7 @@ export function DailyWorkProgressTokenUsageSection({
 										style={{ width: `${barWidth}%` }}
 									/>
 								) : null}
+								<AgentBrandIcon agentId={provider.providerId} size={13} className="relative" />
 								<span className="relative min-w-0 truncate">
 									{describeDailyWorkProgressTokenUsageProvider(provider)}
 								</span>

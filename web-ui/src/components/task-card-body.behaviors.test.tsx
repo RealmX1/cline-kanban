@@ -1733,7 +1733,8 @@ describe("TaskCardBody 卡体行为", () => {
 				),
 			);
 			expect(container.textContent).not.toContain("· Codex");
-			expect(getAgentBadgeLabel(container)).toContain("OpenAI Codex");
+			expect(getAgentBadgeLabel(container)).toContain(agentId ? "固定 · OpenAI Codex" : "跟随默认 · OpenAI Codex");
+			expect(Boolean(container.querySelector("[data-agent-badge] svg.lucide-lock"))).toBe(Boolean(agentId));
 			expect(
 				queryTaskCardElementIncludingPortalledActionToolbars(container, 'button[aria-label="Start task"]'),
 			).toBeNull();

@@ -1,3 +1,4 @@
+import { GitBranch } from "lucide-react";
 import type { ReactNode } from "react";
 import {
 	TaskOwningKanbanInstanceDeviceChip,
@@ -153,8 +154,9 @@ export function TaskCardSummaryMetadata({
 									{showNonDefaultBaseRefLabel ? (
 										<span
 											data-task-card-non-default-base-ref=""
-											className="inline-flex min-w-0 max-w-[min(7.5rem,100%)] items-center rounded bg-surface-3 px-1 text-[10px] leading-[1.3] text-text-secondary"
+											className="inline-flex min-w-0 max-w-[min(7.5rem,100%)] items-center gap-0.5 rounded bg-surface-3 px-1 text-[10px] leading-[1.3] text-text-secondary"
 										>
+											<GitBranch size={9} className="shrink-0" aria-hidden="true" />
 											<span className="truncate">{effectiveBaseRef}</span>
 										</span>
 									) : null}

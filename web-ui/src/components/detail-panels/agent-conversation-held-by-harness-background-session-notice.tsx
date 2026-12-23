@@ -8,9 +8,10 @@
 //      草稿）都会丢，已记录的对话保留。
 // 为什么不在这里替人判断：「能不能丢」只有人知道，服务端只负责在安全时自动接回。
 
-import { AlertTriangle, ChevronDown, ChevronUp, Copy, Hand } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Copy, Hand } from "lucide-react";
 import { type ReactElement, useState } from "react";
 
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import {
@@ -123,7 +124,12 @@ function BackgroundSessionNotice({
 	return (
 		<div className="@container flex min-w-0 flex-col gap-2 border-t border-status-orange/30 bg-status-orange/10 px-3 py-1.5 text-xs">
 			<div className={cn("flex gap-1.5 text-status-orange", isCollapsed ? "items-center" : "items-start")}>
-				<AlertTriangle size={14} className={cn("shrink-0", !isCollapsed && "mt-1")} />
+				<AgentBrandIcon
+					agentId="claude"
+					size={14}
+					className={cn(!isCollapsed && "mt-1")}
+					colorClassName="text-status-orange"
+				/>
 				{isCollapsed ? (
 					<span className="flex min-w-0 flex-1 items-center gap-1 whitespace-nowrap leading-6">
 						<span className="hidden @[280px]:inline">
@@ -171,7 +177,7 @@ function BackgroundSessionNotice({
 						<span className="ml-1.5">停止后台会话并在这里续跑</span>
 					</Button>
 					<Button size="sm" variant="ghost" onClick={() => void copyAttachCommand()}>
-						<Copy size={12} />
+						{hasCopiedAttachCommand ? <Check size={12} className="text-status-green" /> : <Copy size={12} />}
 						<span className="ml-1.5 font-mono">{hasCopiedAttachCommand ? "已复制" : attachCommand}</span>
 					</Button>
 				</div>
