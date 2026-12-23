@@ -2365,8 +2365,8 @@ interface TaskMessageCommandResult extends JsonRecord {
 	agent_idle_gate_passed_at?: string | null;
 	required_native_independent_user_turn_session_id?: string;
 	required_native_independent_user_turn_session_incarnation_id?: string;
-	// ↓ 仅「可能已送达」的失败才有：调用方据此不换新 key 重发，按原 key 复查。
-	submission_may_have_started?: true;
+	// 已知未过空闲门的失败显式返回 false，可能已送达的失败返回 true。
+	submission_may_have_started?: boolean;
 	next_action?: string;
 	late_delivery_confirmation?: TaskMessageInjectionRecord["late_delivery_confirmation"];
 }
@@ -2409,6 +2409,23 @@ export function describeTaskMessageSessionWakeFailureNextAction(input: {
 
 function hashPrompt(prompt: string): string {
 	return createHash("sha256").update(prompt, "utf8").digest("hex");
+}
+
+function describeFailedTaskMessageSubmission(record: TaskMessageInjectionRecord) {
+	if (isTaskMessageInjectionRecordPossiblyDelivered(record))
+		return { submission_may_have_started: true, next_action: describeTaskMessagePossiblyDeliveredNextAction(record) };
+	if (
+		record.terminal_delivery_status === "delivery_failed" &&
+		record.agent_idle_wait_deadline_at &&
+		(record.submission_may_have_started === false ||
+			record.terminal_delivery_failure_reason === "agent_idle_gated_delivery_queue_capacity_exhausted" ||
+			record.terminal_delivery_failure_reason === "agent_never_became_idle_before_queued_delivery_deadline")
+	)
+		return {
+			submission_may_have_started: false,
+			next_action: "没有写入会话。确认目标仍可接收且消息仍有效后，可以换新 key 重发。",
+		};
+	return {};
 }
 
 export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
@@ -2455,12 +2472,7 @@ export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): 
 					agent_idle_gate_passed_at: record.agent_idle_gate_passed_at ?? null,
 				}
 			: {}),
-		...(!nativeAcceptance && isTaskMessageInjectionRecordPossiblyDelivered(record)
-			? {
-					submission_may_have_started: true as const,
-					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
-				}
-			: {}),
+		...(nativeAcceptance ? {} : describeFailedTaskMessageSubmission(record)),
 		...(record.late_delivery_confirmation ? { late_delivery_confirmation: record.late_delivery_confirmation } : {}),
 	};
 }
@@ -3056,7 +3068,7 @@ interface TaskMessageCancelCommandResult extends JsonRecord {
 	native_acceptance?: TaskMessageCommandResult["native_acceptance"];
 	terminal_delivery_status: TaskMessageTerminalDeliveryStatus;
 	terminal_delivery_failure_reason?: TaskMessageTerminalDeliveryFailureReason;
-	submission_may_have_started?: true;
+	submission_may_have_started?: boolean;
 	next_action?: string;
 }
 
@@ -3172,12 +3184,7 @@ export function buildTaskMessageCancelResult(input: {
 		...(record.terminal_delivery_failure_reason
 			? { terminal_delivery_failure_reason: record.terminal_delivery_failure_reason }
 			: {}),
-		...(!nativeAcceptance && isTaskMessageInjectionRecordPossiblyDelivered(record)
-			? {
-					submission_may_have_started: true as const,
-					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
-				}
-			: {}),
+		...(nativeAcceptance ? {} : describeFailedTaskMessageSubmission(record)),
 	};
 }
 
