@@ -1808,7 +1808,9 @@ describe("ViewingSystemPanel", () => {
 			projects: [
 				makeProject("project-a", []),
 				makeProject("project-b", [
-					makeEntry("backlog-task", { columnId: "backlog", agentId: "claude", backlogTaskAgentId: "codex" }),
+					// 旧设备可能只有失败会话留下的 Claude，无法据此得知当前选择。
+					makeEntry("backlog-task", { columnId: "backlog", agentId: "claude" }),
+					makeEntry("follow", { columnId: "backlog", agentId: null, backlogTaskHasLaunchHistory: false }),
 				]),
 			],
 			onOpenBacklogTaskEditorInProject: vi.fn(),
@@ -1825,6 +1827,12 @@ describe("ViewingSystemPanel", () => {
 				'[data-cross-project-task-switcher-task-id="backlog-task"] [data-backlog-task-description-last-updated-pill]',
 			)?.textContent,
 		).toMatch(/^1\.\dm$/);
+		for (const id of ["backlog-task", "follow"]) {
+			const title = section("remaining").querySelector(
+				`[data-cross-project-task-switcher-task-id="${id}"] [data-cross-project-task-switcher-row-title]`,
+			);
+			expect(title?.previousElementSibling).toBeNull();
+		}
 		act(() =>
 			section("remaining")
 				.querySelector<HTMLButtonElement>(
@@ -1833,7 +1841,6 @@ describe("ViewingSystemPanel", () => {
 				?.click(),
 		);
 
-		expect(section("remaining").textContent).toContain("固定 · Codex");
 		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
 			"project-b",
 			"backlog-task",

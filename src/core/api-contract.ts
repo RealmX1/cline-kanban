@@ -2869,8 +2869,7 @@ export const runtimeOwnedBackgroundWorkWaitingStatusSchema = z.enum([
 export type RuntimeOwnedBackgroundWorkWaitingStatus = z.infer<typeof runtimeOwnedBackgroundWorkWaitingStatusSchema>;
 
 export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskDetailSchema.extend({
-	// 仅 Backlog 原卡声明。null 跟随所属设备默认，旧实例缺字段时不可借用会话 Agent 猜测。
-	backlogTaskAgentId: runtimeAgentIdSchema.nullable().optional(),
+	// 跨项目列表在打开编辑器、选择批量首启前排除已有主会话的卡。
 	backlogTaskHasLaunchHistory: z.boolean().optional(),
 	taskEditorCreationAgentStartupProgress: taskEditorCreationSubmissionStatusSchema.optional(),
 	// ACP 准备摘要的 startedAt 只是连接尝试时刻；没有进程、原生会话或语义活动时仍属启动准备。

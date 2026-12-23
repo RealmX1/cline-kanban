@@ -1719,7 +1719,7 @@ describe("TaskCardBody 卡体行为", () => {
 		expect(container.textContent).not.toContain("GPT-5.5 (High)");
 	});
 
-	it("Backlog 文字区分固定与跟随，不把失败会话的 Agent 当作当前声明，未授权时不显示启动", async () => {
+	it("Backlog 仅保留图标，忽略失败会话的 Agent，未授权时不显示启动", async () => {
 		for (const agentId of [undefined, "codex"] as const) {
 			await act(async () =>
 				root.render(
@@ -1732,7 +1732,7 @@ describe("TaskCardBody 卡体行为", () => {
 					/>,
 				),
 			);
-			expect(container.textContent).toContain(agentId ? "固定 · Codex" : "默认 · Codex");
+			expect(container.textContent).not.toContain("· Codex");
 			expect(getAgentBadgeLabel(container)).toContain("OpenAI Codex");
 			expect(
 				queryTaskCardElementIncludingPortalledActionToolbars(container, 'button[aria-label="Start task"]'),
@@ -1750,13 +1750,13 @@ describe("TaskCardBody 卡体行为", () => {
 		expect(getAgentBadgeLabel(container)).toContain("Claude Code");
 	});
 
-	it("shows the agent locked from the previous run over the current default", async () => {
+	it.each(["review", "backlog"] as const)("shows the agent locked from the previous run in %s", async (columnId) => {
 		await act(async () => {
 			root.render(
 				<TaskCardBody
 					renderRole={CARD_ROLE}
 					card={createCard()}
-					columnId="review"
+					columnId={columnId}
 					sessionSummary={createSummary("awaiting_review", { agentId: "cline" })}
 					defaultAgentId="claude"
 				/>,
@@ -1789,7 +1789,6 @@ describe("TaskCardBody 卡体行为", () => {
 		});
 
 		expect(container.querySelector("svg.lucide-bot")).toBeNull();
-		expect(container.textContent).toContain("默认 · 未知");
 	});
 
 	it("shows tool input details in the session preview text", async () => {

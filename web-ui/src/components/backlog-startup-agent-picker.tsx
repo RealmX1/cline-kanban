@@ -104,7 +104,7 @@ export function BacklogStartupAgentPicker(props: Props) {
 				>
 					<AlertDialogHeader>
 						<AlertDialogTitle>
-							切换为「{formatBacklogStartupAgent(pending.agentId ?? null, defaultAgentId)}」？
+							切换为「{formatBacklogStartupAgent(pending.agentId, defaultAgentId)}」？
 						</AlertDialogTitle>
 					</AlertDialogHeader>
 					<AlertDialogBody>

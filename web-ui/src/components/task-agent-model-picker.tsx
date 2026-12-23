@@ -586,7 +586,7 @@ export function TaskAgentModelPicker({
 	);
 
 	const selectedAgentSummaryLabel = showStartupAgentLabels
-		? formatBacklogStartupAgent(agentId ?? null, resolvedDefaultAgentId)
+		? formatBacklogStartupAgent(agentId, resolvedDefaultAgentId)
 		: formatSelectedTaskAgentSummaryLabel({
 				agentId,
 				defaultAgentId,
@@ -639,10 +639,7 @@ export function TaskAgentModelPicker({
 							iconAgentId !== undefined &&
 							!peerInstalledAgentIdSet.has(iconAgentId);
 						const agentButtonAccessibleName = showStartupAgentLabels
-							? formatBacklogStartupAgent(
-									(option.value || null) as RuntimeAgentId | null,
-									resolvedDefaultAgentId,
-								).replace(/^默认/, "跟随默认")
+							? formatBacklogStartupAgent(option.value ? iconAgentId : undefined, resolvedDefaultAgentId)
 							: option.value
 								? option.label
 								: isPeerWorkspace

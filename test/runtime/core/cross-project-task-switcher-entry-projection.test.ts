@@ -411,25 +411,28 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 		expect(collect(makeBoard({ review: [makeCard("old")] }))).toEqual([]);
 	});
 
-	it("Backlog 启动声明独立于会话 Agent，跟随默认显式投影 null", () => {
+	it("Backlog 首启前图标跟随原卡选择，已有会话仍保留历史 Agent", () => {
 		const recent = { taskDescriptionLastUpdatedAt: NOW_MS };
 		const entries = collect(
 			makeBoard({
-				backlog: [makeCard("follow", recent), makeCard("fixed", { ...recent, agentId: "codex" })],
+				backlog: [
+					makeCard("follow", recent),
+					makeCard("fixed", { ...recent, agentId: "codex" }),
+					makeCard("launched", { ...recent, agentId: "codex" }),
+				],
 				review: [makeCard("old", recent)],
 			}),
 			new Map([
-				["fixed", makeFacts({ hasPriorConversation: true })],
+				["launched", makeFacts({ hasPriorConversation: true })],
+				["fixed", makeFacts()],
 				["follow", makeFacts()],
 			]),
 		);
-		expect(entries.find((entry) => entry.taskId === "follow")?.backlogTaskAgentId).toBeNull();
-		expect(entries.find((entry) => entry.taskId === "fixed")).toMatchObject({
-			backlogTaskAgentId: "codex",
-			backlogTaskHasLaunchHistory: true,
-			agentId: "claude",
-		});
-		expect(entries.find((entry) => entry.taskId === "old")).not.toHaveProperty("backlogTaskAgentId");
+		const byId = new Map(entries.map((entry) => [entry.taskId, entry]));
+		expect(byId.get("follow")).toMatchObject({ agentId: null, backlogTaskHasLaunchHistory: false });
+		expect(byId.get("fixed")).toMatchObject({ agentId: "codex", backlogTaskHasLaunchHistory: false });
+		expect(byId.get("launched")).toMatchObject({ agentId: "claude", backlogTaskHasLaunchHistory: true });
+		expect(byId.get("old")?.backlogTaskHasLaunchHistory).toBeUndefined();
 	});
 
 	it("Description 刚编辑过 / 我刚打开过 / 对话刚推进过的卡进广播，并带上列与时间戳", () => {
