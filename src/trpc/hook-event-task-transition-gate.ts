@@ -1,3 +1,4 @@
+import { readUsageLimitFailureOfCurrentAgentProcess } from "../core/agent-turn-failure-reported-by-harness";
 import type {
 	RuntimeHookEvent,
 	RuntimeTaskHookActivity,
@@ -31,6 +32,8 @@ export function canTransitionTaskForHookEvent(
 	event: RuntimeHookEvent,
 	explicitUserTurnKind: RuntimeTaskSessionUserTurnKind | null = null,
 	metadata?: Partial<RuntimeTaskHookActivity>,
+	// hook 在 agent 侧触发的时刻；null / 缺省 = 旧 CLI 没带。
+	hookEventObservedAtEpochMs: number | null = null,
 ): boolean {
 	if (
 		event === "activity" ||
@@ -48,6 +51,8 @@ export function canTransitionTaskForHookEvent(
 			// 原生拒答/中断可能没有 PostToolUse；终态应结束旧模态，不伪造一个 agent 回合。
 			return true;
 		}
+		// 空闲自愈只是推测「停在提示符」。随后到达的 StopFailure 才是这一轮的真实结局（Claude 的 API 重试可长达三分钟），照样记录。
+		if (explicitUserTurnKind === "error" && summary.reviewReason === "idle_stall") return true;
 		// parked（已派发后台工作、等自行恢复）时结构性抑制 to_review：主 agent 此刻是普通 agent 回合
 		// {agent,live,null}，但它发出的裸 Stop 不是「收尾等用户审查」而是「park 等后台」，放行会经
 		// transitionToReview → broadcastTaskReadyForReview 误发 OS 通知。闸在此返回 false → hooks-api 走
@@ -56,6 +61,13 @@ export function canTransitionTaskForHookEvent(
 			resolveSessionFacets(summary).turnOwner === "agent" &&
 			(explicitUserTurnKind !== null || !isParkedAwaitingDispatchedBackgroundWork(summary))
 		);
+	}
+	// Claude 等到限额恢复后自己继续时发这条通知。它只能重开本活体因触限停下的那一轮：通知迟到时，会话可能已经正常完成
+	// （没有失败记录）、又因别的错误停下、又触限了一次，或者已经换了进程，都不得翻回进行中。
+	if (metadata?.notificationType?.trim().toLowerCase() === "quota_auto_resume_fired") {
+		const failure = readUsageLimitFailureOfCurrentAgentProcess(summary);
+		if (!failure || (hookEventObservedAtEpochMs !== null && hookEventObservedAtEpochMs < failure.observedAtMs))
+			return false;
 	}
 	if (summary.agentId === "kimi" && metadata?.source?.trim().toLowerCase() === "kimi") {
 		const hookName = metadata.hookEventName?.trim().toLowerCase();

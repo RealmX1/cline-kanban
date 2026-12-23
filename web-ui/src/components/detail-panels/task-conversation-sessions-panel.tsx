@@ -231,7 +231,8 @@ function getSessionStatusLabel(summary: RuntimeTaskSessionSummary): string {
 		return facets.liveness === "retrying" ? "Retrying" : "Answering";
 	}
 	if (facets.turnOwner === "user") {
-		return facets.liveness === "failed" ? "Failed" : "Ready";
+		if (facets.liveness === "failed") return "Failed";
+		return facets.userTurnKind === "error" ? "Error" : "Ready";
 	}
 	return "Idle";
 }

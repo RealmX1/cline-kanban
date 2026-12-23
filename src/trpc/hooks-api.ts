@@ -2,6 +2,10 @@ import { unwrapClaudeCodePastedContentWrappers } from "../agent-session-history/
 import { isCodexConversationWithoutPersistedTranscript } from "../commands/hook-events/agent-native-conversation-session-identity-extraction";
 import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
 import { projectUniqueNativeInProgressWorkPhaseGoal } from "../core/agent-current-work-phase-goal";
+import {
+	classifyAgentTurnFailureType,
+	USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS,
+} from "../core/agent-turn-failure-reported-by-harness";
 import type {
 	RuntimeHookIngestRequest,
 	RuntimeHookIngestResponse,
@@ -199,6 +203,10 @@ async function recordAgentRaisedPendingUserDecisionFromHookIngest(input: {
 // 绝不并行应用两次。key 是每次 hooks CLI 调用生成的 uuid，跨 workspace 也不会撞。
 const hookIngestResponsesInFlightByDeliveryIdempotencyKey = new Map<string, Promise<RuntimeHookIngestResponse>>();
 
+// 触限已经通知过、之后还没有正常完成过一轮的会话进程。等待恢复期间，后台任务的完成通知会一次次唤醒 Claude、每次都立刻
+// 再触限，用户只需要知道一次。必须放在模块级：运行时为每个请求新建一个 hooksApi。
+const usageLimitNotifiedAtMsBySessionProcess = new Map<string, number>();
+
 // 事件真实发生的时刻：hooks CLI 带来的捕获时刻，晚于送达时刻的按送达时刻截断（不信任跑到未来的时钟）。
 // 旧 CLI 不带时返回 null，各写点退回各自的「此刻」，行为与之前一致。
 function resolveHookEventObservedAtEpochMs(
@@ -353,6 +361,16 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 					failureKind: "target_identity_not_verified",
 					error: "生命周期事件尚未取得当前输入的顺序证据。",
 				};
+
+			// 摘要里已有触限记录，说明那一次通知过。看板重启后上面那张表是空的，靠它补上。
+			const usageLimitNotificationKey = `${workspaceId}:${taskId}:${summary.runtimeSessionIncarnationId}`;
+			const earlierFailure = summary.agentTurnFailureReportedByHarness;
+			if (
+				earlierFailure &&
+				classifyAgentTurnFailureType(earlierFailure.failureType) === "usage_limit" &&
+				!usageLimitNotifiedAtMsBySessionProcess.has(usageLimitNotificationKey)
+			)
+				usageLimitNotifiedAtMsBySessionProcess.set(usageLimitNotificationKey, earlierFailure.observedAtMs);
 
 			// 同一事件第二次送达（CLI 重试、或旧 runtime 已应用却没回响应、CLI 随后 spool 了它）：确认、不再应用。
 			// 第二次拿不到第一次的 harness 指令（例如恢复守卫的 block），只能 fail-open。
@@ -673,6 +691,33 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 			// Stop；AskUserQuestion / ExitPlanMode / PermissionRequest 都是明确的人轴边界，不能随裸 Stop
 			// 一起被吞掉，否则重启后既没有 userTurnKind，也没有 durable decision 可以阻止误续跑。
 			let userTurnKindOverride: RuntimeTaskSessionUserTurnKind | null = null;
+			const agentTurnFailureType =
+				event === "to_review" && normalizedHookEventName === "stopfailure"
+					? body.agentTurnFailureTypeReportedByHarness
+					: undefined;
+			// 传输重试或看板重启后补送的 StopFailure，说的可能是上一个进程或上一轮。判据与 Stop 的补送一致：进程对得上，
+			// 且捕获之后没有再提交过。对不上就整条忽略，连活动文案也不写。
+			if (
+				agentTurnFailureType !== undefined &&
+				((body.hookRuntimeSessionIncarnationId !== undefined &&
+					summary.runtimeSessionIncarnationId != null &&
+					body.hookRuntimeSessionIncarnationId !== summary.runtimeSessionIncarnationId) ||
+					(hookEventObservedAtEpochMs !== null &&
+						(hookEventObservedAtEpochMs < (summary.startedAt ?? 0) ||
+							resolveHookReviewLifecyclePromptSubmissionOrdering(
+								summary,
+								hookEventObservedAtEpochMs,
+								undefined,
+							) === "superseded")))
+			) {
+				await recordNotificationSignalDecision(
+					notificationCandidateId,
+					"stop_failure_belongs_to_superseded_process_or_turn",
+					{},
+					true,
+				);
+				return respondAfterRememberingAppliedHookDelivery(identityPersistenceResponse);
+			}
 			if (event === "to_review") {
 				userTurnKindOverride = classifyHookUserTurnKind(body.metadata);
 				if (
@@ -932,8 +977,9 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 			// question/permission 和旧 Stop 不会据此创造回合；重复完成也由已有交棒锚点排除。
 			const completedCurrentUnacceptedPromptSubmission =
 				event === "to_review" &&
-				userTurnKindOverride === null &&
-				/^(stop|afteragent|agent-turn-complete)$/u.test(normalizedHookEventName) &&
+				(agentTurnFailureType !== undefined ||
+					(userTurnKindOverride === null &&
+						/^(stop|afteragent|agent-turn-complete)$/u.test(normalizedHookEventName))) &&
 				canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission(
 					summary,
 					hookEventObservedAtEpochMs ?? hookIngestReceivedAtEpochMs,
@@ -1007,7 +1053,13 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 
 			if (
 				!realModalOrErrorArrivedDuringMaintenanceCompaction &&
-				!canTransitionTaskForHookEvent(summaryForHookTransition, event, userTurnKindOverride, body.metadata) &&
+				!canTransitionTaskForHookEvent(
+					summaryForHookTransition,
+					event,
+					userTurnKindOverride,
+					body.metadata,
+					hookEventObservedAtEpochMs,
+				) &&
 				!completedCurrentUnacceptedPromptSubmission
 			) {
 				await recordNotificationSignalDecision(
@@ -1103,21 +1155,23 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 				manager.setMaintenanceIdleCompactionInFlight?.(taskId, false);
 			}
 			let transitionedSummary =
-				event === "to_review"
-					? manager.transitionToReview(
-							taskId,
-							"hook",
-							userTurnKindOverride ?? undefined,
-							...(hookEventDomainEventTiming !== undefined
-								? ([hookEventDomainEventTiming] as const)
-								: ([] as const)),
-						)
-					: manager.transitionToRunning(taskId, {
-							userInitiatedResume,
-							...(hookEventDomainEventTiming !== undefined
-								? { domainEventTiming: hookEventDomainEventTiming }
-								: {}),
-						});
+				agentTurnFailureType !== undefined
+					? manager.transitionToReview(taskId, "hook", "error", hookEventDomainEventTiming, agentTurnFailureType)
+					: event === "to_review"
+						? manager.transitionToReview(
+								taskId,
+								"hook",
+								userTurnKindOverride ?? undefined,
+								...(hookEventDomainEventTiming !== undefined
+									? ([hookEventDomainEventTiming] as const)
+									: ([] as const)),
+							)
+						: manager.transitionToRunning(taskId, {
+								userInitiatedResume,
+								...(hookEventDomainEventTiming !== undefined
+									? { domainEventTiming: hookEventDomainEventTiming }
+									: {}),
+							});
 			if (!transitionedSummary) {
 				await recordNotificationSignalDecision(notificationCandidateId, "hook_transition_failed", {}, true);
 				return {
@@ -1131,6 +1185,25 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 			if (body.metadata) {
 				manager.applyHookActivity(taskId, body.metadata);
 			}
+
+			let repeatsAlreadyNotifiedUsageLimit = false;
+			if (
+				agentTurnFailureType !== undefined &&
+				classifyAgentTurnFailureType(agentTurnFailureType) === "usage_limit"
+			) {
+				const observedAtMs = hookEventObservedAtEpochMs ?? hookIngestReceivedAtEpochMs;
+				const notifiedAtMs = usageLimitNotifiedAtMsBySessionProcess.get(usageLimitNotificationKey);
+				repeatsAlreadyNotifiedUsageLimit =
+					notifiedAtMs !== undefined && observedAtMs - notifiedAtMs < USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS;
+				if (!repeatsAlreadyNotifiedUsageLimit) {
+					// 会话可能在恢复之前就被停掉或换代，等不到下面的清除；过期的顺手清掉，免得越积越多。
+					for (const [key, expiredCandidateAtMs] of usageLimitNotifiedAtMsBySessionProcess)
+						if (observedAtMs - expiredCandidateAtMs >= USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS)
+							usageLimitNotifiedAtMsBySessionProcess.delete(key);
+					usageLimitNotifiedAtMsBySessionProcess.set(usageLimitNotificationKey, observedAtMs);
+				}
+			} else if (event === "to_review" && userTurnKindOverride === null)
+				usageLimitNotifiedAtMsBySessionProcess.delete(usageLimitNotificationKey);
 
 			if (deps.resolveCurrentTaskConversationSessionSummaryForLifecycle) {
 				transitionedSummary = await deps.resolveCurrentTaskConversationSessionSummaryForLifecycle(
@@ -1177,7 +1250,14 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 			) {
 				// hook 终端路径恒广播。userTurnKind 取自刚落定的 transitionedSummary facet（经漏斗自洽，
 				// hook 转审 reviewReason="hook" → review），随事件 payload 内联下发给前端通知标题（③(b)）。
-				if (!recoverableApplicationBoundary)
+				if (repeatsAlreadyNotifiedUsageLimit)
+					await recordNotificationSignalDecision(
+						notificationCandidateId,
+						"usage_limit_already_notified_and_not_yet_recovered",
+						{},
+						true,
+					);
+				else if (!recoverableApplicationBoundary)
 					deps.broadcastTaskReadyForReview(
 						workspaceId,
 						transitionedSummary.taskConversationSessionMetadata?.workspaceTaskId ?? taskId,
