@@ -3209,13 +3209,14 @@ function parseOptionalBooleanOption(value: unknown, flagName: string): boolean |
 	throw new Error(`Invalid boolean value for ${flagName}: "${value}". Use true or false.`);
 }
 
-async function runTaskCommand(handler: () => Promise<JsonRecord>): Promise<void> {
+async function runTaskCommand(handler: () => Promise<JsonRecord>, compactOutput = false): Promise<void> {
+	const output = compactOutput ? (value: JsonRecord) => process.stdout.write(`${safeStringify(value)}\n`) : printJson;
 	try {
 		const result = await handler();
-		printJson(result);
+		output(result);
 		if (result.ok === false) process.exitCode = 1;
 	} catch (error) {
-		printJson({
+		output({
 			ok: false,
 			error: `Task command failed at ${getKanbanRuntimeOrigin()}: ${toErrorMessage(error)}`,
 		});
@@ -3581,15 +3582,37 @@ export function registerTaskCommand(program: Command): void {
 		.option("--project-path <path>", "选择已登记项目，默认当前项目及同源设备。")
 		.option("--all-projects", "扩大至所有可读项目。")
 		.option("--include-tool-output", "同时检索工具输出。")
+		.option("--task-id <id>", "只搜索范围内的指定卡号，命中仍区分项目和设备。")
+		.option("--exclude-task-id <id>", "排除范围内的指定卡号，与 --task-id 互斥。")
+		.option("--summary", "紧凑 JSON，保留范围、缺口和 hits[].excerpt 出处，省略标题及排序分。")
 		.option("--limit <count>", "最多返回 1 至 20 条证据。", Number, 5)
 		.action(
 			async (
 				query: string,
-				options: { projectPath?: string; allProjects?: boolean; includeToolOutput?: boolean; limit: number },
+				options: {
+					projectPath?: string;
+					allProjects?: boolean;
+					includeToolOutput?: boolean;
+					limit: number;
+					taskId?: string;
+					excludeTaskId?: string;
+					summary?: boolean;
+				},
 			) => {
 				await runTaskCommand(async () => {
 					if (options.allProjects && (options.projectPath || getActivePeerInstanceTaskTarget()))
 						throw new Error("--all-projects 与 --project-path 或 --instance 互斥");
+					if (options.taskId !== undefined && options.excludeTaskId !== undefined)
+						throw new Error("--task-id 与 --exclude-task-id 互斥");
+					const id = options.taskId ?? options.excludeTaskId;
+					if (id !== undefined && !id.trim()) throw new Error("卡号不能为空");
+					const taskFilter =
+						id === undefined
+							? undefined
+							: {
+									taskId: id.trim(),
+									mode: options.taskId !== undefined ? ("only" as const) : ("exclude" as const),
+								};
 					const workspaceId = options.allProjects
 						? undefined
 						: (await resolveRuntimeWorkspaceRequestTarget(options.projectPath, process.cwd())).workspaceId;
@@ -3601,12 +3624,24 @@ export function registerTaskCommand(program: Command): void {
 						allProjects: options.allProjects,
 						includeToolOutput: options.includeToolOutput,
 						limit: options.limit,
+						taskFilter,
 						verificationRun: Boolean(process.env.KANBAN_VERIFICATION_ID),
 					});
+					if (
+						taskFilter &&
+						(result.taskFilter?.taskId !== taskFilter.taskId || result.taskFilter.mode !== taskFilter.mode)
+					)
+						throw new Error("运行时未确认卡号筛选，请核对版本后重试");
 					if (result.coverageStatus === "unavailable")
 						return { ok: false, error: "未能检索任何项目，请检查范围、设备连接和访问权限后重试。", ...result };
+					if (options.summary)
+						return {
+							ok: true,
+							...result,
+							hits: result.hits.map(({ title: _title, score: _score, ...hit }) => hit),
+						};
 					return { ok: true, ...result };
-				});
+				}, options.summary);
 			},
 		);
 

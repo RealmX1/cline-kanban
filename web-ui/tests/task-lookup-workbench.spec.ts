@@ -53,6 +53,7 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 				searches.push(input);
 				response = {
 					scope: "same_repository",
+					taskFilter: input.taskFilter,
 					coverageStatus: "partial",
 					includeToolOutput: input.includeToolOutput,
 					gaps: ["另一设备离线"],
@@ -64,7 +65,8 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 							searched: true,
 							cards: 1,
 							sessions: 2,
-							indexed: 2,
+							indexed: input.taskFilter ? 1 : 2,
+							pendingSessions: input.taskFilter ? 1 : 0,
 							gaps: [],
 						},
 					],
@@ -345,6 +347,16 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 	expect(searches.at(-1)?.includeToolOutput).toBe(true);
 	expect(await evidence.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 	await page.screenshot({ path: test.info().outputPath("task-evidence-mobile.png") });
+	await evidence.getByRole("combobox", { name: "卡号筛选" }).selectOption("only");
+	await expect(searchButton).toBeDisabled();
+	const taskId = evidence.getByRole("textbox", { name: "任务卡号" });
+	await taskId.fill("abc12");
+	await taskId.press("Enter");
+	await expect(evidence).toContainText("只搜卡号 abc12");
+	await expect(evidence.getByRole("button", { name: "继续检索" })).toBeVisible();
+	expect(searches.at(-1)?.taskFilter).toEqual({ mode: "only", taskId: "abc12" });
+	expect(await evidence.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+	await page.screenshot({ path: test.info().outputPath("task-evidence-card-mobile.png") });
 	await page.getByRole("button", { name: "返回 AI 查卡" }).click();
 	await expect(questionInput).toHaveValue("跨刷新保留的未提交草稿");
 	await page.getByRole("button", { name: "预览候选 查卡任务 abc12" }).first().click();

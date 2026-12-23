@@ -88,6 +88,10 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 			{ file: "src/core/peer-kanban-instance-terminal-websocket-close-codes.ts", roots: "all" },
 			{ file: "src/core/peer-kanban-instance-state-stream-contract.ts", roots: "all" },
 			{ file: "src/core/peer-kanban-instance-project-catalog-contract.ts", roots: "all" },
+			{
+				file: "src/core/task-evidence-search-contract.ts",
+				roots: ["evidenceQuerySchema", "workspaceEvidenceSchema"],
+			},
 			{ file: "src/core/peer-kanban-instance-originated-task-message-contract.ts", roots: "all" },
 			{ file: "src/core/peer-kanban-instance-originated-backlog-task-creation-contract.ts", roots: "all" },
 			{

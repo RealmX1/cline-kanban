@@ -40,8 +40,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "687fe50ad49efb0e7d2b9564d0fc4ef64e151692edadbef46044303df5322228",
-		"compatibleChangeReason": "握手中的 supportsTaskTopics、supportsTaskEvidenceSearch 和 supportsCockpit 均为可选字段。旧端忽略新增字段，新端仅在协议兼容、对端声明对应能力且授权满足时发起请求。能力缺失时，检索标明未覆盖，驾驶舱提示版本过旧。"
+		"shapeSha256": "fae393cf99e74be7090825273c19621839d181ce4df504cf8c7e434c4f94214e",
+		"compatibleChangeReason": "登记检索请求与响应结构。卡号筛选及索引进度均为可选字段，只有在同协议对端明确支持时才发送条件。旧端仍可普通检索，保留原话题、搜会话和驾驶舱可选能力。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
