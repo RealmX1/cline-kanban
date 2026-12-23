@@ -761,7 +761,7 @@ describe("CardDetailView", () => {
 		}
 	});
 
-	it("defaults to Sessions and Prompts without collecting workspace changes", async () => {
+	it("defaults to Relations and standalone Queue without collecting workspace changes", async () => {
 		const sessionSummary = createSessionSummary();
 		await act(async () => {
 			root.render(
@@ -783,9 +783,20 @@ describe("CardDetailView", () => {
 		});
 
 		expect(mockUseRuntimeWorkspaceChanges.mock.calls.at(-1)?.[0]).toBeNull();
-		expect(container.textContent).toContain("Sessions");
-		expect(container.textContent).toContain("Main session");
-		expect(container.querySelector('[data-testid="prompt-library-panel"]')).not.toBeNull();
+		expect(
+			container.querySelector('[data-task-workbench-module="cross_task_relations"]')?.hasAttribute("hidden"),
+		).toBe(false);
+		expect(container.querySelector('[data-task-workbench-module="prompt_queue"]')?.hasAttribute("hidden")).toBe(
+			false,
+		);
+		expect(container.querySelector('[data-task-workbench-module="task_sessions"]')?.hasAttribute("hidden")).toBe(
+			true,
+		);
+		expect(container.querySelector('[data-task-workbench-module="prompt_tools"]')?.hasAttribute("hidden")).toBe(true);
+		// Prompts 内只保留 Prompts / Commands，不再嵌套 Queue 子页签。
+		const promptToolsModule = container.querySelector('[data-task-workbench-module="prompt_tools"]');
+		expect(promptToolsModule?.querySelector('[data-testid="prompt-library-panel"]')).not.toBeNull();
+		expect(promptToolsModule?.textContent).not.toContain("Queue");
 		expect(container.querySelector('[data-testid="diff-viewer-panel"]')).toBeNull();
 		expect(container.querySelector("[data-mobile-focused-task-card-header]")).toBeNull();
 	});

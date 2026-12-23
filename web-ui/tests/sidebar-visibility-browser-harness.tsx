@@ -1,3 +1,4 @@
+import { PostDeployVerificationEntryNavigationHostProvider } from "../src/components/post-deploy-verification/post-deploy-verification-entry-navigation-host-context";
 import { Terminal } from "@xterm/xterm";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -349,7 +350,13 @@ function Harness() {
 createRoot(document.body.appendChild(document.createElement("div"))).render(
 	<TooltipProvider>
 		<ExpandedForegroundViewProvider>
-			<Harness />
+			<PostDeployVerificationEntryNavigationHostProvider value={{
+				workspaceIdOwningHydratedBoard: workspaceId,
+				beginNavigationIntent: () => new AbortController().signal,
+				navigateToEntry: () => {},
+			}}>
+				<Harness />
+			</PostDeployVerificationEntryNavigationHostProvider>
 		</ExpandedForegroundViewProvider>
 	</TooltipProvider>,
 );

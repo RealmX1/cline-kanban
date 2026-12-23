@@ -159,6 +159,7 @@ for (const [width, height] of [
 		await page.mouse.up();
 		const initialAgent = (await agent.boundingBox())!;
 		const initialLeft = (await left.boundingBox())!;
+		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("task_sessions");
 		await page.getByRole("button", { name: "新建会话", exact: true }).click();
 		await page.getByPlaceholder("首条消息可留空，创建后再输入…", { exact: true }).fill("隐藏后保留的会话草稿");
 		await page.keyboard.press("Escape");
@@ -267,10 +268,40 @@ for (const [width, height] of [
 	});
 }
 
+test("360px 工作台保留格位名称、部署后验证和隐藏按钮", async ({ page }) => {
+	await openSidebarHarness(page);
+	await page.addStyleTag({
+		content: "[data-focus-view-workbench-sidebar] { flex: 0 0 360px !important; width: 360px !important; }",
+	});
+	const slot = page.getByLabel("工作台格位 1", { exact: true });
+	const sidebar = page.locator("[data-focus-view-workbench-sidebar]");
+	await expect(sidebar).toHaveCSS("width", "360px");
+	for (const module of [
+		"cross_task_relations",
+		"prompt_tools",
+		"task_visualizations",
+		"exploration_map",
+		"prompt_queue",
+	]) {
+		await slot.selectOption(module);
+		const panel = sidebar.locator(`[data-task-workbench-module="${module}"]`);
+		await expect(slot).toHaveValue(module);
+		expect((await slot.boundingBox())!.width).toBeGreaterThanOrEqual(86);
+		for (const label of ["定位部署后验证", "隐藏任务工作台"]) {
+			const button = panel.getByRole("button", { name: label, exact: true });
+			await button.click({ trial: true });
+			const box = (await button.boundingBox())!;
+			const bounds = (await sidebar.boundingBox())!;
+			expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+		}
+	}
+});
+
 test("首个工作台模块更换后仍在标题右端显示隐藏按钮，Changes 工具栏可隐藏", async ({ page }) => {
 	await openSidebarHarness(page);
 	for (const module of [
 		"prompt_tools",
+		"prompt_queue",
 		"cross_task_relations",
 		"exploration_map",
 		"task_visualizations",

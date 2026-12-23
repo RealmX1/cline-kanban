@@ -219,9 +219,11 @@ function QueuedPromptDeliveryMetadata({
 function QueuedPromptTextPreviewAndFullTextCopy({
 	projection,
 	fetchFullText,
+	shouldPrefetchFullText = true,
 }: {
 	projection: RuntimeQueuedTaskPromptDeliveryProjection;
 	fetchFullText: (queueEntryId: string) => Promise<string | null>;
+	shouldPrefetchFullText?: boolean;
 }): React.ReactElement {
 	const [preparedFullText, setPreparedFullText] = useState<{
 		queueEntryId: string;
@@ -234,11 +236,22 @@ function QueuedPromptTextPreviewAndFullTextCopy({
 	const [copyFeedback, setCopyFeedback] = useState("");
 	const [showManualCopy, setShowManualCopy] = useState(false);
 	const requestGeneration = useRef(0);
+	const completedFetchRef = useRef<{
+		queueEntryId: string;
+		fetchFullText: typeof fetchFullText;
+		readRetryGeneration: number;
+	} | null>(null);
 	const isCurrentPreparedText =
 		preparedFullText?.queueEntryId === projection.queueEntryId && preparedFullText.fetchFullText === fetchFullText;
 	const fullText = isCurrentPreparedText ? preparedFullText.text : null;
 	const isLoading = !isCurrentPreparedText || preparedFullText.isLoading;
 	useEffect(() => {
+		if (!shouldPrefetchFullText) return;
+		const alreadyCompleted =
+			completedFetchRef.current?.queueEntryId === projection.queueEntryId &&
+			completedFetchRef.current?.fetchFullText === fetchFullText &&
+			completedFetchRef.current?.readRetryGeneration === readRetryGeneration;
+		if (alreadyCompleted) return;
 		const generation = ++requestGeneration.current;
 		const readIdentity = { queueEntryId: projection.queueEntryId, fetchFullText };
 		setPreparedFullText({ ...readIdentity, text: null, isLoading: true });
@@ -248,13 +261,19 @@ function QueuedPromptTextPreviewAndFullTextCopy({
 		void fetchFullText(projection.queueEntryId)
 			.catch(() => null)
 			.then((text) => {
-				if (generation === requestGeneration.current)
+				if (generation === requestGeneration.current) {
+					completedFetchRef.current = {
+						queueEntryId: projection.queueEntryId,
+						fetchFullText,
+						readRetryGeneration,
+					};
 					setPreparedFullText({ ...readIdentity, text, isLoading: false });
+				}
 			});
 		return () => {
 			requestGeneration.current += 1;
 		};
-	}, [fetchFullText, projection.queueEntryId, readRetryGeneration]);
+	}, [fetchFullText, projection.queueEntryId, readRetryGeneration, shouldPrefetchFullText]);
 	const copyFullText = async () => {
 		if (fullText === null) return;
 		const generation = requestGeneration.current;
@@ -515,6 +534,7 @@ function PendingQueuedPromptRow({
 	isLastPending,
 	isChainedFromPrevious,
 	isChainedToNext,
+	shouldPrefetchFullText,
 	controller,
 }: {
 	isTaskAgentExecutionDisabled: boolean;
@@ -526,6 +546,7 @@ function PendingQueuedPromptRow({
 	isLastPending: boolean;
 	isChainedFromPrevious: boolean;
 	isChainedToNext: boolean;
+	shouldPrefetchFullText: boolean;
 	controller: QueuedTaskPromptDeliveryQueueController;
 }): React.ReactElement {
 	const isInFlight = isQueuedTaskPromptDeliveryInFlight(projection);
@@ -595,7 +616,11 @@ function PendingQueuedPromptRow({
 					) : null}
 				</div>
 			</div>
-			<QueuedPromptTextPreviewAndFullTextCopy projection={projection} fetchFullText={controller.fetchFullText} />
+			<QueuedPromptTextPreviewAndFullTextCopy
+				projection={projection}
+				fetchFullText={controller.fetchFullText}
+				shouldPrefetchFullText={shouldPrefetchFullText}
+			/>
 			<QueuedPromptDeliveryMetadata projection={projection} nowEpochMs={nowEpochMs} />
 			<QueuedPromptDebugReferenceDisclosure
 				projection={projection}
@@ -677,11 +702,13 @@ function SettledQueuedPromptRow({
 	isTaskAgentExecutionDisabled,
 	projection,
 	nowEpochMs,
+	shouldPrefetchFullText,
 	controller,
 }: {
 	isTaskAgentExecutionDisabled: boolean;
 	projection: RuntimeQueuedTaskPromptDeliveryProjection;
 	nowEpochMs: number;
+	shouldPrefetchFullText: boolean;
 	controller: QueuedTaskPromptDeliveryQueueController;
 }): React.ReactElement {
 	const canRequeue =
@@ -738,7 +765,11 @@ function SettledQueuedPromptRow({
 					</Tooltip>
 				</div>
 			</div>
-			<QueuedPromptTextPreviewAndFullTextCopy projection={projection} fetchFullText={controller.fetchFullText} />
+			<QueuedPromptTextPreviewAndFullTextCopy
+				projection={projection}
+				fetchFullText={controller.fetchFullText}
+				shouldPrefetchFullText={shouldPrefetchFullText}
+			/>
 			<QueuedPromptDeliveryMetadata projection={projection} nowEpochMs={nowEpochMs} />
 			<QueuedPromptDebugReferenceDisclosure
 				projection={projection}
@@ -905,6 +936,7 @@ function QueuedTaskPromptDeliveryHistorySection({
 
 export function QueuedTaskPromptDeliveryQueuePanel({
 	isTaskAgentExecutionDisabled = false,
+	isPanelVisible = true,
 	controller,
 	headerContent,
 	headerNavigationContent,
@@ -913,6 +945,8 @@ export function QueuedTaskPromptDeliveryQueuePanel({
 	headerNavigationContent?: ReactNode;
 	headerEndActions?: ReactNode;
 	isTaskAgentExecutionDisabled?: boolean;
+	// 面板在桌面被换出格位或在手机处于非 Queue 页签时为 false，跳过条目的全文快照预取。
+	isPanelVisible?: boolean;
 	controller: QueuedTaskPromptDeliveryQueueController;
 	headerContent?: ReactNode;
 }): React.ReactElement {
@@ -1088,6 +1122,7 @@ export function QueuedTaskPromptDeliveryQueuePanel({
 									}
 									isChainedFromPrevious={isChainedFromPrevious}
 									isChainedToNext={isChainedToNext}
+									shouldPrefetchFullText={isPanelVisible}
 									controller={controller}
 								/>
 								{nextPendingProjection &&
@@ -1114,6 +1149,7 @@ export function QueuedTaskPromptDeliveryQueuePanel({
 								key={projection.queueEntryId}
 								projection={projection}
 								nowEpochMs={nowEpochMs}
+								shouldPrefetchFullText={isPanelVisible}
 								controller={controller}
 							/>
 						))}

@@ -874,4 +874,68 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 		});
 		expect(controller.cancelQueuedPromptDelivery).toHaveBeenCalledWith("q1");
 	});
+
+	it("面板隐藏时不触发正文预取，且临时隐藏再恢复时保留已展开的投递历史", async () => {
+		const fetchHistoryPage = vi.fn(async () => ({
+			ok: true,
+			entries: [
+				{
+					projection: projection("hist-1", {
+						deliveryState: "settled_delivered",
+						textPreview: "历史投递正文",
+						settledAt: 10,
+					}),
+					text: "历史投递正文",
+					archivedAt: 11,
+					archiveReason: "dismissed" as const,
+				},
+			],
+			nextCursor: null,
+		}));
+		const controller: QueuedTaskPromptDeliveryQueueController = {
+			...createControllerDouble([projection("q-hidden", { textLength: 240 })]),
+			fetchHistoryPage,
+		};
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<QueuedTaskPromptDeliveryQueuePanel controller={controller} isPanelVisible={false} />
+				</TooltipProvider>,
+			);
+		});
+		expect(controller.fetchFullText).not.toHaveBeenCalled();
+
+		// 恢复可见后展开「更早的投递记录」，再临时隐藏并返回，历史展开态与已加载记录均应保留。
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<QueuedTaskPromptDeliveryQueuePanel controller={controller} isPanelVisible={true} />
+				</TooltipProvider>,
+			);
+		});
+		expect(controller.fetchFullText).toHaveBeenCalledTimes(1);
+		const historyToggle = buttonsWithLabel(container, "更早的投递记录")[0]!;
+		await act(async () => {
+			historyToggle.click();
+		});
+		expect(fetchHistoryPage).toHaveBeenCalledTimes(1);
+		expect(container.textContent).toContain("历史投递正文");
+
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<QueuedTaskPromptDeliveryQueuePanel controller={controller} isPanelVisible={false} />
+				</TooltipProvider>,
+			);
+		});
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<QueuedTaskPromptDeliveryQueuePanel controller={controller} isPanelVisible={true} />
+				</TooltipProvider>,
+			);
+		});
+		expect(fetchHistoryPage).toHaveBeenCalledTimes(1);
+		expect(container.textContent).toContain("历史投递正文");
+	});
 });

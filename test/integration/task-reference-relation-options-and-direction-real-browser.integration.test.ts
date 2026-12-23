@@ -17,6 +17,14 @@ import {
 	waitForRuntimeServerStartupBannerOrSigkillChild,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
 
+import {
+	buildViewingSystemPreferencesInitScript,
+	expandViewingSystemSectionIfCollapsed,
+	openTaskFromViewingSystemRow,
+	viewingSystemMainTaskRow,
+	viewingSystemSection,
+} from "./viewing-system-real-browser-locators";
+
 const packagedCliPath = process.env.KANBAN_TASK_RELATION_OPTIONS_PACKAGED_CLI_PATH;
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 afterEach(async () => {
@@ -136,8 +144,9 @@ it.skipIf(!packagedCliPath)(
 						}),
 					],
 				});
-			const sourceId = (await client().projects.add.mutate({ path: source.repositoryPath })).project?.id;
-			const targetId = (await client().projects.add.mutate({ path: target.repositoryPath })).project?.id;
+			const { projects } = await client().projects.list.query();
+			const sourceId = projects.find((project) => project.path === source.repositoryPath)?.id;
+			const targetId = projects.find((project) => project.path === target.repositoryPath)?.id;
 			if (!sourceId || !targetId) throw new Error("项目注册失败");
 			const sourceClient = client(sourceId);
 			await sourceClient.runtime.saveConfig.mutate({ selectedAgentId: "claude" });
@@ -150,6 +159,13 @@ it.skipIf(!packagedCliPath)(
 			page.setDefaultTimeout(15_000);
 			const pageErrors: string[] = [];
 			page.on("pageerror", (error) => pageErrors.push(error.message));
+			await page.addInitScript(
+				buildViewingSystemPreferencesInitScript({
+					scope: "single_project_scope",
+					groupingMode: "task_stage_grouping",
+					activityWindow: "all_time",
+				}),
+			);
 			await page.addInitScript(() => localStorage.setItem("kanban.onboarding.dialog.shown", "true"));
 			const neighborhood = (taskId: string) =>
 				sourceClient.workUnit.getRelationNeighborhoodSummary.query({
@@ -233,7 +249,8 @@ it.skipIf(!packagedCliPath)(
 					.flatMap((column) => column.cards)
 					.filter((card) => card.title === "创建方向验收"),
 			).toHaveLength(1);
-			await page.getByText("待编辑任务", { exact: true }).first().click();
+			await expandViewingSystemSectionIfCollapsed(viewingSystemSection(page, "backlog"));
+			await openTaskFromViewingSystemRow(viewingSystemMainTaskRow(page, sourceId, "edit1"));
 			const editingSelection = await addPending("other", targetId);
 			await editingSelection.selectOption("reference_diagnoses_agent_execution_trajectory_of");
 			await taskDialog().getByRole("button", { name: "保存更改", exact: true }).click();
@@ -251,8 +268,6 @@ it.skipIf(!packagedCliPath)(
 				.first()
 				.selectOption("cross_task_relations");
 			const relations = page.getByRole("region", { name: "Relations", exact: true });
-			const toggle = relations.getByRole("button", { name: /^(展开|收起)关系内容$/ });
-			if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
 			const openRelationsAction = async (label: string) => {
 				const action = page.getByRole("button", { name: label, exact: true });
 				if (!(await action.isVisible()))
@@ -261,7 +276,7 @@ it.skipIf(!packagedCliPath)(
 				if (await page.getByRole("dialog", { name: "更多关系操作", exact: true }).isVisible())
 					await relations.getByRole("button", { name: "更多关系操作", exact: true }).click();
 			};
-			await openRelationsAction("Add relation");
+			await openRelationsAction("添加关系");
 			await selectCounterpart("other", targetId);
 			const quickAdd = page.getByRole("dialog", { name: "添加关系", exact: true });
 			await quickAdd
@@ -312,7 +327,9 @@ it.skipIf(!packagedCliPath)(
 			await vi.waitFor(async () =>
 				expect(await editor().locator("li").filter({ hasText: "已保存" }).count()).toBe(2),
 			);
-			await relations.getByRole("button", { name: "展开关系图", exact: true }).click();
+			const expandGraphButton = relations.getByRole("button", { name: "展开关系图", exact: true });
+			if (await expandGraphButton.isVisible()) await expandGraphButton.click();
+			expect(await relations.getAttribute("data-expanded-foreground-view")).toBe("active");
 			await page.screenshot({ path: join(evidenceDirectory, "focus-relations-desktop.png") });
 			await page.setViewportSize({ width: 390, height: 844 });
 			await editor().getByRole("button", { name: "列表", exact: true }).click();
