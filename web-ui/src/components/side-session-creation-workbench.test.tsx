@@ -21,6 +21,7 @@ import {
 	type SideSessionCreationWorkbenchTarget,
 } from "@/state/side-session-creation-workbench-store";
 import { LocalStorageKey } from "@/storage/local-storage-store";
+import * as clipboard from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
 
 function target(agentId: RuntimeAgentId = "codex"): SideSessionCreationWorkbenchTarget {
 	const main = {
@@ -122,6 +123,21 @@ async function role(value: "by_the_way" | "task_collaborator") {
 		if (!select) throw new Error("缺少类型选择");
 		select.value = value;
 		select.dispatchEvent(new Event("change", { bubbles: true }));
+	});
+}
+async function chooseFreshContext() {
+	const expandMoreSettings = Array.from(document.body.querySelectorAll("button")).find((button) =>
+		button.textContent?.includes("会话上下文"),
+	);
+	if (!expandMoreSettings) throw new Error("缺少会话上下文折叠项");
+	await act(async () => expandMoreSettings.click());
+	const contextSelect = Array.from(document.body.querySelectorAll<HTMLSelectElement>("select")).find((select) =>
+		Array.from(select.options).some((option) => option.value === "fresh"),
+	);
+	if (!contextSelect) throw new Error("缺少上下文选择器");
+	await act(async () => {
+		contextSelect.value = "fresh";
+		contextSelect.dispatchEvent(new Event("change", { bubbles: true }));
 	});
 }
 async function text(value: string) {
@@ -325,6 +341,16 @@ describe("共享侧会话创建工作台", () => {
 			new Error("响应丢失"),
 		);
 		await click("创建会话");
+		expect(document.querySelector("[data-floating-form-submission-stage-label]")?.textContent).toBe(
+			"会话创建结果待核验",
+		);
+		expect(document.querySelector("fieldset")?.disabled).toBe(true);
+		const copy = vi.spyOn(clipboard, "writeTextToSystemClipboardWithInsecureContextFallback").mockResolvedValue();
+		await act(async () =>
+			document.querySelector<HTMLButtonElement>("[data-floating-form-submission-bar] button")?.click(),
+		);
+		expect(copy.mock.calls[0]?.[0]).toContain("当前阶段：会话创建结果待核验");
+		expect(copy.mock.calls[0]?.[0]).toContain("响应丢失");
 		const frozen = vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mock.calls.at(-1)?.[1];
 		await act(async () => closeSideSessionCreationWorkbench());
 		await open({ ...value, agentId: "claude" });
@@ -333,6 +359,111 @@ describe("共享侧会话创建工作台", () => {
 			frozen,
 		);
 	});
+	it("提交前草稿写盘失败保留可编辑输入，不锁定为已发出的请求", async () => {
+		await open();
+		await text("未发出的消息");
+		vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+			throw new Error("存储已满");
+		});
+		await click("创建会话");
+		expect(creationQueries.submitOrRecoverTaskConversationSessionCreation).not.toHaveBeenCalled();
+		expect(document.querySelector("[data-floating-form-submission-stage-label]")?.textContent).toBe("会话创建失败");
+		expect(document.querySelector("fieldset")?.disabled).toBe(false);
+		expect(document.querySelector("textarea")?.value).toBe("未发出的消息");
+	});
+
+	it.each(["启动失败", "查询断开", "查无记录", "等待超时"])(
+		"启动后发生%s，复制详情显示实际原因且切换角色后清除旧提示",
+		async (scenario) => {
+			vi.useFakeTimers();
+			try {
+				const copy = vi
+					.spyOn(clipboard, "writeTextToSystemClipboardWithInsecureContextFallback")
+					.mockResolvedValue();
+				vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mockResolvedValueOnce(
+					creationResult("awaiting_startup_evidence", "等待启动证据"),
+				);
+				const lookup = vi.spyOn(creationQueries, "lookupTaskConversationSessionCreation");
+				if (scenario === "启动失败") lookup.mockResolvedValueOnce(creationResult("failed", "Agent 启动失败"));
+				else if (scenario === "查询断开") lookup.mockRejectedValueOnce(new Error("查询断开"));
+				else if (scenario === "查无记录") lookup.mockResolvedValueOnce(null);
+				else lookup.mockResolvedValue(creationResult("awaiting_startup_evidence", "等待启动证据"));
+				await open();
+				await click("创建会话");
+				await act(async () => {
+					await vi.advanceTimersByTimeAsync(scenario === "等待超时" ? 18500 : 450);
+				});
+				await act(async () =>
+					document.querySelector<HTMLButtonElement>("[data-floating-form-submission-bar] button")?.click(),
+				);
+				const details = copy.mock.calls[0]?.[0];
+				expect(details).toContain("[失败] 启动 Agent 会话并核验证据");
+				expect(details).not.toContain("等待启动证据");
+				if (scenario === "启动失败") {
+					expect(details).toContain('"status": "failed"');
+					expect(details).toContain("Agent 启动失败");
+				} else {
+					expect(details).toContain("当前阶段：会话创建结果待核验");
+					expect(details).toContain(scenario === "查询断开" ? scenario : "核验原提交");
+					expect(document.querySelector("fieldset")?.disabled).toBe(true);
+				}
+				await role("by_the_way");
+				expect(document.querySelector("[data-floating-form-submission-bar]")).toBeNull();
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+	it.each(["by_the_way", "task_collaborator"] as const)(
+		"%s 跨 Agent 提取失败时标题和复制详情显示失败，保留输入并允许改选全新上下文",
+		async (sessionRole) => {
+			const copy = vi.spyOn(clipboard, "writeTextToSystemClipboardWithInsecureContextFallback").mockResolvedValue();
+			const value = target("claude");
+			value.agentId = "codex";
+			value.mainSessionSummary.agentNativeConversationSessionIdentity = {
+				sourceAgentId: "claude",
+				nativeSessionId: "main",
+				transcriptPath: "/private/claude.jsonl",
+				observedAt: 1,
+			};
+			const submit = vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation);
+			submit.mockResolvedValueOnce({
+				ok: false,
+				creation: null,
+				summary: null,
+				error: "未找到语义记录，请改选全新上下文。",
+			});
+			await open(value);
+			if (sessionRole === "by_the_way") await role(sessionRole);
+			await text("核查变更");
+			await click("创建会话");
+			expect(submit.mock.calls[0]?.[1]).toMatchObject({
+				sessionRole,
+				agentId: "codex",
+				contextSource: "extracted_from_main",
+				contextSourceTaskConversationSessionId: "abcde",
+			});
+			const bar = document.querySelector('[data-floating-form-submission-bar][data-submission-status="failed"]');
+			expect(bar?.querySelector("[data-floating-form-submission-stage-label]")?.textContent).toBe("会话创建失败");
+			expect(bar?.querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toBe("会话创建失败");
+			await act(async () => bar?.querySelector("button")?.click());
+			const details = copy.mock.calls[0]?.[0];
+			expect(details).toContain("当前阶段：会话创建失败");
+			expect(details).toContain("未找到语义记录");
+			expect(details).toContain('"sourceAgentId": "claude"');
+			expect(details).toContain('"contextSource": "extracted_from_main"');
+			expect(details).not.toContain("/private/");
+			expect(details).not.toContain("正在登记");
+			expect(details).not.toContain("进度：12%");
+			expect(bar?.querySelector('[role="progressbar"]')?.hasAttribute("aria-valuenow")).toBe(false);
+			expect(document.querySelector("fieldset")?.disabled).toBe(false);
+			expect(submit).toHaveBeenCalledTimes(1);
+			await chooseFreshContext();
+			await click("创建会话");
+			expect(submit.mock.calls[1]?.[1]).toMatchObject({ contextSource: "fresh", initialMessage: "核查变更" });
+			expect(submit.mock.calls[1]?.[1].contextSourceTaskConversationSessionId).toBeUndefined();
+		},
+	);
 	function creationResult(
 		status: "started" | "reserved" | "awaiting_startup_evidence" | "execution_prohibited" | "failed",
 		notice: string | null,
@@ -640,19 +771,7 @@ describe("共享侧会话创建工作台", () => {
 		});
 
 		// 展开「更多设置」并切换为「全新上下文」后，提交和预览不再携带旧的 contextSourceTaskConversationSessionId
-		const expandMoreSettings = Array.from(document.body.querySelectorAll("button")).find((button) =>
-			button.textContent?.includes("会话上下文"),
-		);
-		if (!expandMoreSettings) throw new Error("缺少会话上下文折叠项");
-		await act(async () => expandMoreSettings.click());
-		const contextSelect = Array.from(document.body.querySelectorAll<HTMLSelectElement>("select")).find((select) =>
-			Array.from(select.options).some((option) => option.value === "fresh"),
-		);
-		if (!contextSelect) throw new Error("缺少上下文选择器");
-		await act(async () => {
-			contextSelect.value = "fresh";
-			contextSelect.dispatchEvent(new Event("change", { bubbles: true }));
-		});
+		await chooseFreshContext();
 
 		await click("预览启动设置");
 		expect(previewSpy.mock.calls.at(-1)?.[1]?.contextSource).toBe("fresh");
@@ -780,19 +899,7 @@ describe("共享侧会话创建工作台", () => {
 			.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation)
 			.mock.calls.at(-1)?.[1];
 
-		const expandMoreSettings = Array.from(document.body.querySelectorAll("button")).find((button) =>
-			button.textContent?.includes("会话上下文"),
-		);
-		if (!expandMoreSettings) throw new Error("缺少会话上下文折叠项");
-		await act(async () => expandMoreSettings.click());
-		const contextSelect = Array.from(document.body.querySelectorAll<HTMLSelectElement>("select")).find((select) =>
-			Array.from(select.options).some((option) => option.value === "fresh"),
-		);
-		if (!contextSelect) throw new Error("缺少上下文选择器");
-		await act(async () => {
-			contextSelect.value = "fresh";
-			contextSelect.dispatchEvent(new Event("change", { bubbles: true }));
-		});
+		await chooseFreshContext();
 		await click("创建会话");
 		const secondAttempt = vi
 			.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation)
@@ -934,6 +1041,96 @@ describe("共享侧会话创建工作台", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it.each([
+		["/tmp/source.jsonl", "当前 Agent 不支持复刻主会话。"],
+		[null, "当前 Agent 不支持复刻主会话，请使用全新上下文。"],
+	] as const)("Kimi Peer 保留复刻限制，并根据转录 %s 提示可用选项", async (transcriptPath, reason) => {
+		const value = target("kimi");
+		value.mainSessionSummary.agentNativeConversationSessionIdentity = {
+			sourceAgentId: "kimi",
+			nativeSessionId: "source-native",
+			transcriptPath,
+			observedAt: 1,
+		};
+		await open(value);
+		expect(document.body.textContent).toContain(reason);
+		expect(document.body.textContent?.includes("首条消息不会附加上下文正文")).toBe(Boolean(transcriptPath));
+		expect(document.body.textContent?.includes("留空时，部分 Agent 也可能主动读取")).toBe(Boolean(transcriptPath));
+		if (transcriptPath) {
+			vi.spyOn(imageUtils, "fileToTaskImage").mockResolvedValue({
+				id: "img1",
+				data: "abc",
+				mimeType: "image/png",
+				name: "peer-reference.png",
+			});
+			const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+			await act(async () => {
+				const file = new File(["png"], "peer-reference.png", { type: "image/png" });
+				Object.defineProperty(input, "files", { configurable: true, value: [file] });
+				input.dispatchEvent(new Event("change", { bubbles: true }));
+			});
+			expect(document.body.textContent).toContain("peer-reference.png");
+			expect(document.body.textContent).not.toContain("留空时");
+		}
+	});
+
+	it("Claude 主会话切换到 Codex Peer 时提示独立文件，预览和提交保留来源与手写原文", async () => {
+		const preview = vi
+			.spyOn(creationQueries, "previewTaskConversationSessionCreation")
+			.mockResolvedValue({ ok: true, resolvedSettings: null });
+		const value = target("claude");
+		value.mainSessionSummary.agentNativeConversationSessionIdentity = {
+			sourceAgentId: "claude",
+			nativeSessionId: "11111111-2222-4333-8444-555555555555",
+			transcriptPath: "/tmp/source.jsonl",
+			observedAt: 1,
+		};
+		await open(value);
+		const hint = "首条消息不会附加上下文正文";
+		expect(document.body.textContent).toContain("会话上下文：复刻当前主会话");
+		expect(document.body.textContent).not.toContain(hint);
+		await text("base branch sync");
+		await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label$="Codex"]')?.click());
+		const note = document.querySelector("[data-agent-prompt-composer] + p");
+		expect(note?.textContent).toContain(hint);
+		expect(note?.textContent).not.toContain("留空时");
+		expect(note?.closest("[hidden]")).toBeNull();
+		expect(document.body.textContent).toContain("所选 Agent 与主会话不同，无法复刻主会话。");
+		expect(document.body.textContent).not.toContain("请使用全新上下文");
+		await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label^="Claude Code"]')?.click());
+		expect(document.body.textContent).toContain("会话上下文：复刻当前主会话");
+		expect(document.body.textContent).not.toContain(hint);
+		await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label$="Codex"]')?.click());
+		const expected = {
+			sessionRole: "task_collaborator",
+			agentId: "codex",
+			contextSource: "extracted_from_main",
+			contextSourceTaskConversationSessionId: "abcde",
+			initialMessage: "base branch sync",
+		};
+		await click("预览启动设置");
+		expect(preview.mock.calls.at(-1)?.[1]).toMatchObject(expected);
+		await click("创建会话");
+		expect(
+			vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mock.calls.at(-1)?.[1],
+		).toMatchObject(expected);
+
+		const settings = Array.from(document.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("会话上下文"),
+		);
+		await act(async () => settings?.click());
+		const select = document
+			.querySelector<HTMLOptionElement>('option[value="extracted_from_main"]')
+			?.closest("select");
+		if (!select) throw new Error("缺少会话上下文选择器");
+		expect(select.value).toBe("extracted_from_main");
+		await act(async () => {
+			select.value = "fresh";
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(document.body.textContent).not.toContain(hint);
 	});
 
 	it("跨 Agent 创建侧会话且主会话已有可读转录时，默认选中 extracted_from_main 并携带来源会话 ID 提交", async () => {

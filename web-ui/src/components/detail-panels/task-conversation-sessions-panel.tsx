@@ -1,4 +1,4 @@
-import { getRuntimeAgentCatalogEntry } from "@runtime-agent-catalog";
+import { RUNTIME_AGENT_CATALOG } from "@runtime-agent-catalog";
 import {
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
@@ -53,11 +53,41 @@ type TaskOriginalPromptCard = Pick<BoardCard, "title" | "prompt" | "images" | "c
 
 type NewTaskConversationSessionContextSource = "started_from_scratch" | "forked_from_main_current_turn";
 
-function formatConversationSessionAgentLabel(agentId: RuntimeAgentId | null | undefined): string | null {
+function formatConversationSessionAgentLabel(agentId: string | null | undefined): string | null {
 	if (!agentId) {
 		return null;
 	}
-	return agentId === "cline" ? "Cline（已退役）" : (getRuntimeAgentCatalogEntry(agentId)?.label ?? agentId);
+	return agentId === "cline"
+		? "Cline（已退役）"
+		: (RUNTIME_AGENT_CATALOG.find((agent) => agent.id === agentId)?.label ?? agentId);
+}
+
+function describeExtractedContext(metadata: NonNullable<RuntimeTaskSessionSummary["taskConversationSessionMetadata"]>) {
+	// 旧记录可能同时保存主会话和创建者，只使用与提取方式相符的来源。
+	const fromMain = metadata.taskConversationSessionContextSource === "extracted_from_main_session";
+	const fallbackId = (
+		fromMain ? metadata.sideSessionOriginMainSessionId : metadata.creatorTaskConversationSessionId
+	)?.trim();
+	const fallbackAgent = fromMain
+		? metadata.sideSessionOriginMainAgentId
+		: metadata.creatorNativeConversationSessionIdentity?.sourceAgentId;
+	const source =
+		metadata.contextSourceTaskConversationSessionId?.trim() ||
+		fallbackId ||
+		metadata.parentTaskConversationSessionId?.trim();
+	const agent = formatConversationSessionAgentLabel(
+		metadata.contextSourceNativeSessionIdentity?.sourceAgentId?.trim() ||
+			(!fallbackId || source === fallbackId ? fallbackAgent?.trim() : null),
+	);
+	const frozenAt = metadata.extractedContextAsOf == null ? null : new Date(metadata.extractedContextAsOf);
+	return [
+		"提取关键上下文",
+		`来源 ${agent ? `${agent} ` : ""}${source || "上游会话"}`,
+		frozenAt && Number.isFinite(frozenAt.getTime()) ? `冻结于 ${frozenAt.toLocaleString()}` : null,
+		"供 Agent 从独立只读文件读取",
+	]
+		.filter(Boolean)
+		.join(" · ");
 }
 
 function resolveSideConversationSessionRolePresentation(
@@ -567,10 +597,10 @@ export function TaskConversationSessionsPanel({
 											? "已发送消息"
 											: "尚未发送消息")}
 								</p>
-								<p className="mt-1 text-[11px] text-text-tertiary">
+								<p className="mt-1 text-[11px] wrap-anywhere text-text-tertiary">
 									{metadata.taskConversationSessionContextSource === "extracted_from_main_session" ||
 									metadata.taskConversationSessionContextSource === "extracted_from_creator_session"
-										? `提取关键上下文 · 来源 ${metadata.contextSourceTaskConversationSessionId ?? "上游会话"}`
+										? describeExtractedContext(metadata)
 										: metadata.contextSourceTaskConversationSessionId
 											? `继承自会话 ${metadata.contextSourceTaskConversationSessionId}`
 											: metadata.taskConversationSessionContextSource === "forked_from_main_current_turn"

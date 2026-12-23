@@ -230,7 +230,7 @@ export function CreationWorkbenchContextControl(props: {
 			)}
 			{props.sideSessionContext.value === "extracted_from_main" && (
 				<p className="mt-1 text-xs text-text-secondary">
-					将冻结当前主会话为脱敏 3 级只读分层包，支持跨 Agent 与零 Bash 逐级下探。
+					创建时提取主会话的脱敏快照，后续不自动更新。部分 Agent 会在首条消息中显示读取指引。
 				</p>
 			)}
 			{props.children}

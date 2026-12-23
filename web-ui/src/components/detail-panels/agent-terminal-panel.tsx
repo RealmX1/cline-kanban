@@ -1902,6 +1902,7 @@ function AgentTerminalPanelLayout({
 			) : null}
 			{canRefresh ? (
 				<AgentConversationHeldByHarnessBackgroundSessionNotice
+					workspaceId={workspaceId}
 					summary={summary}
 					isRestartingAgentSession={isRefreshing}
 					onForceStopHarnessBackgroundSessionAndResumeHere={forceStopHarnessBackgroundSessionAndResumeHere}
