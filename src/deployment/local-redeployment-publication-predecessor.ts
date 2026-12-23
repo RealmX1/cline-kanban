@@ -159,6 +159,7 @@ export async function provesPublicationPredecessorFailure(
 	attemptNumber: number,
 	failure: LocalDeploymentBlockingFailure,
 	releaseRoot?: string,
+	decisionRefusal?: string,
 ) {
 	const { manifest } = record;
 	const reference = failure.originalErrorReference;
@@ -201,7 +202,8 @@ export async function provesPublicationPredecessorFailure(
 		!(await hasNoPublicationEffects(directory, record, releaseRoot))
 	)
 		return false;
-	const error = `LocalRedeploymentIdentityMismatch: ${publicationPredecessorChanged}`;
+	// 只有当前尝试允许带入本次决定拒绝。历史前驱恢复仍只认固定前驱错误。
+	const error = decisionRefusal ?? `LocalRedeploymentIdentityMismatch: ${publicationPredecessorChanged}`;
 	const command = localDeploymentCommandOriginalSchema
 		.strict()
 		.parse(await original(join(output, "command-result.json")));

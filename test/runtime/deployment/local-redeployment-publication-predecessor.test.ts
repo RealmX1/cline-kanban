@@ -19,6 +19,7 @@ import {
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "../../../src/deployment/local-deployment-target-stage-recovery-budget";
+import { assertDeploymentDecisions } from "../../../src/deployment/local-redeployment-decision-gate";
 import { classifyLocalRedeploymentStageFailure } from "../../../src/deployment/local-redeployment-failure-recovery-evidence";
 import * as preparation from "../../../src/deployment/local-redeployment-preparation";
 import {
@@ -27,6 +28,18 @@ import {
 	publicationPredecessorChanged,
 } from "../../../src/deployment/local-redeployment-publication-predecessor";
 import { observeStandardLocalRedeploymentStageRecoveryEvidence } from "../../../src/deployment/local-redeployment-standard-execution";
+import * as instanceIdentity from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { collectBrowserRecord, readBrowserUtterances } from "../../../src/user-intent-records/browser-records";
+import { recordsPaths } from "../../../src/user-intent-records/records-storage";
+import { computeStablePatchId } from "../../../src/workspace/git-utils";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import {
+	afterAnswer,
+	beforeAnswer,
+	changedDecision,
+	privateText,
+	syntheticTask,
+} from "../user-intent-records/decision-delivery-fixture";
 
 const stage = "build_publication";
 const json = (path: string, value: unknown) => writeFile(path, JSON.stringify(value));
@@ -63,7 +76,11 @@ async function fixture() {
 			return owner;
 		});
 	const authorization = vi.spyOn(follow, "assertDeployFollowAuthorization").mockResolvedValue(false);
-	async function create(name: string, previous?: { deploymentId: string; deployedSourceCommit: string }) {
+	async function create(
+		name: string,
+		previous?: { deploymentId: string; deployedSourceCommit: string },
+		source?: { path: string; tip: string },
+	) {
 		const directory = join(root, name);
 		const candidate = join(directory, "candidate-source-checkout");
 		const candidateDist = join(candidate, "dist");
@@ -78,8 +95,8 @@ async function fixture() {
 			workspaceId: "isolated",
 			taskId: name,
 			originatingTaskWorktreePath: root,
-			sourceCheckoutPath: root,
-			candidateSourceCommit: preparation.localRedeploymentSha256(name).slice(0, 40),
+			sourceCheckoutPath: source?.path ?? root,
+			candidateSourceCommit: source?.tip ?? preparation.localRedeploymentSha256(name).slice(0, 40),
 			sourceValidationProfile: "full_before_publication",
 			deploymentNodeBinaryPath: join(root, "node"),
 			distributionDirectoryPath: dist,
@@ -162,6 +179,34 @@ async function fixture() {
 	return { root, dist, old, live, budget, registerLive, create, eligible, authorization, markerPath };
 }
 
+async function failedPublication(
+	directory: string,
+	error: Error,
+	command: Parameters<LocalDeploymentCommandRunner>[0],
+	ctx: Parameters<LocalDeploymentCommandRunner>[1],
+) {
+	const blockingFailure = await classifyLocalRedeploymentStageFailure(directory, error, stage);
+	const { commandOutputDirectory, attemptNumber, executionId } = ctx;
+	const stdout = JSON.stringify({
+		ok: false,
+		status: "human_decision_required",
+		error: String(error),
+		blockingFailure,
+	});
+	await writeFile(join(commandOutputDirectory, "stdout.txt"), stdout);
+	await json(join(commandOutputDirectory, "command-result.json"), {
+		command,
+		cwd: ctx.cwd,
+		processWasStarted: true,
+		processId: 123,
+		exitCode: 2,
+		signal: null,
+		startedAtEpochMs: Date.now(),
+		finishedAtEpochMs: Date.now(),
+		attemptIdentity: { executionId, stage, attemptNumber, commandOutputDirectory },
+	});
+	return { processWasStarted: true, exitCode: 2, stdout, stderr: "" };
+}
 async function race(historical = false, priorFailure = false) {
 	const context = await fixture();
 	const { old, live, budget, markerPath } = context;
@@ -199,27 +244,7 @@ async function race(historical = false, priorFailure = false) {
 		expect((await budget())?.attempts.at(-1)?.executionId).toBe(old.request.executionId);
 		await json(markerPath, live.marker);
 		const error = new preparation.LocalRedeploymentIdentityMismatch(publicationPredecessorChanged);
-		const blockingFailure = await classifyLocalRedeploymentStageFailure(directory, error, stage);
-		const { commandOutputDirectory, attemptNumber, executionId } = ctx;
-		const stdout = JSON.stringify({
-			ok: false,
-			status: "human_decision_required",
-			error: String(error),
-			blockingFailure,
-		});
-		await writeFile(join(commandOutputDirectory, "stdout.txt"), stdout);
-		await json(join(commandOutputDirectory, "command-result.json"), {
-			command,
-			cwd: ctx.cwd,
-			processWasStarted: true,
-			processId: 123,
-			exitCode: 2,
-			signal: null,
-			startedAtEpochMs: Date.now(),
-			finishedAtEpochMs: Date.now(),
-			attemptIdentity: { executionId, stage, attemptNumber, commandOutputDirectory },
-		});
-		return { processWasStarted: true, exitCode: 2, stdout, stderr: "" };
+		return failedPublication(directory, error, command, ctx);
 	});
 	expect(result.deploymentOutcome).toBe("human_decision_required");
 	expect((await budget())?.blockingFailure).toEqual(priorFailure ? prior : null);
@@ -591,3 +616,244 @@ describe("发布前驱变化", () => {
 		expect(await budget()).toEqual(before);
 	});
 });
+async function decisionFixture() {
+	const env = await fixture();
+	const git = createIsolatedGitTestWorkspaceFixture();
+	onTestFinished(git.cleanup);
+	const repo = git.createNonBareRepository({ repositoryDirectoryName: "source" });
+	const commit = async (name: string, date: string) => {
+		await writeFile(join(repo.repositoryPath, name), name);
+		return repo.commitAllRepositoryFilesAtDate({ message: name, authorAndCommitterIsoDate: date });
+	};
+	const previous = await commit("base", beforeAnswer);
+	const old = await commit("old", beforeAnswer);
+	const unrelated = await commit("other", afterAnswer);
+	const correction = await commit("correction", afterAnswer);
+	const state = await changedDecision(env.root);
+	const save = async (...shas: string[]) => {
+		const observedTaskCommits = await Promise.all(
+			shas.map(async (commitSha) => ({
+				commitSha,
+				stablePatchId: await computeStablePatchId(repo.repositoryPath, commitSha),
+			})),
+		);
+		const entry = {
+			taskId: syntheticTask.taskId,
+			baseRef: "main",
+			lastWorkspaceGitSnapshot: null,
+			incarnations: [
+				{
+					incarnationId: "fixture",
+					initialBaseCommit: previous,
+					captureSource: "worktree_creation",
+					startedAt: 100,
+					observedTaskCommits,
+				},
+			],
+		};
+		await json(join(state.directory, "task-commit-integration-provenance.json"), {
+			schemaVersion: 1,
+			tasks: { [syntheticTask.taskId]: entry },
+		});
+	};
+	await save(old, correction);
+	const marker = { ...env.live.marker, deployedSourceCommit: previous };
+	await json(env.markerPath, marker);
+	const prepare = (name: string, tip: string) => env.create(name, marker, { path: repo.repositoryPath, tip });
+	return { env, state, prepare, previous, old, unrelated, correction, save, repo };
+}
+it("部署卡与已结束的提交卡不同，未通知、已答旧产物均未触发发布；同目标换新候选后才切换", async () => {
+	const { env, state, prepare, unrelated, correction } = await decisionFixture();
+	const pointer = join(env.root, "published");
+	await writeFile(pointer, "initial");
+	const deploy = async (name: string, tip: string) => {
+		const run = await prepare(name, tip);
+		return run.run(async (command, context) => {
+			if (command.at(-1) === stage && command[0] !== "verify")
+				await assertDeploymentDecisions(run.request, run.manifest.previousDeployedSourceCommit, () =>
+					writeFile(pointer, tip),
+				);
+			return run.success(command, context);
+		});
+	};
+	const before = await env.budget();
+	const pending = await deploy("pending", unrelated);
+	expect(pending.recovery.condition).toContain("work1 D-test@1 → D-test@2 未答复");
+	expect(pending.recovery.condition).not.toContain(privateText);
+	expect(await readFile(pointer, "utf8")).toBe("initial");
+	await state.answer("adapted");
+	const stale = await deploy("stale", unrelated);
+	expect(stale.recovery.condition).toContain("缺少答复后的本卡新提交");
+	expect(await readFile(pointer, "utf8")).toBe("initial");
+	expect(await env.budget()).toEqual(before);
+	expect((await deploy("fresh", correction)).deploymentOutcome).toBe("succeeded");
+	expect(await readFile(pointer, "utf8")).toBe(correction);
+}, 30000);
+
+it("只查本次区间。首发不跳过，不受影响答复留痕，后续答复不能抵消之前的受影响义务", async () => {
+	const { state, prepare, previous, old, unrelated } = await decisionFixture();
+	const { request } = await prepare("inspect", unrelated);
+	await assertDeploymentDecisions(request, old, async () => {});
+	await expect(assertDeploymentDecisions(request, null, async () => {})).rejects.toThrow("未答复");
+	await state.answer("not_affected");
+	await assertDeploymentDecisions(request, previous, async () => {});
+	const audit = await readFile(join(state.root, "gate", "deployment-verdicts.jsonl"), "utf8");
+	expect(audit).toContain("work1 D-test@1 → D-test@2");
+	expect(audit).not.toContain(privateText);
+	await state.issue(3);
+	await state.answer("adapted", 3);
+	await state.issue(4);
+	await state.answer("not_affected", 4);
+	await expect(assertDeploymentDecisions(request, previous, async () => {})).rejects.toThrow(/@2.*@3.*新提交/);
+	expect(await readFile(join(state.root, "gate", "deployment-verdicts.jsonl"), "utf8")).toBe(audit);
+	await writeFile(recordsPaths.taskDecisionDependencies(state.root), "");
+	await expect(assertDeploymentDecisions(request, previous, async () => {})).rejects.toThrow(/work1.*缺登记/);
+	await writeFile(join(state.directory, "task-commit-integration-provenance.json"), "{");
+	await expect(assertDeploymentDecisions(request, previous, async () => {})).rejects.toThrow(/归属.*work1/);
+}, 30000);
+
+it("只接受本机浏览器本人对本次候选、前驱和具体阻塞项的放行，预检不消费，切版时只用一次", async () => {
+	const { state, prepare, previous, old, unrelated, env } = await decisionFixture();
+	const { request } = await prepare("override", unrelated);
+	const instanceId = "abcdefghijkl";
+	vi.spyOn(instanceIdentity, "readPersistentKanbanInstanceIdentityIfAlreadyCreated").mockResolvedValue({
+		persistentKanbanInstanceId: instanceId,
+		displayName: "fixture",
+		createdAtEpochMs: 1,
+	});
+	const grant = {
+		action: "authorize_deployment_decision_override",
+		instanceId,
+		taskId: request.taskId,
+		workspaceId: request.workspaceId,
+		executionId: request.executionId,
+		previousDeployedSourceCommit: previous,
+		candidateSourceCommit: unrelated,
+		blockers: ["卡 work1 D-test@1 → D-test@2 未答复"],
+		expiresAtEpochMs: Date.now() + 60000,
+	};
+	await collectBrowserRecord(
+		state.storage,
+		{
+			v: 3,
+			recordId: randomUUID(),
+			instanceId,
+			browserSessionId: "verified",
+			recordedAt: Date.now(),
+			channel: "conversation",
+			kind: "message",
+			entries: [{ text: JSON.stringify(grant), composed: true }],
+		},
+		{ actor: "verified_browser", sessionId: "verified", rejectText: () => false },
+	);
+	const reference = (await readBrowserUtterances(state.storage)).utterances.at(-1)?.utteranceId;
+	const approved = { ...request, decisionOverrideUtteranceId: reference };
+	await expect(
+		assertDeploymentDecisions({ ...approved, candidateSourceCommit: old }, previous, async () => {}),
+	).rejects.toThrow("未答复");
+	await expect(assertDeploymentDecisions(approved, null, async () => {})).rejects.toThrow("未答复");
+	await assertDeploymentDecisions(approved, previous);
+	const publish = vi.fn(async () => {});
+	await expect(
+		assertDeploymentDecisions(approved, previous, publish, async () => {
+			throw new Error("Stop");
+		}),
+	).rejects.toThrow("Stop");
+	expect(publish).not.toHaveBeenCalled();
+	await assertDeploymentDecisions(approved, previous, async () => {});
+	await expect(assertDeploymentDecisions(approved, previous, async () => {})).rejects.toThrow("已消费");
+	const receipt = await readFile(
+		join(env.root, ".cline", "kanban", "deployment-decision-overrides", `${request.executionId}.json`),
+		"utf8",
+	);
+	expect(JSON.parse(receipt)).toMatchObject({ reference, grant });
+	expect(receipt).not.toContain(privateText);
+}, 30000);
+
+it("发布预检后改口，终检拒绝写入且凭失败原件释放本次预算，重新准备可发布", async () => {
+	const { state, env, prepare, previous, unrelated } = await decisionFixture();
+	await state.answer("not_affected");
+	const candidate = await prepare("late", unrelated);
+	const write = vi.fn(async () => {});
+	const result = await candidate.run(async (command, ctx) => {
+		if (ctx.stage !== stage || command[0] === "observe") return candidate.success(command, ctx);
+		await state.issue(3);
+		try {
+			await assertDeploymentDecisions(candidate.request, previous, write);
+		} catch (error) {
+			if (!(error instanceof preparation.LocalRedeploymentIdentityMismatch)) throw error;
+			return failedPublication(candidate.directory, error, command, ctx);
+		}
+		throw new Error("漏拦");
+	});
+	expect(write).not.toHaveBeenCalled();
+	expect(result.recovery.condition).toContain("D-test@2 → D-test@3");
+	expect((await env.budget())?.blockingFailure).toBeNull();
+	await state.answer("not_affected", 3);
+	const next = await prepare("again", unrelated);
+	expect((await next.run(next.success)).deploymentOutcome).toBe("succeeded");
+}, 30000);
+
+it("无提交归属的未启动卡和同号新卡不受旧改口影响，核验期间再改口须重新匹配", async () => {
+	const { state, prepare, previous, unrelated, save, old } = await decisionFixture();
+	const { request } = await prepare("unused", unrelated);
+	const write = vi.fn(async () => {});
+	await rm(join(state.directory, "task-commit-integration-provenance.json"));
+	await expect(assertDeploymentDecisions(request, previous, write)).rejects.toThrow(/work1.*归属/);
+	await json(join(state.directory, "board.json"), {
+		columns: [{ id: "backlog", cards: [{ id: syntheticTask.taskId, createdAt: syntheticTask.taskCreatedAt }] }],
+	});
+	await json(join(state.directory, "task-commit-integration-provenance.json"), { schemaVersion: 1, tasks: {} });
+	await assertDeploymentDecisions(request, previous, write);
+	expect(write).toHaveBeenCalledTimes(1);
+	await save(old);
+	const board = (createdAt: number) =>
+		json(join(state.directory, "board.json"), {
+			columns: [{ id: "done", cards: [{ id: syntheticTask.taskId, createdAt }] }],
+		});
+	await board(200);
+	await assertDeploymentDecisions(request, previous, write);
+	expect(write).toHaveBeenCalledTimes(2);
+	await board(syntheticTask.taskCreatedAt);
+	await state.answer("not_affected");
+	let revision = false;
+	await expect(
+		assertDeploymentDecisions(
+			request,
+			async () => {
+				if (!revision) {
+					revision = true;
+					await state.issue(3);
+				}
+				return previous;
+			},
+			write,
+		),
+	).rejects.toThrow(/@2.*@3/);
+	expect(write).toHaveBeenCalledTimes(2);
+}, 30000);
+
+it("按补丁关联时，答复后重做的相同补丁不能给旧候选补上时间证据", async () => {
+	const { state, prepare, previous, old, save, repo } = await decisionFixture();
+	const { request } = await prepare("copied", old);
+	await state.answer("adapted");
+	const { worktreePath } = repo.createLinkedWorktree({
+		worktreeDirectoryName: "repeat",
+		branchName: "repeat",
+		startPoint: previous,
+	});
+	await writeFile(join(worktreePath, "old"), "old");
+	const newer = repo.commitAllRepositoryFilesAtDate({
+		workingDirectoryPath: worktreePath,
+		message: "repeat",
+		authorAndCommitterIsoDate: afterAnswer,
+	});
+	await save(newer);
+	const write = vi.fn(async () => {});
+	await expect(assertDeploymentDecisions(request, previous, write)).rejects.toThrow("缺少答复后");
+	await json(join(state.directory, "board.json"), {
+		columns: [{ id: "done", cards: [{ id: syntheticTask.taskId, createdAt: Date.parse("2025-01-01T02:00:00Z") }] }],
+	});
+	await expect(assertDeploymentDecisions(request, previous, write)).rejects.toThrow("建卡身份");
+	expect(write).not.toHaveBeenCalled();
+}, 30000);

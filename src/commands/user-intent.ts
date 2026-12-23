@@ -1,6 +1,8 @@
+import { getTaskWorktreePath } from "../workspace/task-worktree";
 // `kanban user-intent`：用户原话索引、决定台账、卡的依据登记、改口通知巡检和提交部署前的检查。
 // 记录都在本机的独立目录里（见 docs/user-utterances-and-decision-ledger.md），不经 runtime、不写看板状态；
 // 读看板只经 src/user-intent-records/kanban-host-access.ts。三问答与检查都是查表，不调用模型。
+
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
@@ -69,6 +71,7 @@ import {
 	readGateMode,
 	writeGateMode,
 } from "../user-intent-records/tool-call-gate";
+import { pushIncludesCorrection } from "../user-intent-records/tool-call-gate-hook";
 import {
 	type CollectionReport,
 	collectUtterances,
@@ -1507,11 +1510,32 @@ export function registerUserIntentCommand(program: Command): void {
 					rootDirectory: storage.rootDirectory,
 					taskId,
 					commandKind: options.kind as GatedCommandKind,
+					hasCorrection:
+						(options.kind === "push" || options.kind === "publish") && taskId
+							? async (since) =>
+									pushIncludesCorrection(
+										"git push origin HEAD",
+										getTaskWorktreePath((await resolveTaskCard(host, options)).workspace.repoPath, taskId),
+										taskId,
+										since,
+										storage.now().getTime(),
+									)
+							: undefined,
 					resolveTaskCreatedAt: async () => (await resolveTaskCard(host, options)).card.taskCreatedAt,
 					now: storage.now,
 				});
 				return {
-					json: { outcome: verdict.outcome, pending: verdict.pending, error: verdict.error },
+					json: {
+						outcome: verdict.outcome,
+						pending: verdict.pending.map((p) => ({
+							...p,
+							change:
+								p.change.kind === "superseded"
+									? { kind: p.change.kind, currentReference: p.change.currentReference }
+									: p.change,
+						})),
+						error: verdict.error,
+					},
 					text:
 						verdict.outcome === "blocked"
 							? (verdict.message ?? "被拦下。")

@@ -42,6 +42,9 @@ it("认得出直接执行的提交、推送、远端交回和本机部署", () =
 	expect(matchGatedCommand('git commit -m "改导出"')).toBe("commit");
 	expect(matchGatedCommand("cd repo && git -C /work/tree -c user.name=x commit --amend")).toBe("commit");
 	expect(matchGatedCommand("FOO=1 /usr/bin/git push origin HEAD")).toBe("push");
+	expect(matchGatedCommand('git commit -m "fix git push gate"')).toBe("commit");
+	expect(matchGatedCommand('git commit -m x && sh -c "git push origin HEAD"')).toBe("push");
+	expect(matchGatedCommand(["sh", "-c", "git commit -m x", "git push origin HEAD"])).toBe("push");
 	expect(matchGatedCommand("npm run check:task; git add -A\ngit commit -F message.txt")).toBe("commit");
 	expect(
 		matchGatedCommand(
@@ -243,7 +246,8 @@ it("决定出了新版本：登记过旧版本的卡提交被拦，提示只讲�
 	const decisionId = await dispatchThenRevise();
 	const blocked = await evaluateToolCallGate(gateInput());
 	expect(blocked.outcome).toBe("blocked");
-	expect(blocked.message).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代：导出改成分页。`);
+	expect(blocked.message).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代`);
+	expect(blocked.message).not.toContain(SECOND.text);
 	expect(blocked.message).toContain(
 		`"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH" user-intent answer --decision ${decisionId} --answering ${decisionId}@2`,
 	);
@@ -311,23 +315,23 @@ it("卡号重用的新卡不继承旧卡的拦截；确认不了是不是同一�
 	const failed = await evaluateToolCallGate(
 		gateInput({
 			resolveTaskCreatedAt: async () => {
-				throw new Error("看板读不到");
+				throw new Error("模拟错误中夹带不应显示的原始文本");
 			},
 		}),
 	);
 	expect(failed).toMatchObject({
 		outcome: "blocked",
-		error: "看板读不到",
+		error: "依据或看板读取失败",
 		blockReason: "depended_decision_state_unknown",
 	});
-	expect(failed.message).toContain("查不出它们有没有变（原因：看板读不到）");
+	expect(failed.message).toContain("查不出它们有没有变（原因：依据或看板读取失败）");
 	expect(failed.message).toContain("请告诉编排方或用户");
 	// 这不是卡自己答复或改开关能解决的，提示里不给这些做法。
 	expect(failed.message).not.toMatch(/user-intent|gate set|开关|--no-verify|绕过/u);
 	expect((await verdictRecords()).map((record) => [record.outcome, record.blockReason, record.error])).toEqual([
 		["allowed", null, null],
 		["blocked", "depended_decision_state_unknown", "读不到这张卡的建卡时间，无法确认登记的是不是它"],
-		["blocked", "depended_decision_state_unknown", "看板读不到"],
+		["blocked", "depended_decision_state_unknown", "依据或看板读取失败"],
 	]);
 });
 
@@ -488,7 +492,7 @@ it("同一个答复记了两遍不算记录有问题：答复后照常放行", a
 	expect((await evaluateToolCallGate(gateInput())).outcome).toBe("allowed");
 });
 
-it("带时限的判断：时限内查完照常裁决；没查完按出错放行，裁决记录里只留超时那一条", async () => {
+it("带时限的判断：时限内查完照常裁决；没查完按未知拦截，裁决记录里只留超时那一条", async () => {
 	await dispatchThenRevise();
 	const blocked = await evaluateToolCallGateWithinTimeLimit(gateInput({ commandKind: "publish" }), 2_000);
 	expect(blocked.outcome).toBe("blocked");
@@ -510,13 +514,13 @@ it("带时限的判断：时限内查完照常裁决；没查完按出错放行�
 		}),
 		30,
 	);
-	expect(slow).toMatchObject({ outcome: "error_allowed", commandKind: "publish", error: "30 毫秒内没查完" });
-	// 让那次没查完的判断收尾：它本该得出「拦住」，但不能再写一条与「超时放行」矛盾的裁决。
+	expect(slow).toMatchObject({ outcome: "blocked", commandKind: "publish", error: "30 毫秒内没查完" });
+	// 让那次没查完的判断收尾：它本该得出「拦住」，但不能再写一条与「超时拦截」矛盾的裁决。
 	finishSlowLookup(TASK.taskCreatedAt);
 	await vi.waitFor(() => expect(slowLookupFinished).toBe(true));
 	expect((await verdictRecords()).map((record) => [record.outcome, record.error])).toEqual([
 		["blocked", null],
-		["error_allowed", "30 毫秒内没查完"],
+		["blocked", "30 毫秒内没查完"],
 	]);
 });
 

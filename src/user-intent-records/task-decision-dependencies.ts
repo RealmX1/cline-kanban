@@ -109,7 +109,13 @@ export interface TaskUtteranceQuoteDependency {
 	hidden: boolean;
 }
 
+export type AppliedDecisionAnswer = Omit<
+	z.infer<typeof dependencyAnsweredRecordSchema>,
+	"explanation" | "v" | "recordType"
+>;
 export interface TaskDecisionDependencyProjection {
+	/** 按登记顺序保留已采信的答复，撤回和后续换版不消除交付义务。 */
+	answers: AppliedDecisionAnswer[];
 	dependencies: TaskDecisionDependency[];
 	quoteDependencies: TaskUtteranceQuoteDependency[];
 	skippedRecordCount: number;
@@ -134,6 +140,7 @@ export function projectTaskDecisionDependencies(
 		JSON.stringify([task.taskId, task.taskCreatedAt, decisionId]);
 	const prelaunch = new Map<string, string>();
 	const appliedAnswers = new Set<string>();
+	const answers: AppliedDecisionAnswer[] = [];
 	const markUnsettled = (task: DependentTask, decisionId: string) => {
 		unsettled.set(pairKey(task, decisionId), { taskId: task.taskId, taskCreatedAt: task.taskCreatedAt, decisionId });
 	};
@@ -218,11 +225,14 @@ export function projectTaskDecisionDependencies(
 			continue;
 		}
 		appliedAnswers.add(answerKey);
+		const { task, decisionId, fromVersion, toVersion, answer, answeredAt } = record;
+		answers.push({ task, decisionId, fromVersion, toVersion, answer, answeredAt });
 		if (record.toVersion === null) dependencies.splice(index, 1);
 		else dependencies[index] = { ...existing, version: record.toVersion };
 		unsettled.delete(key);
 	}
 	return {
+		answers,
 		dependencies,
 		quoteDependencies,
 		skippedRecordCount,
