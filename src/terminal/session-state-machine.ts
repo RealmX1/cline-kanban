@@ -20,6 +20,8 @@ export type SessionTransitionEvent =
 			type: "hook.to_review";
 			reviewReason?: RuntimeTaskSessionReviewReason;
 			userTurnKindOverride?: RuntimeTaskSessionUserTurnKind;
+			// harness 明确报告本轮因错误结束（Claude 的 StopFailure）：失败记录与 facet 同一次写入落定。
+			agentTurnFailure?: { failureType: string; observedAtMs: number };
 	  }
 	| {
 			type: "agent.terminal-status-user-turn";
@@ -110,6 +112,15 @@ export function reduceSessionTransition(
 						{ reviewReason, pid: summary.pid },
 						event.userTurnKindOverride,
 					),
+					...(event.type === "hook.to_review" && event.agentTurnFailure
+						? {
+								agentTurnFailureReportedByHarness: {
+									...event.agentTurnFailure,
+									runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+									turnSequence: summary.agentResponseGenerationTurnSequence ?? 0,
+								},
+							}
+						: {}),
 				},
 				clearAttentionBuffer: true,
 			};

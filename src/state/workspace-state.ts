@@ -490,6 +490,7 @@ function preservePersistedTaskSessionFactsAgainstStaleSnapshots(
 				reconciledSummary = mergeSummaryWithFacets(reconciledSummary, {
 					...resolveSessionFacets(persistedSummary),
 					reviewReason: persistedSummary.reviewReason,
+					agentTurnFailureReportedByHarness: persistedSummary.agentTurnFailureReportedByHarness,
 					lastAgentConversationUserHandoffObservation:
 						persistedSummary.lastAgentConversationUserHandoffObservation,
 					currentAgentProcessUserTurnIdleRetentionStarted:

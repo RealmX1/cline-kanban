@@ -45,6 +45,7 @@ export function buildQueuedTaskPromptDeliveryDebugReference(input: {
 			)
 		: undefined;
 	const metadata = candidate ?? projection;
+	const agentTurnFailureDeliveryHold = (candidate ? projectedSnapshot : projection)?.agentTurnFailureDeliveryHold;
 	if (!readableResponse) {
 		notices.push("无法读取当前运行时队列，以下仅为界面已知引用。");
 	} else if (!candidate) {
@@ -74,6 +75,7 @@ export function buildQueuedTaskPromptDeliveryDebugReference(input: {
 			: {}),
 		dispatchBlockReason:
 			projectedSnapshot?.dispatchBlockReason ?? (candidate ? null : projection.dispatchBlockReason),
+		...(agentTurnFailureDeliveryHold ? { agentTurnFailureDeliveryHold } : {}),
 		deliveryAttemptCount: metadata.deliveryAttemptCount,
 		enqueuedAt: describeDebugReferenceTimestamp(metadata.enqueuedAt),
 		lastAttemptedAt: describeDebugReferenceTimestamp(metadata.lastAttemptedAt),

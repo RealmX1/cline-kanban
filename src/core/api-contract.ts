@@ -1258,6 +1258,20 @@ export const runtimeAutomaticAgentFailureContinuationSchema: z.ZodType<RuntimeAu
 		blockingReason: z.string().nullable(),
 	});
 
+// harness 明确报告「这一回合因错误结束」（目前只有 Claude Code 的 StopFailure hook）。与 userTurnKind=error 同一次写入
+// 落定，开始新的 agent 回合即清除；随 sessions.json 与 PTY 接管记录跨看板重启。判据见 agent-turn-failure-reported-by-harness.ts。
+export const runtimeAgentTurnFailureReportedByHarnessSchema = z.object({
+	// harness 给出的错误类型原文（Claude：rate_limit / authentication_failed / billing_error / server_error …）。
+	// 存字符串而不是枚举：harness 会新增取值，枚举会让整份 summary 解析失败。
+	failureType: z.string().min(1).max(64),
+	observedAtMs: z.number(),
+	// 报告失败的那个活体与回合。Claude 等待限制解除只发生在这个活体里，换代后等待已经不存在。
+	runtimeSessionIncarnationId: z.string().nullable(),
+	turnSequence: z.number().int().nonnegative(),
+	// 刻意不记触限的恢复时刻：摘要会经推流、CLI 与跨实例读取带给别的 agent，而它是账号级配额信息（quota-blind 隔离）。
+});
+export type RuntimeAgentTurnFailureReportedByHarness = z.infer<typeof runtimeAgentTurnFailureReportedByHarnessSchema>;
+
 // 恢复一个落盘会话只负责重建上下文，绝不等价于开始新一轮生成。PTY agent 恢复期间用这条
 // 加性 sidecar 把「恢复历史」与「用户显式继续」分开：只有 UserPromptSubmit / BeforeAgent 这类
 // 货真价实的用户提交才能解除守卫。旧 sessions.json 缺字段时按 inactive 处理。
@@ -1783,6 +1797,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	previousTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
 	connectionRetry: runtimeTaskConnectionRetrySchema.nullable().optional(),
 	automaticAgentFailureContinuation: runtimeAutomaticAgentFailureContinuationSchema.nullable().optional(),
+	agentTurnFailureReportedByHarness: runtimeAgentTurnFailureReportedByHarnessSchema.nullable().optional(),
 	restorationContinuationGuardState: runtimeTaskSessionRestorationContinuationGuardStateSchema.optional(),
 	// 程序化投递被人类输入框占用而挂起时的可见性 sidecar（加性、nullable + optional，仅内存态）。
 	// present = 此刻确实有投递在等这个终端的输入框；null = 没有任何投递在等（绝大多数时刻）。
@@ -1919,7 +1934,16 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 // 护栏直接挂在 canonical schema 上，故持久化加载 / 保存请求 / 广播 / tRPC 响应所有校验边界自动硬化。
 const LIVENESS_FOR_AGENT_TURN: readonly RuntimeTaskSessionLiveness[] = ["starting", "live", "retrying"];
 const LIVENESS_FOR_USER_TURN: readonly RuntimeTaskSessionLiveness[] = ["live", "exited", "failed", "interrupted"];
-export const runtimeTaskSessionSummarySchema = runtimeTaskSessionSummaryObjectSchema
+// 输出类型写成具名接口：摘要在推流消息的类型里出现很多次，逐份展开会让 runtimeStateStreamMessageSchema 超出编译器能
+// 序列化的长度（TS7056），给摘要多加几个字段就会编译不过。
+export interface RuntimeTaskSessionSummary
+	extends Omit<z.output<typeof runtimeTaskSessionSummaryObjectSchema>, "state"> {
+	state: z.output<typeof runtimeTaskSessionStateSchema>;
+}
+export const runtimeTaskSessionSummarySchema: z.ZodType<
+	RuntimeTaskSessionSummary,
+	z.input<typeof runtimeTaskSessionSummaryObjectSchema>
+> = runtimeTaskSessionSummaryObjectSchema
 	.superRefine((summary, ctx) => {
 		const allFacetsPresent =
 			summary.turnOwner !== undefined && summary.liveness !== undefined && summary.userTurnKind !== undefined;
@@ -1996,7 +2020,6 @@ export const runtimeTaskSessionSummarySchema = runtimeTaskSessionSummaryObjectSc
 			});
 		return { ...summary, state };
 	});
-export type RuntimeTaskSessionSummary = z.infer<typeof runtimeTaskSessionSummarySchema>;
 
 export const runtimeWorkspaceStateResponseSchema = z.object({
 	repoPath: z.string(),
@@ -2895,6 +2918,8 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	columnId: runtimeBoardColumnIdSchema,
 	// 第三个 facet。缓存倒计时区的判据 isNotifiableUserTurn 要用完整三元组。
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
+	// 上一轮因错误停下时 harness 报告的错误类型原文（agentTurnFailureReportedByHarness.failureType）。
+	agentTurnFailureType: z.string().optional(),
 	// 停止证明和所属执行处置齐备时，投影独立的后台等待分组。
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
 	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
@@ -3916,6 +3941,9 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 	// expiresAt 对它而言就是调用方给的「最多等 agent 空闲多久」的截止时刻。
 	requiredNativeIndependentUserTurnSessionId: z.string().min(1).optional(),
 	requiredNativeIndependentUserTurnSessionIncarnationId: z.string().min(1).optional(),
+	// 用户在触限、登录或账单错误暂扣期间明确要求「现在就发」的时刻。只对这一刻之前的失败有效：发出去之后再次触限，
+	// 剩下的条目照样暂扣。optional（加字段规约）：缺省即没有放行过。
+	agentTurnFailureHoldReleasedByUserAtEpochMs: z.number().nullable().optional(),
 	// 仅程序化条目：为投递它而唤醒「被看板空闲回收、记录干净」的会话的尝试。唤醒前先落盘一条 outcome=null 的
 	// 记录，结束后补写结果。同一个被回收的活体至多唤醒一次、每条至多两次，防止「唤醒 → 投不出 → 再被回收
 	// → 再唤醒」循环。optional（加字段规约）：旧条目缺省即没有尝试过。
@@ -4012,6 +4040,13 @@ export const queuedTaskPromptDeliveryMutationSchema = z.discriminatedUnion("kind
 		taskId: z.string(),
 		queueEntryIds: z.array(z.string()),
 	}),
+	// 用户明确要求不再等待恢复、现在就发。只写 agentTurnFailureHoldReleasedByUserAtEpochMs，不改顺序与正文；与它合并
+	// 投递的后续条目一并放行。
+	z.object({
+		kind: z.literal("release_queued_prompt_deliveries_held_after_agent_turn_failure"),
+		taskId: z.string(),
+		queueEntryIds: z.array(z.string()),
+	}),
 ]);
 export type QueuedTaskPromptDeliveryMutation = z.infer<typeof queuedTaskPromptDeliveryMutationSchema>;
 
@@ -4037,6 +4072,10 @@ export const runtimeQueuedTaskPromptDeliveryProjectionSchema = z.object({
 	deliverTogetherWithNextQueuedEntry: z.boolean(),
 	// 仅对 queued 条目有意义：此刻是什么挡着它。null = 此刻可以出队（下一个边沿就发）。
 	dispatchBlockReason: queuedTaskPromptDispatchBlockReasonSchema.nullable(),
+	// 非空 = 真正的原因是上一轮触限、登录或账单错误，消息暂扣；此时 dispatchBlockReason 给的是 agent_still_generating。
+	// 不为它新增枚举值：来访的旧版实例按严格枚举解析整个项目的队列推流，多一个值会丢掉整条更新，多一个字段则只是看不到。
+	// 只给错误类型，不给最迟放行的时刻：触限时它就是限额的恢复时刻，不能进共享推流。
+	agentTurnFailureDeliveryHold: z.object({ failureType: z.string() }).nullable().optional(),
 	// 前端靠它决定要不要播 5s 高亮、要不要发确认 mutation。
 	awaitsHumanReconfirmationAfterRuntimeRestart: z.boolean(),
 	deliveryAttemptCount: z.number().int().nonnegative(),
@@ -7874,6 +7913,8 @@ export const runtimeHookIngestRequestSchema = z.object({
 	// 仅 PostToolUse / PostToolUseFailure(AskUserQuestion) 携带：问题已在终端里了结。
 	agentRaisedUserQuestionResolvedInAgentTerminal:
 		runtimeAgentRaisedUserQuestionResolvedInAgentTerminalPayloadSchema.optional(),
+	// 仅 Claude 的 StopFailure 携带：hook stdin 的 `error` 原文（见 runtimeAgentTurnFailureReportedByHarnessSchema）。
+	agentTurnFailureTypeReportedByHarness: runtimeAgentTurnFailureReportedByHarnessSchema.shape.failureType.optional(),
 	// UserPromptSubmit 的 prompt 只在同步 hook 请求内短暂流转，用于区分真人输入与 harness 在恢复时
 	// 自动塞入的任务通知；普通诊断日志与 session summary 均不得记录它。
 	submittedPromptText: z.string().optional(),

@@ -342,6 +342,18 @@ describe("TaskConversationSessionsPanel", () => {
 		},
 	);
 
+	it("上一轮因错误停下的会话标为 Error，不冒充 Ready", async () => {
+		await renderSessionsPanelForUnreadAnswerAssertion(
+			createSideSessionWithCompletedAnswer({ userTurnKind: "error" }),
+		);
+		expect(container.textContent).toContain("Error");
+		expect(container.querySelector("svg.text-status-red")).not.toBeNull();
+		await renderSessionsPanelForUnreadAnswerAssertion(createSideSessionWithCompletedAnswer());
+		expect(container.textContent).not.toContain("Error");
+		expect(container.querySelector("svg.text-status-red")).toBeNull();
+		expect(container.textContent).toContain("Ready");
+	});
+
 	it("已读后真正的新交棒会再次提示，即使摘要更新时间保持不变", async () => {
 		const sideSessionSummary = createSideSessionWithCompletedAnswer({ updatedAt: 100 });
 		await renderSessionsPanelForUnreadAnswerAssertion(sideSessionSummary, "side-1");

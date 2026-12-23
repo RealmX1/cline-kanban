@@ -363,6 +363,27 @@ describe("消息没送到", () => {
 		).toEqual([]);
 	});
 
+	it("对方因触限、登录或账单错误停下、消息按规则暂扣：不算卡住；会话没了照样报", () => {
+		const queued = buildDelivery({
+			status: "waiting_for_agent_idle",
+			createdAt: NOW - 2 * HOUR,
+			statusUpdatedAt: NOW - 2 * HOUR,
+		});
+		const heldAfterFailure = buildSession({
+			userTurnKind: "error",
+			holdsQueuedMessagesAfterFailure: true,
+			lastHandoffAt: NOW - 3 * HOUR,
+			lastEffectiveActivityAt: NOW - 3 * HOUR,
+		});
+		const evaluateSession = (session: ReturnType<typeof buildSession>) =>
+			evaluate(buildObservation({ tasks: [buildTask({ session })], deliveries: [queued] }), "message_not_delivered");
+		expect(evaluateSession(heldAfterFailure)).toEqual([]);
+		expect(evaluateSession({ ...heldAfterFailure, holdsQueuedMessagesAfterFailure: false })).toHaveLength(1);
+		expect(evaluateSession({ ...heldAfterFailure, liveness: "exited" })[0]).toMatchObject({
+			facts: { variant: "queued_but_target_session_gone" },
+		});
+	});
+
 	it("系统一直把对方当成在忙，但对方从消息入队起就没有任何活动：靠另一份证据报出来", () => {
 		const queued = buildDelivery({
 			status: "waiting_for_agent_idle",

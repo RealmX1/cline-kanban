@@ -4,6 +4,7 @@
 //      会落在第二个值上，于是「用户只是点开一张卡片」就足以把几小时前排的队全部引爆。
 import { describe, expect, it } from "vitest";
 
+import { USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS } from "../../../src/core/agent-turn-failure-reported-by-harness";
 import type {
 	QueuedTaskPromptDeliveryEntry,
 	RuntimeTaskSessionSummary,
@@ -75,12 +76,14 @@ function resolve(
 	summaryOverrides: Partial<RuntimeTaskSessionSummary> | null = {},
 	entryOverrides: Partial<QueuedTaskPromptDeliveryEntry> = {},
 	hasPendingProgrammaticTaskChatInputDelivery = false,
+	usageLimitResetsAtMs: number | null = null,
 ) {
 	return resolveQueuedPromptDispatchBlockReason({
 		headEntry: makeEntry(entryOverrides),
 		sessionSummary: summaryOverrides === null ? null : makeSummary(summaryOverrides),
 		hasPendingProgrammaticTaskChatInputDelivery,
 		nowEpochMs: NOW,
+		usageLimitResetsAtMs,
 	});
 }
 
@@ -830,5 +833,77 @@ describe("门控 4 — 跨实例认领导入、本机尚未首次启动的主会
 				peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
 			}),
 		).toBe(false);
+	});
+});
+
+describe("门控 3.5 — 上一轮触限、登录或账单错误期间暂扣", () => {
+	const failedTurn = (
+		failureType: string,
+		overrides: Partial<NonNullable<RuntimeTaskSessionSummary["agentTurnFailureReportedByHarness"]>> = {},
+	): Partial<RuntimeTaskSessionSummary> => ({
+		userTurnKind: "error",
+		agentTurnFailureReportedByHarness: {
+			failureType,
+			observedAtMs: NOW - 60_000,
+			runtimeSessionIncarnationId: "incarnation-1",
+			turnSequence: 7,
+			...overrides,
+		},
+	});
+
+	it.each(["rate_limit", "authentication_failed", "billing_error"])("%s → 不发", (failureType) => {
+		expect(resolve(failedTurn(failureType))).toBe("agent_still_generating");
+	});
+
+	it("5xx 与断网照常放行：再发一次就可能成功", () => {
+		expect(resolve(failedTurn("server_error"))).toBeNull();
+	});
+
+	it("四种放行条件任一满足即放行", () => {
+		// 会话恢复：新的一轮开始时记录已清除，这一轮正常结束后停在 review。
+		expect(resolve({ userTurnKind: "review", agentTurnFailureReportedByHarness: null })).toBeNull();
+		// 到了恢复时刻（含余量）。
+		expect(resolve(failedTurn("rate_limit"), {}, false, NOW - 10 * 60_000)).toBeNull();
+		// 超时。
+		expect(
+			resolve(failedTurn("rate_limit", { observedAtMs: NOW - USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS })),
+		).toBeNull();
+		// 用户手动放行。
+		expect(
+			resolve(failedTurn("rate_limit"), { agentTurnFailureHoldReleasedByUserAtEpochMs: NOW - 1_000 }),
+		).toBeNull();
+	});
+
+	it("会话已不在跑：程序化队首仍暂扣，不为注定失败的投递唤醒它；人排的如实说会话不在跑", () => {
+		const reclaimed = { ...failedTurn("authentication_failed"), liveness: "exited" as const, pid: null };
+		expect(resolve(reclaimed, { programmaticInjectionLedgerReceiptLink: PROGRAMMATIC_LINK })).toBe(
+			"agent_still_generating",
+		);
+		expect(resolve(reclaimed)).toBe("session_not_live");
+	});
+
+	it("手动放行同时越过「重启确认后再等一次停止」，但越不过恢复守卫", () => {
+		const reconfirmed = {
+			survivedRuntimeRestartAtEpochMs: NOW - 9_000,
+			humanReconfirmedAfterRuntimeRestartAtEpochMs: NOW - 8_000,
+		};
+		const released = { ...reconfirmed, agentTurnFailureHoldReleasedByUserAtEpochMs: NOW - 1_000 };
+		expect(resolve(failedTurn("rate_limit"), released)).toBeNull();
+		// 放行早于重启确认：那次放行说的是重启之前的事，照旧等下一次停止。
+		expect(
+			resolve(failedTurn("server_error"), {
+				...reconfirmed,
+				agentTurnFailureHoldReleasedByUserAtEpochMs: NOW - 8_500,
+			}),
+		).toBe("awaiting_first_agent_turn_end_after_restart_reconfirmation");
+		expect(
+			resolve(
+				{
+					...failedTurn("rate_limit"),
+					restorationContinuationGuardState: "restored_agent_conversation_waiting_for_explicit_user_input",
+				},
+				released,
+			),
+		).toBe("session_restoring_conversation");
 	});
 });

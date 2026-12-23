@@ -6,6 +6,7 @@ import {
 	mutateTaskPromptDeliveryQueue,
 } from "@/runtime/queued-task-prompt-delivery-query";
 import {
+	describeAgentTurnFailureDeliveryHold,
 	describeQueuedTaskPromptDispatchBlockReason,
 	isQueuedTaskPromptDeliveryPossiblyDelivered,
 } from "@/runtime/queued-task-prompt-delivery-status-wording";
@@ -130,7 +131,9 @@ export function classifyTaskMessageDeliveryProjection(
 			return {
 				status: "in_progress",
 				description:
-					describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason) ?? "已排队，即将发出",
+					describeAgentTurnFailureDeliveryHold(projection.agentTurnFailureDeliveryHold) ??
+					describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason) ??
+					"已排队，即将发出",
 			};
 		default:
 			return { status: "in_progress", description: "已交给会话，等 agent 确认收到" };

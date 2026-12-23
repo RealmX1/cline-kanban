@@ -231,7 +231,8 @@ function getSessionStatusLabel(summary: RuntimeTaskSessionSummary): string {
 		return facets.liveness === "retrying" ? "Retrying" : "Answering";
 	}
 	if (facets.turnOwner === "user") {
-		return facets.liveness === "failed" ? "Failed" : "Ready";
+		if (facets.liveness === "failed") return "Failed";
+		return facets.userTurnKind === "error" ? "Error" : "Ready";
 	}
 	return "Idle";
 }
@@ -251,7 +252,7 @@ function SessionStatusBadge({ summary }: { summary: RuntimeTaskSessionSummary })
 				className="shrink-0 animate-spin text-status-orange motion-reduce:animate-none"
 				aria-hidden="true"
 			/>
-		) : label === "Failed" ? (
+		) : label === "Failed" || label === "Error" ? (
 			<AlertCircle size={10} className="shrink-0 text-status-red" aria-hidden="true" />
 		) : label === "Ready" ? (
 			<CheckCircle2 size={10} className="shrink-0 text-status-green" aria-hidden="true" />

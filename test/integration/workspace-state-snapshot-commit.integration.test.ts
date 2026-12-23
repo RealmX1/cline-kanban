@@ -409,6 +409,48 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			lastAppliedHookReviewLifecycleEventDelivery: receipt,
 		});
 	});
+	it("停在第一轮的旧页面整板保存，不丢掉之后触限停下的失败记录", async () => {
+		const initial = await saveInitialSnapshot();
+		const agentTurnFailureReportedByHarness = {
+			failureType: "rate_limit",
+			observedAtMs: 40,
+			runtimeSessionIncarnationId: "runtime-incarnation-1",
+			turnSequence: 3,
+		};
+		const firstTurnCompleted = applySessionFacets({
+			...session(30),
+			state: "awaiting_review",
+			turnOwner: "user",
+			userTurnKind: "review",
+			liveness: "live",
+			reviewReason: "hook",
+			runtimeSessionIncarnationId: "runtime-incarnation-1",
+			agentResponseGenerationTurnSequence: 1,
+		});
+		const failed: RuntimeTaskSessionSummary = {
+			...firstTurnCompleted,
+			userTurnKind: "error",
+			agentResponseGenerationTurnSequence: 3,
+			agentTurnFailureReportedByHarness,
+			lastAppliedHookReviewLifecycleEventDelivery: {
+				deliveryIdempotencyKey: "second-turn-completion",
+				capturedAtEpochMs: 20,
+				runtimeSessionIncarnationId: "runtime-incarnation-1",
+			},
+		};
+		await savePersistedWorkspaceSessionsById(workspaceId, { "task-1": failed }, initial.revision);
+		const current = await loadWorkspaceState(repositoryPath);
+		await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+			board: current.board,
+			sessions: { "task-1": firstTurnCompleted },
+			expectedRevision: current.revision,
+		});
+		expect((await loadWorkspaceState(repositoryPath)).sessions["task-1"]).toMatchObject({
+			turnOwner: "user",
+			userTurnKind: "error",
+			agentTurnFailureReportedByHarness,
+		});
+	});
 	it("带同一完成回执的合法人工审阅更新仍然保留", async () => {
 		const initial = await saveInitialSnapshot();
 		const completed = applySessionFacets({

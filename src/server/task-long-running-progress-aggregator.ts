@@ -19,6 +19,7 @@ import type {
 import { resolveCommandDeliveryOwnership } from "../core/cross-project-task-switcher-entry-projection";
 import { extractTaskSessionFactsForCrossProjectTaskViews } from "../core/in-progress-task-detail-projection";
 import { buildPeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import { resolveQueuedTaskPromptAgentTurnFailureDeliveryHold } from "../core/queued-task-prompt-delivery-dispatch-eligibility";
 import { resolveSessionFacets } from "../core/session-activity";
 import {
 	buildTaskLongRunningProgressDigest,
@@ -623,11 +624,18 @@ export async function buildTaskLongRunningProgressSnapshot(
 				firstQueued.survivedRuntimeRestartAtEpochMs !== null &&
 				firstQueued.humanReconfirmedAfterRuntimeRestartAtEpochMs === null,
 		);
+		const agentTurnFailureHold =
+			firstQueued && summary
+				? resolveQueuedTaskPromptAgentTurnFailureDeliveryHold(firstQueued, summary, nowEpochMs)
+				: null;
 		blockingSeverity = needsRestartConfirm ? "warning" : "waiting";
 		waitingOn = `排队消息（${queuedForTask.length} 条）`;
+		// 这份快照 agent 也能读到，所以只说「因错误停下」，不提是不是订阅限额。
 		blockingReason = needsRestartConfirm
 			? (DISPATCH_BLOCK_REASON_LABELS.awaiting_restart_reconfirmation ?? "重启后等待确认")
-			: "等待当前回合或前置条件满足后投递";
+			: agentTurnFailureHold
+				? "上一轮因错误停下，消息等它恢复后再投递"
+				: "等待当前回合或前置条件满足后投递";
 	} else if (columnId !== "trash" && facets.turnOwner === "agent" && summary?.awaitingDispatchedBackgroundWork) {
 		blockingSeverity = "waiting";
 		waitingOn = summary.awaitingDispatchedBackgroundWork.label ?? "已派发后台任务";
