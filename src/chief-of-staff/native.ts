@@ -12,9 +12,13 @@ import {
 	type Reading,
 	readCodexConversationTurns,
 	safeForPreview,
+	safeLookupCatalog,
+	safeLookupReply,
 	withRunningCodexAppServerControlSocketConnection,
 } from "./board-port";
 import { type ConversationDriver, DriverError } from "./conversation";
+import { checkedPickReply } from "./lookup-answer";
+import { checkedCatalogIds } from "./lookup-catalog";
 import type { interpretationResult } from "./model-protocol";
 import { type NativeNotice, startSession, useSession } from "./native-session";
 import { choice } from "./topics";
@@ -406,8 +410,9 @@ const trialIntent = [
 /** 单次临时线程。目录在前、问题在末尾，不把候选目录写入日常对话。 */
 export async function pickRecords(root: string, catalog: string, question: string, signal: AbortSignal) {
 	const text = `目录\n${catalog}\n问题\n${JSON.stringify(question)}`;
-	if (!safeForPreview(text)) throw new Error("目录不可转交");
-	const reply = await turnDriver(join(root, "native"), join(root, "workspace"), "pick", true).run({
+	const ids = checkedCatalogIds(catalog, question, safeLookupCatalog);
+	if (!ids) throw new Error("目录不可转交");
+	const reply = await turnDriver(join(root, "native"), join(root, "workspace"), { ids }, true).run({
 		text,
 		signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
 		opening: { longTerm: "", shortTerm: "", asOf: "", gaps: [], decisions: [] },
@@ -420,9 +425,10 @@ export async function pickRecords(root: string, catalog: string, question: strin
 function turnDriver(
 	home: string,
 	cwd: string,
-	routing: boolean | "intent" | "pick" = false,
+	routing: boolean | "intent" | { ids: ReadonlySet<string> } = false,
 	trial = false,
 ): ConversationDriver {
+	const pick = typeof routing === "object" ? routing : undefined;
 	return {
 		async run({ threadId, forkFrom, text, opening, signal, onStart }) {
 			const lifetime = AbortSignal.timeout(180_000);
@@ -458,7 +464,7 @@ function turnDriver(
 								: threadId
 									? { method: "thread/resume", threadId }
 									: undefined,
-							routing === "pick"
+							pick
 								? answerInstructions
 								: routing === "intent"
 									? trial
@@ -483,25 +489,24 @@ function turnDriver(
 								await port.request("turn/start", {
 									threadId: ownThread,
 									input: [{ type: "text", text }],
-									effort: trial && routing !== "pick" ? "medium" : "low",
+									effort: trial && !pick ? "medium" : "low",
 									...(routing
 										? {
-												outputSchema:
-													routing === "pick"
-														? answerSchema
-														: routing === "intent"
-															? interpretationSchema
-															: {
-																	type: "object",
-																	properties: {
-																		route: { type: "string", enum: ["main", "new", "continue"] },
-																		id: { type: "string" },
-																		label: { type: "string" },
-																		correctPrevious: { type: "boolean" },
-																	},
-																	required: ["route", "id", "label", "correctPrevious"],
-																	additionalProperties: false,
+												outputSchema: pick
+													? answerSchema
+													: routing === "intent"
+														? interpretationSchema
+														: {
+																type: "object",
+																properties: {
+																	route: { type: "string", enum: ["main", "new", "continue"] },
+																	id: { type: "string" },
+																	label: { type: "string" },
+																	correctPrevious: { type: "boolean" },
 																},
+																required: ["route", "id", "label", "correctPrevious"],
+																additionalProperties: false,
+															},
 											}
 										: {}),
 								}),
@@ -541,6 +546,11 @@ function turnDriver(
 							const reply = replies.get(turn.id);
 							if (completed.get(turn.id) !== "completed" || !reply)
 								throw new DriverError("failed", "回合未完成");
+							if (pick) {
+								const safe = checkedPickReply(reply, pick.ids, safeLookupReply);
+								if (!safe) throw new DriverError("filtered", "回复不可显示");
+								return safe;
+							}
 							if (reply.length > 65536 || !safeForPreview(reply))
 								throw new DriverError("filtered", "回复不可显示");
 							return reply;

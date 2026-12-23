@@ -29,8 +29,8 @@
 		"shapeSha256": "bd75b0055b0a46c66744ce8b25a2f3e15d36ea8f24eaf9198db25c4394ac3d9c"
 	},
 	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
-		"version": 5,
-		"shapeSha256": "92f64a0086ff6011ae8a9b9149842fe77c4bcfc9c1921dc20a07e45cb501b983"
+		"version": 6,
+		"shapeSha256": "7431dd741956d7f992060e29f13a5cc53ec1bdbdecac9032291e8a62ffc5a67d"
 	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,

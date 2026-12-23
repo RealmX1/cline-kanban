@@ -754,3 +754,45 @@ it("含进度词的附问不会吞掉候选，在本人作答前不放行跟进"
 	expect(followUp).not.toHaveBeenCalled();
 	expect((await read()).decisions[0].currentVersion).toBe(1);
 });
+
+it("相互独立的表头和图幅比例通过模型管道，重启逐份复核材料，不能按原文空行拆开", async () => {
+	const { launch, storage } = await trial();
+	const { board } = await trialStorage(root, instanceId, storage.rootDirectory, false);
+	for (const text of ["目录新增用量列。", "封底宽度调成65%。"]) {
+		await board.record({
+			text,
+			inputId: randomUUID(),
+			recordedAt: Date.now(),
+			inputStatus: "received",
+			composed: false,
+			browserSessionId: "person",
+		});
+	}
+	const host = await launch();
+	await send(host, "以前的图文规范是什么？");
+	const original = (await host.connection.snapshot()).messages.at(-1);
+	expect(original?.reply).toContain("当时说的是「目录新增用量列。」");
+	expect(original).not.toHaveProperty("lookupMaterials");
+	await send(host, "以前的合成海报是怎么定的？");
+	const fallback = (await host.connection.snapshot()).messages.at(-1);
+	expect(fallback?.reply).toContain("没能写出核对过的回答");
+	expect(fallback?.reply).toContain("目录新增用量列");
+	expect(fallback?.reply).toContain("封底宽度调成65%");
+	expect(fallback?.reply).not.toMatch(/不可显示|47%|W404|private/);
+	await host.close();
+	const path = join(root, "conversation.json");
+	const saved = JSON.parse(await readFile(path, "utf8"));
+	const entry = saved.messages.at(-2);
+	expect(entry.reply).not.toContain("本次查询");
+	expect(entry.lookupMaterials.join("")).toContain("目录新增用量列");
+	entry.lookupMaterials.push("图幅比例为65%。", "配额\n\n本次查询（图稿）\n\n还剩71%", "附件 /private/sensitive");
+	await writeFile(path, JSON.stringify(saved));
+	const reloaded = await launch({ readOnly: true });
+	const messages = (await reloaded.connection.snapshot()).messages;
+	expect(messages.at(-1)?.reply).toBe(fallback?.reply);
+	const after = messages.at(-2);
+	expect(after?.reply).toContain("当时说的是「目录新增用量列。」");
+	expect(after?.reply).toContain("图幅比例为65%。");
+	expect(after?.reply).not.toMatch(/71%|配额|private|暂不可展示/);
+	expect(after).not.toHaveProperty("lookupMaterials");
+});

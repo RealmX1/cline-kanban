@@ -42,6 +42,7 @@ const entry = z
 		program: z.literal(true).optional(),
 		programToken: z.string().uuid().optional(),
 		lookup: z.literal(true).optional(),
+		lookupMaterials: z.array(z.string()).optional(),
 		mixedQuestion: z.literal(true).optional(),
 		pendingChange: z
 			.strictObject({
@@ -78,9 +79,16 @@ const entry = z
 	.refine(
 		(e) => !(e.itemRef && e.conflictRef) && (e.program ? !!e.programToken && !e.browserSessionId : !e.programToken),
 	);
-export const CHIEF_CONVERSATION_SCHEMA_VERSION = 5;
+export const CHIEF_CONVERSATION_SCHEMA_VERSION = 6;
 export const conversationSchema = z.object({
-	v: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION)]),
+	v: z.union([
+		z.literal(1),
+		z.literal(2),
+		z.literal(3),
+		z.literal(4),
+		z.literal(5),
+		z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION),
+	]),
 	cursor: z.number().int().nonnegative(),
 	threadId: z.string().uuid().optional(),
 	messages: z.array(entry),
@@ -337,8 +345,18 @@ export class ConversationService {
 		const found = inputId ? messages.find((m) => m.inputId === inputId) : undefined;
 		return {
 			messages: messages.map(
-				({ browserSessionId: _session, programToken: _privateToken, topic: subject, handoff: h, ...rest }) => ({
+				({
+					browserSessionId: _session,
+					programToken: _privateToken,
+					lookupMaterials,
+					topic: subject,
+					handoff: h,
+					...rest
+				}) => ({
 					...rest,
+					...(rest.lookup && rest.reply && lookupMaterials?.length
+						? { reply: [rest.reply, ...lookupMaterials].join("\n\n") }
+						: {}),
 					...(rest.pendingChange && changes?.has(rest.inputId)
 						? { pendingChange: { ...rest.pendingChange, result: changes.get(rest.inputId) } }
 						: {}),
@@ -487,6 +505,7 @@ export class ConversationService {
 						outsideTrial: review.outsideTrial,
 						pendingChange: review.pendingChange,
 						lookup: review.lookup ? true : undefined,
+						lookupMaterials: review.lookup ? review.lookupMaterials : undefined,
 						mixedQuestion: review.mixedQuestion ? true : undefined,
 					};
 					next = message;

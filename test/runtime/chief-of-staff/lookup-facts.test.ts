@@ -369,3 +369,14 @@ it("区分收录进度与不同会话缺口，不把来源路径、原始失败�
 	expect(gaps).not.toMatch(/private|unknown|hidden/);
 	expect(result.scope).not.toContain("其他机器");
 });
+
+it("同一卡片的原题面和待答问题按原字段合查，受限卡只记一次", async () => {
+	const { get, selected, pending } = fixture();
+	selected.prompt = "标签名用量";
+	pending.mockResolvedValue([{ ...nativeQuestion(), questionMarkdown: "留白占比调成35%吗？" }]);
+	const filtered = await get();
+	expect(filtered.cards).toHaveLength(0);
+	expect(filtered.omitted?.cards).toBe(1);
+	selected.prompt = "检查样张";
+	expect((await get()).cards[0]?.waiting).toContain("留白占比");
+});

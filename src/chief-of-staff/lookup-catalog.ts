@@ -1,4 +1,13 @@
-import { type Checks, excerpt, type LookupInput, type LookupRecords, type Quote, when } from "./lookup";
+import {
+	type Checks,
+	excerpt,
+	gapLines,
+	type LookupInput,
+	type LookupRecords,
+	noteFiltered,
+	type Quote,
+	when,
+} from "./lookup";
 
 export type Row = { id: string; line: string } & (
 	| { kind: "words"; target: LookupRecords["words"][number] }
@@ -49,8 +58,8 @@ function wordRows(records: LookupRecords, terms: string[]): Row[] {
 	return sorted.map(({ w }, i) => {
 		const fields = [when(w.at).slice(0, 10), w.task?.taskId ?? "无卡号"];
 		const id = `W${i + 1}`;
-		const rows: string[] = [];
-		const add = (role: string, parts: string[]) => rows.push(JSON.stringify(["原话", id, ...fields, role, ...parts]));
+		const fieldsOfAnswer: string[] = [];
+		const add = (role: string, parts: string[]) => fieldsOfAnswer.push(role, ...parts);
 		if (w.question) add("当时的问题", samples(w.question, 55));
 		for (const option of w.options ?? []) if (!w.selected?.includes(option)) add("未选项", samples(option, 35));
 		const parts = samples(w.text, 96);
@@ -68,12 +77,12 @@ function wordRows(records: LookupRecords, terms: string[]): Row[] {
 			add("本人所选", w.selected);
 			add("含非键入附言，仅可引用所选项", parts);
 		} else add(w.selected?.length ? "本人所选及附言" : w.composed ? "含非键入片段" : "原文", parts);
-		// 同一原话的题干、备选项、作答和附言作为一个整体复查，分页和分组不得拆散。
+		// 同一原话的题干、备选项、作答和附言作为一个整体复查，分页时不得拆散。
 		return {
 			kind: "words",
 			id,
 			target: w,
-			line: rows.join("\n"),
+			line: JSON.stringify(["原话", id, ...fields, ...fieldsOfAnswer]),
 		};
 	});
 }
@@ -117,13 +126,18 @@ function* decisionRows(records: LookupRecords): Generator<Row> {
 }
 
 const maxPage = 120000;
-function pack(records: LookupRecords, entries: Row[]) {
+function pack(records: LookupRecords, entries: Row[], check: Checks["catalog"]) {
 	const result: Row[][] = [];
 	let page: Row[] = [];
 	let size = 0;
 	for (const entry of entries) {
+		if (!check(entry.line)) {
+			noteFiltered(records, entry.kind);
+			continue;
+		}
 		const length = entry.line.length + 1;
 		if (length > maxPage) {
+			noteFiltered(records, entry.kind);
 			records.gaps.add("目录中有条目过长，未按意思查找。");
 			continue;
 		}
@@ -139,7 +153,8 @@ function pack(records: LookupRecords, entries: Row[]) {
 	return result;
 }
 
-function pages(records: LookupRecords, terms: string[]) {
+export function catalogPages(input: LookupInput, records: LookupRecords, check: Checks["catalog"]) {
+	const terms = input.terms.map((t) => t.toLowerCase());
 	const cards = [...records.cards].sort(
 		(a, b) => Number(b.selected) - Number(a.selected) || a.taskId.localeCompare(b.taskId),
 	);
@@ -169,8 +184,8 @@ function pages(records: LookupRecords, terms: string[]) {
 		};
 	});
 	// 原话从最早一条起独立分页，追加记录只改变末页。决定和同项目卡尽早查，合页时保留原话前缀。
-	const result = pack(records, [...decisionRows(records), ...cardRows]);
-	const words = pack(records, wordRows(records, terms));
+	const result = pack(records, [...decisionRows(records), ...cardRows], check);
+	const words = pack(records, wordRows(records, terms), check);
 	const latest = words.pop();
 	const last = result.at(-1);
 	if (latest) {
@@ -194,75 +209,39 @@ function catalog(rows: Row[]) {
 	return rows.map((r) => r.line).join("\n");
 }
 
-/** 跨条组合触发拦截时，按独立来源拆分。只合并复核仍安全的组，模型调用数有界。 */
-async function safeGroups(
-	page: Row[],
-	records: LookupRecords,
-	allowed: (catalog: string) => boolean,
-	fragment: (line: string) => boolean,
-) {
-	if (allowed(catalog(page))) return [page];
-	records.gaps.add("目录与问题组合时触发了内容限制，已按来源分组复核。");
-	const groups: Row[][] = [];
-	let checked = 0;
-	const partition = async (rows: Row[]): Promise<void> => {
-		if (++checked % 8 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
-		if (!rows.length) return;
-		if (allowed(catalog(rows))) {
-			for (const group of groups) {
-				// 不把每个孤立小段反复拼到大组上重扫。按大小相近的块合并。
-				if (group.length > rows.length * 4 && groups.length < 4) continue;
-				if (allowed(catalog([...group, ...rows]))) {
-					group.push(...rows);
-					return;
-				}
-			}
-			if (groups.length < 4) groups.push(rows);
-			else records.gaps.add("部分目录条目无法安全合并，未按意思查找。");
+/** 一行就是一个来源。题干、选项、附言和作答共享一个编号，原文内的换行由 JSON 转义。 */
+export function checkedCatalogIds(body: string, question: string, check: Checks["catalog"]) {
+	if (!check(question)) return;
+	const seen = new Set<string>();
+	for (const line of body.split("\n")) {
+		let record: unknown;
+		try {
+			record = JSON.parse(line);
+		} catch {
 			return;
 		}
-		if (rows.length === 1) {
-			records.gaps.add("部分来源与问题合在一起无法安全转交，未按意思查找。");
+		if (!Array.isArray(record) || !["原话", "卡片", "决定"].includes(record[0]) || JSON.stringify(record) !== line)
 			return;
-		}
-		const mid = Math.floor(rows.length / 2);
-		await partition(rows.slice(0, mid));
-		await partition(rows.slice(mid));
-	};
-	// 片段检测仅用于优先把容易冲突的材料分开，单个常用词不会导致一条记录被剔除。
-	await partition(page.filter((r) => !fragment(r.line)));
-	await partition(page.filter((r) => fragment(r.line)));
-	return groups;
+		const id: unknown = record[1];
+		if (
+			typeof id !== "string" ||
+			!/^(?:[CW][1-9]\d*|D-[a-z0-9]{4}@[1-9]\d*)$/u.test(id) ||
+			id.length > 64 ||
+			seen.has(id) ||
+			!check(line)
+		)
+			return;
+		seen.add(id);
+	}
+	return seen;
 }
 
-/** 页面只用于本机筛查。一次模型请求只发送合并后仍然安全的目录。 */
-export async function catalogGroups(input: LookupInput, records: LookupRecords, checks: Checks) {
-	const groups: Row[][] = [];
-	const question = input.priorQuestion
-		? JSON.stringify({ 上次提问仅用于理解指代: input.priorQuestion, 本次问题: input.text })
-		: input.text;
-	const { catalog: safe } = checks;
-	if (!safe(question)) {
-		records.gaps.add("问题与上文无法安全转交，未按意思查找。");
-		return groups;
-	}
-	const allowed = (body: string) =>
-		safe(body) && safe(body + question) && safe(`目录\n${body}\n问题\n${JSON.stringify(question)}`);
-	for (const page of pages(
-		records,
-		input.terms.map((t) => t.toLowerCase()),
-	)) {
-		groups.push(...(await safeGroups(page, records, allowed, checks.fragment)));
-	}
-	return groups;
-}
-
-export async function prepareCatalog(input: LookupInput, records: LookupRecords, checks: Checks) {
+export function prepareCatalog(input: LookupInput, records: LookupRecords, checks: Checks) {
 	const makeQuestion = (rows: Row[]) =>
 		JSON.stringify({
 			本机日期: when(Date.now()).slice(0, 10),
 			范围: records.scope,
-			缺口: [...records.gaps],
+			缺口: gapLines(records),
 			试用卡依据:
 				rows.some((r) => r.kind === "cards" && r.target.selected) && rows.some((r) => r.id === input.reference)
 					? input.reference
@@ -270,7 +249,7 @@ export async function prepareCatalog(input: LookupInput, records: LookupRecords,
 			上次提问仅用于理解指代: input.priorQuestion,
 			本次问题: input.text,
 		});
-	const groups = await catalogGroups(input, records, checks);
+	const groups = catalogPages(input, records, checks.catalog);
 	const score = (rows: Row[]) => {
 		let weight = 0;
 		for (const row of rows) {
@@ -284,7 +263,7 @@ export async function prepareCatalog(input: LookupInput, records: LookupRecords,
 		}
 		return weight;
 	};
-	// 仅在容量或组合过滤迫使取舍时按显式线索优先。保持正常单页的目录前缀稳定。
+	// 仅在目录超过容量时按显式线索优先。保持正常单页的目录前缀稳定。
 	const rows: Row[] = [];
 	const max = 240000;
 	if (groups.reduce((n, g) => n + catalog(g).length + 1, 0) > max) {
@@ -293,21 +272,15 @@ export async function prepareCatalog(input: LookupInput, records: LookupRecords,
 	}
 	let size = 0;
 	for (const group of groups) {
-		const chunk = catalog(group);
-		const together = [...rows, ...group];
-		const next = catalog(together);
-		const q = makeQuestion(together);
-		if (
-			chunk.length + size > max ||
-			!checks.catalog(next) ||
-			!checks.catalog(next + q) ||
-			!checks.catalog(`目录\n${next}\n问题\n${JSON.stringify(q)}`)
-		) {
-			records.gaps.add("部分目录受篇幅或组合限制未提供，不能排除更早的记录。");
-			continue;
+		for (const row of group) {
+			const length = row.line.length + (rows.length ? 1 : 0);
+			if (size + length > max) {
+				records.gaps.add("部分目录受篇幅限制未提供，不能排除更早的记录。");
+				continue;
+			}
+			size += length;
+			rows.push(row);
 		}
-		size += chunk.length + 1;
-		rows.push(...group);
 	}
 	const question = makeQuestion(rows);
 	return { rows, body: catalog(rows), question };

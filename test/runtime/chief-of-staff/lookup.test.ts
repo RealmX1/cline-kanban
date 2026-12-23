@@ -3,7 +3,7 @@ import { appendFile, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { safeLookupReply, trialStorage } from "../../../src/chief-of-staff/board-port";
+import { safeLookupCatalog, safeLookupReply, trialStorage } from "../../../src/chief-of-staff/board-port";
 import { type LookupRecords, querySource } from "../../../src/chief-of-staff/lookup";
 import { runtimeBoardDataSchema, runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
 import * as workspace from "../../../src/state/workspace-state";
@@ -19,7 +19,14 @@ import {
 
 let root: string;
 const local = "studio";
+const checks = { catalog: safeLookupCatalog, reply: safeLookupReply };
 const task = { instanceId: local, workspaceId: "sample", taskId: "proofread", taskCreatedAt: 1 };
+// 只选编号，不提供可核对的引文。测试取证与回退，不依赖模型的措辞或关键词。
+const selectRecords =
+	(...ids: string[]) =>
+	async () =>
+		JSON.stringify({ answer: "引文不完整「未核对的节选」", ids, quotes: [] });
+const cardAnswer = async () => JSON.stringify({ answer: "已核对试用卡。", ids: ["C1"], quotes: [] });
 const request = (text: string, ...terms: string[]) => ({ instanceId: local, inputId: randomUUID(), text, terms });
 beforeEach(async () => {
 	root = await mkdtemp(join(tmpdir(), "lookup-"));
@@ -59,7 +66,7 @@ function basis(u: UtteranceRecord) {
 		quotes: [{ source: "utterance_index" as const, utteranceId: u.utteranceId, quoteText: u.text }],
 	};
 }
-it("先取代再撤回仍能按旧关键词找出三个时间点，引用原话日期，不把登记日期当原话日期", async () => {
+it("先取代再撤回仍能按版本取回三个时间点，引用原话日期，不把登记日期当原话日期", async () => {
 	const { storage, lookup, record } = await fixture();
 	const old = await record("周报按地区汇总。", 2);
 	const next = await record("周报按条线汇总。", 6);
@@ -74,7 +81,7 @@ it("先取代再撤回仍能按旧关键词找出三个时间点，引用原话�
 		recordedBy: null,
 	});
 	for (const ask of [request("我原先怎么说的？", "地区", "季度"), request("查「地区」"), request(`${decisionId}@1`)]) {
-		const answer = await lookup(ask);
+		const answer = await lookup({ ...ask, pick: selectRecords(decisionId + "@1", decisionId + "@2") });
 		expect(answer).toContain(`${decisionId}@1（已被 ${decisionId}@2 取代）`);
 		expect(answer).toContain("整条决定已撤回");
 		for (const [day, u] of [
@@ -87,16 +94,16 @@ it("先取代再撤回仍能按旧关键词找出三个时间点，引用原话�
 		expect(answer).not.toContain("2026-07-01T00:00:00Z");
 	}
 	await retractUtterance(storage, cancel.utteranceId, "作废引文");
-	const withdrawn = await lookup(request(decisionId));
+	const withdrawn = await lookup({ ...request(decisionId), pick: selectRecords(decisionId + "@2") });
 	expect(withdrawn).toContain("撤回原话无法核实");
 	expect(withdrawn).not.toContain(cancel.text);
 });
 it("本次提问不算历史证据，同文的更早原话仍保留，查询不补写索引", async () => {
 	const { storage, lookup, record } = await fixture();
-	const ask = request("我说过不印封底吗？", "封底");
+	const ask = { ...request("我说过不印封底吗？", "封底"), pick: selectRecords("W1") };
 	await record(ask.text, 6, ask.inputId);
 	const empty = await lookup(ask);
-	expect(empty).toContain("未找到匹配");
+	expect(empty).toContain("没查到");
 	expect(empty).not.toContain("其他机器");
 	expect(empty).toContain("驾驶舱记录尚未补齐");
 	expect(empty).not.toContain(ask.text);
@@ -118,7 +125,7 @@ it("隐藏引文不能从决定内容、撤销记录或原话索引透出，坏�
 	});
 	const answer = await lookup(request(decisionId, "样书"));
 	expect(answer).not.toContain(u.text);
-	expect(answer).toContain("不能展示");
+	expect(answer).toContain("原话 1 条、决定版本 1 条");
 	await appendFile(recordsPaths.decisionChanges(storage.rootDirectory), "\n{bad");
 	const missing = await lookup(request(decisionId));
 	expect(missing).toContain("未读全");
@@ -154,8 +161,11 @@ it("选项、程序投递片段、未标记时间的原话分别处理", async (
 			},
 		},
 	]);
-	const answer = await lookup(request("看纸张原话", "优先", "自动片段", "铜版纸"));
-	expect(answer).toContain("时间未知 「保留铜版纸」");
+	const answer = await lookup({
+		...request("看纸张原话", "优先", "自动片段", "铜版纸"),
+		pick: selectRecords("W1", "W2", "W3"),
+	});
+	expect(answer).toContain("时间未知\n「保留铜版纸」");
 	expect(answer).not.toMatch(/自动片段|印刷优先|rate limit/);
 });
 it("只读缺源仍说明查询范围，无目录写入，不能读远端项目", async () => {
@@ -184,7 +194,7 @@ it("查询必须明确实例。不把其他实例的同名项目同号卡回落�
 	expect(read).not.toHaveBeenCalled();
 });
 it("按实例选择只读来源，同名项目的异机结果与重建卡不能冒充原卡", async () => {
-	const input = { ...request("这张卡怎么样了？"), task };
+	const input = { ...request("这张卡怎么样了？"), task, pick: cardAnswer };
 	const card = { ...task, title: "样书校对", column: "待办", selected: true, updated: 3 };
 	const records: LookupRecords = {
 		instanceId: local,
@@ -200,7 +210,7 @@ it("按实例选择只读来源，同名项目的异机结果与重建卡不能�
 		[local, here],
 		["foreign", other],
 	]);
-	expect(await querySource(sources, input)).toContain("样书校对");
+	expect(await querySource(sources, input, checks)).toContain("样书校对");
 	expect(other).not.toHaveBeenCalled();
 	for (const bad of [
 		{ ...card, instanceId: "foreign" },
@@ -210,17 +220,17 @@ it("按实例选择只读来源，同名项目的异机结果与重建卡不能�
 		{ ...card, selected: false },
 	]) {
 		here.mockResolvedValueOnce({ ...records, cards: [bad] });
-		expect(await querySource(sources, input)).toContain("不符");
+		expect(await querySource(sources, input, checks)).toContain("不符");
 	}
 	here.mockResolvedValueOnce({ ...records, cards: [card, card] });
-	expect(await querySource(sources, input)).toContain("不符");
+	expect(await querySource(sources, input, checks)).toContain("不符");
 	here.mockResolvedValueOnce({ ...records, scope: " " });
-	expect(await querySource(sources, input)).not.toContain("样书校对");
-	expect(await querySource(sources, { ...input, text: "查 D-abcd@1" })).toContain("指定编号");
+	expect(await querySource(sources, input, checks)).not.toContain("样书校对");
+	expect(await querySource(sources, { ...input, pick: selectRecords("D-abcd@1") }, checks)).toBe("没查到。");
 	expect(records.gaps.size).toBe(0);
-	expect(await querySource(sources, input)).not.toContain("指定编号");
+	expect(await querySource(sources, input, checks)).not.toContain("指定编号");
 	expect(
-		await querySource(sources, { ...input, instanceId: "foreign", task: { ...task, instanceId: "foreign" } }),
+		await querySource(sources, { ...input, instanceId: "foreign", task: { ...task, instanceId: "foreign" } }, checks),
 	).toContain("不符");
 	expect(other).toHaveBeenCalledOnce();
 });
@@ -355,6 +365,7 @@ it("区分本卡最近核验、当前列、同代结案和不同卡记录。不�
 		.mockResolvedValue(cardSnapshot(1));
 	const ask = {
 		...request("本卡和其他样书卡做完了吗？", "样书", "配额"),
+		pick: selectRecords("C1", "C2", "C3", "C4"),
 		task,
 		progress: {
 			received: true,
@@ -381,7 +392,12 @@ it("问这张卡时按委托的引用读回早先的有效原话，必须是原�
 	const view = vi
 		.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly")
 		.mockResolvedValue(cardSnapshot(1));
-	const ask = { ...request("这张卡的校对范围怎么定的？", "校对范围"), task, reference: `${old.decisionId}@1` };
+	const ask = {
+		...request("这张卡的校对范围怎么定的？", "校对范围"),
+		task,
+		reference: `${old.decisionId}@1`,
+		pick: cardAnswer,
+	};
 	expect(await lookup(ask)).toContain("2025-10-04 21:15:00 「这次校对只看标题。」");
 	view.mockResolvedValue(cardSnapshot(20));
 	expect(await lookup(ask)).not.toContain("这次校对只看标题。");
@@ -410,30 +426,25 @@ it("中文斜杠、网页地址和斜杠命令可查询。绝对路径、文件�
 		...request("这张卡展开/收起和 /plan 是怎么定的？", "展开/收起"),
 		task,
 		reference: `${decision.decisionId}@1`,
+		pick: cardAnswer,
 	});
 	expect(answer).toContain(card.title);
 	expect(answer).toContain(text);
 	expect(answer).toContain("2025-10-02");
 });
-it("无关键词时按问题回顾近期规则或原话，明确的无引号问题仍查对应原句", async () => {
+it("未选择编号时，无论问题是否提到具体文字，都不按关键词或最近时间拼答案", async () => {
 	const { record, lookup, storage } = await fixture();
 	const item = await record("保留扉页。", 2);
 	await proposeDecision(storage, [item], basis(item));
 	for (let i = 3; i <= 9; i++) await record(`尾注的页码为第${i}页。`, i);
-	const recent = await lookup(request("之前说过什么？"));
-	expect(recent).toContain("最近收录的原话");
-	expect(recent).toContain("第9页");
-	expect(recent).not.toContain("第3页");
-	const decisions = await lookup(request("我以前定过哪些规则？"));
-	expect(decisions).toContain("最近登记的决定");
-	expect(decisions).toContain(item.text);
-	expect(await lookup(request("我之前说过保留扉页吗？"))).toContain(item.text);
-	expect(await lookup(request("我提过封面配色吗？"))).toContain("未找到匹配");
+	for (const text of ["之前说过什么？", "我以前定过哪些规则？", "我之前说过保留扉页吗？", "我提过封面配色吗？"]) {
+		expect(await lookup({ ...request(text, "扉页"), pick: selectRecords() })).toBe("没查到。");
+	}
 });
 it("长原话全文检查后才取有日期的命中原文节选，不让不在节选里的受限材料漏过", async () => {
 	const { storage, lookup, record } = await fixture();
 	const u = await record(`${"样式说明。".repeat(160)}插页只保留黑白图。${"参考标准。".repeat(180)}`, 1);
-	await proposeDecision(storage, [u], basis(u));
+	const { decisionId } = await proposeDecision(storage, [u], basis(u));
 	const mixed = `必须隐藏本段插页。${"示意内容。".repeat(200)}rate limit exceeded`;
 	await appendUtterances(storage, [
 		{
@@ -445,7 +456,10 @@ it("长原话全文检查后才取有日期的命中原文节选，不让不在�
 			textSha256: sha256Hex(mixed),
 		},
 	]);
-	const result = await lookup(request("之前怎么定的？", "插页"));
+	const result = await lookup({
+		...request("之前怎么定的？", "插页"),
+		pick: async () => cite(decisionId + "@1", "插页只保留黑白图。", "当时你说「插页只保留黑白图。」"),
+	});
 	expect(result).toContain("决定及其依据");
 	expect(result).toContain("2025-10-01 21:15:00 （原文节选）");
 	expect(result).toContain("插页只保留黑白图");
@@ -462,17 +476,18 @@ it("另一段含本地路径时，已核实且安全的决定引文仍有原始�
 		content: text,
 		quotes: [{ ...data.quotes[0], quoteText: text }],
 	});
-	const answer = await lookup(request(decisionId, "图例"));
+	const answer = await lookup({ ...request(decisionId, "图例"), pick: selectRecords(decisionId + "@1") });
 	expect(answer).toContain("2025-10-03 21:15:00 「图例用蓝色。」");
 	expect(answer).not.toContain("/private");
 });
-it("首条不符必须明确，进度词未匹配标题仍提供试用卡状态。只有用户写出编号时才提示指定编号缺失", async () => {
+it("首条不符必须明确，只能按有效编号提供试用卡状态", async () => {
 	const { lookup } = await fixture();
 	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
 	const warning = "首条消息与确认的要求不符，已暂停向执行卡发消息。请核对原会话。";
 	const options = {
 		task,
 		reference: "D-test@1",
+		pick: cardAnswer,
 		progress: { reports: [warning, "进度正文"], candidate: "交付结果未知" },
 	};
 	for (const ask of [
@@ -485,28 +500,7 @@ it("首条不符必须明确，进度词未匹配标题仍提供试用卡状态�
 		expect(result).toContain(warning);
 		expect(result).not.toMatch(/指定编号|进度正文|首轮接收情况未知/);
 	}
-	expect(await lookup({ ...request("查 D-test@1"), ...options })).toContain("指定编号");
-});
-it("提取的规则、原话和撤回等类别词按记录字段查找，带引号仍逐字查", async () => {
-	const { storage, record, lookup } = await fixture();
-	const original = await record("保留扉页。", 1);
-	const revised = await record("只印内页。", 2);
-	const cancelled = await record("取消这一项。", 3);
-	const all = [original, revised, cancelled];
-	const { decisionId } = await proposeDecision(storage, all, basis(original));
-	await reviseDecision(storage, all, { ...basis(revised), decisionId, reason: "user_changed_decision" });
-	await withdrawDecision(storage, all, {
-		decisionId,
-		utteranceId: cancelled.utteranceId,
-		quoteText: cancelled.text,
-		recordedBy: null,
-	});
-	expect(await lookup(request("我以前定过哪些规则？", "以前", "规则", "决定"))).toContain(revised.text);
-	expect(await lookup(request("之前说过什么？", "原话", "说过"))).toContain(original.text);
-	expect(await lookup(request("哪些决定被撤回了？", "决定", "已撤回"))).toContain(cancelled.text);
-	expect(await lookup(request("有哪些被取代的旧版？", "旧版", "被取代"))).toContain(original.text);
-	expect(await lookup(request("查「规则」的原话", "规则", "原话"))).not.toContain(original.text);
-	expect(await lookup(request("哪些决定提到扉页", "决定", "扉页"))).toContain(original.text);
+	expect(await lookup({ ...request("查 D-test@1"), ...options, pick: selectRecords("D-test@1") })).toBe("没查到。");
 });
 it("网址邻接标点和查询参数中的绝对路径仍拦截，成对标点中的普通斜杠不受影响", () => {
 	for (const answer of ["「展开」/「收起」", "（桌面）/手机", "(A)/B", "https://example.org/a?q=read&mode=list"])
@@ -533,8 +527,11 @@ it("节选外存在拆开的受限文字时，原话和整条决定都不能借�
 		...basis(clean),
 		content: `蓝色外封。${"说明".repeat(420)}周 余 10%`,
 	});
-	const answer = await lookup(request(`查 ${decisionId}`, "蓝色外封"));
-	expect(answer).toContain("内容受限");
+	const answer = await lookup({
+		...request(`查 ${decisionId}`, "蓝色外封"),
+		pick: selectRecords("W1", decisionId + "@1"),
+	});
+	expect(answer).toContain("原话 1 条、决定版本 1 条");
 	expect(answer).not.toContain("蓝色外封");
 });
 
@@ -635,42 +632,36 @@ it("先过滤整条原话和未选项，再选长文头中尾。无效编号、�
 		...ask,
 		pick: async () => cite("W999", end, `伪造的编号「${end}」`),
 	});
-	expect(missing).toContain("未找到匹配");
+	expect(missing).toBe("没查到。");
 	expect(missing).not.toContain(end);
 	const lexical = await lookup({ ...request("「试样编号」是什么？"), pick: async () => rejectedReply });
-	expect(firstScreen(lexical)).toContain("试样编号七");
+	expect(lexical).toBe("没查到。");
 });
 
-it("整批、顺带和归纳都不能当作本人单项决定，查不到时不按近期记录作答", async () => {
+it("未通过核验时，登记的强度只作材料，不能自动生成本人拍板的结论", async () => {
 	const { storage, record, lookup } = await fixture();
 	for (const [strength, expected] of [
-		["batch_approval", "整批同意"],
+		["batch_approval", "整批放行"],
 		["passing_mention", "顺带提及"],
-		["agent_summary", "Agent 的归纳"],
+		["agent_summary", "Agent 归纳"],
 	] as const) {
 		const u = await record(`印制样张批次 ${expected.length}。`, 3);
 		const { decisionId } = await proposeDecision(storage, [u], { ...basis(u), strength });
-		const result = firstScreen(
-			await lookup({
-				...request(decisionId),
-				pick: async () => rejectedReply,
-			}),
-		);
-		expect(result).toContain(expected);
+		const pick = vi.fn(async (_body: string) => selectRecords(decisionId + "@1")());
+		const result = await lookup({ ...request(decisionId), pick });
+		expect(pick.mock.calls[0]?.[0]).toContain(expected);
+		expect(firstScreen(result)).toContain("没能写出核对过的回答");
+		expect(result).toContain(u.text);
 		expect(result).not.toMatch(/你定下|目前有效/);
 	}
-	const unknown = await lookup({ ...request("书脊宽度以前怎么定的，做好了吗？"), pick: async () => rejectedReply });
-	expect(firstScreen(unknown)).toContain("未找到匹配");
-	expect(firstScreen(unknown)).toContain("未指定项目");
-	expect(firstScreen(unknown)).toContain("未查卡片和部署记录");
-	expect(unknown).not.toMatch(/印制样张|没说过/);
 	const offline = await lookup({
 		...request("纸盒尺寸定了吗？"),
 		pick: async () => {
 			throw Error("临时故障");
 		},
 	});
-	expect(offline).toContain("模型查证未完成");
+	expect(firstScreen(offline)).toBe("这次没能完成查证。");
+	expect(offline).toContain("未指定项目");
 	expect(offline).not.toContain("临时故障");
 });
 
@@ -692,44 +683,14 @@ it("原选项和回答一起查，未选提案与本人选择分开", async () =
 			question: { header: null, text: question, options: [chosen, other], selected: [chosen], note: null },
 		},
 	]);
-	const rejected = firstScreen(await lookup(request("「丝绒表面」是我选的吗？")));
+	const pick = vi.fn(async (_body: string) => selectRecords("W1", "W2")());
+	const rejected = await lookup({ ...request("「丝绒表面」是我选的吗？"), pick });
+	const row = pick.mock.calls[0]?.[0].split("\n").find((line) => line.includes(question));
+	expect(row).toContain(`"未选项","${other}"`);
+	expect(row).toContain(`"本人所选及附言","${chosen}"`);
 	expect(rejected).toContain(question);
-	expect(rejected).toContain("备选方案");
-	expect(rejected).toContain("没选这一项");
 	expect(rejected).toContain(chosen);
-	const selected = firstScreen(await lookup(request("「磨砂表面」是我选的吗？")));
-	expect(selected).toContain(question);
-	expect(selected).toContain("当时你选的是");
-	expect(selected).not.toContain(other);
-});
-it("只问进度可带上当前决定，指定其他主题不能拿试用卡填空。缺口显示在首屏", async () => {
-	const { record, storage, lookup } = await fixture();
-	const u = await record("只核对样书目录。", 1);
-	const ref = await proposeDecision(storage, [u], basis(u));
-	await record("索引采用拼音顺序。", 2);
-	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
-	const trial = { task, reference: `${ref.decisionId}@1` };
-	const ask = async (text: string, terms: string[]) =>
-		firstScreen(await lookup({ ...request(text, ...terms), ...trial, pick: async () => rejectedReply }));
-	const progress = await ask("现在搞定了吗？", []);
-	expect(progress).toContain(u.text);
-	expect(progress).toContain("进行中");
-	expect(progress).toContain("看不出");
-	expect(await ask("那张索引怎么排的？", ["索引"])).not.toContain(u.text);
-	const unknown = await ask("灯光布置完成了吗？", ["灯光布置"]);
-	expect(unknown).toContain("未找到");
-	expect(unknown).not.toContain(u.text);
-	const gap = firstScreen(
-		await lookup({
-			...request("作者简介怎么写？"),
-			pick: async () => {
-				throw Error("broken");
-			},
-		}),
-	);
-	expect(gap).toContain("模型查证未完成");
-	expect(gap).toContain("会话");
-	expect(gap).toContain("驾驶舱");
+	expect(rejected).not.toContain(other);
 });
 it("亲选决定引当时选项，不把前一条试探性的消息标成依据", async () => {
 	const { storage, record, lookup } = await fixture();
@@ -751,12 +712,11 @@ it("亲选决定引当时选项，不把前一条试探性的消息标成依据"
 		strength: "chosen_by_user",
 		quotes: [...basis(original).quotes, ...basis(answer).quotes],
 	});
-	const summary = firstScreen(await lookup(request(decision.decisionId)));
-	expect(summary).toContain("你亲自选的是");
-	expect(summary.split("出处")[1]).toContain(choice);
+	const summary = await lookup({ ...request(decision.decisionId), pick: selectRecords(decision.decisionId + "@1") });
+	expect(summary).toContain(choice);
 	expect(summary).not.toContain(original.text);
 });
-it("指定的字面引文优先于模型误选，历史查询不能重复当作回答", async () => {
+it("选错引文时只列所选编号的原文，历史查询不能重复当作回答", async () => {
 	const { lookup, record, storage } = await fixture();
 	const inputId = randomUUID();
 	await record("彩页怎么印？", 2, inputId);
@@ -764,10 +724,15 @@ it("指定的字面引文优先于模型误选，历史查询不能重复当作�
 	const d = await proposeDecision(storage, [record1], basis(record1));
 	await record("封底放书号。", 4);
 	const pick = async () => cite(d.decisionId + "@1", "封底放书号。", "你说过「封底放书号。」");
-	const answer = firstScreen(await lookup({ ...request("「封底」原来怎么放？"), pick }));
-	expect(answer).toContain("封底放书号");
-	expect(answer).not.toContain("墨水");
-	const again = await lookup({ ...request("彩页怎么印？", "彩页"), queryInputIds: [inputId] });
+	const answer = await lookup({ ...request("「封底」原来怎么放？"), pick });
+	expect(answer).not.toContain("封底放书号");
+	expect(answer).toContain("墨水");
+	const again = await lookup({
+		...request("彩页怎么印？", "彩页"),
+		queryInputIds: [inputId],
+		pick: selectRecords("W1", "W2", "W3"),
+	});
+	expect(again).toContain("封底放书号");
 	expect(again).not.toContain("彩页怎么印");
 });
 it("同轮只引用已核实的决定，后续按原话仍能查回带提问的改动", async () => {
@@ -776,51 +741,44 @@ it("同轮只引用已核实的决定，后续按原话仍能查回带提问的�
 	const user = await record("改为只核对扉页。现在进展如何？", 3, inputId);
 	const { decisionId } = await proposeDecision(storage, [user], basis(user));
 	const reference = `${decisionId}@1`;
-	const now = await lookup({ ...request("现在进展如何？", "扉页"), inputId, reference });
+	const now = await lookup({
+		...request("现在进展如何？", "扉页"),
+		inputId,
+		reference,
+		pick: selectRecords(reference, "W1"),
+	});
 	expect(now).toContain(user.text);
 	expect(now).not.toContain("原话无法核实");
 	expect(now).not.toContain("已收录的原话");
-	const later = await lookup({ ...request("「扉页」原话呢？"), queryInputIds: [inputId] });
+	const later = await lookup({ ...request("「扉页」原话呢？"), queryInputIds: [inputId], pick: selectRecords("W1") });
 	expect(later).toContain("已收录的原话");
 	const app = await trialStorage(root, local, storage.rootDirectory, true);
 	const source = (await app.board.opening([])).decisions[0]?.source;
 	expect(source).toContain("2025-10-03 21:15:00");
 	expect(source).toContain(user.text);
 });
-it("按编号追问状态仍查询卡片，明确引号优先，查不到说清未覆盖范围", async () => {
-	const { storage, lookup, record } = await fixture();
-	const user = await record("核对样书版权页。", 3);
-	const { decisionId } = await proposeDecision(storage, [user], basis(user));
-	const reference = `${decisionId}@1`;
-	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
-	const pick = vi.fn(async () => rejectedReply);
-	for (const text of [`${reference} 现在完工了吗？`, "现在做到哪一步了？", "做得怎样？", "做了没？"]) {
-		const summary = firstScreen(await lookup({ ...request(text), task, reference, pick }));
-		expect(summary).toContain(user.text);
-		expect(summary).toContain("进行中");
-		expect(summary).toContain("看不出");
-	}
-	expect(pick).toHaveBeenCalledTimes(8);
-	const quoted = firstScreen(await lookup({ ...request("「印刷」进度？"), task, pick: async () => rejectedReply }));
-	expect(quoted).toContain("样书印刷");
-	expect(quoted).not.toContain("样书校对");
-	const missing = firstScreen(await lookup({ ...request("门厅照明呢？"), task, pick }));
-	expect(missing).toContain("未查其他项目");
-});
-it("核验失败回退保留试用卡关联，单问历史没证据要显示缺口", async () => {
+it("回退不自动带出试用卡、关联决定或标题命中的其他卡", async () => {
 	const { storage, lookup, record } = await fixture();
 	const u = await record("样书每页只印正面。", 1);
 	const d = await proposeDecision(storage, [u], basis(u));
 	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
-	const options = { task, reference: `${d.decisionId}@1`, pick: async () => rejectedReply };
-	const progress = firstScreen(await lookup({ ...request("现在做好了吗？"), ...options }));
-	expect(progress).toContain(u.text);
+	const options = { task, reference: `${d.decisionId}@1` };
+	const progress = await lookup({
+		...request("样书印刷现在做好了吗？", "样书"),
+		...options,
+		pick: selectRecords("C1", "C404"),
+	});
+	expect(progress).not.toContain(u.text);
+	expect(progress).not.toContain("样书印刷");
 	expect(progress).toContain("样书校对");
 	expect(progress).toContain("看不出");
-	const missing = firstScreen(await lookup({ ...request("这张卡以前提过墨粉颜色吗？", "墨粉"), ...options }));
-	expect(missing).toContain("未找到匹配");
-	expect(missing).toContain("未查其他项目");
-	expect(missing).not.toContain(u.text);
+	expect(progress).toContain("卡片 1 张");
+	const missing = await lookup({
+		...request("这张卡以前提过墨粉颜色吗？", "墨粉"),
+		...options,
+		pick: selectRecords("C404"),
+	});
+	expect(missing).toBe("没查到。");
 });
 it("列为备选的方案可以解释，只有本人所选能当引文核实", async () => {
 	const { lookup, record, storage } = await fixture();
@@ -854,30 +812,6 @@ it("列为备选的方案可以解释，只有本人所选能当引文核实", a
 	expect(summary).toContain(selected);
 	expect(firstScreen(await lookup({ ...request("「透明薄膜」选过吗？"), pick }))).not.toContain(other);
 });
-it("概览首屏说明有其他登记可展开", async () => {
-	const { lookup, record, storage } = await fixture();
-	for (const day of [1, 2, 3]) {
-		const u = await record(`第${day}期按期印刷。`, day);
-		await proposeDecision(storage, [u], basis(u));
-	}
-	const recent = firstScreen(await lookup(request("最近定了哪些规则？")));
-	expect(recent).toContain("展开");
-	expect(firstScreen(await lookup(request("最近说过哪些原话？")))).toContain("展开");
-});
-it("直接问绑定卡的依据可取回当前要求，不拿它回答缺证的具体事项", async () => {
-	const { storage, record, lookup } = await fixture();
-	const u = await record("样书只校对目录。", 2);
-	const d = await proposeDecision(storage, [u], basis(u));
-	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
-	const ask = async (text: string) =>
-		firstScreen(
-			await lookup({ ...request(text), task, reference: `${d.decisionId}@1`, pick: async () => rejectedReply }),
-		);
-	for (const text of ["这张卡怎么定的？", "试用卡按什么要求执行？", "本卡的依据现在是什么？", "当前卡要求改过吗？"])
-		expect(await ask(text)).toContain(u.text);
-	expect(await ask("这张卡以前说过用铜版纸吗？")).not.toContain(u.text);
-});
-
 it("本人输入和粘贴分段核对，移除程序投递片段后也不能把两截引作一句", async () => {
 	const { record, storage, lookup } = await fixture();
 	const base = await record("待查的输入。", 1);
@@ -906,9 +840,9 @@ it("本人输入和粘贴分段核对，移除程序投递片段后也不能把�
 	]);
 	const ask = async (q: string) =>
 		lookup({ ...request("印刷细节呢？"), pick: async () => cite("W2", q, `当时你说「${q}」后来没有别的记录。`) });
-	expect(await ask(typed)).not.toContain("退回");
-	expect(await ask(paste)).toContain("已退回");
-	expect(await ask(typed + paste + "目录保留。")).toContain("已退回");
+	expect(await ask(typed)).not.toContain("没能写出");
+	expect(await ask(paste)).toContain("没能写出核对过的回答");
+	expect(await ask(typed + paste + "目录保留。")).toContain("没能写出核对过的回答");
 });
 
 it("同一片段在粘贴句和键入否定句中各出现一次，两处证据不能拼成一次", async () => {
@@ -931,6 +865,6 @@ it("同一片段在粘贴句和键入否定句中各出现一次，两处证据�
 	const pick = vi.fn(async () => cite("W2", quote, `你已同意「${quote}」请照办。`));
 	const result = await lookup({ ...request("纸张需覆膜吗？"), pick });
 	expect(pick).toHaveBeenCalledTimes(2);
-	expect(result).toContain("已退回");
+	expect(result).toContain("没能写出核对过的回答");
 	expect(result).not.toContain("你已同意");
 });

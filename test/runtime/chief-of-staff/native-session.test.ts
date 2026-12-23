@@ -26,6 +26,10 @@ afterEach(async () => {
 });
 type Turn = { threadId: string; turnId: string; text: string; effort: unknown };
 const signal = () => new AbortController().signal;
+const catalog = [
+	JSON.stringify(["原话", "W1", "样张目录用量字段"]),
+	JSON.stringify(["卡片", "C1", "底色浓度35%"]),
+].join("\n");
 const answer = JSON.stringify({ answer: "合成样张已校对。", ids: ["C1"], quotes: [{ id: "C1", text: "样张" }] });
 function holdOnce(name: string) {
 	let arrive!: () => void;
@@ -137,7 +141,7 @@ it("不同临时线程共用一条连接。目录在问题前，取消路由不�
 	const f = await setup();
 	const route = new AbortController();
 	const choice = trialDriver(root).choose?.("话题资料", route.signal);
-	const response = pickRecords(root, "样张目录", "排版进展？", signal());
+	const response = pickRecords(root, catalog, "排版进展？", signal());
 	await vi.waitFor(() => expect(f.turns).toHaveLength(2));
 	const query = f.turns.find((t) => t.text.includes("样张目录"));
 	const topic = f.turns.find((t) => t.text === "话题资料");
@@ -162,19 +166,19 @@ it("不同临时线程共用一条连接。目录在问题前，取消路由不�
 it("不合规的线程、串线的回执和受限回复均不可用。下一次仍能在原连接上查证和回读", async () => {
 	const f = await setup();
 	f.options.wrongMode = true;
-	await expect(pickRecords(root, "样张", "排版", signal())).rejects.toThrow("原生线程");
+	await expect(pickRecords(root, catalog, "排版", signal())).rejects.toThrow("原生线程");
 	expect(f.turns).toEqual([]);
 	expect(f.released).toHaveLength(1);
 	f.options.wrongMode = false;
 	f.options.wrongReply = true;
-	await expect(pickRecords(root, "样张", "排版", signal())).rejects.toThrow("原生回合");
+	await expect(pickRecords(root, catalog, "排版", signal())).rejects.toThrow("原生回合");
 	f.options.wrongReply = false;
-	const filtered = pickRecords(root, "样张", "排版", signal());
+	const filtered = pickRecords(root, catalog, "排版", signal());
 	await vi.waitFor(() => expect(f.turns).toHaveLength(2));
 	f.complete(f.turns[1], "usage limit exceeded");
 	await expect(filtered).rejects.toThrow("回复不可显示");
 	f.options.early = true;
-	await expect(pickRecords(root, "样张", "排版", signal())).resolves.toBe(answer);
+	await expect(pickRecords(root, catalog, "排版", signal())).resolves.toBe(answer);
 	const threadId = randomUUID();
 	await expect(readReportTurn(root, threadId, "核对完成", signal())).resolves.toBe("report");
 	expect(f.threads.at(-1)).toMatchObject({ threadId });
@@ -190,7 +194,7 @@ it("断管结束在途判读，同一宿主不能重复启动，也不能自动�
 	f.lose();
 	f.lose();
 	await expect(intent).rejects.toThrow("连接已结束");
-	await expect(pickRecords(root, "样张", "排版", signal())).rejects.toThrow("未连接");
+	await expect(pickRecords(root, catalog, "排版", signal())).rejects.toThrow("未连接");
 	expect(f.broken).toHaveBeenCalledTimes(1);
 	await close?.();
 	close = await startSession(root, f.broken, f.connect);
@@ -207,7 +211,7 @@ it("常规对话续接指定线程，插入的查证单独开临时线程且各�
 	const request = { text: "合成对话", opening, signal: signal(), onStart: async () => {} };
 	await driver.run(request);
 	const threadId = f.turns[0].threadId;
-	await pickRecords(root, "样张", "排版", signal());
+	await pickRecords(root, catalog, "排版", signal());
 	await driver.run({ ...request, threadId });
 	expect(f.turns[1].threadId).not.toBe(threadId);
 	expect(f.turns[2].threadId).toBe(threadId);
@@ -225,7 +229,7 @@ it("开线程尚未返回时先取消等待，迟到的订阅精确释放，不�
 	route.abort();
 	await expect(choice).resolves.toBeUndefined();
 	f.options.early = true;
-	await expect(pickRecords(root, "样张目录", "页码", signal())).resolves.toBe(answer);
+	await expect(pickRecords(root, catalog, "页码", signal())).resolves.toBe(answer);
 	expect(f.released).toHaveLength(1);
 	gate.release();
 	await vi.waitFor(() => expect(f.released).toHaveLength(2));
@@ -237,7 +241,7 @@ it("临时回合等待受理时可取消，迟到的受理结果只中断同一�
 	const gate = holdOnce("turn/start");
 	const f = await setup(gate.before);
 	const controller = new AbortController();
-	const result = pickRecords(root, "样张目录", "封面", controller.signal);
+	const result = pickRecords(root, catalog, "封面", controller.signal);
 	await gate.entered;
 	controller.abort();
 	await expect(result).rejects.toThrow();
@@ -283,10 +287,35 @@ it("回读中途取消可立即返回，再读同一线程须等旧订阅释放"
 	await expect(reading).rejects.toThrow();
 	const retry = readReportTurn(root, id, "核对完成", signal());
 	f.options.early = true;
-	await expect(pickRecords(root, "样张目录", "页码", signal())).resolves.toBe(answer);
+	await expect(pickRecords(root, catalog, "页码", signal())).resolves.toBe(answer);
 	expect(f.subscribed.filter((t) => t === id)).toHaveLength(1);
 	gate.release();
 	await expect(retry).resolves.toBe("report");
 	expect(f.released.filter((t) => t === id)).toHaveLength(2);
 	expect(f.broken).not.toHaveBeenCalled();
+});
+
+it("模型调用拒绝同条跨字段暴露的状况、重复编号、绝对路径和受限问题", async () => {
+	for (const denied of [
+		JSON.stringify(["原话", "W1", "预估用量", "70%"]),
+		JSON.stringify(["原话", "W1", "用量"]) + "\n" + JSON.stringify(["原话", "W1", "70%"]),
+		JSON.stringify(["卡片", "C1", "/private/fixture/file"]),
+	])
+		await expect(pickRecords(root, denied, "合成问题", signal())).rejects.toThrow("目录不可转交");
+	await expect(pickRecords(root, catalog, "本周额度50%", signal())).rejects.toThrow("目录不可转交");
+});
+
+it("原生回复被拦时，只允许本轮在册的编号返回父进程", async () => {
+	const f = await setup();
+	const result = pickRecords(root, catalog, "样张", signal());
+	await vi.waitFor(() => expect(f.turns).toHaveLength(1));
+	f.complete(
+		f.turns[0],
+		JSON.stringify({
+			answer: "用量为70%",
+			ids: ["W1", "C1", "W99", "/private/fixture"],
+			quotes: [{ id: "W1", text: "不允许传回的引文" }],
+		}),
+	);
+	expect(JSON.parse(await result)).toEqual({ ids: ["W1", "C1"] });
 });

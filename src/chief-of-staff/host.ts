@@ -248,7 +248,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				safeLookupReply(previous.text)
 					? previous.text
 					: undefined;
-			return await store.lookup({
+			return await store.lookupReport({
 				instanceId,
 				inputId: message.inputId,
 				text: message.text,
@@ -265,7 +265,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				progress: await options.progress?.().catch(() => undefined),
 			});
 		} catch {
-			return "所选来源的原话、决定或看板记录未能读全，暂时无法核实。";
+			return { answer: "所选来源的原话、决定或看板记录未能读全，暂时无法核实。" };
 		}
 	};
 	const pendingChoice = (owner: Binding, expected: string, proposal?: string) =>
@@ -347,14 +347,14 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				const { reading, card } = determined;
 				if (reading.kind === "lookup")
 					return {
-						answer: await lookup(
+						...(await lookup(
 							message,
 							reading.terms.length ? reading.terms : determined.terms,
 							signal,
 							discussion,
 							pending?.expected,
 							determined.asksProgress,
-						),
+						)),
 						lookup: true,
 					};
 				if (pending) return "原决定已撤回或暂时无法核实。可以查询记录，不能按原决定继续派活。";
@@ -386,27 +386,27 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 					return {
 						outsideTrial,
 						lookup: true,
-						answer: await lookup(
+						...(await lookup(
 							{ ...message, text: determined.question },
 							determined.terms,
 							signal,
 							discussion,
 							expected,
 							determined.asksProgress,
-						),
+						)),
 					};
 				}
 				if (determined?.reading.kind === "lookup")
 					return {
 						lookup: true,
-						answer: await lookup(
+						...(await lookup(
 							message,
 							determined.reading.terms.length ? determined.reading.terms : determined.terms,
 							signal,
 							discussion,
 							expected,
 							determined.asksProgress,
-						),
+						)),
 					};
 				return { outsideTrial };
 			}
@@ -459,14 +459,14 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				if (reading.kind === "lookup") {
 					await apply("unrelated");
 					return {
-						answer: await lookup(
+						...(await lookup(
 							message,
 							reading.terms.length ? reading.terms : terms,
 							signal,
 							discussion,
 							expected,
 							asksProgress,
-						),
+						)),
 						lookup: true,
 					};
 				}
@@ -515,7 +515,8 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 						asksProgress,
 					);
 					return {
-						answer: [receipt, result].filter(Boolean).join("\n"),
+						...result,
+						answer: [receipt, result.answer].filter(Boolean).join("\n"),
 						lookup: true,
 						mixedQuestion: true,
 						pendingChange,

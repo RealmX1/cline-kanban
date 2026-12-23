@@ -5,8 +5,10 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
-import { privateDirectory, safeForPreview } from "./board-port";
+import { privateDirectory, safeForPreview, safeLookupCatalog, safeLookupReply } from "./board-port";
 import { type ConversationDriver, DriverError } from "./conversation";
+import { checkedPickReply } from "./lookup-answer";
+import { checkedCatalogIds } from "./lookup-catalog";
 import { canOverlap, inference, interpretationResult, type ModelRequest, modelResponse } from "./model-protocol";
 import { choice } from "./topics";
 
@@ -162,11 +164,12 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 	return {
 		close,
 		async pick(catalog, question, signal) {
-			if (![catalog, question, catalog + question].every(safeForPreview)) throw failure();
-			return z
-				.string()
-				.refine(safeForPreview)
-				.parse(await ask({ kind: "pick", catalog, question }, signal));
+			const ids = checkedCatalogIds(catalog, question, safeLookupCatalog);
+			if (!ids) throw failure();
+			const raw = await ask({ kind: "pick", catalog, question }, signal);
+			const safe = typeof raw === "string" && checkedPickReply(raw, ids, safeLookupReply);
+			if (!safe) throw failure();
+			return safe;
 		},
 		async choose(prompt, signal) {
 			if (!safeForPreview(prompt)) return;

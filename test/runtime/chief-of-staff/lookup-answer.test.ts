@@ -1,12 +1,8 @@
 import { expect, it, vi } from "vitest";
-import {
-	containsQuotaStatusFragment,
-	safeLookupCatalog,
-	safeLookupReply,
-} from "../../../src/chief-of-staff/board-port";
+import { safeLookupCatalog, safeLookupReply } from "../../../src/chief-of-staff/board-port";
 import { type LookupRecords, querySource } from "../../../src/chief-of-staff/lookup";
 
-const checks = { catalog: safeLookupCatalog, reply: safeLookupReply, fragment: containsQuotaStatusFragment };
+const checks = { catalog: safeLookupCatalog, reply: safeLookupReply };
 const project = { instanceId: "local", workspaceId: "studio" };
 const task = { ...project, taskId: "poster", taskCreatedAt: 1 };
 const a = "每张海报都要留一条白边。",
@@ -111,7 +107,7 @@ it("两次核验失败后明显标明回退，不泄漏错误段落，额度过�
 	);
 	const result = await run(pick);
 	expect(pick).toHaveBeenCalledTimes(2);
-	expect(result).toContain("已退回程序查证");
+	expect(result).toContain("没能写出核对过的回答");
 	expect(result).not.toMatch(/不存在|错误材料/);
 	expect(result).toContain("本次查询");
 });
@@ -136,7 +132,7 @@ it("没有证据只说范围，明确缺失的会话类别可见", async () => {
 	const result = await run(pick, data);
 	expect(pick.mock.calls[0]?.[1]).toContain("归档会话");
 	expect(result).toContain("没有查到。");
-	expect(result).not.toContain("退回");
+	expect(result).not.toContain("没能写出");
 });
 
 it("含嵌套引号的原句可整句引用，允许省略正文中的决定版本，来源仍须精确", async () => {
@@ -153,7 +149,7 @@ it("含嵌套引号的原句可整句引用，允许省略正文中的决定版�
 		data,
 	);
 	expect(result).toContain(`「${q}」`);
-	expect(result).not.toContain("退回");
+	expect(result).not.toContain("没能写出");
 });
 it("不能裁掉否定词、把程序片段拼成连续原文或将粘贴内容当作本人表态", async () => {
 	for (const [whole, piece] of [
@@ -190,14 +186,14 @@ it("撤回可以引用独立证据，即使登记正文不能展示，折叠区�
 	const detail = result.split("\n\n本次查询（")[1];
 	expect(detail).toContain(text);
 	expect(detail).toContain("2025-09-02");
-	expect(result).not.toContain("退回");
+	expect(result).not.toContain("没能写出");
 });
 it("仅回答状态可以附决定编号和卡片，不要求虚构本人引文", async () => {
 	const result = await run(async () =>
 		JSON.stringify({ answer: "还没上线。海报印刷已交回公开主干。", ids: ["C1", "D-book@1"], quotes: [] }),
 	);
 	expect(result).toContain("进了公开主干没上线");
-	expect(result).not.toContain("退回");
+	expect(result).not.toContain("没能写出");
 });
 
 it("编号里混入卡片不能免掉原话核验，带回车的完整一句可以直接引用", async () => {
@@ -230,5 +226,98 @@ it("非键入附言与本人所选在目录内分开标记", async () => {
 	);
 	const result = await run(pick, data);
 	expect(pick.mock.calls[0]?.[0]).toContain("含非键入附言");
-	expect(result).not.toContain("退回");
+	expect(result).not.toContain("没能写出");
+});
+
+it("英文句号后跟空白或结尾是句界，小数点和单词内的点不是", async () => {
+	const data = source();
+	data.words[0] = { text: "First draft. Use 1.25 mm. Keep book.pdf.", at };
+	for (const piece of ["Use 1.25 mm.", "Keep book.pdf.", "First draft."]) {
+		const pick = vi.fn(async () =>
+			JSON.stringify({ answer: `答复「${piece}」`, ids: ["W1"], quotes: [{ id: "W1", text: piece }] }),
+		);
+		expect(await run(pick, data)).toContain(`答复「${piece}」`);
+		expect(pick).toHaveBeenCalledOnce();
+	}
+	for (const piece of ["Use 1.", "25 mm.", "pdf."]) {
+		const pick = vi.fn(async () =>
+			JSON.stringify({ answer: `不应展示「${piece}」`, ids: ["W1"], quotes: [{ id: "W1", text: piece }] }),
+		);
+		expect(await run(pick, data)).not.toContain("不应展示");
+		expect(pick).toHaveBeenCalledTimes(2);
+	}
+});
+
+it("短答单独核验，各份材料也独立核验，不安全的一份不影响其他出处或触发重答", async () => {
+	const data = source();
+	const pick = vi.fn(async () => JSON.stringify({ answer: "请按图稿调整。", ids: ["C1", "D-book@1"], quotes: [] }));
+	const card = data.cards[0],
+		decision = data.decisions[0]?.versions[0];
+	if (!card || !decision) throw Error("缺少合成记录");
+	card.description = "图稿放大到130%";
+	decision.content = "修改用量表头。";
+	const result = await run(pick, data);
+	expect(result).toContain("请按图稿调整");
+	expect(result).toContain("修改用量表头");
+	expect(result).toContain("图稿放大到130%");
+	expect(pick).toHaveBeenCalledOnce();
+	const longCard = source();
+	longCard.cards[0] = { ...card, description: "说明".repeat(12500) };
+	const filtered = await run(pick, longCard);
+	expect(filtered).toContain("请按图稿调整");
+	expect(filtered).toContain("不做裁切");
+	expect(filtered).not.toContain("看板快照");
+	expect(filtered).toContain("1 份材料");
+	expect(pick).toHaveBeenCalledTimes(2);
+});
+
+it("整段答复跨句泄露仍拦截，重答后仅按两轮实际选中的编号取原文，非法编号不触发关键词补查", async () => {
+	const pick = vi
+		.fn(async () => JSON.stringify({ answer: "用量明细。占比为20%。", ids: ["W1", "C404"], quotes: [] }))
+		.mockResolvedValueOnce(JSON.stringify({ answer: "拒绝展示", ids: ["W2", "C404"], quotes: [] }));
+	const result = await run(pick);
+	expect(result).toContain("没能写出核对过的回答");
+	expect(result).toContain(a);
+	expect(result).toContain(b);
+	expect(result).not.toMatch(/20%|用量|拒绝展示|C404|不做裁切|看板快照/);
+	expect(await run(async () => JSON.stringify({ answer: "出错", ids: ["W404"], quotes: [] }))).toBe("没查到。");
+});
+
+it("直接回答里的敏感信息即使分在不同句也不能输出", async () => {
+	const pick = vi.fn(async () => JSON.stringify({ answer: "用量请看图例。图例占了45%。", ids: ["C1"], quotes: [] }));
+	const result = await run(pick);
+	expect(pick).toHaveBeenCalledTimes(2);
+	expect(result).not.toMatch(/用量|45%/);
+	expect(result).toContain("没能写出核对过的回答");
+	expect(result).toContain("海报印刷");
+});
+
+it("不能从常见英文缩写或省略号后截掉否定条件", async () => {
+	for (const prefix of ["e.g.", "i.e.", "vs.", "Dr.", "..."]) {
+		const data = source();
+		data.words[0] = { text: `不要把说明写成 ${prefix} 标记。`, at };
+		const result = await run(
+			async () => JSON.stringify({ answer: "确认「标记。」", ids: ["W1"], quotes: [{ id: "W1", text: "标记。" }] }),
+			data,
+		);
+		expect(result).toContain("没能写出核对过的回答");
+		expect(result).not.toContain("确认「标记。」");
+	}
+});
+
+it("保持总长度上限，不能因多份长材料丢失合规短答或展示不安全的片段", async () => {
+	const data = source();
+	data.words = Array.from({ length: 12 }, (_, i) => ({
+		text: `记录${i}。${"合成段落。".repeat(4500)}`,
+		at: new Date(i * 1000).toISOString(),
+	}));
+	const ids = Array.from({ length: 12 }, (_, i) => `W${i + 1}`);
+	const pick = vi
+		.fn(async () => JSON.stringify({ ids: ids.slice(6) }))
+		.mockResolvedValueOnce(JSON.stringify({ ids: ids.slice(0, 6) }));
+	const result = await run(pick, data);
+	expect(result).toContain("没能写出核对过的回答");
+	expect(result.length).toBeLessThanOrEqual(24000);
+	for (const id of ids) expect(result).toContain(`· ${id} ·`);
+	expect(result).toContain("节选");
 });

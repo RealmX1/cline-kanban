@@ -39,11 +39,7 @@ import {
 	proposeDecision,
 	type VerifiedQuoteView,
 } from "../user-intent-records/decision-ledger";
-import {
-	containsQuotaPercentage,
-	containsQuotaStatusFragment,
-	talksAboutQuotaRemainingStatus,
-} from "../user-intent-records/quota-status-talk";
+import { containsQuotaPercentage, talksAboutQuotaRemainingStatus } from "../user-intent-records/quota-status-talk";
 import {
 	createRecordsStorage,
 	ensureRecordsRoot,
@@ -74,11 +70,14 @@ import { CHIEF_CONVERSATION_SCHEMA_VERSION, type Conversation, conversationSchem
 import type { Hosting } from "./hosting";
 import {
 	type Card,
+	displayReport,
 	type LookupInput,
 	type LookupProject,
 	type LookupRecords,
+	type LookupReport,
 	type LookupSource,
-	querySource,
+	noteFiltered,
+	queryReport,
 	when,
 } from "./lookup";
 import { sentenceAt } from "./lookup-answer";
@@ -97,7 +96,7 @@ export function safeForPreview(text: string) {
 }
 
 export type { ChairReceipt, ChairRequest, LocalPort, Reading } from "../chair/protocol";
-export { containsQuotaStatusFragment };
+
 // 仅由实际运行时注入。网页类型图和模型子进程不加载部署或待办存储。
 type CardIdentity = { taskId: string; taskCreatedAt: number };
 export interface CardFacts {
@@ -128,18 +127,18 @@ export async function trialStorage(
 	const storage = createRecordsStorage(intentRoot);
 	const records = await conversationStorage(root, instanceId, false, intentRoot, readOnly);
 	sources.set(instanceId, (input) => readLookupFacts(storage, instanceId, input, facts));
+	const lookupReport = async (input: LookupInput): Promise<LookupReport> => {
+		if (!permitted([input.text, ...input.terms])) return { answer: "查询内容无法安全展示，请换用简短的业务关键词。" };
+		return queryReport(sources, input.instanceId === instanceId ? input : { ...input, pick: undefined }, {
+			catalog: safeLookupCatalog,
+			reply: safeLookupReply,
+		});
+	};
 	return {
 		...records,
+		lookupReport,
 		async lookup(input: LookupInput) {
-			if (!permitted([input.text, ...input.terms])) return "查询内容无法安全展示，请换用简短的业务关键词。";
-			const reply = await querySource(
-				sources,
-				input.instanceId === instanceId ? input : { ...input, pick: undefined },
-				{ catalog: safeLookupCatalog, reply: safeLookupReply, fragment: containsQuotaStatusFragment },
-			);
-			return safeLookupReply(reply)
-				? reply
-				: "已查所选记录，结果无法完整安全展示。请缩小关键词范围或按决定编号查询。";
+			return displayReport(await lookupReport(input));
 		},
 		async current(reference: string) {
 			const ref = parseDecisionReference(reference);
@@ -252,8 +251,11 @@ async function conversationStorage(
 			delete message.pendingChange;
 			message.reply = "这条待确认内容暂不可展示，请核对原要求。";
 		}
-		if (message.lookup && message.reply && !safeLookupReply(message.reply))
+		if (message.lookup && message.reply && !safeLookupReply(message.reply)) {
 			message.reply = "这条查证结果暂不可展示，请重新查询";
+			delete message.lookupMaterials;
+		}
+		if (message.lookupMaterials) message.lookupMaterials = message.lookupMaterials.filter(safeLookupReply);
 	}
 	const save = async (next: Conversation) => {
 		if (readOnly) throw new Error("只读模式");
@@ -352,6 +354,7 @@ export interface BoardPort {
 				outsideTrial?: { revision: string };
 				answer?: string;
 				lookup?: boolean;
+				lookupMaterials?: string[];
 				mixedQuestion?: boolean;
 				pendingChange?: Exchange["pendingChange"];
 		  }
@@ -794,7 +797,6 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 	}
 	const own = `${sha256Hex(JSON.stringify([instance, input.inputId]))}/1`;
 	const earlierQuestions = new Set(input.queryInputIds?.map((id) => `${sha256Hex(JSON.stringify([instance, id]))}/1`));
-	const filtered = "有些来源不可核实、内容受限或过长，未展示。";
 	const checks = new Map<string, boolean>();
 	// 只保留本次内存快照上的核验能力。原始来源、会话标识与正文偏移均不交给模型。
 	const checkOriginal = (u: UtteranceRecord) => (part: string) => {
@@ -835,7 +837,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 			(whole !== u.text && !safeMaterial(whole)) ||
 			[whole, question?.text ?? "", ...(question?.selected ?? []), ...(question?.options ?? [])].some(hasLocalPath)
 		) {
-			records.gaps.add(filtered);
+			noteFiltered(records, "words");
 			continue;
 		}
 		const source = u.kanbanTask;
@@ -876,6 +878,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 	const changed = (d: (typeof ledger.decisions)[number]) =>
 		d.withdrawal?.recordedAt ?? d.versions.at(-1)?.recordedAt ?? "";
 	for (const d of ledger.decisions.sort((a, b) => (Date.parse(changed(b)) || 0) - (Date.parse(changed(a)) || 0))) {
+		let withdrawal = d.withdrawal ? verified(d.decisionId, d.withdrawal.quote, 0) : undefined;
 		const versions = d.versions.map((v) => {
 			const quotes = v.quotes.map((q, i) => verified(v.reference, q, i)).filter((q) => q !== null);
 			if (
@@ -884,7 +887,16 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 				hasLocalPath(v.content) ||
 				!permitted([v.content, ...quotes.map((q) => q.text)], safeMaterial)
 			) {
-				records.gaps.add(filtered);
+				noteFiltered(records, "decisions");
+				return { reference: v.reference, status: v.status, quotes: [] };
+			}
+			if (
+				withdrawal &&
+				v === d.versions.at(-1) &&
+				!permitted([v.content, ...quotes.map((q) => q.text), withdrawal.text], safeMaterial)
+			) {
+				noteFiltered(records, "decisions");
+				withdrawal = null;
 				return { reference: v.reference, status: v.status, quotes: [] };
 			}
 			return {
@@ -899,7 +911,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 		records.decisions.push({
 			id: d.decisionId,
 			versions,
-			withdrawal: d.withdrawal ? verified(d.decisionId, d.withdrawal.quote, 0) : undefined,
+			withdrawal,
 		});
 	}
 }
@@ -913,6 +925,7 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 		task.workspaceId,
 	);
 	if (!board) throw new Error("缺少快照");
+	const cardFields = new Map<string, string[]>();
 	const releaseTargets: Parameters<CardFacts["releases"]>[1][number][] = [];
 	const waitingTargets: Parameters<CardFacts["waiting"]>[1][number][] = [];
 	const project = { instanceId: records.instanceId, workspaceId: task.workspaceId };
@@ -929,25 +942,23 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 			const id = resolveMainTaskConversationSessionId(card);
 			const summary = sessions[id];
 			const latest = summary?.agentWorkProgressEntries?.at(-1);
-			// 先核对整张卡和跨字段组合。保留题面参与过滤，但不能用题面冒充任务简介。
+			// 同一张卡的待答题面稍后才读到，复核时仍须包含原始字段，不能只看展示用的节选。
+			const fields = [
+				card.title,
+				latest?.progressText ?? "",
+				latest?.outcomeExplanation ?? "",
+				card.prompt,
+				card.taskDescription ?? "",
+				task.workspaceId,
+				card.id,
+			];
 			if (
 				card.title.length > 150 ||
 				!safeLookupReply(card.title) ||
 				!safeLookupReply(card.id) ||
-				!permitted(
-					[
-						card.title,
-						latest?.progressText ?? "",
-						latest?.outcomeExplanation ?? "",
-						card.prompt,
-						card.taskDescription ?? "",
-						task.workspaceId,
-						card.id,
-					],
-					safeMaterial,
-				)
+				!permitted(fields, safeMaterial)
 			) {
-				records.gaps.add("有些卡片内容受限或过长，未展示。");
+				noteFiltered(records, "cards");
 				continue;
 			}
 			let session: string | undefined;
@@ -971,6 +982,7 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 					column.id !== "backlog" &&
 					(liveness === "live" || liveness === "exited")
 				) {
+					cardFields.set(card.id, fields);
 					waitingTargets.push({ taskId: card.id, taskCreatedAt: card.createdAt, session: summary });
 				}
 				session =
@@ -1034,13 +1046,21 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 			return null;
 		}),
 	]);
-	for (const c of records.cards) {
+	records.cards = records.cards.filter((c) => {
 		c.release = releases?.get(c.taskId) ?? "看不出";
 		const question = waiting?.get(c.taskId);
-		if (!question) continue;
-		if (permitted([c.title, c.description ?? "", c.progress ?? "", ...question.fields, question.text], safeMaterial))
-			c.waiting = visible(question.text);
-		else records.gaps.add("有些待答问题受限，未展示。");
-	}
+		if (!question) return true;
+		const fields = cardFields.get(c.taskId);
+		if (
+			!fields ||
+			!permitted([...fields, ...question.fields, question.text], safeMaterial) ||
+			!safeLookupReply(question.text)
+		) {
+			noteFiltered(records, "cards");
+			return false;
+		}
+		c.waiting = question.text;
+		return true;
+	});
 	if (!records.cards.some((c) => c.selected)) records.gaps.add("未能核实原试用卡，进展和交付结果未知。");
 }

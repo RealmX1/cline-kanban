@@ -20,6 +20,18 @@ process.on("message", (raw) => {
 	switch (request.kind) {
 		case "pick": {
 			const records = request.catalog.split("\n").map((line) => JSON.parse(line) as string[]);
+			if (request.question.includes("合成海报")) {
+				const ids = records.filter((row) => row[0] === "原话").map((row) => row[1]);
+				process.send?.({
+					id,
+					value: JSON.stringify({
+						answer: "不可显示的回复。用量已达47%。",
+						ids: [...ids, "W404", "/private/test"],
+						quotes: [],
+					}),
+				});
+				return;
+			}
 			const matched = records.find((row) => row[0] === "原话" && row.at(-1)?.includes("目录"));
 			const text = matched?.at(-1);
 			const decision = records.find((row) => row[0] === "决定" && row[2] === "已撤回")?.[1];
