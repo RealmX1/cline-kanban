@@ -1182,6 +1182,122 @@ describe("session manager 的 Codex 原生投递", () => {
 		expect(manager.hasPendingProgrammaticTaskChatInputDelivery("conversation-1")).toBe(false);
 	});
 
+	it("延迟首发待发与异步登记期间按 Shift+Tab 不取消首发；纯 /plan 初始化按 Shift+Tab 仍取消", async () => {
+		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+		const { entry, active, write } = installSession(manager, "");
+		entry.summary.agentId = "claude";
+		Object.assign(active, { workspaceTrustBuffer: null, deferredStartupPromptText: "延迟首发正文" });
+
+		// 1. 粘贴前按 Shift+Tab：透传但不清空 deferredStartupPromptText
+		manager.writeInput("conversation-1", Buffer.from("\u001b[Z"));
+		expect(active.deferredStartupPromptText).toBe("延迟首发正文");
+		expect(active.lastUserInputAt).toBeNull();
+
+		// 2. 进入异步 beginManagedTaskPromptDelivery 期间再按 Shift+Tab：不触发 cancelled_before_delivery
+		let resolveBegin!: (value: { handle: { deliveryId: string; settle: ReturnType<typeof vi.fn> } }) => void;
+		const beginPromise = new Promise<{ handle: { deliveryId: string; settle: ReturnType<typeof vi.fn> } }>(
+			(resolve) => {
+				resolveBegin = resolve;
+			},
+		);
+		managedRecording.begin.mockReturnValueOnce(beginPromise);
+		const submitPromise = (
+			manager as unknown as { trySubmitDeferredStartupPrompt(taskId: string): Promise<boolean> }
+		).trySubmitDeferredStartupPrompt("conversation-1");
+		manager.writeInput("conversation-1", Buffer.from("\u001b[9;2:1u"));
+		const handle = { deliveryId: "deferred-shift-tab", settle: vi.fn() };
+		resolveBegin({ handle });
+		expect(await submitPromise).toBe(true);
+		expect(handle.settle).not.toHaveBeenCalled();
+
+		// 3. 粘贴后等待回车期间按 Shift+Tab：不中断回车提交
+		manager.writeInput("conversation-1", Buffer.from("\u001b[Z"));
+		await vi.advanceTimersByTimeAsync(1_600);
+		expect(write.mock.calls.some(([chunk]) => chunk === "\u001b[200~延迟首发正文\u001b[201~")).toBe(true);
+		expect(write.mock.calls.some(([chunk]) => chunk === "\r")).toBe(true);
+
+		// 4. Codex 纯 /plan 模式初始化（无正文）仍可被 Shift+Tab 取消且不登记 Queue
+		const codexManager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+		const codexSession = installSession(codexManager, "");
+		Object.assign(codexSession.active, { workspaceTrustBuffer: null, deferredStartupPromptText: "/plan" });
+		codexManager.writeInput("conversation-1", Buffer.from("\u001b[Z"));
+		expect(codexSession.active.deferredStartupPromptText).toBeNull();
+		expect(managedRecording.begin).toHaveBeenCalledTimes(1);
+	});
+
+	it("Codex 粘贴后在异步读取原生基线期间按 Shift+Tab 不取消回车", async () => {
+		// 1. Codex 带正文 /plan 首发，在 runSubmitCarriageReturnAfterPasteIngestionAttempt 清空定时器并 await readNativeAgentConversationActivity 期间按 Shift+Tab
+		const codexManager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+		const { active: codexActive, write: codexWrite } = installSession(codexManager, "");
+		Object.assign(codexActive, { workspaceTrustBuffer: null, deferredStartupPromptText: "/plan 真实首发任务" });
+		const codexHandle = { deliveryId: "codex-async-baseline-shift-tab", settle: vi.fn() };
+		managedRecording.begin.mockResolvedValueOnce({ handle: codexHandle });
+		let resolveBaseline!: (value: {
+			events: [];
+			cursor: { transport: "codex_control"; predecessorTurnId: null; seenEventIds: [] };
+		}) => void;
+		readNativeActivity.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveBaseline = resolve;
+			}),
+		);
+		expect(
+			await (
+				codexManager as unknown as { trySubmitDeferredStartupPrompt(taskId: string): Promise<boolean> }
+			).trySubmitDeferredStartupPrompt("conversation-1"),
+		).toBe(true);
+		// 触发 paste ingestion 轮询到期并进入 await readNativeAgentConversationActivity
+		await vi.advanceTimersByTimeAsync(1_600);
+		expect(codexActive.submitConfirmTimer).toBeNull();
+		expect(readNativeActivity).toHaveBeenCalledTimes(1);
+		// 在异步基线读取期间按 Shift+Tab：必须放行且不递增 submitConfirmGeneration、不结算失败
+		codexManager.writeInput("conversation-1", Buffer.from("\u001b[Z"));
+		expect(codexHandle.settle).not.toHaveBeenCalled();
+		resolveBaseline({
+			events: [],
+			cursor: { transport: "codex_control", predecessorTurnId: null, seenEventIds: [] },
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(codexWrite.mock.calls.some(([chunk]) => chunk === "\r")).toBe(true);
+		expect(codexHandle.settle).not.toHaveBeenCalled();
+	});
+
+	it.each([true, false])("热接管后的普通首发使用所属工作区登记，人工取消=%s", async (cancelled) => {
+		const adoptedManager = new TerminalSessionManager({
+			enableManagedTaskPromptDeliveryRecording: true,
+			automaticFailureContinuationWorkspaceId: "ws-adopted-codex",
+		});
+		const { entry: adoptedEntry, active: adoptedActive } = installSession(adoptedManager, "");
+		Object.assign(adoptedEntry, { restartRequest: null });
+		adoptedEntry.summary.codexNativeSessionControlEndpoint = null;
+		Object.assign(adoptedActive, { workspaceTrustBuffer: null, deferredStartupPromptText: "/plan 热接管后待发正文" });
+		const adoptedHandle = { deliveryId: "adopted-cancel", settle: vi.fn() };
+		managedRecording.begin.mockResolvedValueOnce({ handle: adoptedHandle });
+		if (cancelled) adoptedManager.writeInput("conversation-1", Buffer.from("人工打断"));
+		else {
+			const manager = adoptedManager as unknown as {
+				trySubmitDeferredStartupPrompt(taskId: string): Promise<boolean>;
+			};
+			expect(await manager.trySubmitDeferredStartupPrompt("conversation-1")).toBe(true);
+		}
+		await vi.advanceTimersByTimeAsync(0);
+		expect(managedRecording.begin).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				workspaceId: "ws-adopted-codex",
+				text: "/plan 热接管后待发正文",
+			}),
+		);
+		expect(managedRecording.begin).toHaveBeenCalledTimes(1);
+		if (!cancelled) {
+			expect(adoptedHandle.settle).not.toHaveBeenCalled();
+			return;
+		}
+		expect(adoptedHandle.settle).toHaveBeenCalledWith(
+			{ status: "delivery_failed", reason: "cancelled_before_delivery" },
+			"初始提示词在自动粘贴前因人工终端输入而取消。",
+		);
+	});
+
 	it.each([
 		{ startup: true, confirmsAutomaticInput: true },
 		{ startup: false, confirmsAutomaticInput: true },
