@@ -9,12 +9,15 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { enqueueAgentIdleGatedProgrammaticInjectionIntoQueue } from "../../../src/state/enqueue-agent-idle-gated-programmatic-injection-into-prompt-delivery-queue";
+import { claimNextQueuedTaskPromptDeliveryRunForDispatch } from "../../../src/state/queued-task-prompt-delivery-store";
 
 const testRuntimeHome = { path: "" };
 const WORKSPACE_ID = "workspace-alpha";
 vi.mock("../../../src/state/workspace-state", async (importOriginal) => ({
 	...(await importOriginal()),
 	getWorkspaceDirectoryPath: (workspaceId: string) => join(testRuntimeHome.path, "workspaces", workspaceId),
+	getWorkspacesRootPath: () => join(testRuntimeHome.path, "workspaces"),
 	listWorkspaceIndexEntries: async () => [{ workspaceId: WORKSPACE_ID, repoPath: "/repo/alpha" }],
 }));
 vi.mock("../../../src/diagnostics/tui-freeze-logger", () => ({
@@ -119,6 +122,47 @@ afterEach(async () => {
 });
 
 describe("startStalePendingTaskMessageInjectionSweepsForRuntimeLifetime（真实账本）", () => {
+	it.each(["queued", "claimed_for_dispatch"])(
+		"停机超过全部预算，账本抢先清扫也沿用 %s 的未投递过期证据",
+		async (phase) => {
+			const deadline = NOW - STALE_THRESHOLD_MS - 1;
+			await seedOrphanedAgentIdleGatedPendingRecord({
+				idempotencyKey: "expired",
+				createdAtEpochMs: deadline - HOUR_MS,
+				waitDeadlineAtEpochMs: deadline,
+			});
+			await enqueueAgentIdleGatedProgrammaticInjectionIntoQueue({
+				workspaceId: WORKSPACE_ID,
+				nowEpochMs: deadline - HOUR_MS,
+				enqueue: {
+					taskId: TASK_ID,
+					text: "等待空闲",
+					injectionSource: "automation",
+					queueEntryId: "agent-idle-gated-programmatic-injection:expired",
+					injectionLedgerIdempotencyKey: "expired",
+					agentIdleWaitDeadlineAtEpochMs: deadline,
+				},
+			});
+			if (phase === "claimed_for_dispatch") {
+				expect(
+					await claimNextQueuedTaskPromptDeliveryRunForDispatch({
+						workspaceId: WORKSPACE_ID,
+						taskId: TASK_ID,
+						sessionIncarnationId: "original",
+						turnSequence: 1,
+						nowEpochMs: deadline - 10,
+					}),
+				).not.toBeNull();
+			}
+			await sweepStalePendingTaskMessageInjectionsForAllWorkspaces();
+			expect(await readLedgerRecord("expired")).toMatchObject({
+				terminal_delivery_status: "delivery_failed",
+				submission_may_have_started: false,
+				terminal_delivery_failure_reason: "agent_never_became_idle_before_queued_delivery_deadline",
+			});
+		},
+	);
+
 	it("截止相隔数小时的两条无主门控记录：各自在自己的上界之后被判掉，后一条不必等下一次重启", async () => {
 		const nearDeadline = NOW + 10 * MINUTE_MS;
 		const farDeadline = NOW + 3 * HOUR_MS;

@@ -152,7 +152,7 @@ export function applyReceipt(
 		r.submission_may_have_started ||
 		isTaskMessageInjectionRecordPossiblyDelivered({ ...r, claude_inbox_delivery: undefined }) ||
 		row.failure === "superseded_by_later_delivery" ||
-		row.failure === "session_ended_before_delivery"
+		(row.failure === "session_ended_before_delivery" && r.submission_may_have_started !== false)
 	) {
 		row.status = "unknown";
 		row.reason = "unconfirmed";

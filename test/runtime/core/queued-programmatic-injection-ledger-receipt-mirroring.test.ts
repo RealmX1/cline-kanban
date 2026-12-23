@@ -60,9 +60,27 @@ function snapshotOf(...entries: QueuedTaskPromptDeliveryEntry[]): WorkspaceQueue
 
 describe("resolveInjectionLedgerReceiptForSettledProgrammaticInjection — 由状态推回执", () => {
 	it.each([
-		["expired", { status: "delivery_failed", reason: "agent_never_became_idle_before_queued_delivery_deadline" }],
-		["cancelled", { status: "delivery_failed", reason: "cancelled_before_delivery" }],
-		["settled_failed", { status: "delivery_failed", reason: "runtime_restarted_before_confirmation" }],
+		[
+			"expired",
+			{
+				status: "delivery_failed",
+				reason: "agent_never_became_idle_before_queued_delivery_deadline",
+				submissionMayHaveStarted: false,
+			},
+		],
+		[
+			"cancelled",
+			{ status: "delivery_failed", reason: "cancelled_before_delivery", submissionMayHaveStarted: false },
+		],
+		[
+			"settled_failed",
+			{
+				status: "delivery_failed",
+				reason: "session_ended_before_delivery",
+				submissionMayHaveStarted: false,
+				failureNote: expect.stringContaining("未写入"),
+			},
+		],
 		["settled_delivered", { status: "delivered_and_submit_confirmed", reason: null }],
 	] as const)("%s → %o", (deliveryState, expected) => {
 		expect(resolveInjectionLedgerReceiptForSettledProgrammaticInjection(entry({ deliveryState }))).toEqual(expected);
@@ -78,6 +96,8 @@ describe("resolveInjectionLedgerReceiptForSettledProgrammaticInjection — 由�
 	it("出队引擎存下的真实回执优先于按状态推", () => {
 		const settled = entry({
 			deliveryState: "settled_failed",
+			deliveryAttemptCount: 1,
+			lastAttemptedAt: NOW,
 			programmaticInjectionLedgerReceiptLink: {
 				injectionLedgerIdempotencyKey: KEY,
 				injectionSource: "rvf",
@@ -88,6 +108,24 @@ describe("resolveInjectionLedgerReceiptForSettledProgrammaticInjection — 由�
 			status: "delivery_failed",
 			reason: "human_terminal_contention_timeout",
 		});
+	});
+
+	it("已交给传输层但有原生零提交证据的失败仍可确认未写入", () => {
+		expect(
+			resolveInjectionLedgerReceiptForSettledProgrammaticInjection(
+				entry({
+					deliveryState: "settled_failed",
+					deliveryAttemptCount: 1,
+					lastAttemptedAt: NOW,
+					requiredNativeIndependentUserTurnSessionId: "native",
+					requiredNativeIndependentUserTurnSessionIncarnationId: "original",
+					nativeIndependentUserTurnSubmissionProgress: {
+						predecessorNativeTurnId: "before",
+						submissionMayHaveStartedAtEpochMs: null,
+					},
+				}),
+			),
+		).toMatchObject({ status: "delivery_failed", submissionMayHaveStarted: false });
 	});
 
 	it("人排的条目 → null（不碰账本）", () => {
@@ -115,7 +153,11 @@ describe("collectInjectionLedgerUpdatesForQueueSnapshotTransition — 一次写�
 				kind: "record_terminal_delivery_outcome",
 				taskId: TASK_ID,
 				injectionLedgerIdempotencyKey: KEY,
-				receipt: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+				receipt: {
+					status: "delivery_failed",
+					reason: "cancelled_before_delivery",
+					submissionMayHaveStarted: false,
+				},
 			},
 		]);
 	});
@@ -162,13 +204,24 @@ describe("collectInjectionLedgerUpdatesForQueueSnapshotTransition — 一次写�
 		]);
 	});
 
+	it("已交给传输层的条目随任务被丢弃，不能据缺失的过门时间判断未写", () => {
+		const inFlight = entry({ deliveryState: "handed_to_transport", deliveryAttemptCount: 1, lastAttemptedAt: NOW });
+		expect(
+			collectInjectionLedgerUpdatesForQueueSnapshotTransition(snapshotOf(inFlight), snapshotOf(), NOW),
+		).toMatchObject([{ receipt: { reason: "session_ended_before_delivery", submissionMayHaveStarted: true } }]);
+	});
+
 	it("非终态条目随任务被整条丢弃 ⇒ session_ended_before_delivery", () => {
 		expect(collectInjectionLedgerUpdatesForQueueSnapshotTransition(snapshotOf(entry()), snapshotOf(), NOW)).toEqual([
 			{
 				kind: "record_terminal_delivery_outcome",
 				taskId: TASK_ID,
 				injectionLedgerIdempotencyKey: KEY,
-				receipt: { status: "delivery_failed", reason: "session_ended_before_delivery" },
+				receipt: {
+					status: "delivery_failed",
+					reason: "session_ended_before_delivery",
+					submissionMayHaveStarted: false,
+				},
 			},
 		]);
 	});
@@ -195,7 +248,11 @@ describe("collectInjectionLedgerUpdatesForQueueSnapshotTransition — 一次写�
 				kind: "record_terminal_delivery_outcome",
 				taskId: TASK_ID,
 				injectionLedgerIdempotencyKey: KEY,
-				receipt: { status: "delivery_failed", reason: "agent_never_became_idle_before_queued_delivery_deadline" },
+				receipt: {
+					status: "delivery_failed",
+					reason: "agent_never_became_idle_before_queued_delivery_deadline",
+					submissionMayHaveStarted: false,
+				},
 			},
 		]);
 	});

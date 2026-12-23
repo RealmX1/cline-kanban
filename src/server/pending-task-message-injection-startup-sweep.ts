@@ -34,11 +34,16 @@
 // § 时序保证 1（有界收敛）与 § 时序保证 2（runtime 重启不会留下永久 pending）。
 
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
+import { resolveInjectionLedgerReceiptForSettledProgrammaticInjection } from "../core/queued-programmatic-injection-ledger-receipt-mirroring";
 import {
 	getTaskMessageInjectionLedgerPath,
 	sweepStalePendingTaskMessageInjectionsAfterRuntimeRestart,
 } from "../core/task-message-injection-ledger";
 import { logTuiFreezeError, logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
+import {
+	readWorkspaceQueuedTaskPromptDeliverySnapshot,
+	withExpiredQueuedEntriesSettled,
+} from "../state/queued-task-prompt-delivery-store";
 import { getThisRuntimeProcessInstanceId } from "../state/runtime-process-instance-heartbeat-registry";
 import { getWorkspaceDirectoryPath, listWorkspaceIndexEntries } from "../state/workspace-state";
 import { TASK_CHAT_INPUT_DELIVERY_WORST_CASE_SETTLEMENT_BUDGET_MS } from "../terminal/session-manager";
@@ -106,9 +111,26 @@ export async function sweepStalePendingTaskMessageInjectionsForAllWorkspaces(
 					nextAnswerDeliveryCheck,
 				);
 
+			const now = Date.now();
+			let snapshot: Awaited<ReturnType<typeof readWorkspaceQueuedTaskPromptDeliverySnapshot>> | undefined;
 			const result = await sweepStalePendingTaskMessageInjectionsAfterRuntimeRestart({
 				ledgerPath: getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceEntry.workspaceId)),
-				nowIso: new Date().toISOString(),
+				nowIso: new Date(now).toISOString(),
+				readQueuedReceipt: async (record) => {
+					snapshot ??= withExpiredQueuedEntriesSettled(
+						await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceEntry.workspaceId),
+						now,
+					);
+					const entry = snapshot.entriesByTaskId[record.attempt_id ?? record.task_id]?.find(
+						(item) =>
+							item.queueEntryId === record.agent_idle_gated_queue_entry_id &&
+							item.programmaticInjectionLedgerReceiptLink?.injectionLedgerIdempotencyKey ===
+								record.idempotency_key &&
+							(item.programmaticInjectionLedgerReceiptLink.injectionLedgerTaskId ?? item.taskId) ===
+								record.task_id,
+					);
+					return entry ? resolveInjectionLedgerReceiptForSettledProgrammaticInjection(entry) : null;
+				},
 				stalePendingThresholdMs:
 					TASK_CHAT_INPUT_DELIVERY_WORST_CASE_SETTLEMENT_BUDGET_MS +
 					STALE_PENDING_SWEEP_MARGIN_BEYOND_CONTRACT_CONVERGENCE_BOUND_MS,
@@ -126,7 +148,7 @@ export async function sweepStalePendingTaskMessageInjectionsForAllWorkspaces(
 				sweptCount += result.sweptCount;
 				logTuiFreezeWarning(
 					`[tui-freeze] pending-injection-swept workspaceId=${workspaceEntry.workspaceId} ` +
-						`count=${result.sweptCount} reason=runtime_restarted_before_confirmation`,
+						`count=${result.sweptCount}`,
 				);
 			}
 		} catch (error) {

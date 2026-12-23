@@ -140,8 +140,8 @@
 	},
 	"src/state/queued-task-prompt-delivery-history-archive.ts#QUEUED_TASK_PROMPT_DELIVERY_HISTORY_RECORD_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "090491e20405423fa90b80aec339952b267e740c633c42e9f15cc5933ea0d9aa",
-		"compatibleChangeReason": "排队条目新增可选字段 agentTurnFailureHoldReleasedByUserAtEpochMs（用户手动放行暂扣消息的时刻）。旧版 z.object 忽略它，新版缺省按未放行处理，历史记录只读展示不受影响。"
+		"shapeSha256": "5f496a887937fda6e9e02a7c782e4bd114baafbc4aec06aba75f6e09ce67e426",
+		"compatibleChangeReason": "排队条目新增可选的人工放行时间 agentTurnFailureHoldReleasedByUserAtEpochMs，程序消息账本链接新增可选的入队目标 waitTarget 与重启接管时间 resumedAfterRuntimeRestartAt。旧版 Zod 忽略新增字段，新版可读取旧记录，缺省按未放行处理。只追加的历史归档保持原有终态、正文与字段语义。"
 	},
 	"src/state/workspace-state.ts#INDEX_VERSION": {
 		"version": 1,
