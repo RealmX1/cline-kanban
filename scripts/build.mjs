@@ -116,6 +116,7 @@ try {
 		buildBundleIntoStagingDirectory({
 			...shared,
 			entryPoints: ["src/kanban-agent-hook-cli.ts"],
+			charset: "utf8",
 			outfile: join(distributionDirectoryPath, "kanban-agent-hook-cli.js"),
 			metafile: true,
 			banner: { js: `#!/usr/bin/env node\n${cjsShimBanner}` },

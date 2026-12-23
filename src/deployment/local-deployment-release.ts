@@ -441,6 +441,7 @@ type ReleaseSwitchInput = {
 	expected: LocalDeploymentActiveRelease | null;
 	releaseId: string;
 	assertMayWrite: (switching?: boolean) => Promise<void> | void;
+	guardPublication?: (write: () => Promise<void>) => Promise<void>;
 };
 
 function samePointer(left: LocalDeploymentActiveRelease | null, right: LocalDeploymentActiveRelease | null): boolean {
@@ -492,7 +493,9 @@ async function changeActiveRelease(
 		};
 		if (!existing) await writeDurableJson(intentPath, intent);
 		await input.assertMayWrite(true);
-		await writeDurableJson(pointerPath, intent.next);
+		const write = () => writeDurableJson(pointerPath, intent.next);
+		if (input.guardPublication) await input.guardPublication(write);
+		else await write();
 		return intent.next;
 	});
 }

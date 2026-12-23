@@ -11,6 +11,7 @@ export interface HostTaskCard {
 	workspaceId: string;
 	taskId: string;
 	taskCreatedAt: number;
+	inplace?: boolean;
 	/** 用于核对同代卡的开场消息，不写入收录进度。 */
 	initialPrompt?: string;
 	/** 独立任务草稿可能由模型生成，卡片没有保留是否手改过题面的证据。 */
