@@ -321,7 +321,11 @@ export function createTrialEvidence(target: TrialEvidenceScope) {
 			.map(
 				(e) =>
 					descriptions[e.label] +
-					(e.confirmed ? "，助理已收到" : e.attemptedAt ? "，助理接收情况未知" : "，等待交给助理"),
+					(e.confirmed
+						? "，全局 Agent 已收到"
+						: e.attemptedAt
+							? "，全局 Agent 接收情况未知"
+							: "，等待交给全局 Agent"),
 			);
 		if (state.gap) reports.push("部分回报来源待核实");
 		const received = state.events.some((e) => e.label === "initial");
@@ -329,12 +333,12 @@ export function createTrialEvidence(target: TrialEvidenceScope) {
 			reports.push(
 				state.windows[0]?.native?.observedInput
 					? "首条消息与确认的要求不符，已暂停向执行卡发消息。请核对原会话。"
-					: "还没有核实执行卡收到完整要求，暂不向它发消息。",
+					: "还没有核实执行卡收到完整要求，暂不向执行卡发消息。",
 			);
 		const older = new Map<string, number>();
 		for (const e of state.events.slice(0, -6)) {
 			if (e.confirmed) continue;
-			const status = descriptions[e.label] + (e.attemptedAt ? "，助理接收情况未知" : "，等待交给助理");
+			const status = descriptions[e.label] + (e.attemptedAt ? "，全局 Agent 接收情况未知" : "，等待交给全局 Agent");
 			older.set(status, (older.get(status) ?? 0) + 1);
 		}
 		for (const [status, count] of older) reports.push(`较早的 ${count} 条回报中，${status}`);

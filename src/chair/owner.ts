@@ -156,17 +156,20 @@ export async function installChair(
 	const workspaces = new Set(
 		[configuration.workspaceId, ...(configuration.additionalWorkspaceIds ?? [])].map((w) => key.parse(w)),
 	);
+	if (
+		configuration.trial &&
+		(configuration.trial.task.instanceId !== instanceId ||
+			configuration.trial.creator.instanceId !== instanceId ||
+			configuration.trial.task.workspaceId !== configuration.workspaceId ||
+			workspaces.size !== 1)
+	)
+		deny();
 	const root = privateDirectory(join(getRuntimeHomePath(), "chair", sha256Hex(instanceId)));
 	const admin = Symbol();
 	const authority = new RoleAuthority(root, instanceId, admin);
 	const store = createRecordsStorage(resolveUserIntentRecordsRootDirectory());
 	const journalPath = (workspace: string) =>
 		join(privateDirectory(join(root, sha256Hex(workspace))), "operations.sqlite");
-	if (
-		configuration.trial &&
-		(configuration.trial.task.workspaceId !== configuration.workspaceId || workspaces.size !== 1)
-	)
-		deny();
 	for (const workspace of workspaces) {
 		const journal = journalPath(workspace);
 		const db = openDatabase(journal, true);
@@ -319,7 +322,7 @@ export async function installChair(
 		const records = await loadTaskDecisionDependencies(store);
 		if (!configuration.trial || !selected || standing.answer !== "仍是当前版本" || standing.status !== "有效")
 			conflict();
-		trialDependency(records, configuration.trial.task, selected, beforeStart);
+		trialDependency({ instanceId, records }, configuration.trial.task, selected, beforeStart);
 		const current = answerCurrentDecision(ledger, selected.decisionId)?.current;
 		if (!current || current.quotes.some((q) => !q.verified || q.hidden)) conflict();
 		return ledger;

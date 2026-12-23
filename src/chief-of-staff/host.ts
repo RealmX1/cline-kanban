@@ -4,6 +4,7 @@ import { setImmediate as yieldToBrowser } from "node:timers/promises";
 import { type BoardPort, type LocalPort, type Reading, safeForPreview, trialStorage } from "./board-port";
 import { ConversationConnection } from "./connection";
 import { ConversationService, type Exchange } from "./conversation";
+import type { LookupTask } from "./lookup";
 import { launchModel } from "./model-process";
 import { asChange, clarification, classify, needsContext } from "./requirement";
 import { openTopics, ownership } from "./topics";
@@ -21,7 +22,7 @@ export interface HostOptions {
 	instanceId: string;
 	intentRoot: string;
 	readOnly: boolean;
-	task?: { workspaceId: string; taskId: string; taskCreatedAt: number };
+	task?: LookupTask;
 	configuredReference?: string;
 	cockpit?: () => Promise<{ status: string; checkedAt?: string } | null>;
 	accepting?: () => boolean;
@@ -82,6 +83,7 @@ function requestToContinue(m: Exchange) {
 /** 所属运行时持有正式记录及写端。子进程只持有模型私有目录和受限的推理管道。 */
 export async function launchHost(options: HostOptions): Promise<TrialHost> {
 	const { root, instanceId, intentRoot, readOnly } = options;
+	if (options.task && options.task.instanceId !== instanceId) throw new Error("试用卡与宿主的所属实例不符");
 	const store = await trialStorage(root, instanceId, intentRoot, readOnly);
 	let state = store.state;
 	let closed = false;
@@ -136,6 +138,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 	const lookup = async (message: Exchange, terms: string[], expected?: string | null) => {
 		try {
 			return await store.lookup({
+				instanceId,
 				inputId: message.inputId,
 				text: message.text,
 				terms,
@@ -145,7 +148,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				progress: await options.progress?.().catch(() => undefined),
 			});
 		} catch {
-			return "本机原话、决定或看板记录未能读全，暂时无法核实。没有查询其他机器。";
+			return "所选来源的原话、决定或看板记录未能读全，暂时无法核实。";
 		}
 	};
 	let deliveryNote = "";

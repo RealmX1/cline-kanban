@@ -197,7 +197,7 @@ it("暂停时多轮回报保留原号，重订后锁外递交，接受后断管�
 	await last.evidence.pump(last.control, resume, () => true);
 	expect(sent.size).toBe(3);
 	expect(resume).toHaveBeenCalledTimes(3);
-	expect((await last.evidence.projection()).reports.filter((r) => r.includes("助理已收到"))).toHaveLength(3);
+	expect((await last.evidence.projection()).reports.filter((r) => r.includes("全局 Agent 已收到"))).toHaveLength(3);
 	const report = (await last.control.read()).work[0].reports[0];
 	expect(await last.evidence.readBack(target.delegationId, report.id, report.source)).toBe("original");
 	expect(await last.evidence.readBack("wrong", report.id, report.source)).toBeNull();
@@ -698,7 +698,7 @@ it("进展回报按原生会话核实，模型收到后立即暂停，重签仅�
 	await next.evidence.pump(next.control, deliver, () => true);
 	expect(deliver).toHaveBeenCalledTimes(1);
 	expect((await next.control.read()).work[0].reports).toHaveLength(1);
-	expect((await next.evidence.projection()).reports).toEqual(["执行卡已登记进展，助理已收到"]);
+	expect((await next.evidence.projection()).reports).toEqual(["执行卡已登记进展，全局 Agent 已收到"]);
 });
 it("旧回报只有提交意图时单独保留未知，不阻断后来收到的原始回报", async () => {
 	const { thread, path, target, reconnect } = await fixture();
@@ -715,7 +715,7 @@ it("旧回报只有提交意图时单独保留未知，不阻断后来收到的�
 	await evidence.pump(control, deliver, () => true);
 	const view = await evidence.projection();
 	expect(view.reports[0]).toContain("未知");
-	expect(view.reports.filter((line) => line.includes("助理已收到"))).toHaveLength(2);
+	expect(view.reports.filter((line) => line.includes("全局 Agent 已收到"))).toHaveLength(2);
 });
 it("终端投递改口需原号、摘要、已确认投递及同线程的原生输入同时吻合", async () => {
 	const { thread, path, target } = await fixture();

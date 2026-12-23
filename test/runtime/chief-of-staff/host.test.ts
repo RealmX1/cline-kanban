@@ -103,6 +103,13 @@ async function send(host: TrialHost, text: string, options: Partial<Parameters<t
 	);
 	return message.inputId;
 }
+it("试用卡归属不符时先拒绝启动，无权用本机派送其他实例的改口通知", async () => {
+	const { launch, control } = await trial();
+	const foreign = { ...task, instanceId: "other" };
+	await expect(launch({ task: foreign })).rejects.toThrow("所属实例");
+	await expect(control.patrol(randomUUID(), { task: foreign, notificationId: "test" })).rejects.toThrow("所属实例");
+	expect(await readdir(root)).toEqual([]);
+});
 it("只读启动不会拉起模型、创建业务库或补写历史", async () => {
 	const { launch } = await trial();
 	const host = await launch({ readOnly: true, childEntry: "missing" });

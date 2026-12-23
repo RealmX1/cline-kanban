@@ -44,7 +44,7 @@ import {
 } from "../user-intent-records/tool-call-gate";
 import { loadUtteranceIndex, sha256Hex } from "../user-intent-records/utterance-index";
 import type { LocalPort, Reading } from "./protocol";
-import { localTrialSources, trialDependency } from "./trial-start";
+import { localTrialSources, type TrialTask, trialDependency } from "./trial-start";
 
 export const LOCAL_DELEGATION_SCHEMA_VERSION = 2;
 const key = z.string().min(1);
@@ -538,7 +538,8 @@ export class LocalControl implements LocalPort {
 		});
 		if (!registered) return;
 		const deps = await loadTaskDecisionDependencies(this.storage);
-		trialDependency(deps, work.task, ref, false);
+		const task = { ...work.task, instanceId: state.instanceId };
+		trialDependency({ instanceId: this.authority.instanceId, records: deps }, task, ref, false);
 		const pending = findPendingDecisionChanges(ledger, deps.dependencies).filter(
 			(change) => isSameDependentTask(change.task, work.task) && change.task.workspaceId === work.task.workspaceId,
 		);
@@ -559,7 +560,7 @@ export class LocalControl implements LocalPort {
 			return retire();
 		if (waiting.notified || (await this.authority.revisionAttempted(notification.notificationId)))
 			return retire("改口通知待查原回执");
-		const result = await this.patrol(waiting.id, { task: work.task, notificationId: notification.notificationId });
+		const result = await this.patrol(waiting.id, { task, notificationId: notification.notificationId });
 		if (
 			result.changes.some(
 				(change) =>
@@ -569,7 +570,9 @@ export class LocalControl implements LocalPort {
 		)
 			await retire();
 	}
-	async patrol(id?: string, first?: { task: Target; notificationId: string }) {
+	async patrol(id?: string, first?: { task: TrialTask; notificationId: string }) {
+		if (first && (!first.task.instanceId?.trim() || first.task.instanceId !== this.authority.instanceId))
+			throw new Error("通知目标的所属实例不符");
 		const targets = first ? [first.task] : (await this.read()).work.map((w) => w.task);
 		const host = this.authority.host;
 		const restricted: UserIntentHostAccess = first

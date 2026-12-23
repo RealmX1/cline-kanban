@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { TrialBar, useTrialMessageGuard } from "./trial";
+import { displayTrialNotice, isTrialNotice, TrialBar, useTrialMessageGuard } from "./trial";
 
 const rpc = vi.hoisted(() => ({ status: vi.fn(), act: vi.fn(), renew: vi.fn(async () => null) }));
 vi.mock("@/runtime/trpc-client", () => ({
@@ -59,6 +59,17 @@ function button(name: string) {
 	if (!b) throw Error(`缺少按钮 ${name}`);
 	return b;
 }
+it("兼认旧服务端的系统提示，显示新名称，不改其他消息", () => {
+	const legacy = "这张卡现在由助理管，要直接跟它说话，先结束试用。";
+	expect(isTrialNotice(legacy)).toBe(true);
+	expect(isTrialNotice("这张卡现在由助理管")).toBe(true);
+	const shown = displayTrialNotice(legacy);
+	expect(displayTrialNotice("这张卡现在由助理管。")).toBe(shown);
+	expect(shown).toContain("全局 Agent");
+	expect(shown).not.toContain("助理");
+	expect(isTrialNotice(shown)).toBe(true);
+	expect(displayTrialNotice("任务上有其他消息。")).toBe("任务上有其他消息。");
+});
 it("默认没有试用控制项", async () => {
 	rpc.status.mockResolvedValue(null);
 	await act(async () => root.render(<TrialBar />));
@@ -77,11 +88,11 @@ it("宿主未连接也展示暂停，一次确认只提交当前预览，未展�
 	await act(async () => button("重新确认").click());
 	expect(rpc.act).toHaveBeenCalledTimes(1);
 	expect(rpc.act.mock.calls[0]?.[0]).toEqual({ action: "sign", revision: paused.revision, ticket: paused.ticket });
-	expect(div.textContent).toContain("助理正在跟进");
+	expect(div.textContent).toContain("全局 Agent 正在跟进");
 	expect(button("紧急停写").disabled).toBe(false);
 	expect(button("结束试用").disabled).toBe(false);
 });
-it("任务页直接拿回原卡，不依赖助理连接，恢复发送并列出冻结消息", async () => {
+it("任务页直接拿回原卡，全局 Agent 离线时，恢复发送并列出冻结消息", async () => {
 	await act(async () => root.render(<Task />));
 	expect(rpc.status.mock.calls[0]?.[0].target).toEqual({
 		taskId: target.taskId,
@@ -89,7 +100,7 @@ it("任务页直接拿回原卡，不依赖助理连接，恢复发送并列出�
 		taskCreatedAtEpochMs: target.taskCreatedAtEpochMs,
 	});
 	expect(button("发送").disabled).toBe(true);
-	expect(div.textContent).toContain("这张卡现在由助理管，要直接跟它说话，先结束试用");
+	expect(div.textContent).toContain("这张卡由全局 Agent 管理。要直接给执行卡发消息，请先结束试用");
 	rpc.act.mockResolvedValue({
 		...paused,
 		mode: "ended",

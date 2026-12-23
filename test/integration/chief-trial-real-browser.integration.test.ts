@@ -271,16 +271,16 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 				const take = (name: string) => page.screenshot({ path: join(evidence, `${name}.png`) });
 				try {
 					await open();
-					await button("助理试用").click();
+					await button("全局 Agent 试用").click();
 					await button("仅查看").click();
 					await bar.getByText(/仅查看，不会/).waitFor();
-					await button("启动助理").click();
+					await button("启动全局 Agent").click();
 					if (!reference) await say(text);
 					await button("确认并开始这张卡").waitFor();
 					expect(await bar.textContent()).toContain(text);
 					await take("preview");
 					await button("确认并开始这张卡").click();
-					await bar.getByText("助理正在跟进", { exact: true }).waitFor();
+					await bar.getByText("全局 Agent 正在跟进", { exact: true }).waitFor();
 					const ownership = async () =>
 						(await client().runtime.getAgentSessionPtyHostDiagnostics.query()).runtimePtySessions.find(
 							(s) => s.workspaceId === workspaceId && s.conversationSessionId === task.taskId,
@@ -295,7 +295,7 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					await bar.getByText("试用已暂停，需要你重新确认").waitFor();
 					await take("paused");
 					await button("重新确认").click();
-					await bar.getByText("助理正在跟进", { exact: true }).waitFor();
+					await bar.getByText("全局 Agent 正在跟进", { exact: true }).waitFor();
 					await wait("同一执行卡保活", async () => !!(await ownership())?.nativeConversationSessionId);
 					const after = await ownership();
 					for (const key of [
@@ -308,8 +308,8 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 						expect(after?.[key]).toBe(before?.[key]);
 					}
 					await wait(
-						"回报由原助理线程接收",
-						async () => (await bar.textContent())?.includes("助理已收到") === true,
+						"原讨论中的全局 Agent 收到回报",
+						async () => (await bar.textContent())?.includes("全局 Agent 已收到") === true,
 					);
 					await take("recovered");
 					await wait(
@@ -320,6 +320,7 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					const [first] = nativeInputs(home, dir, instanceId, thread);
 					expect(first).toContain(prompt);
 					expect(first).toContain(text);
+					expect(first).toContain("## 全局 Agent 试用的现行要求");
 					expect(first).toMatch(/依据 D-[a-z0-9]{4}@1/u);
 					if (reference) expect(first).toContain(reference);
 					await page.setViewportSize({ width: 1440, height: 900 });
@@ -393,15 +394,15 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					expect(await bar.textContent()).toContain(correction);
 					await take("after-change");
 					await button("重新确认").click();
-					await bar.getByText("助理正在跟进", { exact: true }).waitFor();
+					await bar.getByText("全局 Agent 正在跟进", { exact: true }).waitFor();
 					expect((await ownership())?.nativeConversationSessionId).toBe(before?.nativeConversationSessionId);
 					expect(await notificationRecords()).toHaveLength(1);
 					await button("紧急停写").click();
 					await bar.getByText("试用已暂停，需要你重新确认").waitFor();
-					await button("停止助理").click();
+					await button("停止全局 Agent").click();
 					await page.goto(`${origin}/${workspaceId}?task=${task.taskId}`);
 					const composer = page.getByTestId("task-message-composer").filter({ visible: true }).first();
-					const blocked = composer.getByText("这张卡现在由助理管，要直接跟它说话，先结束试用。");
+					const blocked = composer.getByText("这张卡由全局 Agent 管理。要直接给执行卡发消息，请先结束试用。");
 					await blocked.waitFor();
 					const message = { taskId: task.taskId, text: "已结束校对，无需修改。请回复收到。" };
 					await expect(api.runtime.sendTaskChatMessage.mutate(message)).rejects.toThrow("先结束试用");
@@ -410,7 +411,7 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					await blocked.waitFor({ state: "detached" });
 					expect((await api.runtime.sendTaskChatMessage.mutate(message)).ok).toBe(true);
 					await open();
-					await button("助理试用").click();
+					await button("全局 Agent 试用").click();
 					await bar.getByText("试用已结束", { exact: true }).waitFor();
 					const cards = (await state()).board.columns.flatMap((c) => c.cards);
 					expect(cards).toHaveLength(2);

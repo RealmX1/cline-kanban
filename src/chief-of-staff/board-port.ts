@@ -61,7 +61,7 @@ import {
 import type { CardPort, Exchange, Opening } from "./conversation";
 import { CHIEF_CONVERSATION_SCHEMA_VERSION, type Conversation, conversationSchema } from "./conversation";
 import type { Hosting } from "./hosting";
-import { excerpt, type LookupInput, type LookupRecords, lookupQuery, renderLookup } from "./lookup";
+import { excerpt, type LookupInput, type LookupRecords, type LookupSource, lookupQuery, querySource } from "./lookup";
 import type { threadTransfer } from "./thread-transfer";
 import { ownership, type Reservation } from "./topics";
 
@@ -77,14 +77,31 @@ export function safeForPreview(text: string) {
 }
 
 export type { ChairReceipt, ChairRequest, LocalPort, Reading } from "../chair/protocol";
-export async function trialStorage(root: string, instanceId: string, intentRoot: string, readOnly: boolean) {
+export async function trialStorage(
+	root: string,
+	instanceId: string,
+	intentRoot: string,
+	readOnly: boolean,
+	additionalSources?: ReadonlyMap<string, LookupSource>,
+) {
 	if (!instanceId.trim() || !intentRoot.trim()) throw new Error("缺少原话归属");
+	const sources = new Map(additionalSources);
+	for (const id of sources.keys()) {
+		if (!id.trim() || id.trim() !== id || id === instanceId)
+			throw new Error("查询来源缺少明确的所属实例或与已有来源重复");
+	}
+	if (instanceId.trim() !== instanceId) throw new Error("原话所属实例不符");
 	const storage = createRecordsStorage(intentRoot);
 	const records = await conversationStorage(root, instanceId, false, intentRoot, readOnly);
+	sources.set(instanceId, (input) => readLookup(storage, instanceId, input));
 	return {
 		...records,
 		async lookup(input: LookupInput) {
-			return readLookup(storage, instanceId, input);
+			if (!permitted([input.text, ...input.terms])) return "查询内容无法安全展示，请换用简短的业务关键词。";
+			const reply = await querySource(sources, input);
+			return safeLookupReply(reply)
+				? reply
+				: "已查所选记录，结果无法完整安全展示。请缩小关键词范围或按决定编号查询。";
 		},
 		async current(reference: string) {
 			const ref = parseDecisionReference(reference);
@@ -610,9 +627,12 @@ function permitted(fields: string[], check = safeLookupReply) {
 }
 
 async function readLookup(storage: RecordsStorage, instance: string, input: LookupInput) {
-	const records: LookupRecords = { words: [], decisions: [], cards: [], gaps: new Set() };
+	const checked = input.task
+		? `所选项目的本机看板快照${input.progress ? "和最近试用回报" : "，无可用的试用回报"}`
+		: "未指定项目，未查卡片";
+	const scope = `本机原话索引、决定全部版本与撤回记录。${checked}。未查其他项目的卡、其他机器、未收录会话和实际部署。按编号和关键词查找，记录可能尚未更新。`;
+	const records: LookupRecords = { instanceId: instance, scope, words: [], decisions: [], cards: [], gaps: new Set() };
 	const gaps = records.gaps;
-	if (!permitted([input.text, ...input.terms])) return "查询内容无法安全展示，请换用简短的业务关键词。";
 	const coverage = await readUtteranceCoverage(storage).catch(() => null);
 	const cockpit = input.cockpit;
 	if (
@@ -633,8 +653,7 @@ async function readLookup(storage: RecordsStorage, instance: string, input: Look
 			records.cards = [];
 			gaps.add("所选项目的本机看板快照不可读，进展和交付结果未知。");
 		});
-	const reply = renderLookup(input, records);
-	return safeLookupReply(reply) ? reply : "已查本机记录，结果无法完整安全展示。请缩小关键词范围或按决定编号查询。";
+	return records;
 }
 
 async function readMemory(storage: RecordsStorage, instance: string, input: LookupInput, records: LookupRecords) {
@@ -843,11 +862,13 @@ async function readCards(input: LookupInput, records: LookupRecords) {
 					? TASK_CLOSURE_OUTCOME_LABELS[closed.details.outcome]
 					: undefined;
 			records.cards.push({
-				id: card.id,
+				instanceId: records.instanceId,
+				workspaceId: task.workspaceId,
+				taskId: card.id,
 				title: card.title,
 				selected,
 				column: stages[column.id] + (card.taskShelvingState?.isShelved ? "（已搁置）" : ""),
-				created: card.createdAt,
+				taskCreatedAt: card.createdAt,
 				updated: card.updatedAt,
 				session,
 				closure,

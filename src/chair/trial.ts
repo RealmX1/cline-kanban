@@ -84,7 +84,7 @@ export class Trial {
 	unavailable() {
 		this.invalidate();
 		this.recoveryOnly = true;
-		this.notice = "助理试用暂不可用，已禁止派送。请核对本机的试用记录。";
+		this.notice = "全局 Agent 试用暂不可用，已禁止派送。请核对本机的试用记录。";
 	}
 
 	private unconfirmedFreeze = false;
@@ -108,8 +108,8 @@ export class Trial {
 				this.admin = admin;
 			},
 			trial: {
-				task,
-				creator,
+				task: this.selectedTask,
+				creator: { ...creator, instanceId: store.selected.instanceId },
 				serialize: env.serialize,
 				live: env.live,
 				hostingReady: () => drivers.hostingReady().catch(() => false),
@@ -121,6 +121,10 @@ export class Trial {
 	private get owner() {
 		if (!this.board?.trial) decline("试用尚未接通");
 		return this.board.trial;
+	}
+	private get selectedTask() {
+		const { instanceId, task } = this.store.selected;
+		return { ...task, instanceId };
 	}
 	get connection() {
 		return this.managed && this.mode !== "active" ? undefined : this.engine?.host.connection;
@@ -333,7 +337,7 @@ export class Trial {
 				instanceId: this.store.selected.instanceId,
 				intentRoot: this.storage.rootDirectory,
 				readOnly,
-				task: this.store.selected.task,
+				task: this.selectedTask,
 				configuredReference: this.store.selected.reference,
 				cockpit: () => readCockpitProgress(this.storage),
 				accepting: () =>
@@ -448,7 +452,12 @@ export class Trial {
 			(requireCurrent && answerDecisionReferenceStanding(ledger, reference).answer !== "仍是当前版本")
 		)
 			decline("工作要求有变，需核实后再继续");
-		trialDependency(await loadTaskDecisionDependencies(this.storage), this.store.selected.task, ref, beforeStart);
+		trialDependency(
+			{ instanceId: this.admin.instanceId, records: await loadTaskDecisionDependencies(this.storage) },
+			this.selectedTask,
+			ref,
+			beforeStart,
+		);
 		return entry.current;
 	}
 	private async prepare(session: string) {
@@ -460,7 +469,12 @@ export class Trial {
 		if ((await readGateMode(this.storage.rootDirectory)) !== "block") decline("请先开启工作要求变更拦截");
 		let basis: TrialBasis | null;
 		if (!(work ? work.reference : this.store.selected.reference))
-			trialDependency(await loadTaskDecisionDependencies(this.storage), this.store.selected.task, null, true);
+			trialDependency(
+				{ instanceId: this.admin.instanceId, records: await loadTaskDecisionDependencies(this.storage) },
+				this.selectedTask,
+				null,
+				true,
+			);
 		if (work) {
 			// 保留最初的讨论与登记操作。重签不得把任务换到最近的一段闲聊。
 			const current = work.reference
@@ -478,7 +492,7 @@ export class Trial {
 			basis = (await this.engine?.host.basis(ref)) ?? null;
 		}
 		if (!basis || !safeForPreview(basis.text))
-			decline("这张卡现在要做什么？请在一条消息里完整键入要求，等助理回复后再确认。");
+			decline("这张卡现在要做什么？请在一条消息里完整键入要求，等全局 Agent 回复后再确认。");
 		// 未登记时先按首版引用的长度核验，签发后用实际引用重算。
 		if (!card.started) trialPrompt(card, basis.reference ?? "D-xxxx@1", basis.text);
 		const actions = card.started ? ["follow", "receive"] : ["bind", "register", "start", "follow", "receive"];

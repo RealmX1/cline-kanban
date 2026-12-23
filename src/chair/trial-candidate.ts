@@ -84,7 +84,7 @@ async function basis(target: TrialEvidenceScope) {
 	)
 		return null;
 	const deps = await loadTaskDecisionDependencies(storage);
-	const ref = trialDependency(deps, target, initial, false);
+	const ref = trialDependency({ instanceId: local.instanceId, records: deps }, target, initial, false);
 	if (!ref || ref.version < initial.version) return null;
 	const index = await loadUtteranceIndex(storage);
 	const ledger = await loadDecisionLedger(storage, localTrialSources(index.utterances, target.instanceId));

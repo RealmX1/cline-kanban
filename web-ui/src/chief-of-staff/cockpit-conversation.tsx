@@ -84,7 +84,7 @@ export const cockpitConversationTransport: ConversationTransport = {
 		} catch (error) {
 			if (denied(error)) throw new BrowserAccessLost();
 			if (error instanceof TRPCClientError) {
-				if (error.data?.code === "CONFLICT") throw new RejectedInput("助理正忙，请稍后再核对。");
+				if (error.data?.code === "CONFLICT") throw new RejectedInput("全局 Agent 正忙，请稍后再核对。");
 				if (error.data?.code === "PRECONDITION_FAILED")
 					throw new StaleReference("这次核对已过期，请查看当前试用状态。");
 			}

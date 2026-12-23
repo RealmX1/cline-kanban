@@ -258,11 +258,9 @@ it("投递归档缺失时只排除带完整固定声明的会话回报，保留�
 	expect(result.utterances.map((entry) => entry.messageId)).toEqual(["quote", "similar"]);
 });
 
-it("试用首轮追加的决定即使缺投递记录也不重复收为本人输入", () => {
+it.each(["全局 Agent 试用", "助理试用"])("%s 首轮追加的决定即使缺投递记录也不重复收为本人输入", (label) => {
 	const body = "只检查封面。";
-	const text =
-		body +
-		"\n\n## 助理试用的现行要求\n依据 D-abcd@2\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\n\n只检查目录。";
+	const text = `${body}\n\n## ${label}的现行要求\n依据 D-abcd@2\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\n\n只检查目录。`;
 	const first = prompt({ text });
 	expect(matchesTaskPrompt(first, body, 1)).toBe(true);
 	expect(matchesTaskPrompt(first, "其他卡", 1)).toBe(false);

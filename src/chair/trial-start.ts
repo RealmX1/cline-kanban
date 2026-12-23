@@ -24,13 +24,17 @@ export function localTrialSources(utterances: readonly UtteranceRecord[], instan
 	return utterances.filter((u) => u.agent !== "browser" || u.device === instanceId);
 }
 
-/** 和交付检查共用同一归属范围。依赖投影以卡号和创建时间聚合，遇到工作区冲突也不能放行。 */
+export type TrialTask = DependentTask & { instanceId: string };
+
+/** 旧依据投影仅在所属实例内按卡号和创建时间聚合。先核对实例，再查项目与卡代次。 */
 export function trialDependency(
-	records: Awaited<ReturnType<typeof loadTaskDecisionDependencies>>,
-	task: DependentTask,
+	source: { instanceId: string; records: Awaited<ReturnType<typeof loadTaskDecisionDependencies>> },
+	task: TrialTask,
 	selected: DecisionReference | null,
 	requireVersion: boolean,
 ) {
+	if (!source.instanceId?.trim() || source.instanceId !== task.instanceId) refuse("试用卡与依据记录的所属实例不符。");
+	const { records } = source;
 	if (records.skippedRecordCount) refuse("工作依据没有读全，请先核对。");
 	if (records.quoteDependencies.some((d) => isSameDependentTask(d.task, task)))
 		refuse("这张卡已有独立的原话依据，试用只支持一条专属决定。");
@@ -69,7 +73,7 @@ export function assertDirectTrialStart(card: RuntimeBoardCard) {
 		refuse("这张卡需要先复核。请选创建未满 24 小时且没有开启条件的卡。");
 }
 
-export const TRIAL_REQUIREMENT_HEADER = "## 助理试用的现行要求";
+export const TRIAL_REQUIREMENT_HEADER = "## 全局 Agent 试用的现行要求";
 
 // 回执按 256 KiB 分页。为消息包装、转义与参数留余量，超限时不截断正文。
 const maxBytes = 96 * 1024;

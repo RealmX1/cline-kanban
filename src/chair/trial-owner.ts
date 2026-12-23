@@ -24,11 +24,11 @@ import { sha256Hex } from "../user-intent-records/utterance-index";
 import { type Credential, openDatabase, type RoleAuthority } from "./grant";
 import type { ChairRequest } from "./protocol";
 import { TrialDeliveries } from "./trial-owner-deliveries";
-import { assertDirectTrialStart, assertTrialHandedPrompt, trialPrompt } from "./trial-start";
+import { assertDirectTrialStart, assertTrialHandedPrompt, type TrialTask, trialPrompt } from "./trial-start";
 
 export interface TrialInstallation {
-	task: DependentTask;
-	creator: DependentTask;
+	task: TrialTask;
+	creator: TrialTask;
 	isCurrent(grantId: string): boolean;
 	hostingReady(): boolean | Promise<boolean>;
 	serialize<T>(run: () => Promise<T>): Promise<T>;

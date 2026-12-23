@@ -1094,11 +1094,11 @@ export function ConversationPanel({
 					<h2 className="text-sm font-semibold tracking-tight">
 						{embedded ? (
 							<>
-								<span className="hidden min-[1100px]:inline">助理对话</span>
+								<span className="hidden min-[1100px]:inline">全局 Agent 对话</span>
 								<span className="min-[1100px]:hidden">主聊</span>
 							</>
 						) : (
-							"Chief of Staff"
+							"全局 Agent"
 						)}
 					</h2>
 					{!embedded && (
@@ -1176,7 +1176,7 @@ export function ConversationPanel({
 						{embedded && !state?.messages.length && (
 							<div className="my-auto space-y-2 px-1 text-sm leading-6 text-text-secondary">
 								<h3 className="text-base font-medium text-text-primary">
-									{unavailable ? "对话尚未接入" : online ? "从这里开始对话" : "正在连接助理…"}
+									{unavailable ? "对话尚未接入" : online ? "从这里开始对话" : "正在连接全局 Agent…"}
 								</h3>
 								<p>
 									{unavailable
@@ -1236,7 +1236,7 @@ export function ConversationPanel({
 								)}
 								<div className="mt-5 mb-2 flex items-center gap-2 text-xs text-text-secondary">
 									<Orbit size={16} className="text-orange-300" />
-									Chief of Staff · {clock(m.recordedAt)}
+									全局 Agent · {clock(m.recordedAt)}
 									{m.topic && (
 										<span className="truncate text-orange-200">
 											{m.corrects ? "更正至 " : ""}

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { safeLookupReply, trialStorage } from "../../../src/chief-of-staff/board-port";
+import { type LookupRecords, querySource } from "../../../src/chief-of-staff/lookup";
 import { runtimeBoardDataSchema, runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
 import * as workspace from "../../../src/state/workspace-state";
 import { proposeDecision, reviseDecision, withdrawDecision } from "../../../src/user-intent-records/decision-ledger";
@@ -17,9 +18,9 @@ import {
 } from "../../../src/user-intent-records/utterance-index";
 
 let root: string;
-const task = { workspaceId: "sample", taskId: "proofread", taskCreatedAt: 1 };
 const local = "studio";
-const request = (text: string, ...terms: string[]) => ({ inputId: randomUUID(), text, terms });
+const task = { instanceId: local, workspaceId: "sample", taskId: "proofread", taskCreatedAt: 1 };
+const request = (text: string, ...terms: string[]) => ({ instanceId: local, inputId: randomUUID(), text, terms });
 beforeEach(async () => {
 	root = await mkdtemp(join(tmpdir(), "lookup-"));
 	vi.stubEnv("HOME", root);
@@ -160,6 +161,86 @@ it("只读缺源仍说明查询范围，无目录写入，不能读远端项目"
 	expect(read).not.toHaveBeenCalled();
 	expect(await readdir(root)).toEqual([]);
 });
+it("查询必须明确实例。不把其他实例的同名项目同号卡回落到本机", async () => {
+	const { lookup, record } = await fixture();
+	await record("只看蓝色封面。", 4);
+	const read = vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly");
+	const input = { ...request("这张卡是蓝色吗？", "蓝色"), task };
+	for (const invalid of [
+		{ ...input, instanceId: "" },
+		{ ...input, task: { ...task, instanceId: "foreign" } },
+		{ ...input, instanceId: "foreign", task: { ...task, instanceId: "foreign" } },
+	]) {
+		const answer = await lookup(invalid);
+		expect(answer).toContain("未查询");
+		expect(answer).not.toContain("只看蓝色封面");
+	}
+	expect(read).not.toHaveBeenCalled();
+});
+it("按实例选择只读来源，同名项目的异机结果与重建卡不能冒充原卡", async () => {
+	const input = { ...request("这张卡怎么样了？"), task };
+	const card = { ...task, title: "样书校对", column: "待办", selected: true, updated: 3 };
+	const records: LookupRecords = {
+		instanceId: local,
+		scope: "样例记录",
+		words: [],
+		decisions: [],
+		cards: [card],
+		gaps: new Set(),
+	};
+	const here = vi.fn(async () => records),
+		other = vi.fn(async () => records);
+	const sources = new Map([
+		[local, here],
+		["foreign", other],
+	]);
+	expect(await querySource(sources, input)).toContain("样书校对");
+	expect(other).not.toHaveBeenCalled();
+	for (const bad of [
+		{ ...card, instanceId: "foreign" },
+		{ ...card, workspaceId: "other" },
+		{ ...card, taskCreatedAt: 2 },
+		{ ...card, selected: false, taskCreatedAt: 2 },
+		{ ...card, selected: false },
+	]) {
+		here.mockResolvedValueOnce({ ...records, cards: [bad] });
+		expect(await querySource(sources, input)).toContain("不符");
+	}
+	here.mockResolvedValueOnce({ ...records, cards: [card, card] });
+	expect(await querySource(sources, input)).toContain("不符");
+	here.mockResolvedValueOnce({ ...records, scope: " " });
+	expect(await querySource(sources, input)).not.toContain("样书校对");
+	expect(await querySource(sources, { ...input, text: "查 D-abcd@1" })).toContain("指定编号");
+	expect(records.gaps.size).toBe(0);
+	expect(await querySource(sources, input)).not.toContain("指定编号");
+	expect(
+		await querySource(sources, { ...input, instanceId: "foreign", task: { ...task, instanceId: "foreign" } }),
+	).toContain("不符");
+	expect(other).toHaveBeenCalledOnce();
+});
+it("只读适配器按显式归属和自身覆盖说明回答，不把别的来源的缺口说成本机缺口", async () => {
+	const source = vi.fn(
+		async (): Promise<LookupRecords> => ({
+			instanceId: "example",
+			scope: "已查合成会话索引。",
+			words: [],
+			decisions: [],
+			cards: [],
+			gaps: new Set(["部分合成会话未完成收录。"]),
+		}),
+	);
+	for (const id of [local, "", " ", " example"]) {
+		await expect(trialStorage(root, local, join(root, "missing"), true, new Map([[id, source]]))).rejects.toThrow(
+			"查询来源",
+		);
+	}
+	const { lookup } = await trialStorage(root, local, join(root, "missing"), true, new Map([["example", source]]));
+	const text = await lookup({ ...request("历史"), instanceId: "example" });
+	expect(source).toHaveBeenCalledOnce();
+	expect(text).toContain("合成会话索引");
+	expect(text).toContain("部分合成会话未完成收录");
+	expect(text).not.toContain("本机原话");
+});
 it("受限结果组合和绝对路径禁止展示，重新打开仍复查", async () => {
 	for (const denied of [
 		"usage limit",
@@ -269,11 +350,15 @@ it("区分本卡最近核验、当前列、同代结案和不同卡记录。不�
 	const ask = {
 		...request("本卡和其他样书卡做完了吗？", "样书", "配额"),
 		task,
-		progress: { received: true, candidate: "已核验，可交付", reports: ["进度正文", "执行卡已登记进展，助理已收到"] },
+		progress: {
+			received: true,
+			candidate: "已核验，可交付",
+			reports: ["进度正文", "执行卡已登记进展，全局 Agent 已收到"],
+		},
 	};
 	const answer = await lookup(ask);
 	expect(answer).toContain("试用卡《样书校对》 · 进行中");
-	expect(answer).toContain("执行卡已登记进展，助理已收到");
+	expect(answer).toContain("执行卡已登记进展，全局 Agent 已收到");
 	expect(answer).toContain("已核验，可交付");
 	expect(answer).toContain("交付结果 · 未知");
 	expect(answer.match(/交付已接受/gu)).toHaveLength(1);

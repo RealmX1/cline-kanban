@@ -970,7 +970,7 @@ it("新讨论保留正常回复，点击只按原输入号核对，丢回执后�
 	expect(field.value).toBe("待发的另一件事");
 });
 it.each([
-	[new RejectedInput("助理正忙"), "助理正忙"],
+	[new RejectedInput("全局 Agent 正忙"), "全局 Agent 正忙"],
 	[new StaleReference("这次核对已过期"), "这次核对已过期"],
 	[new BrowserAccessLost(), "会话已失效"],
 	[new Error("私有诊断"), "核对结果未知"],

@@ -1,11 +1,15 @@
-/** 查询只消费宿主投影。项目、卡和回执由宿主固定，检索词没有指定执行目标的能力。 */
+export type LookupProject = { instanceId: string; workspaceId: string };
+export type LookupTask = LookupProject & { taskId: string; taskCreatedAt: number };
+
+/** 查询来源、项目、卡和回执由宿主固定，检索词没有指定执行目标的能力。 */
 export type LookupInput = {
+	instanceId: string;
 	inputId: string;
 	text: string;
 	terms: string[];
 	reference?: string;
 	cockpit?: { status: string; checkedAt?: string } | null;
-	task?: { workspaceId: string; taskId: string; taskCreatedAt: number };
+	task?: LookupTask;
 	progress?: { received?: boolean; candidate: string; reports: string[] };
 };
 
@@ -17,17 +21,17 @@ type Version = {
 	shortened?: boolean;
 	quotes: Quote[];
 };
-type Card = {
-	id: string;
+type Card = LookupTask & {
 	title: string;
 	selected: boolean;
 	column: string;
-	created: number;
 	updated: number;
 	session?: string;
 	closure?: string;
 };
 export type LookupRecords = {
+	instanceId: string;
+	scope: string;
 	words: (Quote & { question?: string; composed?: boolean })[];
 	decisions: { id: string; versions: Version[]; withdrawal?: Quote | null }[];
 	cards: Card[];
@@ -35,6 +39,33 @@ export type LookupRecords = {
 	coverage?: string;
 	cockpit?: string;
 };
+
+export type LookupSource = (input: LookupInput) => Promise<LookupRecords>;
+
+/** 仅路由到明确注册的所属端。缺少归属、来源不可用或返回了其他项目的卡时，不借用别处的记录。 */
+export async function querySource(sources: ReadonlyMap<string, LookupSource>, input: LookupInput) {
+	const { instanceId, task } = input;
+	if (!instanceId?.trim() || (task && task.instanceId !== instanceId))
+		return "无法确认所选项目和卡片的所属实例，本次未查询。";
+	const read = sources.get(instanceId);
+	if (!read) return "尚未接入所选实例的记录，本次未查询。";
+	const records = await read(input);
+	if (!records.scope?.trim()) return "查询来源未说明覆盖范围，未展示结果。";
+	if (
+		records.instanceId !== instanceId ||
+		records.cards.filter((c) => c.selected).length > 1 ||
+		records.cards.some(
+			(c) =>
+				!task ||
+				c.instanceId !== task.instanceId ||
+				c.workspaceId !== task.workspaceId ||
+				c.selected !== (c.taskId === task.taskId) ||
+				(c.taskId === task.taskId && c.taskCreatedAt !== task.taskCreatedAt),
+		)
+	)
+		return "返回的记录与所选实例、项目或卡片不符，未展示。";
+	return renderLookup(input, records);
+}
 
 function when(value: number | string | null) {
 	const date = new Date(value ?? Number.NaN);
@@ -56,18 +87,18 @@ function versionText(v: Version, next: Version | undefined, score: (s: string) =
 
 function describeCard(card: Card, progress: LookupInput["progress"]) {
 	const state = [
-		`${card.selected ? "试用卡" : "同项目卡"}《${card.title}》 · ${card.column} · 创建于 ${when(card.created)}，更新于 ${when(card.updated)}`,
+		`${card.selected ? "试用卡" : "同项目卡"}《${card.title}》 · ${card.column} · 创建于 ${when(card.taskCreatedAt)}，更新于 ${when(card.updated)}`,
 		`进展 · ${card.session ?? "主会话未知"}`,
 	];
 	if (card.selected && progress) {
 		const notice = progress.reports.find(
 			(r) =>
 				r === "首条消息与确认的要求不符，已暂停向执行卡发消息。请核对原会话。" ||
-				r === "还没有核实执行卡收到完整要求，暂不向它发消息。",
+				r === "还没有核实执行卡收到完整要求，暂不向执行卡发消息。",
 		);
 		state.push(notice ?? (progress.received ? "执行卡已收到首轮要求" : "首轮接收情况未知"));
 		const reports = progress.reports.filter((r) =>
-			/^(?:执行卡已收到原要求|执行卡已收到跟进消息|执行卡已登记进展|执行卡一轮工作已结束，交付结果另行核实|执行卡出现监控事项|执行卡的监控事项已关闭)，(?:助理已收到|助理接收情况未知|等待交给助理)$/u.test(
+			/^(?:执行卡已收到原要求|执行卡已收到跟进消息|执行卡已登记进展|执行卡一轮工作已结束，交付结果另行核实|执行卡出现监控事项|执行卡的监控事项已关闭)，(?:全局 Agent 已收到|全局 Agent 接收情况未知|等待交给全局 Agent)$/u.test(
 				r,
 			),
 		);
@@ -141,9 +172,9 @@ export function excerpt(text: string, terms: string[], limit = 640) {
 	return { text: text.slice(start, end), excerpt: true };
 }
 
-export function renderLookup(input: LookupInput, records: LookupRecords) {
-	const { text, task, progress } = input;
-	const { gaps } = records;
+function renderLookup(input: LookupInput, records: LookupRecords) {
+	const { text, progress } = input;
+	const gaps = new Set(records.gaps);
 	const {
 		refs,
 		score,
@@ -211,7 +242,8 @@ export function renderLookup(input: LookupInput, records: LookupRecords) {
 	}));
 	show(recentWords ? "最近收录的原话（仅供查证）" : "已收录的原话（仅供查证）", words, 4);
 	const cards = records.cards.map((c) => ({
-		score: text.includes(c.id) || text.includes(c.title) ? 100 : c.selected && wantsSelected ? 90 : score(c.title),
+		score:
+			text.includes(c.taskId) || text.includes(c.title) ? 100 : c.selected && wantsSelected ? 90 : score(c.title),
 		body: describeCard(c, progress),
 	}));
 	if (
@@ -224,10 +256,7 @@ export function renderLookup(input: LookupInput, records: LookupRecords) {
 			cards.push({ score: 1, body: `没有按名称匹配，以下为当前试用卡。\n${describeCard(selected, progress)}` });
 	}
 	show("看板快照", cards, 3);
-	const checked = task
-		? `所选项目的本机看板快照${progress ? "和最近试用回报" : "，无可用的试用回报"}`
-		: "未指定项目，未查卡片";
-	const coverage = `本次查询（${when(Date.now())}）\n范围 · 本机原话索引、决定全部版本与撤回记录。${checked}。未查其他项目的卡、其他机器、未收录会话和实际部署。按编号和关键词查找，记录可能尚未更新。\n最近收录 · 会话 ${when(records.coverage ?? null)}，驾驶舱 ${when(records.cockpit ?? null)}。`;
+	const coverage = `本次查询（${when(Date.now())}）\n范围 · ${records.scope}\n最近收录 · 会话 ${when(records.coverage ?? null)}，驾驶舱 ${when(records.cockpit ?? null)}。`;
 	if (!sections.length) sections.push("在可查记录中未找到匹配内容。可以换一个关键词或提供原句、决定编号再查。");
 	return [coverage, ...sections, ...gaps].join("\n\n");
 }

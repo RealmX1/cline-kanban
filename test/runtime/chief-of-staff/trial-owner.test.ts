@@ -30,6 +30,7 @@ import {
 	recordTaskMessageTerminalDeliveryOutcome,
 	withTaskMessageInjectionLedgerLock,
 } from "../../../src/core/task-message-injection-ledger";
+import { readOrCreatePersistentKanbanInstanceIdentity } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { enqueueAgentIdleGatedProgrammaticInjectionIntoQueue } from "../../../src/state/enqueue-agent-idle-gated-programmatic-injection-into-prompt-delivery-queue";
 import {
 	formatDecisionReference,
@@ -108,9 +109,10 @@ async function fixture(enqueue: Parameters<typeof installChair>[1] = async () =>
 	let active: string | null = null;
 	const host = vi.fn(async () => true);
 	const serialize = async <T>(fn: () => Promise<T>) => fn();
+	const instanceId = (await readOrCreatePersistentKanbanInstanceIdentity()).persistentKanbanInstanceId;
 	const options = {
-		task,
-		creator,
+		task: { ...task, instanceId },
+		creator: { ...creator, instanceId },
 		isCurrent: (id: string) => id === active,
 		hostingReady: host,
 		serialize,
@@ -258,6 +260,7 @@ it("首轮只加当前引用与全文，完整附件保留，不能截短、夹�
 	expect(trial.prepareStart(withImage, input.reference, requirement)).toBe(text);
 	expect(() => trial.prepareStart(withImage, input.reference, requirement.slice(0, -1))).toThrow("确认");
 	expect(text).toContain(requirement);
+	expect(text).toContain(`## 全局 Agent 试用的现行要求\n依据 ${input.reference}\n`);
 	expect(text).toContain(input.reference);
 	expect(text).toContain(card.prompt);
 	expect(withImage.images).toEqual([image]);
@@ -293,15 +296,19 @@ it("只允许空依据或预登记的专属同版决定，其他会话的终端�
 	const ledger = await loadDecisionLedger(storage, current);
 	const first = ledger.decisions[0];
 	const ref = { decisionId: first.decisionId, version: 1 };
-	expect(trialDependency(await loadTaskDecisionDependencies(storage), task, null, true)).toBeNull();
+	const target = { ...task, instanceId: "here" };
+	expect(
+		trialDependency({ instanceId: "here", records: await loadTaskDecisionDependencies(storage) }, target, null, true),
+	).toBeNull();
 	await declareTaskDecisionDependencies(storage, ledger, task, [first.versions[0].reference]);
-	const records = await loadTaskDecisionDependencies(storage);
-	expect(trialDependency(records, task, ref, true)).toMatchObject(ref);
-	expect(() => trialDependency(records, task, null, true)).toThrow("其他工作依据");
-	expect(() => trialDependency(records, task, { ...ref, version: 2 }, true)).toThrow("没有答复");
-	expect(trialDependency(records, task, { ...ref, version: 2 }, false)).toMatchObject(ref);
-	expect(() => trialDependency(records, { ...task, taskId: "other" }, ref, true)).toThrow("别的工作");
-	expect(() => trialDependency(records, { ...task, workspaceId: "elsewhere" }, ref, true)).toThrow("别的工作");
+	const records = { instanceId: "here", records: await loadTaskDecisionDependencies(storage) };
+	expect(trialDependency(records, target, ref, true)).toMatchObject(ref);
+	expect(() => trialDependency(records, target, null, true)).toThrow("其他工作依据");
+	expect(() => trialDependency(records, target, { ...ref, version: 2 }, true)).toThrow("没有答复");
+	expect(trialDependency(records, target, { ...ref, version: 2 }, false)).toMatchObject(ref);
+	expect(() => trialDependency(records, { ...target, taskId: "other" }, ref, true)).toThrow("别的工作");
+	expect(() => trialDependency(records, { ...target, workspaceId: "elsewhere" }, ref, true)).toThrow("别的工作");
+	expect(() => trialDependency(records, { ...target, instanceId: "elsewhere" }, ref, true)).toThrow("所属实例");
 	const source = other[0];
 	await declareTaskUtteranceQuoteDependencies(
 		storage,
@@ -311,7 +318,7 @@ it("只允许空依据或预登记的专属同版决定，其他会话的终端�
 		() => null,
 	);
 	const withQuote = await loadTaskDecisionDependencies(storage);
-	expect(() => trialDependency(withQuote, task, ref, true)).toThrow("独立的原话");
+	expect(() => trialDependency({ instanceId: "here", records: withQuote }, target, ref, true)).toThrow("独立的原话");
 });
 
 it.each(["suspend-first", "finish-first"])("首启等待期间 %s，随时解管，旧任不得再次拉起", async (order) => {
@@ -543,13 +550,20 @@ it("重签只能沿用原委托，跨进程重读不自动取得主持权", asyn
 	await trial.attach(proof, input);
 	const ready = vi.fn<(admin: ChairAdministration) => void>();
 	const options = {
-		task,
-		creator,
+		task: { ...task, instanceId: admin.instanceId },
+		creator: { ...creator, instanceId: admin.instanceId },
 		isCurrent: (id: string) => id === ready.mock.calls[0][0].current(),
 		hostingReady: () => true,
 		serialize: <T>(run: () => Promise<T>) => run(),
 		live: () => null,
 	};
+	for (const key of ["task", "creator"] as const) {
+		const foreign = { ...options, [key]: { ...options[key], instanceId: "foreign" } };
+		await expect(
+			installChair({ workspaceId: task.workspaceId, ready, trial: foreign }, async () => {}),
+		).rejects.toThrow();
+	}
+	expect(ready).not.toHaveBeenCalled();
 	const next = await installChair({ workspaceId: task.workspaceId, ready, trial: options }, async () => {});
 	if (!next.trial) throw Error("试用未恢复");
 	expect(() => next.authorized(proof)).toThrow();
@@ -704,14 +718,17 @@ async function pendingRevision() {
 }
 
 it("首发前改口先保存，重签并核实首发后只补第一次通知，巡查失败后可接续", async () => {
-	const { id, control, reconnect, notification, key, text, enqueue, storage } = await pendingRevision();
+	const { id, control, reconnect, notification, key, text, enqueue, storage, admin } = await pendingRevision();
 	const renewed = await reconnect();
 	const patrol = vi.spyOn(renewed, "patrol").mockRejectedValueOnce(new Error("锁忙"));
 	await renewed.onInitialReceipt();
 	expect(enqueue).not.toHaveBeenCalled();
 	expect((await renewed.read()).inputs[0].awaitingInitialFor).toBeDefined();
 	await Promise.all([renewed.onInitialReceipt(), renewed.onInitialReceipt()]);
-	expect(patrol).toHaveBeenLastCalledWith(id, { task, notificationId: notification.notificationId });
+	expect(patrol).toHaveBeenLastCalledWith(id, {
+		task: { ...task, instanceId: admin.instanceId },
+		notificationId: notification.notificationId,
+	});
 	expect(enqueue).toHaveBeenCalledExactlyOnceWith(task, expect.stringContaining(text), key);
 	expect((await loadRevisionNotifications(storage))[0].sendAttempts[0].idempotencyKey).toBe(key);
 	expect((await renewed.read()).inputs[0].awaitingInitialFor).toBeUndefined();
