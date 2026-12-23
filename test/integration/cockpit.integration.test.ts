@@ -37,6 +37,7 @@ import {
 } from "../../src/core/task-message-injection-ledger";
 import { readMonitoringProjection } from "../../src/dispatched-work-monitoring/monitoring-store";
 import { pendingItemSchema } from "../../src/dispatched-work-monitoring/pending-item";
+import { upsertPairedPeerKanbanInstance } from "../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../../src/peer-kanban-instance-access/peer-kanban-instance-access-json-document-store";
 import {
 	readOrCreatePersistentKanbanInstanceIdentity,
@@ -316,6 +317,9 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 		]) {
 			const caller = runtimeAppRouter.createCaller({ ...context, ...patch }).cockpit;
 			await expect(caller.listItems({})).rejects.toMatchObject({ code: "FORBIDDEN" });
+			await expect(caller.setDevice({ owner: "aaaaaaaaaaaa", disabled: true })).rejects.toMatchObject({
+				code: "FORBIDDEN",
+			});
 			await expect(
 				caller.forward({ owner: "aaaaaaaaaaaa", request: { name: "listItems", input: {} } }),
 			).rejects.toMatchObject({ code: "FORBIDDEN" });
@@ -324,6 +328,73 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 		await expect(client.serve({ name: "listItems", input: {} })).rejects.toMatchObject({ code: "FORBIDDEN" });
 		service.dispose();
 	});
+	it("不同浏览器按台停用，设置共享且不覆盖，停用后不访问清单或长等待", async () =>
+		withIsolatedWorkspaceHome(async () => {
+			const service = createCockpitService(async () => ({ items: [], sources: [] }));
+			const { context } = browser(service);
+			const client = (session: string) =>
+				runtimeAppRouter.createCaller({
+					...context,
+					cockpitSessionId: session,
+					onCockpitSourceChange: service.invalidate,
+				}).cockpit;
+			const a = client("desk"),
+				b = client("phone");
+			const ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"];
+			try {
+				for (const id of ids)
+					await upsertPairedPeerKanbanInstance({
+						persistentKanbanInstanceId: id,
+						displayName: id,
+						grantId: id,
+						ingressBaseUrl: "http://127.0.0.1:1",
+						accessToken: randomUUID(),
+						addedAtEpochMs: 1,
+					});
+				expect((await a.devices()).peers.map((p) => p.disabled)).toEqual([false, false]);
+				await expect(a.setDevice({ owner: "unregistered", disabled: true })).rejects.toMatchObject({
+					code: "NOT_FOUND",
+				});
+				const { generation } = await a.listItems({});
+				const waiting = a.waitForSources({ revision: 0, sources: [{ owner: "", generation }] });
+				await Promise.all([
+					a.setDevice({ owner: "aaaaaaaaaaaa", disabled: true }),
+					b.setDevice({ owner: "bbbbbbbbbbbb", disabled: true }),
+				]);
+				expect(await waiting).toMatchObject({ kind: "devices" });
+				expect(await b.devices()).toMatchObject({ revision: 2, peers: [{ disabled: true }, { disabled: true }] });
+				expect(
+					await a.forward({ owner: "aaaaaaaaaaaa", request: { name: "getInboxBadgeSummary", input: null } }),
+				).toEqual({ status: "disabled" });
+				expect(await b.waitForSources({ revision: 2, sources: [{ owner: "bbbbbbbbbbbb", generation }] })).toEqual({
+					kind: "error",
+					owner: "bbbbbbbbbbbb",
+					reason: "disabled",
+				});
+				expect(await b.setDevice({ owner: "bbbbbbbbbbbb", disabled: true })).toMatchObject({ revision: 2 });
+				await upsertPairedPeerKanbanInstance({
+					persistentKanbanInstanceId: "aaaaaaaaaaaa",
+					displayName: "展厅",
+					grantId: "updated",
+					ingressBaseUrl: "http://127.0.0.1:1",
+					accessToken: randomUUID(),
+					addedAtEpochMs: 2,
+				});
+				expect((await a.devices()).peers.find((p) => p.id === "aaaaaaaaaaaa")?.disabled).toBe(false);
+				await a.setDevice({ owner: "aaaaaaaaaaaa", disabled: true });
+				await b.setDevice({ owner: "aaaaaaaaaaaa", disabled: false });
+				expect((await a.devices()).peers.find((p) => p.id === "bbbbbbbbbbbb")?.disabled).toBe(true);
+				const { revision } = await a.devices();
+				vi.spyOn(service, "waitForChange").mockRejectedValueOnce(new Error("临时不可读"));
+				expect(await a.waitForSources({ revision, sources: [{ owner: "", generation }] })).toEqual({
+					kind: "error",
+					owner: "",
+					reason: "offline",
+				});
+			} finally {
+				service.dispose();
+			}
+		}));
 	it("所属端独立拒绝缺少本人证明、来源不符、降权和项目转发", async () =>
 		withIsolatedWorkspaceHome(async () => {
 			const service = createCockpitService(async () => ({ items: [], sources: [] }));
@@ -350,6 +421,9 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 				peerCockpitBrowserSession: "a".repeat(64),
 				kanbanRequestOriginActorEvidence: evidence,
 			};
+			await expect(
+				runtimeAppRouter.createCaller(base).cockpit.setDevice({ owner: "aaaaaaaaaaaa", disabled: true }),
+			).rejects.toMatchObject({ code: "FORBIDDEN" });
 			const list = vi.spyOn(service, "listItems");
 			try {
 				const patches: Partial<RuntimeTrpcContext>[] = [

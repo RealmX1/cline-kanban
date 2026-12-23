@@ -313,6 +313,7 @@ function Detail({
 }
 // 提交和订阅可能同时断开。即使详情被卸载，核对入口也由页面保留。
 function PendingResults({
+	disabledDevice,
 	owner,
 	label,
 	online,
@@ -321,6 +322,7 @@ function PendingResults({
 	owner: string;
 	label: string;
 	online: boolean;
+	disabledDevice: boolean;
 	onChange: OnChange;
 }) {
 	const count = usePendingPeerCount(owner);
@@ -376,7 +378,10 @@ function PendingResults({
 							: `已核对回执 · ${(checked && delivery[checked.deliveryOutcome]) || "已记录"}`}
 			</span>
 			{count > 0 && checked && <span>部分已核对</span>}
-			{count > 0 && missed && (
+			{count > 0 && missed && disabledDevice && (
+				<span>未查到回执，请稍后核对。查看原事项前请在数据来源中恢复该设备。</span>
+			)}
+			{count > 0 && missed && !disabledDevice && (
 				<a className="shrink-0 underline" href={pendingPeerRequests(owner)[0]?.href}>
 					未查到，查看原事项
 				</a>
@@ -385,7 +390,7 @@ function PendingResults({
 				<button
 					className="shrink-0 underline"
 					type="button"
-					disabled={!online || checking}
+					disabled={(!online && !disabledDevice) || checking}
 					onClick={() => void check()}
 				>
 					{checking ? "核对中" : "核对处理结果"}
@@ -551,7 +556,7 @@ export function CockpitPage() {
 	}, []);
 	useEffect(() => clearAnswerDrafts, []);
 
-	const { page, slices, offline, waiting, lookupFailed, directoryReady } = useInbox(
+	const { page, slices, offline, waiting, lookupFailed, directoryReady, toggleDevice, saving, deviceError } = useInbox(
 		request,
 		anchor,
 		refresh,
@@ -560,6 +565,26 @@ export function CockpitPage() {
 		changed,
 	);
 	const paired = slices.length > 1;
+	// 其他浏览器也可能停用当前设备，清掉旧链接与带设备限定的项目筛选。
+	useEffect(() => {
+		if (
+			!slices.some(
+				(s) =>
+					s.disabled &&
+					(s.id === target?.owner || s.id === anchor?.owner || request.workspaceId?.startsWith(`${s.id}~`)),
+			)
+		)
+			return;
+		setTarget(null);
+		setAnchor(null);
+		setItem(null);
+		setPart(null);
+		setError("");
+		setFeedback("");
+		setOriginMessage(null);
+		history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
+		setRequest({ section: request.section, filter: request.filter });
+	}, [slices, target, anchor, request]);
 	const label = (owner?: string) => (paired ? slices.find((s) => s.id === (owner ?? ""))?.label : undefined);
 	const projectLabel = (key: string) => {
 		const [first, second] = key.split("~");
@@ -590,6 +615,7 @@ export function CockpitPage() {
 	const loading = waiting || (!page && !offline);
 	useEffect(() => {
 		if (denied) return;
+		if (selectedSource?.disabled) return;
 		if (target?.owner && (selectedFailure || unavailable)) {
 			setItem(null);
 			setError(`${selectedLabel ?? target.owner.slice(0, 16)} · 所属设备暂不可用，请核对连接和权限。`);
@@ -723,6 +749,7 @@ export function CockpitPage() {
 		retryDetail,
 		target,
 		unavailable,
+		selectedSource?.disabled,
 		selectedFailure,
 		selectedLabel,
 		selected,
@@ -1065,6 +1092,11 @@ export function CockpitPage() {
 						{feedback}
 					</p>
 				)}
+				{deviceError && !sourcesOpen && (
+					<p role="alert" className="px-3 py-1 text-xs text-status-orange">
+						{deviceError}
+					</p>
+				)}
 				{lookupFailed && (
 					<p role="alert" className="px-3 py-1 text-sm text-status-orange">
 						配对设备清单暂不可读
@@ -1074,7 +1106,14 @@ export function CockpitPage() {
 					{slices
 						.filter((s) => s.id)
 						.map((s) => (
-							<PendingResults key={s.id} owner={s.id} label={s.label} online={!!s.page} onChange={changed} />
+							<PendingResults
+								disabledDevice={s.disabled}
+								key={s.id}
+								owner={s.id}
+								label={s.label}
+								online={!!s.page}
+								onChange={changed}
+							/>
 						))}
 					{slices
 						.filter((s) => s.id && s.error)
@@ -1086,9 +1125,19 @@ export function CockpitPage() {
 								/* 未能保留时间。 */
 							}
 							return (
-								<p role="alert" key={s.id} className="px-3 py-1 [overflow-wrap:anywhere]">
-									{s.label} · {s.error} ·{" "}
-									{time ? `上次读取 ${new Date(time).toLocaleString()}` : "尚无成功读取时间"}
+								<p role="alert" key={s.id} className="flex items-center gap-2 px-3 py-1">
+									<span className="min-w-0 [overflow-wrap:anywhere]">
+										{s.label} · {s.error} ·{" "}
+										{time ? `上次读取 ${new Date(time).toLocaleString()}` : "尚无成功读取时间"}
+									</span>
+									<button
+										type="button"
+										className="ml-auto min-h-7 shrink-0 px-1 font-medium underline underline-offset-2 disabled:opacity-50"
+										disabled={!!saving}
+										onClick={() => void toggleDevice(s.id, true)}
+									>
+										先不看这台
+									</button>
 								</p>
 							);
 						})}
@@ -1310,32 +1359,56 @@ export function CockpitPage() {
 			<Dialog open={sourcesOpen} onOpenChange={setSourcesOpen} contentAriaDescribedBy={undefined}>
 				<DialogHeader title="数据来源" />
 				<DialogBody>
-					{slices.map((source) => (
-						<section key={source.id}>
-							{paired && <h3 className="mt-2 font-semibold">{source.label}</h3>}
-							{source.page?.sources.map((s) => (
-								<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
-									{s.workspaceId} {s.source} · {health[s.status]}{" "}
-									{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
-								</p>
-							))}
-							{source.page && (
-								<>
-									<RecentReceipts owner={source.id || undefined} onChange={changed} />
-									<Annotations
-										owner={source.id || undefined}
-										move={(href) => {
-											setSourcesOpen(false);
-											setRequest({});
-											move(href);
-										}}
-										onChange={changed}
-										projects={source.page.projects ?? []}
-									/>
-								</>
-							)}
-						</section>
-					))}
+					{deviceError && (
+						<p role="alert" className="text-sm text-status-orange">
+							{deviceError}
+						</p>
+					)}
+					{[...slices]
+						.sort((a, b) => Number(b.disabled) - Number(a.disabled))
+						.map((source) => (
+							<section key={source.id}>
+								{paired && (
+									<div className="mt-2 flex items-center gap-2">
+										<h3 className="min-w-0 flex-1 truncate font-semibold" title={source.label}>
+											{source.label}
+										</h3>
+										{source.disabled && <span className="text-xs text-text-secondary">已停用</span>}
+										{source.id && (
+											<Button
+												size="sm"
+												variant="ghost"
+												disabled={!!saving}
+												onClick={() => void toggleDevice(source.id, !source.disabled)}
+											>
+												{source.disabled ? "恢复" : "先不看这台"}
+											</Button>
+										)}
+									</div>
+								)}
+								{source.page?.sources.map((s) => (
+									<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
+										{s.workspaceId} {s.source} · {health[s.status]}{" "}
+										{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
+									</p>
+								))}
+								{source.page && (
+									<>
+										<RecentReceipts owner={source.id || undefined} onChange={changed} />
+										<Annotations
+											owner={source.id || undefined}
+											move={(href) => {
+												setSourcesOpen(false);
+												setRequest({});
+												move(href);
+											}}
+											onChange={changed}
+											projects={source.page.projects ?? []}
+										/>
+									</>
+								)}
+							</section>
+						))}
 				</DialogBody>
 			</Dialog>
 		</div>

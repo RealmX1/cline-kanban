@@ -1,19 +1,21 @@
 import type { CockpitItem, CockpitList, CockpitRead, CockpitRow, CockpitTarget } from "@runtime-contract";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { devices, PeerError } from "./entry";
-import { accessLost, type OnChange, readCockpit } from "./request";
+import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import { devices, PeerError, setDevice } from "./entry";
+import { accessLost, confirmAccess, type OnChange, readCockpit } from "./request";
 
 export type Located<T> = T & { owner?: string };
 export type Target = Located<CockpitTarget> & { conflictId?: string };
 export type DetailItem = Located<CockpitItem>;
 type Directory = Awaited<ReturnType<typeof devices>>;
 type Source = { key?: string; page?: CockpitList; error?: string };
-type Slice = { id: string; label: string } & Source;
+type Slice = { id: string; label: string; disabled?: boolean } & Source;
 type Inbox = Omit<CockpitList, "rows"> & { rows: Located<CockpitRow>[] };
-const empty: Directory = { local: "本机", peers: [] };
+const empty: Directory = { local: "本机", peers: [], revision: 0 };
 const pageSize = 50;
 class SnapshotChanged extends Error {}
 const reasons: Record<string, string> = {
+	disabled: "已停用",
 	denied: "权限不足或配对已失效",
 	old: "版本过旧，请升级",
 	incompatible: "协议版本不同，请核对两端版本",
@@ -144,6 +146,100 @@ async function readPage(
 	return { ...first, rows, offset: 0, nextOffset: page.nextOffset };
 }
 
+// 清单各自先到先显示。已就绪的来源共用一个等待请求，仍用各自的世代号续订。
+export function sourceWaiter(
+	directory: Directory,
+	signal: AbortSignal,
+	refreshDevices: (next: Directory) => void,
+	connection: (lost: boolean) => void,
+) {
+	type Waiting = { generation: string; resolve: (generation: string) => void; reject: (e: unknown) => void };
+	const waiting = new Map<string, Waiting>();
+	let active: AbortController | undefined;
+	let retry = 1000;
+	let timer: number | undefined;
+	signal.addEventListener(
+		"abort",
+		() => {
+			clearTimeout(timer);
+			active?.abort();
+			waiting.clear();
+		},
+		{ once: true },
+	);
+	function schedule(delay = 50) {
+		clearTimeout(timer);
+		if (waiting.size && !signal.aborted) timer = window.setTimeout(listen, delay);
+	}
+	async function listen() {
+		const controller = new AbortController();
+		active?.abort();
+		active = controller;
+		const options = { signal: controller.signal, context: { sendAsIndependentHttpRequest: true } };
+		const sources = Array.from(waiting, ([owner, { generation }]) => ({ owner, generation }));
+		const first = sources[0];
+		if (!first) return;
+		try {
+			const api = getRuntimeTrpcClient(null).cockpit;
+			// 重新连通后，不等下一次失效通知或空闲超时才解除只读。
+			if (retry > 1000) {
+				const next = await readCockpit(() => api.devices.mutate(undefined, options));
+				if (controller.signal.aborted) return;
+				connection(false);
+				if (JSON.stringify(next) !== JSON.stringify(directory)) {
+					refreshDevices(next);
+					return;
+				}
+			}
+			const event = directory.peers.length
+				? await readCockpit(() => api.waitForSources.mutate({ revision: directory.revision, sources }, options))
+				: {
+						kind: "source" as const,
+						owner: "",
+						generation: await readCockpit(() =>
+							api.waitForChange.mutate({ generation: first.generation }, options),
+						),
+					};
+			if (controller.signal.aborted) return;
+			retry = 1000;
+			connection(false);
+			if (event.kind === "devices") {
+				refreshDevices(event.directory);
+				return;
+			}
+			const entry = waiting.get(event.owner);
+			if (!entry) return;
+			if (event.kind === "source" && event.generation === entry.generation) {
+				// 同世代超时，其他来源也从上一次读到的世代续等。
+				for (const other of waiting.values()) other.resolve(other.generation);
+				waiting.clear();
+				return;
+			}
+			waiting.delete(event.owner);
+			if (event.kind === "error") entry.reject(new PeerError(event.reason));
+			else entry.resolve(event.generation);
+			// 给变化端的 180ms 合并和重读留时间，不阻塞其他端的长期等待。
+			schedule(event.kind === "source" ? 400 : 50);
+		} catch (e) {
+			if (controller.signal.aborted) return;
+			if (directory.peers.length && !accessLost(e)) {
+				// 整个同源请求失败无法归因给某个对端。保留各端内容和世代，仅重试合并等待。
+				connection(true);
+				schedule(retry);
+				retry = Math.min(20000, retry * 2);
+				return;
+			}
+			for (const entry of waiting.values()) entry.reject(e);
+			waiting.clear();
+		}
+	}
+	return (owner: string, generation: string) =>
+		new Promise<string>((resolve, reject) => {
+			waiting.set(owner, { generation, resolve, reject });
+			schedule();
+		});
+}
+
 export function useInbox(
 	request: CockpitRead,
 	target: Target | null,
@@ -154,29 +250,65 @@ export function useInbox(
 ) {
 	const [directory, setDirectory] = useState(empty);
 	const [lookupFailed, setLookupFailed] = useState(false);
+	const [connectionLost, connection] = useState(false);
 	const [directoryReady, ready] = useState(false);
 	const refreshed = useRef({ refresh: 0, change: 0 });
 	const [data, setData] = useState<Record<string, Source>>({});
 	const [wake, setWake] = useState(0);
+	const [saving, setSaving] = useState<string>();
+	const [deviceError, setDeviceError] = useState("");
+	const directoryRead = useRef(0);
+	const applyDirectory = (d: Directory) => {
+		directoryRead.current++;
+		// 等待通知和设置回包可能同时到达，旧请求不能回退已更新的目录。
+		setDirectory((prev) =>
+			(prev !== directory && prev.revision > d.revision) || JSON.stringify(prev) === JSON.stringify(d) ? prev : d,
+		);
+		setLookupFailed(false);
+		ready(true);
+	};
+	useEffect(() => {
+		const visible = new Set(["", ...directory.peers.filter((p) => !p.disabled).map((p) => p.id)]);
+		setData((prev) =>
+			Object.keys(prev).every((id) => visible.has(id))
+				? prev
+				: Object.fromEntries(Object.entries(prev).filter(([id]) => visible.has(id))),
+		);
+	}, [directory]);
+	async function toggleDevice(owner: string, disabled: boolean) {
+		if (saving) return;
+		setDeviceError("");
+		setSaving(owner);
+		try {
+			const updated = await setDevice(owner, disabled);
+			applyDirectory(updated);
+		} catch (e) {
+			if (accessLost(e)) await confirmAccess(e, changed);
+			setDeviceError("暂时无法确认设备设置，请刷新核对。");
+		} finally {
+			setSaving(undefined);
+		}
+	}
 	useEffect(() => {
 		if (denied) return;
 		let active = true;
-		const read = () =>
+		const read = () => {
+			const id = ++directoryRead.current;
 			void devices()
 				.then((d) => {
-					if (!active) return;
-					setDirectory((prev) => (JSON.stringify(prev) === JSON.stringify(d) ? prev : d));
-					ready(true);
-					setLookupFailed(false);
+					if (!active || directoryRead.current !== id) return;
+					applyDirectory(d);
+					setDeviceError("");
 				})
 				.catch((e) => {
-					if (!active) return;
+					if (!active || directoryRead.current !== id) return;
 					if (accessLost(e)) changed("accessLost");
 					else {
 						ready(true);
 						setLookupFailed(true);
 					}
 				});
+		};
 		if (!document.hidden) read();
 		const timer = window.setInterval(() => {
 			if (!document.hidden) read();
@@ -192,6 +324,7 @@ export function useInbox(
 		};
 	}, [denied, changed, refresh, wake]);
 	const key = JSON.stringify([request, target?.owner, target?.itemId, target?.conflictId]);
+	const enabled = useMemo(() => directory.peers.filter((p) => !p.disabled), [directory]);
 	const [loaded, setLoaded] = useState("");
 	const anchored = data[target?.owner ?? ""];
 	const pivot =
@@ -200,10 +333,10 @@ export function useInbox(
 	const [limit, setLimit] = useState<{ key: string; time: number }>();
 	const through = limit?.key === key ? limit.time : undefined;
 	useEffect(() => {
-		if (!pivot || !directory.peers.length || through === timestamp(pivot)) return;
+		if (!pivot || !enabled.length || through === timestamp(pivot)) return;
 		if (Object.values(data).some((s) => s.key === key && s.page && s.page.nextOffset !== null))
 			setLimit({ key, time: timestamp(pivot) });
-	}, [key, through, pivot, data, directory]);
+	}, [key, through, pivot, data, enabled]);
 	useEffect(() => {
 		if (denied) {
 			setData({});
@@ -215,6 +348,7 @@ export function useInbox(
 		const controller = new AbortController();
 		const { signal } = controller;
 		const timers = new Set<number>();
+		const wait = sourceWaiter(directory, signal, applyDirectory, connection);
 		function later(fn: () => void, ms: number) {
 			const timer = window.setTimeout(() => {
 				timers.delete(timer);
@@ -232,12 +366,13 @@ export function useInbox(
 							id,
 							{ ...request, refresh: force || manual },
 							target,
-							!!directory.peers.length,
+							!!enabled.length,
 							signal,
 							through,
 						));
 					if (signal.aborted) return;
 					if (!existing) {
+						if (!id) connection(false);
 						if (id)
 							try {
 								localStorage.setItem(`cockpit.lastRead.${id}`, String(Date.now()));
@@ -249,15 +384,7 @@ export function useInbox(
 					}
 					retry = 2000;
 					if (document.hidden || !page.generation) return;
-					const generation = await readCockpit(
-						(c) =>
-							c.waitForChange.mutate(
-								{ generation: page.generation },
-								{ signal, context: { sendAsIndependentHttpRequest: true } },
-							),
-						false,
-						id || undefined,
-					);
+					const generation = await wait(id, page.generation);
 					if (signal.aborted) return;
 					// 同世代只续订，部分来源不可用时下次空闲再取。最后读取时间只记清单成功返回。
 					if (generation === page.generation)
@@ -289,22 +416,39 @@ export function useInbox(
 			void load();
 		}
 		watch("");
-		for (const p of directory.peers) watch(p.id);
+		for (const p of enabled) watch(p.id);
 		return () => {
 			controller.abort();
 			for (const timer of timers) clearTimeout(timer);
 		};
-	}, [directory, request, target, refresh, change, denied, changed, wake, key, through]);
+	}, [directory, enabled, request, target, refresh, change, denied, changed, wake, key, through]);
 	const slices = useMemo(() => {
 		const source = (id: string) => (data[id]?.key === key ? data[id] : undefined);
 		return [
-			{ id: "", label: directory.local, ...source("") },
-			...directory.peers.map((p) => ({ ...p, ...source(p.id) })),
+			{ id: "", label: directory.local, disabled: false, ...source("") },
+			...directory.peers.map((p) => ({ ...p, ...(!p.disabled ? source(p.id) : {}) })),
 		];
 	}, [data, directory, key]);
 	const page = useMemo(
-		() => (loaded !== key ? null : mergeInbox(slices, request, target)),
+		() =>
+			loaded !== key
+				? null
+				: mergeInbox(
+						slices.filter((s) => !s.disabled),
+						request,
+						target,
+					),
 		[loaded, key, slices, request, target],
 	);
-	return { page, slices, directoryReady, offline: !!data[""]?.error, lookupFailed, waiting: loaded !== key };
+	return {
+		page,
+		slices,
+		directoryReady,
+		toggleDevice,
+		saving,
+		deviceError,
+		offline: !!data[""]?.error || connectionLost,
+		lookupFailed,
+		waiting: loaded !== key,
+	};
 }

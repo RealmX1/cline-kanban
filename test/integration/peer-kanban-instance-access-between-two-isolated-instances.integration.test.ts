@@ -280,7 +280,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	const droppedResponses: string[] = [];
 	const calls: string[] = [];
 	const interrupt = new Set<string>();
-	const faults = { legacy: false, offline: false };
+	const faults = { legacy: false, offline: false, holdNextWait: false };
 	const server = createHttpServer((request, response) => {
 		const chunks: Buffer[] = [];
 		request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -297,11 +297,14 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 					if (value === undefined || ["host", "connection", "content-length"].includes(name)) continue;
 					headers[name] = Array.isArray(value) ? value.join(", ") : value;
 				}
-				const dropCockpit =
-					procedurePath === "cockpit.serve" &&
-					proceduresWhoseNextResponseIsDropped.delete(
-						`cockpit.serve.${JSON.parse(Buffer.concat(chunks).toString()).name}`,
-					);
+				const operation =
+					procedurePath === "cockpit.serve" ? JSON.parse(Buffer.concat(chunks).toString()).name : null;
+				// 暂挂下一次等待，排除所属端文件变化先唤醒的竞态。停用后由来访端中止连接。
+				if (faults.holdNextWait && operation === "waitForChange") {
+					faults.holdNextWait = false;
+					return;
+				}
+				const dropCockpit = operation && proceduresWhoseNextResponseIsDropped.delete(`cockpit.serve.${operation}`);
 				const upstream = await fetch(`${ingressBaseUrl}${request.url ?? "/"}`, {
 					method: request.method,
 					headers,
@@ -543,7 +546,8 @@ describe(
 					).chromium.launch({ headless: true })
 				: null;
 			try {
-				const page = await browser?.newPage({ viewport: { width: 1340, height: 800 } });
+				const desktop = await browser?.newContext({ viewport: { width: 1340, height: 800 } });
+				const page = await desktop?.newPage();
 				const shot = async (name: string) => {
 					const dir = process.env.KANBAN_COCKPIT_SCREENSHOTS;
 					if (dir && page) await page.screenshot({ path: join(dir, `${name}.png`) });
@@ -681,14 +685,41 @@ describe(
 						.first()
 						.waitFor();
 					await shot("disconnected");
+					await page.getByRole("alert").getByRole("button", { name: "先不看这台" }).click();
+					await page.getByRole("alert").filter({ hasText: "连接中断" }).waitFor({ state: "hidden" });
+					expect((await left.cockpit.devices.mutate()).peers[0]?.disabled).toBe(true);
+					expect((await list()).status).toBe("disabled");
+					await shot("disabled-unknown");
 					await page.getByRole("button", { name: /等你决定/ }).click();
 					await page.getByRole("heading", { name: first.record.questionMarkdown }).waitFor();
 					proxy.faults.offline = false;
+					await page.getByRole("button", { name: "核对处理结果" }).click();
 					await page
 						.getByText(/已核对回执/)
 						.first()
 						.waitFor();
 				}
+				if (!page) {
+					const previous = await remote();
+					proxy.faults.holdNextWait = true;
+					const { revision } = await left.cockpit.devices.mutate();
+					const wait = left.cockpit.waitForSources.mutate({
+						revision,
+						sources: [{ owner, generation: previous.generation }],
+					});
+					await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+						context,
+						{
+							waitedForDescription: "配对链路已收到只含对端的长等待",
+							softDeadlineMsExpectedOnUncontendedHost: 3000,
+							hardDeadlineMsOnlyExplainedByRealHangOrRegression: 12000,
+						},
+						() => !proxy.faults.holdNextWait,
+					);
+					await left.cockpit.setDevice.mutate({ owner, disabled: true });
+					expect(await wait).toMatchObject({ kind: "devices", directory: { peers: [{ disabled: true }] } });
+				}
+				expect((await list()).status).toBe("disabled");
 				const receipt = await check(answer);
 				expect(receipt).toMatchObject({
 					status: "ok",
@@ -698,6 +729,7 @@ describe(
 					status: "ok",
 					data: { requestId: answer.requestId, result: "recorded" },
 				});
+				await left.cockpit.setDevice.mutate({ owner, disabled: false });
 				expect((await detail()).section).toBe("handled");
 				expect(
 					(await right.cockpit.listItems.mutate({ section: "handled", refresh: true })).rows.some(
@@ -776,6 +808,33 @@ describe(
 						.first()
 						.waitFor();
 					await shot("old");
+					assert(browser);
+					const phone = await browser.newPage({ viewport: { width: 360, height: 740 } });
+					try {
+						await phone.goto(`${origin(a)}/?view=cockpit`);
+						await phone.getByRole("alert").filter({ hasText: "版本过旧" }).waitFor();
+						const board = await page.context().newPage();
+						await board.goto(origin(a));
+						await board
+							.getByRole("link", { name: /驾驶舱 ≥1/ })
+							.first()
+							.waitFor();
+						await page.getByRole("alert").getByRole("button", { name: "先不看这台" }).click();
+						await board.getByRole("link", { name: "驾驶舱 1", exact: true }).first().waitFor();
+						await board.close();
+						await phone.getByRole("alert").filter({ hasText: "版本过旧" }).waitFor({ state: "hidden" });
+						await phone.getByRole("button", { name: "清单", exact: true }).click();
+						await phone.getByRole("button", { name: /等你决定\s*1$/ }).waitFor();
+						await phone.getByRole("button", { name: "数据来源、回执与标注" }).last().click();
+						await phone.getByText("已停用").waitFor();
+						await phone.getByRole("button", { name: "恢复", exact: true }).scrollIntoViewIfNeeded();
+						if (artifacts)
+							await phone.screenshot({ path: join(artifacts, "disabled-mobile.png"), animations: "disabled" });
+						await phone.getByRole("button", { name: "恢复", exact: true }).click();
+						await page.getByRole("alert").filter({ hasText: "版本过旧" }).waitFor();
+					} finally {
+						await phone.close();
+					}
 				}
 				proxy.faults.legacy = false;
 				await right.peerInstanceAccess.setGrantPermissionLevel.mutate({
@@ -846,6 +905,23 @@ describe(
 								.first()
 								.waitFor();
 							await shot("mixed");
+							await page
+								.getByRole("alert")
+								.filter({ hasText: "旧印厂" })
+								.getByRole("button", { name: "先不看这台" })
+								.click();
+							await page.getByRole("alert").filter({ hasText: "旧印厂" }).waitFor({ state: "hidden" });
+							await page.getByRole("button", { name: "清单", exact: true }).click();
+							await page.getByRole("button", { name: /等你决定\s*1$/ }).waitFor();
+							await page.getByRole("button", { name: /已处理.*2/ }).waitFor();
+							await shot("mixed-disabled");
+							await page.close();
+							await a.stopRuntimeTerminatingHostedSessions();
+							await a.restartRuntime();
+							const restarted = await port(a);
+							const visible = await restarted.cockpit.devices.mutate();
+							expect(visible.peers.find((p) => p.id === oldPair.owningInstanceId)?.disabled).toBe(true);
+							expect(visible.peers.find((p) => p.id === owner)?.disabled).toBe(false);
 						} finally {
 							await previous.stopRuntimeTerminatingHostedSessions();
 						}

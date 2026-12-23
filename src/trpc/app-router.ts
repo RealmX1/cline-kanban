@@ -14,7 +14,15 @@ import { type TrialApi, trialAction, trialTarget } from "../chair/trial-contract
 import type { ConversationConnection } from "../chief-of-staff/connection";
 import { submission as conversationSubmission } from "../chief-of-staff/conversation";
 import type { ClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
-import { cockpitDevices, cockpitForward, forwardCockpit, isCockpitRead, serveCockpit } from "../cockpit/peer";
+import {
+	cockpitDevices,
+	cockpitForward,
+	forwardCockpit,
+	isCockpitRead,
+	serveCockpit,
+	setCockpitDevice,
+	waitForCockpitSources,
+} from "../cockpit/peer";
 import { agentSessionPtyHostDiagnosticsSchema } from "../core/agent-session-pty-host-diagnostics-contract";
 import {
 	getNativeBaseSystemPromptUnsupportedReason,
@@ -265,6 +273,7 @@ import {
 	cockpitAnnotationsSchema,
 	cockpitConflictSchema,
 	cockpitConflictTargetSchema,
+	cockpitDeviceChangeSchema,
 	cockpitDraftSchema,
 	cockpitHandleSchema,
 	cockpitItemSchema,
@@ -277,6 +286,7 @@ import {
 	cockpitReceiptSchema,
 	cockpitRegistrationSchema,
 	cockpitResultRequestSchema,
+	cockpitSourcesWaitSchema,
 	cockpitSummarySchema,
 	cockpitTargetSchema,
 	globalMarkdownDraftCreateInputSchema,
@@ -2695,6 +2705,15 @@ const conversationRouter = t.router({
 // 私有查询使用 POST，避免目标及证据引用进入请求 URL。
 const cockpitRouter = t.router({
 	devices: cockpitProcedure.mutation(() => cockpitDevices()),
+	setDevice: cockpitProcedure.input(cockpitDeviceChangeSchema).mutation(async ({ ctx, input }) => {
+		if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
+		await setCockpitDevice(ctx.cockpit, input);
+		return cockpitDevices();
+	}),
+	waitForSources: cockpitProcedure.input(cockpitSourcesWaitSchema).mutation(({ ctx, input, signal }) => {
+		if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
+		return waitForCockpitSources(ctx.cockpit, input, ctx.cockpitSessionId, signal);
+	}),
 	forward: cockpitProcedure.input(cockpitForward).mutation(({ ctx, input, signal }) => {
 		if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
 		return forwardCockpit(input, ctx.cockpitSessionId, signal);

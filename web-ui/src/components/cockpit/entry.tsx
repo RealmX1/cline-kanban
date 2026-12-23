@@ -38,7 +38,6 @@ function remote(client: Client, owner: string) {
 	}
 	return {
 		listItems: method("listItems"),
-		waitForChange: method("waitForChange"),
 		getItem: method("getItem"),
 		getConflict: method("getConflict"),
 		getEvidence: method("getEvidence"),
@@ -76,7 +75,22 @@ async function readDevices() {
 	const data = await getRuntimeTrpcClient(null).cockpit.devices.mutate(undefined, {
 		context: { sendAsIndependentHttpRequest: true },
 	});
-	return data?.peers ? data : { local: "本机", peers: [] };
+	return data?.peers ? data : { local: "本机", peers: [], revision: 0 };
+}
+
+const visibilityChannel = "cockpit.device-visibility";
+export async function setDevice(owner: string, disabled: boolean) {
+	await cockpitClient();
+	const result = await getRuntimeTrpcClient(null).cockpit.setDevice.mutate(
+		{ owner, disabled },
+		{ context: { sendAsIndependentHttpRequest: true } },
+	);
+	if (typeof BroadcastChannel !== "undefined") {
+		const channel = new BroadcastChannel(visibilityChannel);
+		channel.postMessage("refresh");
+		channel.close();
+	}
+	return result;
 }
 
 export function CockpitEntry({ compact = false }: { compact?: boolean }) {
@@ -84,6 +98,8 @@ export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 	useEffect(() => {
 		let active = true;
 		let revision = 0;
+		let lastDirectory: string | undefined;
+		let paired: boolean | undefined;
 		async function refresh() {
 			const current = ++revision;
 			try {
@@ -95,10 +111,16 @@ export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 				};
 				let waiting = 0;
 				show();
-				const { peers } = await devices().catch(() => {
+				const directory = await devices().catch(() => {
 					partial = true;
 					return { peers: [] };
 				});
+				if (!active || current !== revision) return;
+				if ("revision" in directory) {
+					lastDirectory = JSON.stringify(directory);
+					paired = !!directory.peers.length;
+				}
+				const peers = directory.peers.filter((p) => !p.disabled);
 				waiting = peers.length;
 				show();
 				await Promise.all(
@@ -107,8 +129,8 @@ export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 							const summary = await (await cockpitClient(false, p.id)).getInboxBadgeSummary.mutate();
 							sum += summary.counts.pending;
 							partial ||= !summary.complete;
-						} catch {
-							partial = true;
+						} catch (e) {
+							if (!(e instanceof PeerError && e.reason === "disabled")) partial = true;
 						}
 						waiting--;
 						show();
@@ -120,9 +142,27 @@ export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 		}
 		void refresh();
 		window.addEventListener("focus", refresh);
+		const visible = () => {
+			if (!document.hidden && paired !== false) void refresh();
+		};
+		document.addEventListener("visibilitychange", visible);
+		const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(visibilityChannel) : null;
+		channel?.addEventListener("message", refresh);
+		// 其他浏览器接不到同源广播，仅在前台低频核对本机设置版本。
+		const timer = window.setInterval(() => {
+			if (document.hidden || paired === false) return;
+			void devices()
+				.then((next) => {
+					if (active && JSON.stringify(next) !== lastDirectory) void refresh();
+				})
+				.catch(() => undefined);
+		}, 45000);
 		return () => {
 			active = false;
+			window.clearInterval(timer);
+			channel?.close();
 			window.removeEventListener("focus", refresh);
+			document.removeEventListener("visibilitychange", visible);
 		};
 	}, []);
 	return (
