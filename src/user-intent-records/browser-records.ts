@@ -16,7 +16,7 @@ import {
 } from "./records-storage";
 import type { UtteranceRecord } from "./utterance-index";
 
-export const BROWSER_UTTERANCE_SCHEMA_VERSION = 4;
+export const BROWSER_UTTERANCE_SCHEMA_VERSION = 5;
 const id = z
 	.string()
 	.max(256)
@@ -38,7 +38,7 @@ const question = z
 	.refine((q) => q.selected.every((label) => !!label.trim() && q.options.includes(label)));
 const browserRecordSchema = z
 	.object({
-		v: z.union([z.literal(2), z.literal(3), z.literal(BROWSER_UTTERANCE_SCHEMA_VERSION)]),
+		v: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(BROWSER_UTTERANCE_SCHEMA_VERSION)]),
 		answerPrompt: z.string().nullable().optional(),
 		commentTarget: z
 			.strictObject({
@@ -62,14 +62,20 @@ const browserRecordSchema = z
 		entries: z
 			.array(
 				z
-					.object({ text: z.string(), composed: z.boolean(), question: question.optional() })
+					.object({
+						text: z.string(),
+						voice: z.literal(true).optional(),
+						composed: z.boolean(),
+						question: question.optional(),
+					})
 					.strict()
 					.refine((e) => e.text.trim() !== "" || !!e.question?.selected.length),
 			)
 			.min(1),
 	})
 	.strict()
-	.refine((r) => r.v === 4 || r.openedFromInstanceId === undefined)
+	.refine((r) => !r.entries.some((entry) => entry.voice) || (r.v === 5 && r.kind === "comment"))
+	.refine((r) => r.v >= 4 || r.openedFromInstanceId === undefined)
 	.refine((r) => (r.v === 2 ? !r.commentTarget : (r.kind === "comment") === !!r.commentTarget))
 	.refine((r) =>
 		r.kind === "answer"
@@ -135,6 +141,7 @@ export async function collectBrowserRecord(
 	if (!validated.success) throw new BrowserRecordError("invalid", "本人证据格式不符");
 	// 未携带打开设备的本机记录继续使用第三版，避免仅因本机使用就阻断旧版回读。
 	const record = validated.data;
+	if (record.v === 5 && !record.entries.some((e) => e.voice)) record.v = 4;
 	if (record.v === 4 && !record.openedFromInstanceId) record.v = 3;
 	if (evidence.actor !== "verified_browser" || record.browserSessionId !== evidence.sessionId)
 		throw new BrowserRecordError("invalid", "缺少本人操作证据");
@@ -219,6 +226,7 @@ export async function readBrowserUtterances(storage: RecordsStorage) {
 				dedupKey: `browser#${messageId}`,
 				kind: q?.selected.length ? "option_answer" : "typed",
 				channel: q ? "structured_question" : "kanban_page_message",
+				...(entry.voice ? { inputMethod: "voice" as const } : {}),
 				utteredAt: at,
 				text,
 				textSha256: digest(text),

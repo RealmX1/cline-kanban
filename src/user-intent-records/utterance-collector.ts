@@ -149,6 +149,8 @@ function toClassificationDelivery(
 	const label = delivery.sourceLabel?.split(" · ").at(-1) ?? null;
 	return {
 		messageType: delivery.messageType,
+		voice: delivery.voice && delivery.messageType === "human_message",
+		voiceComposed: delivery.voiceComposed,
 		isComposedReviewComments: delivery.messageType === "human_message" && label === REVIEW_COMMENTS_SOURCE_LABEL,
 		normalizedBody: normalize(delivery.text),
 		registeredAt: delivery.registeredAt,
@@ -162,6 +164,7 @@ function isSameUtteranceContent(left: UtteranceRecord, right: UtteranceRecord): 
 		left.selection === right.selection &&
 		left.supersededBy === right.supersededBy &&
 		left.channel === right.channel &&
+		left.inputMethod === right.inputMethod &&
 		JSON.stringify(left.spans) === JSON.stringify(right.spans) &&
 		JSON.stringify(left.question) === JSON.stringify(right.question)
 	);

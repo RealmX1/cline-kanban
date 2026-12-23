@@ -8,6 +8,7 @@ import {
 	type WorkspaceEvidence,
 	workspaceEvidenceSchema,
 } from "../core/task-evidence-search-contract";
+import { readVoiceUsage, recognize, recordingSchema, renameDevice, renameSchema } from "../voice/service";
 // Defines the typed TRPC boundary between the browser and the local runtime.
 // Keep request and response contracts plus workspace-scoped procedures here,
 // and delegate domain behavior to runtime-api.ts and lower-level services.
@@ -2691,6 +2692,42 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 		}),
 });
 
+const voiceProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+	if (
+		!isVerifiedHumanBrowserSession(ctx) ||
+		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin ||
+		ctx.browserViewingPeerKanbanInstanceProjectId ||
+		(ctx.requestedWorkspaceId && ctx.workspaceScope && ctx.requestedWorkspaceId !== ctx.workspaceScope.workspaceId)
+	)
+		throw new TRPCError({ code: "FORBIDDEN", message: "请从项目所属的看板页面使用语音。" });
+	return next();
+});
+const voiceRouter = t.router({
+	rename: voiceProcedure.input(renameSchema).mutation(({ input }) => renameDevice(input)),
+	usage: voiceProcedure.query(() => readVoiceUsage()),
+	transcribe: voiceProcedure.input(recordingSchema).mutation(async ({ ctx, input }) => {
+		const state =
+			ctx.requestedWorkspaceId && ctx.workspaceScope ? await ctx.workspaceApi.loadState(ctx.workspaceScope) : null;
+		if (
+			input.purpose === "task_message" &&
+			(!input.taskId ||
+				(ctx.requestedWorkspaceId && !state) ||
+				(state && !state.board.columns.some((column) => column.cards.some((card) => card.id === input.taskId))))
+		)
+			throw new TRPCError({ code: "BAD_REQUEST", message: "任务不存在。" });
+		// 浏览其它设备或历史事项时取本机已登记项目快照，绝不把录音或词表请求转发至对端。
+		const cards = state
+			? state.board.columns.filter((column) => column.id !== "trash").flatMap((column) => column.cards)
+			: (await ctx.projectsApi.getAllProjectsTaskSearchIndex().catch(() => ({ projects: [] }))).projects.flatMap(
+					(project) =>
+						project.tasks
+							.filter((task) => task.columnId !== "trash")
+							.map(({ taskId, title, updatedAt }) => ({ id: taskId, title, updatedAt })),
+				);
+		return recognize(input, cards);
+	}),
+});
+
 const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
 	if (
 		!isVerifiedHumanBrowserSession(ctx) ||
@@ -3890,6 +3927,13 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskChatSendRequestSchema)
 		.output(runtimeTaskChatSendResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			if (
+				input.deliveryOrigin?.voiceInput &&
+				(!isVerifiedHumanBrowserSession(ctx) ||
+					input.deliveryOrigin.messageType !== "human_message" ||
+					input.source)
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
 			await assertOrdinaryOperation(ctx, input);
 			if (input.targetTaskConversationSessionId && input.targetTaskConversationSessionId !== input.taskId)
 				await assertOrdinaryOperation(ctx, { taskId: input.targetTaskConversationSessionId, text: input.text });
@@ -4011,6 +4055,11 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskPromptDeliveryQueueMutateResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			if (input.mutation.kind === "enqueue_prompt_for_delivery_after_current_turn") {
+				if (
+					input.mutation.voiceInput &&
+					(!isVerifiedHumanBrowserSession(ctx) || input.mutation.sourcePromptLibraryEntryId)
+				)
+					throw new TRPCError({ code: "FORBIDDEN" });
 				await assertOrdinaryOperation(ctx, input.mutation);
 				if (input.mutation.workspaceTaskId && input.mutation.workspaceTaskId !== input.mutation.taskId)
 					await assertOrdinaryOperation(ctx, {
@@ -6531,6 +6580,7 @@ type RuntimeAppRouterProcedureRecord = {
 	chair: typeof chairRouter;
 	chiefTrial: typeof trialRouter;
 	chiefConversation: typeof conversationRouter;
+	voice: typeof voiceRouter;
 	cockpit: typeof cockpitRouter;
 	reflection: typeof reflectionRouter;
 	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
@@ -6570,6 +6620,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	chair: chairRouter,
 	chiefTrial: trialRouter,
 	chiefConversation: conversationRouter,
+	voice: voiceRouter,
 	cockpit: cockpitRouter,
 	reflection: reflectionRouter,
 	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,

@@ -14,6 +14,8 @@ import { useLayoutResetEffect } from "@/resize/layout-customizations";
 import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { isMacPlatform } from "@/utils/platform";
+import { VoiceInput } from "@/voice/input";
+import { keyboardEdit } from "@/voice/source";
 
 // 行内找回入口只在本页记住展开状态。终端浮层每次进入都重新展开。
 const expandedDraftKeys = new Set<string>();
@@ -159,7 +161,7 @@ export function TaskMessageComposer({
 					ref={textareaRef}
 					aria-label="给这个会话写消息"
 					value={draft.text}
-					onChange={(event) => draft.setText(event.target.value)}
+					onChange={(event) => draft.setText(event.target.value, undefined, keyboardEdit(event.nativeEvent))}
 					onKeyDown={handleKeyDown}
 					placeholder={
 						isOverlay ? "写长消息，断网也不会丢" : "写给 agent 的消息。写到一半切走、刷新或断网都会留在这张卡上。"
@@ -254,6 +256,19 @@ export function TaskMessageComposer({
 		>
 			{trialGuard.notice}
 			{status}
+			{!isShownOnlyWithUnsentContent && (
+				<VoiceInput
+					value={draft.text}
+					originalLength={draft.voiceInput?.original.length}
+					workspaceId={target.workspaceId}
+					taskId={target.taskId}
+					purpose="task_message"
+					target={serializedKey}
+					textarea={textareaRef}
+					onChange={draft.setText}
+					disabled={trialGuard.blocked}
+				/>
+			)}
 			{isOverlay ? (
 				<TerminalDraftRow isTall={isTall} onResize={() => setIsTall(false)}>
 					{editor}

@@ -515,6 +515,9 @@ export const AgentConversationChatPanel = React.forwardRef<
 						</p>
 					) : null}
 					<AgentConversationChatComposer
+						voiceTarget={messageDraftTarget}
+						originalLength={messageDraft.voiceInput?.original.length}
+						onVoiceChange={messageDraft.setText}
 						taskId={taskId}
 						shortcutInputFocusHandleRef={composerShortcutInputFocusHandleRef}
 						agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
