@@ -13,6 +13,7 @@ import {
 	writeJsonFileAtomic,
 } from "./records-storage";
 import {
+	DECISION_CHANGE_ANSWER_GUIDANCE,
 	findPendingDecisionChanges,
 	hasTaskIdDeclaredAnyDependency,
 	type PendingDecisionChange,
@@ -442,9 +443,7 @@ export function formatGateBlockMessage(
 			`  答复：${AGENT_FACING_KANBAN_COMMAND_PREFIX} user-intent answer --decision ${change.decisionId} --answering ${change.change.currentReference} --answer <not_affected|adapted> --explanation "<一句话>"`,
 		);
 	}
-	lines.push(
-		"只需回答一个问题：新的决定影响不影响你，影响的话怎么改。先单独运行答复命令，再重试；答复和这次的命令写在同一条里还是会被拦。",
-	);
+	lines.push(DECISION_CHANGE_ANSWER_GUIDANCE, "请单独运行答复命令，再重试。答复和这次的命令写在同一条里还是会被拦。");
 	return lines.join("\n");
 }
 
@@ -465,11 +464,8 @@ export interface GateEvaluationInput {
 	/** 卡号（不是会话 ID）。没有卡号的进程不拦。 */
 	taskId: string | null;
 	commandKind: GatedCommandKind | null;
-	/**
-	 * 读出这张卡此刻的建卡时间，用来排除卡号重用；读不到时抛错或返回 null（两者都按「查不出来」拦住）。
-	 * 只在有待答复的变更或记录异常、需要区分同号卡时才调用。
-	 */
-	resolveTaskCreatedAt: () => Promise<number | null>;
+	/** 一次读取建卡身份和工作树模式。只有明确标为原地工作的同代卡才免查修正提交。 */
+	resolveTask: () => Promise<{ createdAt: number | null; inplace?: boolean } | null>;
 	now: () => Date;
 	hasCorrection?: (since: number) => Promise<boolean>;
 }
@@ -598,11 +594,12 @@ async function evaluateGate(
 			unsettledPairs.length ||
 			unsettledDecisions.length
 		) {
-			const taskCreatedAt = await input.resolveTaskCreatedAt();
+			const task = await input.resolveTask();
+			const taskCreatedAt = task?.createdAt ?? null;
 			if (taskCreatedAt === null) return settle(stateUnknown("读不到这张卡的建卡时间，无法确认登记的是不是它"));
 			unsettledPairs = unsettledPairs.filter((pair) => pair.taskCreatedAt === taskCreatedAt);
 			unsettledDecisions = unsettledDecisions.filter((entry) => entry.task.taskCreatedAt === taskCreatedAt);
-			corrections = corrections.filter((a) => a.task.taskCreatedAt === taskCreatedAt);
+			corrections = task?.inplace ? [] : corrections.filter((a) => a.task.taskCreatedAt === taskCreatedAt);
 			pending = pending.filter((change) => change.task.taskCreatedAt === taskCreatedAt);
 			unresolvable = unresolvable.filter((dependency) => dependency.task.taskCreatedAt === taskCreatedAt);
 		}

@@ -41,6 +41,7 @@ function findTaskInBoard(board: unknown, taskId: string) {
 				return {
 					createdAt: typeof card.createdAt === "number" ? card.createdAt : null,
 					backlog: column.id === "backlog",
+					done: column.id === "trash" || column.id === "done",
 					inplace: card.worktreeMode === "inplace",
 				};
 	}
@@ -189,8 +190,7 @@ export async function resolveToolCallGateHookDenialJson(input: ToolCallGateHookI
 			rootDirectory: resolveUserIntentRecordsRootDirectory(input.environment),
 			taskId,
 			commandKind,
-			resolveTaskCreatedAt: () =>
-				readTaskCreatedAtFromPersistedBoard(workspaceId, taskId, input.resolveBoardFilePath),
+			resolveTask: () => readGateTask(workspaceId, taskId, input.resolveBoardFilePath),
 			now: input.now ?? (() => new Date()),
 		});
 		if (verdict.outcome !== "blocked" || !verdict.message) return null;
@@ -232,8 +232,7 @@ export async function resolvePublicationRefusalForTask(input: {
 					input.target
 						? includesCorrection(input.target, since, input.now?.().getTime() ?? Date.now())
 						: Promise.resolve(false),
-				resolveTaskCreatedAt: () =>
-					readTaskCreatedAtFromPersistedBoard(input.workspaceId, input.taskId, input.resolveBoardFilePath),
+				resolveTask: () => readGateTask(input.workspaceId, input.taskId, input.resolveBoardFilePath),
 				now: input.now ?? (() => new Date()),
 			},
 			PUBLICATION_CHECK_TIME_LIMIT_MS,

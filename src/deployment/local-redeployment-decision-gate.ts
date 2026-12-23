@@ -10,7 +10,10 @@ import {
 	recordsPaths,
 	resolveUserIntentRecordsRootDirectory,
 } from "../user-intent-records/records-storage";
-import { projectTaskDecisionDependencies } from "../user-intent-records/task-decision-dependencies";
+import {
+	DECISION_CHANGE_ANSWER_GUIDANCE,
+	projectTaskDecisionDependencies,
+} from "../user-intent-records/task-decision-dependencies";
 import { readGateTask } from "../user-intent-records/tool-call-gate-hook";
 import { computeStablePatchId, runGit } from "../workspace/git-utils";
 import {
@@ -268,6 +271,10 @@ async function authorize(
 async function inspectDelta(request: LocalRedeploymentRequest, previous: string | null, checks: Check[]) {
 	const blockers: string[] = [];
 	const unaffected: string[] = [];
+	const inplace: string[] = [];
+	// 结案提示放在操作说明里，不改变已绑定本人放行的阻塞项文本。
+	const done = new Set<string>();
+	const result = { blockers, unaffected, inplace, done };
 	const ids = [...new Set(checks.map((c) => c.taskId))];
 	const path = request.sourceCheckoutPath;
 	let scope = "任务提交归属记录";
@@ -288,6 +295,7 @@ async function inspectDelta(request: LocalRedeploymentRequest, previous: string 
 						relevant.length &&
 						(task || relevant.some((c) => c.workspaceId === request.workspaceId))
 					) {
+						if (task?.done) done.add(safeId(taskId));
 						blockers.push(
 							`卡 ${safeId(taskId)} ${relevant.map((c) => c.reference).join("、")} 缺少任务提交归属记录`,
 						);
@@ -298,7 +306,7 @@ async function inspectDelta(request: LocalRedeploymentRequest, previous: string 
 			if (observed.some((c) => !/^[a-f0-9]{40}$/u.test(c.commitSha))) throw new Error();
 			tasks.set(taskId, observed);
 		}
-		if (!tasks.size) return { blockers, unaffected };
+		if (!tasks.size) return result;
 		scope = "候选提交区间";
 		const delta = await loadDeploymentDeltaCommitIdentities(path, previous, request.candidateSourceCommit);
 		if (!delta) throw new Error();
@@ -309,7 +317,9 @@ async function inspectDelta(request: LocalRedeploymentRequest, previous: string 
 			const label = `卡 ${safeId(taskId)}`;
 
 			try {
-				const createdAt = (await readGateTask(request.workspaceId, taskId))?.createdAt ?? null;
+				const task = await readGateTask(request.workspaceId, taskId);
+				const createdAt = task?.createdAt ?? null;
+				const before = blockers.length;
 				for (const item of relevant) {
 					const ref = `${label} ${item.reference}`;
 					if (createdAt !== null && item.createdAt !== undefined && item.createdAt !== createdAt) {
@@ -328,9 +338,11 @@ async function inspectDelta(request: LocalRedeploymentRequest, previous: string 
 						blockers.push(`${ref} 缺少可核验的依据或建卡身份`);
 					} else if (item.kind === "pending") blockers.push(`${ref} 未答复`);
 					else if (item.kind === "not_affected") unaffected.push(ref);
+					else if (task?.inplace && createdAt !== null) inplace.push(ref);
 					else if (!(await hasCorrection(path, observed, matched, item.since ?? NaN)))
 						blockers.push(`${ref} 缺少答复后的本卡新提交`);
 				}
+				if (task?.done && blockers.length > before) done.add(safeId(taskId));
 			} catch {
 				blockers.push(`${label} ${relevant.map((c) => c.reference).join("、")} 缺少提交归属或建卡记录`);
 			}
@@ -340,7 +352,7 @@ async function inspectDelta(request: LocalRedeploymentRequest, previous: string 
 			`部署依据核验失败，缺少完整的${scope}，修复后重试。卡 ${ids.map(safeId).join("、")}`,
 		);
 	}
-	return { blockers, unaffected };
+	return result;
 }
 
 /** 省略 publish 时只在占共享预算前预检。耗时的 Git 和发布单元核验在锁外完成。
@@ -360,16 +372,19 @@ export async function assertDeploymentDecisions(
 			scope = "实际前驱";
 			const previous =
 				typeof predecessor === "function" ? (checks.length ? await predecessor() : null) : predecessor;
-			const { blockers, unaffected } =
+			const { blockers, unaffected, inplace, done } =
 				checks.length && previous !== request.candidateSourceCommit
 					? await inspectDelta(request, previous, checks)
-					: { blockers: [], unaffected: [] };
+					: { blockers: [], unaffected: [], inplace: [], done: new Set<string>() };
+			const doneHint = done.size
+				? `卡 ${[...done].join("、")} 已结案，请由创建它的卡核对后代答，并在说明中写明是代答。找不到创建卡就问用户，部署卡不代答。`
+				: "";
 			const checkPermission = async (consume: boolean) => {
 				if (blockers.length) {
 					const reason = await authorize(request, previous, blockers.sort(), consume);
 					if (reason)
 						throw new DeploymentDecisionRefusal(
-							`部署已拦下（${reason}）。请相关卡答复，受影响时换含修正的候选，或由用户本人明确放行本次部署后重新准备。\n${blockers.join("\n")}`,
+							`部署已拦下（${reason}）。${doneHint}${DECISION_CHANGE_ANSWER_GUIDANCE}请换含修正的候选，或由用户本人明确放行本次部署后重新准备。\n${blockers.join("\n")}`,
 						);
 				}
 			};
@@ -380,14 +395,15 @@ export async function assertDeploymentDecisions(
 				await beforePublish?.();
 				writing = false;
 				await checkPermission(true);
-				scope = "无影响答复留痕";
-				if (unaffected.length)
+				scope = "答复裁决留痕";
+				if (unaffected.length || inplace.length)
 					await appendRecordLines(join(root, "gate", "deployment-verdicts.jsonl"), [
 						{
 							v: 1,
 							executionId: request.executionId,
 							candidateSourceCommit: request.candidateSourceCommit,
 							unaffected,
+							...(inplace.length ? { inplace } : {}),
 							at: new Date().toISOString(),
 						},
 					]);

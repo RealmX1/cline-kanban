@@ -210,7 +210,7 @@ function gateInput(overrides: Partial<Parameters<typeof evaluateToolCallGate>[0]
 		rootDirectory: directory,
 		taskId: TASK.taskId,
 		commandKind: "commit" as const,
-		resolveTaskCreatedAt: async () => TASK.taskCreatedAt,
+		resolveTask: async () => ({ createdAt: TASK.taskCreatedAt }),
 		now: () => new Date("2026-11-21T00:00:00.000Z"),
 		...overrides,
 	};
@@ -227,17 +227,17 @@ it("没登记过依据的卡、不是要拦的命令：不读记录、不留记�
 	let boardReads = 0;
 	const countingResolve = async () => {
 		boardReads += 1;
-		return TASK.taskCreatedAt;
+		return { createdAt: TASK.taskCreatedAt };
 	};
-	expect(
-		(await evaluateToolCallGate(gateInput({ taskId: "t9999", resolveTaskCreatedAt: countingResolve }))).outcome,
-	).toBe("allowed");
-	expect(
-		(await evaluateToolCallGate(gateInput({ commandKind: null, resolveTaskCreatedAt: countingResolve }))).outcome,
-	).toBe("allowed");
-	expect(
-		(await evaluateToolCallGate(gateInput({ taskId: null, resolveTaskCreatedAt: countingResolve }))).outcome,
-	).toBe("allowed");
+	expect((await evaluateToolCallGate(gateInput({ taskId: "t9999", resolveTask: countingResolve }))).outcome).toBe(
+		"allowed",
+	);
+	expect((await evaluateToolCallGate(gateInput({ commandKind: null, resolveTask: countingResolve }))).outcome).toBe(
+		"allowed",
+	);
+	expect((await evaluateToolCallGate(gateInput({ taskId: null, resolveTask: countingResolve }))).outcome).toBe(
+		"allowed",
+	);
 	expect(boardReads).toBe(0);
 	expect(await verdictRecords()).toEqual([]);
 });
@@ -284,7 +284,7 @@ it("三档开关：默认拦；只记录时放行但记下本该拦；关掉时�
 		blockReason: "depended_decision_changed",
 	});
 	// 只记录档下查不出来的同样只记不拦。
-	const unknown = await evaluateToolCallGate(gateInput({ resolveTaskCreatedAt: async () => null }));
+	const unknown = await evaluateToolCallGate(gateInput({ resolveTask: async () => null }));
 	expect(unknown).toMatchObject({
 		outcome: "would_block",
 		message: null,
@@ -308,13 +308,15 @@ it("确认卡登记过依据之前出的错：放行并记下来", async () => {
 
 it("卡号重用的新卡不继承旧卡的拦截；确认不了是不是同一张卡时拦住，提示只让它把情况报上去", async () => {
 	await dispatchThenRevise();
-	expect((await evaluateToolCallGate(gateInput({ resolveTaskCreatedAt: async () => 42 }))).outcome).toBe("allowed");
-	const unknown = await evaluateToolCallGate(gateInput({ resolveTaskCreatedAt: async () => null }));
+	expect((await evaluateToolCallGate(gateInput({ resolveTask: async () => ({ createdAt: 42 }) }))).outcome).toBe(
+		"allowed",
+	);
+	const unknown = await evaluateToolCallGate(gateInput({ resolveTask: async () => null }));
 	expect(unknown).toMatchObject({ outcome: "blocked", pending: [], blockReason: "depended_decision_state_unknown" });
 	expect(unknown.error).toContain("读不到这张卡的建卡时间");
 	const failed = await evaluateToolCallGate(
 		gateInput({
-			resolveTaskCreatedAt: async () => {
+			resolveTask: async () => {
 				throw new Error("模拟错误中夹带不应显示的原始文本");
 			},
 		}),
@@ -344,7 +346,9 @@ it("登记过依据、但依据的决定在记录里查不到：不当成没变�
 	expect(missing.error).toBe(`决定记录里查不到 ${decisionId}@1`);
 	expect(missing.message).toContain(`决定记录里查不到 ${decisionId}@1`);
 	// 卡号被新卡重用时，旧卡查不到的依据不拦新卡。
-	expect((await evaluateToolCallGate(gateInput({ resolveTaskCreatedAt: async () => 42 }))).outcome).toBe("allowed");
+	expect((await evaluateToolCallGate(gateInput({ resolveTask: async () => ({ createdAt: 42 }) }))).outcome).toBe(
+		"allowed",
+	);
 });
 
 it("登记的版本比记录里最高的版本还大：同样按查不出来拦住", async () => {
@@ -448,7 +452,9 @@ it("依据的决定有一次改口没被采信（中间的版本丢了）：不�
 	await appendFile(changesPath, `\n${JSON.stringify({ ...firstVersion, version: 3, content: SECOND.text })}\n`);
 	const gap = await evaluateToolCallGate(gateInput());
 	expect(gap).toMatchObject({ outcome: "blocked", blockReason: "depended_decision_state_unknown" });
-	expect((await evaluateToolCallGate(gateInput({ resolveTaskCreatedAt: async () => 42 }))).outcome).toBe("allowed");
+	expect((await evaluateToolCallGate(gateInput({ resolveTask: async () => ({ createdAt: 42 }) }))).outcome).toBe(
+		"allowed",
+	);
 	expect(gap.error).toContain(`${first.decisionId} 有一次改口或撤回的记录没被采信`);
 	// 没依据这条决定的卡不受影响。
 	const other = await proposeDecision(storage, UTTERANCES, {
@@ -501,7 +507,7 @@ it("带时限的判断：时限内查完照常裁决；没查完按未知拦截�
 	const slow = await evaluateToolCallGateWithinTimeLimit(
 		gateInput({
 			commandKind: "publish",
-			resolveTaskCreatedAt: async () => {
+			resolveTask: async () => {
 				const createdAt = await new Promise<number>((resolve) => {
 					finishSlowLookup = resolve;
 				});
@@ -509,7 +515,7 @@ it("带时限的判断：时限内查完照常裁决；没查完按未知拦截�
 				setTimeout(() => {
 					slowLookupFinished = true;
 				}, 50);
-				return createdAt;
+				return { createdAt };
 			},
 		}),
 		30,
@@ -568,5 +574,7 @@ it("依据记录的异常只拦登记时那张卡", async () => {
 		})}\n`,
 	);
 	expect((await evaluateToolCallGate(gateInput())).blockReason).toBe("depended_decision_state_unknown");
-	expect((await evaluateToolCallGate(gateInput({ resolveTaskCreatedAt: async () => 42 }))).outcome).toBe("allowed");
+	expect((await evaluateToolCallGate(gateInput({ resolveTask: async () => ({ createdAt: 42 }) }))).outcome).toBe(
+		"allowed",
+	);
 });

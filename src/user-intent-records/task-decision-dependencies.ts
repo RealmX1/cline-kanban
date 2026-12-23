@@ -51,6 +51,8 @@ const dependencyDeclaredRecordSchema = z.object({
 });
 
 export const DECISION_CHANGE_ANSWERS = ["not_affected", "adapted"] as const;
+export const DECISION_CHANGE_ANSWER_GUIDANCE =
+	"已有代码不用改就答 not_affected。要改代码才答 adapted，先答复，再提交修正。答 adapted 后，没有新提交就不能推送、交回和部署，原地工作卡免查新提交证明。";
 
 /** 决定变了之后，卡对「新版本影响不影响你，影响的话怎么改」这一个问题的答复。 */
 const dependencyAnsweredRecordSchema = z.object({

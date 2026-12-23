@@ -679,6 +679,8 @@ it("部署卡与已结束的提交卡不同，未通知、已答旧产物均未�
 	const before = await env.budget();
 	const pending = await deploy("pending", unrelated);
 	expect(pending.recovery.condition).toContain("work1 D-test@1 → D-test@2 未答复");
+	expect(pending.recovery.condition).toContain("卡 work1 已结案");
+	expect(pending.recovery.condition).toContain("部署卡不代答");
 	expect(pending.recovery.condition).not.toContain(privateText);
 	expect(await readFile(pointer, "utf8")).toBe("initial");
 	await state.answer("adapted");
@@ -856,4 +858,31 @@ it("按补丁关联时，答复后重做的相同补丁不能给旧候选补上�
 	});
 	await expect(assertDeploymentDecisions(request, previous, write)).rejects.toThrow("建卡身份");
 	expect(write).not.toHaveBeenCalled();
+}, 30000);
+
+it("结案列里的原地卡未答复仍拦，答复后免查新提交并记录例外", async () => {
+	const { state, prepare, previous, old } = await decisionFixture();
+	const { request } = await prepare("inplace", old);
+	const board = (id: string) =>
+		json(join(state.directory, "board.json"), {
+			columns: [
+				{
+					id,
+					cards: [{ id: syntheticTask.taskId, createdAt: syntheticTask.taskCreatedAt, worktreeMode: "inplace" }],
+				},
+			],
+		});
+	const write = vi.fn(async () => {});
+	await board("review");
+	await expect(assertDeploymentDecisions(request, previous, write)).rejects.not.toThrow("已结案");
+	await board("trash");
+	await expect(assertDeploymentDecisions(request, previous, write)).rejects.toThrow(
+		/卡 work1 已结案.*创建它的卡.*代答/,
+	);
+	expect(write).not.toHaveBeenCalled();
+	await state.answer("adapted");
+	await assertDeploymentDecisions(request, previous, write);
+	expect(write).toHaveBeenCalledTimes(1);
+	const audit = await readFile(join(state.root, "gate", "deployment-verdicts.jsonl"), "utf8");
+	expect(JSON.parse(audit)).toMatchObject({ inplace: ["卡 work1 D-test@1 → D-test@2"], unaffected: [] });
 }, 30000);

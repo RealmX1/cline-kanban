@@ -55,6 +55,7 @@ import {
 import {
 	answerDecisionChange,
 	answerWhoDependsOnDecision,
+	DECISION_CHANGE_ANSWER_GUIDANCE,
 	DECISION_CHANGE_ANSWERS,
 	declareTaskDecisionDependencies,
 	describeUtteranceQuoteDependency,
@@ -1326,16 +1327,14 @@ export function registerUserIntentCommand(program: Command): void {
 
 	userIntent
 		.command("answer")
-		.description(
-			"Answer the one question after a decision this task depends on changed: does it affect you, and if so what did you change.",
-		)
+		.description("答复依据变更，说明已有代码是否需要修改。")
 		.requiredOption("--decision <id>", "Decision id.")
 		.requiredOption(
 			"--answering <state>",
 			"The state you read and are answering: the new full reference (D-7k2m@3), or 'withdrawn'.",
 		)
-		.requiredOption("--answer <answer>", `${DECISION_CHANGE_ANSWERS.join(" | ")}.`)
-		.requiredOption("--explanation <text>", "One sentence: why not affected, or what you changed.")
+		.requiredOption("--answer <answer>", DECISION_CHANGE_ANSWER_GUIDANCE)
+		.requiredOption("--explanation <text>", "说明为什么不用改代码，或准备怎么改。代答时注明代答。")
 		.option("--task-id <id>", "The task; defaults to the invoking task.")
 		.option("--project-path <path>", "The task's project, when the id alone is ambiguous.")
 		.option("--json", "Print structured output.")
@@ -1506,6 +1505,11 @@ export function registerUserIntentCommand(program: Command): void {
 				const storage = await openStorage("read_only");
 				const host = createHost();
 				const taskId = options.taskId?.trim() || process.env.KANBAN_TASK_ID?.trim() || null;
+				let target: ReturnType<typeof resolveTaskCard> | undefined;
+				const resolveTarget = () => {
+					target ??= resolveTaskCard(host, options);
+					return target;
+				};
 				const verdict = await evaluateToolCallGate({
 					rootDirectory: storage.rootDirectory,
 					taskId,
@@ -1515,13 +1519,16 @@ export function registerUserIntentCommand(program: Command): void {
 							? async (since) =>
 									pushIncludesCorrection(
 										"git push origin HEAD",
-										getTaskWorktreePath((await resolveTaskCard(host, options)).workspace.repoPath, taskId),
+										getTaskWorktreePath((await resolveTarget()).workspace.repoPath, taskId),
 										taskId,
 										since,
 										storage.now().getTime(),
 									)
 							: undefined,
-					resolveTaskCreatedAt: async () => (await resolveTaskCard(host, options)).card.taskCreatedAt,
+					resolveTask: async () => {
+						const { card } = await resolveTarget();
+						return { createdAt: card.taskCreatedAt, inplace: card.inplace };
+					},
 					now: storage.now,
 				});
 				return {
