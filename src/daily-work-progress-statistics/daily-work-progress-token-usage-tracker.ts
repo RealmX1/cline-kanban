@@ -392,7 +392,6 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 			const lifetimeRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
 				opened.queryTaskSessionLifetimeAggregates({
 					workspaceIds,
-					attributionScope: "direct_managed_session",
 				}),
 			);
 			const recentMinuteRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
@@ -400,7 +399,6 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 					workspaceIds,
 					fromEpochMs: nowEpochMs - recentWindowMinutes * 60_000 - 60_000,
 					toEpochMs: nowEpochMs + 60_000,
-					attributionScope: "direct_managed_session",
 				}),
 			);
 			const scopedWorkspaceSet = new Set(workspaceIds);
@@ -461,7 +459,6 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 					workspaceIds: [request.workspaceId],
 					taskId: request.taskId,
 					taskIncarnationCreatedAtEpochMs: request.taskIncarnationCreatedAtEpochMs,
-					attributionScope: "direct_managed_session",
 				}),
 			);
 			const recentMinuteRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
@@ -471,7 +468,6 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 					taskIncarnationCreatedAtEpochMs: request.taskIncarnationCreatedAtEpochMs,
 					fromEpochMs: nowEpochMs - recentWindowMinutes * 60_000 - 60_000,
 					toEpochMs: nowEpochMs + 60_000,
-					attributionScope: "direct_managed_session",
 				}),
 			);
 			const summaries = measureDailyWorkProgressSynchronousStage("token_usage_projection", () =>

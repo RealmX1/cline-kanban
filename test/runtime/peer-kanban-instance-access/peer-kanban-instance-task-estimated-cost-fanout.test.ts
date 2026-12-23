@@ -4,7 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import type {
 	RuntimeTaskEstimatedCostBatchResponse,
 	RuntimeTaskEstimatedCostDetailResponse,
+	RuntimeTaskEstimatedCostSessionBreakdown,
 	RuntimeTaskEstimatedCostSummary,
+	RuntimeTaskEstimatedCostUsage,
 } from "../../../src/core/api-contract";
 import type { PeerKanbanInstanceAccessorPrincipal } from "../../../src/core/peer-kanban-instance-access-contract";
 import {
@@ -159,6 +161,73 @@ describe("peer-kanban-instance-task-estimated-cost-fanout", () => {
 			[`${PEER_A}~repo-a`, "a1", 4.5],
 			[`${PEER_B}~repo-b`, "b1", 6.25],
 		]);
+	});
+
+	it("透传新版对端的子代理小计；旧版对端缺该字段时仍保留整条成本，不补零", async () => {
+		const agentSpawnedSubagentUsage: RuntimeTaskEstimatedCostUsage = {
+			totalEstimatedCostUsd: 12.37,
+			recentWindowEstimatedCostUsd: 0,
+			totalTokens: 40_000,
+			recentWindowTokens: 0,
+			unpricedTokens: 0,
+			recentWindowUnpricedTokens: 0,
+			totalRequestCount: 6,
+			recentWindowRequestCount: 0,
+			lastUsageObservedAtEpochMs: 1_500,
+			unpricedModelIds: [],
+		};
+		const sessionBreakdown: RuntimeTaskEstimatedCostSessionBreakdown = {
+			...agentSpawnedSubagentUsage,
+			conversationSessionId: "a1",
+			role: "main",
+			agentId: "claude",
+			costBoundKind: "exact_catalog_estimate",
+		};
+		const fanout = createPeerKanbanInstanceTaskEstimatedCostFanout({
+			readLocalBatch: vi.fn(async () => makeBatchResponse([])),
+			readLocalDetail: vi.fn(async () => makeDetailResponse(null)),
+			findPairedPeer: async (peerId) => makePairedPeer(peerId, peerId === PEER_A ? 4101 : 4102),
+			getConfigurationGeneration: () => 1,
+			readPeerBatch: async (endpoint) =>
+				makeBatchResponse([
+					endpoint.persistentKanbanInstanceId === PEER_A
+						? { ...makeSummary("repo-a", "a1", 52.87), agentSpawnedSubagentUsage }
+						: makeSummary("repo-b", "b1", 6.25),
+				]),
+			readPeerDetail: async (endpoint) =>
+				makeDetailResponse(
+					endpoint.persistentKanbanInstanceId === PEER_A
+						? {
+								...makeSummary("repo-a", "a1", 52.87),
+								agentSpawnedSubagentUsage,
+								sessions: [{ ...sessionBreakdown, agentSpawnedSubagentUsage }],
+							}
+						: { ...makeSummary("repo-b", "b1", 6.25), sessions: [sessionBreakdown] },
+				),
+		});
+
+		const response = await fanout.getTaskEstimatedCostBatch({
+			workspaceIds: [`${PEER_A}~repo-a`, `${PEER_B}~repo-b`],
+			recentWindowMinutes: 60,
+		});
+
+		expect(response.items).toHaveLength(2);
+		expect(response.items[0]?.totalEstimatedCostUsd).toBe(52.87);
+		expect(response.items[0]?.agentSpawnedSubagentUsage).toEqual(agentSpawnedSubagentUsage);
+		expect(response.items[1]?.totalEstimatedCostUsd).toBe(6.25);
+		expect(response.items[1]?.agentSpawnedSubagentUsage).toBeUndefined();
+
+		const [newPeerDetail, oldPeerDetail] = await Promise.all(
+			[
+				{ workspaceId: `${PEER_A}~repo-a`, taskId: "a1" },
+				{ workspaceId: `${PEER_B}~repo-b`, taskId: "b1" },
+			].map((target) => fanout.getTaskEstimatedCostDetail({ ...target, recentWindowMinutes: 60 })),
+		);
+		expect(newPeerDetail?.summary?.agentSpawnedSubagentUsage).toEqual(agentSpawnedSubagentUsage);
+		expect(newPeerDetail?.summary?.sessions?.[0]?.agentSpawnedSubagentUsage).toEqual(agentSpawnedSubagentUsage);
+		expect(oldPeerDetail?.summary?.sessions).toHaveLength(1);
+		expect(oldPeerDetail?.summary?.agentSpawnedSubagentUsage).toBeUndefined();
+		expect(oldPeerDetail?.summary?.sessions?.[0]?.agentSpawnedSubagentUsage).toBeUndefined();
 	});
 
 	it("未传 workspaceIds 时并行汇总本机与全部已配对在线对端，且本机 disabled 时仍返回在线对端估价", async () => {

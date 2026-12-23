@@ -2303,10 +2303,8 @@ export const runtimeTaskEstimatedCostSessionRoleSchema = z.enum([
 ]);
 export type RuntimeTaskEstimatedCostSessionRole = z.infer<typeof runtimeTaskEstimatedCostSessionRoleSchema>;
 
-export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
-	conversationSessionId: z.string(),
-	role: runtimeTaskEstimatedCostSessionRoleSchema,
-	agentId: z.string(),
+/** 一组用量的成本与计数。费用为 null 表示该范围内没有可定价的用量。 */
+export const runtimeTaskEstimatedCostUsageSchema = z.object({
 	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
 	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
 	totalTokens: estimatedCostNonNegativeIntSchema,
@@ -2316,8 +2314,17 @@ export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
 	totalRequestCount: estimatedCostNonNegativeIntSchema,
 	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
 	lastUsageObservedAtEpochMs: z.number().nullable(),
-	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
 	unpricedModelIds: z.array(z.string()),
+});
+export type RuntimeTaskEstimatedCostUsage = z.infer<typeof runtimeTaskEstimatedCostUsageSchema>;
+
+export const runtimeTaskEstimatedCostSessionBreakdownSchema = runtimeTaskEstimatedCostUsageSchema.extend({
+	conversationSessionId: z.string(),
+	role: runtimeTaskEstimatedCostSessionRoleSchema,
+	agentId: z.string(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	/** 本会话自发子代理的用量，不含在同级字段内；缺失表示来自尚不提供该字段的旧版对端。 */
+	agentSpawnedSubagentUsage: runtimeTaskEstimatedCostUsageSchema.optional(),
 });
 export type RuntimeTaskEstimatedCostSessionBreakdown = z.infer<typeof runtimeTaskEstimatedCostSessionBreakdownSchema>;
 
@@ -2352,6 +2359,11 @@ export const runtimeTaskEstimatedCostSummarySchema = z.object({
 	lastUsageObservedAtEpochMs: z.number().nullable(),
 	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
 	coverage: runtimeTaskEstimatedCostCoverageSchema,
+	/**
+	 * Agent 自发子代理的用量小计。同级费用、请求数与 coverage 仍只统计直接管理会话，任务合计由读取方相加。
+	 * 新版运行时始终返回（无子代理时为零值）；缺失表示来自旧版对端。
+	 */
+	agentSpawnedSubagentUsage: runtimeTaskEstimatedCostUsageSchema.optional(),
 	sessions: z.array(runtimeTaskEstimatedCostSessionBreakdownSchema).optional(),
 });
 export type RuntimeTaskEstimatedCostSummary = z.infer<typeof runtimeTaskEstimatedCostSummarySchema>;
