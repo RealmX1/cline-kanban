@@ -136,6 +136,9 @@ interface WorkItem {
 	modifiedAtMs: number | null;
 }
 
+function unsupportedReason(agent: string) {
+	return `尚未核验 ${agent} 会话的输入来源，未收录`;
+}
 const REVIEW_COMMENTS_SOURCE_LABEL = "评审意见";
 
 function toClassificationDelivery(
@@ -156,6 +159,8 @@ function isSameUtteranceContent(left: UtteranceRecord, right: UtteranceRecord): 
 	return (
 		left.textSha256 === right.textSha256 &&
 		left.kind === right.kind &&
+		left.selection === right.selection &&
+		left.supersededBy === right.supersededBy &&
 		left.channel === right.channel &&
 		JSON.stringify(left.spans) === JSON.stringify(right.spans) &&
 		JSON.stringify(left.question) === JSON.stringify(right.question)
@@ -205,11 +210,11 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		}
 		const previous = coverage.sessions[key];
 		if (!host.supportsAgent(session.agent)) {
-			if (previous?.status !== "unsupported_agent")
+			if (previous?.status !== "unsupported_agent" || previous.reason !== unsupportedReason(session.agent))
 				pendingCoverage.set(key, {
 					...emptyCoverage(session, storage.now().toISOString()),
 					status: "unsupported_agent",
-					reason: "第一版只收 Claude 和 Codex 的会话",
+					reason: unsupportedReason(session.agent),
 				});
 			return;
 		}
@@ -445,6 +450,8 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			const path = item.session.transcriptPath ?? "";
 			try {
 				const parsed = host.parseTranscript(item.session.agent, read.jsonlText, path);
+				if (item.session.agent === "antigravity" && (!parsed || parsed.nativeSessionId !== nativeSessionId))
+					throw new Error("Antigravity 会话身份无法核验");
 				nativeSessionId ||= parsed?.nativeSessionId ?? "";
 				parts = parsed ? [{ path, inputs: parsed.inputs }] : [];
 			} catch (error) {
@@ -577,7 +584,12 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			if (gap || !parts.length || producedIds.has(utteranceId)) return false;
 			const previous = utteranceById.get(utteranceId);
 			// 即使文件齐全，回退后消失的消息也不能当成程序投递。只撤这次确实看见且分类排除的消息。
-			if (item.codex && previous && !observed.has(previous.messageId)) return false;
+			if (
+				previous &&
+				!observed.has(previous.messageId) &&
+				(item.codex || item.session.agent === "antigravity" || previous.supersededBy)
+			)
+				return false;
 			if (!creatorUnknown || !previous) return true;
 			return (
 				previous.channel !== "kanban_task_creation" && !classified.excludedStartupMessageIds.has(previous.messageId)

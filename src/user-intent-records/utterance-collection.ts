@@ -10,7 +10,7 @@ import {
 } from "./utterance-index";
 
 /** 分类规则的版本。规则变了就加一，收录器会把所有会话重看一遍。 */
-export const UTTERANCE_CLASSIFIER_VERSION = 6;
+export const UTTERANCE_CLASSIFIER_VERSION = 7;
 
 export interface ParsedInputSegment {
 	origin: "typed" | "pasted_content_block" | "unresolved_after_redaction";
@@ -22,6 +22,10 @@ export type ParsedUserInput =
 	| {
 			kind: "prompt";
 			variant: "typed" | "plan_rejection_followup";
+			sourceUnknown?: boolean;
+			/** 固定计划文案，是否还有切换计划模式的原生证据。 */
+			planApproval?: boolean;
+			replacedByMessageId?: string;
 			messageId: string;
 			utteredAt: string | null;
 			text: string;
@@ -37,6 +41,7 @@ export type ParsedUserInput =
 	  }
 	| {
 			kind: "option_answer";
+			sourceUnknown?: boolean;
 			messageId: string;
 			utteredAt: string | null;
 			question: { text: string; header: string | null; options: string[]; selected: string[]; note: string | null };
@@ -116,6 +121,7 @@ export const UTTERANCE_EXCLUSION_REASONS = [
 	"task_created_by_agent",
 	"option_answer_without_question",
 	"origin_unknown_before_delivery_registry",
+	"origin_unknown",
 	"contains_quota_information",
 	"empty",
 ] as const;
@@ -375,6 +381,10 @@ export function classifySessionUserInputs(
 
 	for (const input of inputs) {
 		// 一条异步作答可能拆出多道题，它们来自转录的同一行。
+		if (input.sourceUnknown) {
+			exclude("origin_unknown");
+			continue;
+		}
 		const matchesCard = context.firstInputMatchesTaskPrompt && input.startLine === inputs[0]?.startLine;
 		if (input.kind === "option_answer" && matchesCard && !context.taskCreatedByHumanUser) {
 			excludedStartupMessageIds.add(input.messageId);
@@ -522,6 +532,21 @@ export function classifySessionUserInputs(
 			exclude("contains_quota_information");
 			continue;
 		}
+		if (input.planApproval !== undefined && !matchedDelivery && !isStartup) {
+			if (!input.planApproval || spans.length) {
+				exclude("origin_unknown");
+				continue;
+			}
+			utterances.push({
+				...baseRecord(input, text),
+				kind: "option_answer",
+				selection: "plan_approval",
+				channel: "terminal",
+				spans: [],
+				question: null,
+			});
+			continue;
+		}
 		const channel: UtteranceRecord["channel"] = isStartup
 			? "kanban_task_creation"
 			: matchedDelivery
@@ -540,6 +565,19 @@ export function classifySessionUserInputs(
 			spans,
 			question: null,
 		});
+	}
+	if (context.agent === "claude") {
+		const drafts = new Map(
+			utterances
+				.filter((row) => row.kind === "typed" && row.channel === "terminal" && !row.spans.length)
+				.map((row) => [row.messageId, row]),
+		);
+		for (const input of inputs) {
+			if (input.kind !== "prompt" || !input.replacedByMessageId) continue;
+			const previous = drafts.get(input.messageId);
+			const replacement = drafts.get(input.replacedByMessageId);
+			if (previous && replacement) previous.supersededBy = replacement.utteranceId;
+		}
 	}
 	return { utterances, excludedCounts, excludedStartupMessageIds };
 }

@@ -258,7 +258,7 @@ function viewQuote(quote: DecisionQuote, utterances: readonly UtteranceRecord[])
 			grade: verification.grade,
 			isWholeUtterance: verification.isWholeUtterance,
 			selectedOptions:
-				hidden || verification.utterance.kind !== "option_answer"
+				hidden || verification.utterance.selection || verification.utterance.kind !== "option_answer"
 					? null
 					: (verification.utterance.question?.selected ?? []),
 		};
@@ -520,6 +520,7 @@ export async function findUndistilledUtterances(
 		if (watermark === undefined || time > watermark) watermarkBySession.set(key, time);
 	}
 	const undistilled = utterances.filter((utterance) => {
+		if (utterance.supersededBy) return false;
 		if (quotedUtteranceIds.has(utterance.utteranceId) || isUtteranceWithheldFromOutput(utterance)) return false;
 		const watermark = watermarkBySession.get(sessionKeyOf(utterance));
 		const time = timeOf(utterance);
@@ -825,6 +826,8 @@ export async function confirmDecisionVersion(
 			"confirmation_must_quote_whole_utterance",
 			"确认要引用用户的整条话，不能截取其中一段。",
 		);
+	if (utterance?.selection || utterance?.supersededBy)
+		throw new UserIntentRecordsError("confirmation_must_be_typed", "计划按钮或已替换的草稿不能确认这条决定。");
 	if (utterance?.kind !== "option_answer" && confirming.grade !== "typed")
 		throw new UserIntentRecordsError("confirmation_must_be_typed", "这句话是粘贴或拼成的，不能当作用户的确认。");
 	let repliedTo: { kind: "structured_question" } | { kind: "assistant_message"; messageId: string };

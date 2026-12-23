@@ -160,8 +160,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "2fd13e816e9d47c1e508b9a1b5a937502338ff1c218e4813823bf926e3679026",
-		"compatibleChangeReason": "收录进度增加可选的 Codex 分片清单。旧版忽略该字段，缺少清单时新版重新核对全部分片，历史原话与撤销记录格式不变。"
+		"shapeSha256": "cb0aba25e8b57bac676d89793e36b588a29df5362e3e37d80eef406917e042e0",
+		"compatibleChangeReason": "原话沿用选项作答类型，可选标注执行计划、旧稿替换目标及来源不明计数。旧版忽略新字段，新版缺字段时按原有规则读取，重看转录后追加分类。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 2,

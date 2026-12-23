@@ -59,6 +59,10 @@ export const utteranceRecordSchema = z.object({
 	/** UTC；转录里没有时间时为 null，不推断。 */
 	utteredAt: z.string().nullable(),
 	kind: z.enum(UTTERANCE_KINDS),
+	/** 按钮生成的固定文案，只证明一次选择。 */
+	selection: z.literal("plan_approval").optional(),
+	/** 撤回后在同一输入位置重发的下一稿。 */
+	supersededBy: z.string().min(1).optional(),
 	channel: z.enum(UTTERANCE_CHANNELS),
 	text: z.string(),
 	textSha256: z.string(),
@@ -237,6 +241,7 @@ export async function retractUtterance(storage: RecordsStorage, utteranceId: str
 }
 
 export interface UtteranceSearchQuery {
+	includeSuperseded?: boolean;
 	/** 全部都要出现的关键词；不分大小写，逐字比对，不做分词或语义匹配。 */
 	keywords?: readonly string[];
 	sinceIso?: string;
@@ -284,6 +289,7 @@ export function searchUtterances(
 	const since = query.sinceIso ? Date.parse(query.sinceIso) : Number.NEGATIVE_INFINITY;
 	const until = query.untilIso ? Date.parse(query.untilIso) : Number.POSITIVE_INFINITY;
 	const matched = utterances.filter((utterance) => {
+		if (utterance.supersededBy && !query.includeSuperseded) return false;
 		if (isUtteranceWithheldFromOutput(utterance)) return false;
 		if (query.nativeSessionId && utterance.nativeSessionId !== query.nativeSessionId) return false;
 		if (query.taskId && utterance.kanbanTask?.taskId !== query.taskId) return false;
@@ -318,7 +324,7 @@ export type QuoteVerificationFailure =
 	| "quote_overlaps_program_delivered_content";
 
 /** 引文落在哪一档：全在键入的部分，还是碰到了粘贴或拼成的部分。 */
-export type QuoteGrade = "typed" | "pasted_or_composed";
+export type QuoteGrade = "typed" | "pasted_or_composed" | "plan_approval" | "superseded";
 
 export type QuoteVerification =
 	| {
@@ -376,7 +382,14 @@ export function verifyQuoteAgainstUtterance(utterance: UtteranceRecord | null, q
 		searchFrom = start + 1;
 		if (overlapsSpan(utterance.spans, "program_delivered", start, end)) continue;
 		if (!overlapsSpan(utterance.spans, "pasted_or_composed", start, end))
-			return { verified: true, utterance, start, end, grade: "typed", isWholeUtterance };
+			return {
+				verified: true,
+				utterance,
+				start,
+				end,
+				grade: utterance.selection ?? (utterance.supersededBy ? "superseded" : "typed"),
+				isWholeUtterance,
+			};
 		pastedOccurrence ??= { start, end };
 	}
 	if (pastedOccurrence)
