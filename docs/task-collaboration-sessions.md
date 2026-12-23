@@ -15,14 +15,16 @@ Subagent 用于当前会话内部的执行分工，由当前会话调度并整�
 | 角色 | 上下文 | 文件与命令 | 卡片生命周期 |
 | --- | --- | --- | --- |
 | `main`（旧记录可以省略 metadata） | 既有主会话规则 | 遵循卡片权限 | 主责任入口 |
-| `by_the_way` | 全新上下文或复刻同 Agent 的来源会话 | 保留只读限制 | 不自动转审或收尾 |
-| `task_collaborator` | 全新上下文，或同 Agent 时复刻创建者/当前主会话；首条消息可选 | 共用宿主工作目录，遵循创建时权限快照 | 不自动转审或收尾 |
+| `by_the_way` | 全新上下文、提取关键上下文或复刻同 Agent 的来源会话 | 保留只读限制 | 不自动转审或收尾 |
+| `task_collaborator` | 全新上下文、提取关键上下文或同 Agent 时复刻创建者/当前主会话，首条消息可选 | 共用宿主工作目录，遵循创建时权限快照 | 不自动转审或收尾 |
 
 `workspaceTaskId` 标识宿主卡片与工作目录；`taskId` 标识当前会话。协作会话拥有独立的 `task-conversation-session-<uuid>`，不创建第二张卡片。`KANBAN_TASK_ID` 仍指宿主，`KANBAN_TASK_CONVERSATION_SESSION_ID` 指当前会话。原生会话身份、hook 与转录以当前会话寻址。
 
 写权限与生命周期权限分开判断：只读仍由 By the way 角色决定；非主会话统一经 `isTaskConversationSessionWithoutTaskLifecycleAuthority` 排除主卡 checkpoint、转审通知和自动收尾入口。协作提示明确责任边界；它不建立文件写入隔离，也不建立新的 CLI 权限系统。
 
 ## 启动与恢复
+
+新建 Peer 或 By the way 时，若无法原生复刻且主会话 Agent 支持提取、已有转录路径，工作台默认选择「提取主会话关键上下文」。Kanban 在创建时核验来源并裁剪到有效分支，再用 `deterministic-session-context-core` 解析转录并生成只读分层上下文包。Claude 压缩后按逻辑父节点回溯，节点缺失时只沿能核实摘要锚点和首尾关系的同会话保留片段回溯。压缩摘要本身不作为用户指令。若仍无有效内容，创建失败并保留输入，可等主会话有新对话后重试，或手动改选「全新上下文」。
 
 By the way 与协作会话的「首条消息（可选）」在全新上下文和 fork 下均可留空。空白统一传为 `""`，不新增 procedure。留空只创建并启动会话，等待输入；fork 可先查看已加载的历史、按需使用原生 Rewind，再发送第一条消息。创建不会自动 Rewind；填写消息时继续沿用现有自动发送行为。
 
