@@ -211,7 +211,9 @@ export async function startPreparedLocalRedeployment(directory: string) {
 			launchAttemptCount: number;
 			previousLaunchNonces?: string[];
 		} | null;
-		const baseline = await observeLocalRedeploymentRuntimeBaseline(frozen);
+		const baseline = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, (message) => {
+			process.stderr.write(`[kanban] ${message}\n`);
+		});
 		if (registered && baseline.state === "verified_online") return registeredReceipt();
 		if (registered) {
 			const worker = await inspectOwnedCommandSupervisor(registered);

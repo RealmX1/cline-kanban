@@ -322,7 +322,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 					await facade.reconcilePendingHostedSessionSpawnOwnershipFromOriginalHostEvidence();
 					if (options.newHostedSessionsEnabled !== false && !facade.isConnectedToCurrentGenerationHost())
 						await facade.recoverCurrentGenerationHostWithPersistentBudget();
-					const diagnostics = await facade.queryDiagnostics();
+					const diagnostics = await facade.queryDiagnostics({ includeMacOSLoginSession: false });
 					const fingerprint = JSON.stringify([
 						diagnostics.newSessionHostingMode,
 						diagnostics.generations.map((generation) => [
@@ -1086,7 +1086,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 		);
 	}
 
-	async queryDiagnostics(): Promise<AgentSessionPtyHostDiagnostics> {
+	async queryDiagnostics({ includeMacOSLoginSession = true } = {}): Promise<AgentSessionPtyHostDiagnostics> {
 		const report = createAgentSessionPtyHostDiagnosticsReport({
 			runtimeIdentity: this.options.runtimeIdentity,
 			startupDecision: this.options.startupDecision ?? null,
@@ -1168,6 +1168,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 				const status = await queryAgentSessionPtyHostReadOnlyStatus({
 					agentSessionPtyHostSocketPath: socketPath,
 					responseDeadlineMilliseconds: readOnlyDeadlineMs,
+					includeMacOSLoginSession,
 				});
 				if ("hostProcessId" in status) {
 					if (

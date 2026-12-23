@@ -225,6 +225,34 @@ v2 manifest 在候选完成后固定产物摘要。`runtimeStartingState` 区分
 
 离线启动由仍存活的执行者调用绑定 canonical runner，继续使用服务原有单实例锁。原 tmux pane 和日志保留，新建窗口；已有活启动 pane 时只等待，避免重复派发。runtime 不依赖自己已经停止的恢复循环启动自己。主机重启后由已有服务或再次调用恢复入口接续，不承诺没有任何执行宿主时凭空自启。
 
+## macOS 启动与登录钥匙串
+
+SSH 部署、切版和重启沿用已有的归属和连续性检查。如果离线恢复时还没有看板专用的 tmux 服务，建议先从已登录的桌面终端建立它，再按原流程使用绑定 runner，避免新服务继承 SSH 环境。无需更换 tmux 或停止旧会话来取得特定会话类型。即使从桌面终端新建 tmux，pane 中的 `launchctl managername` 也可能显示 `Background`，此时登录仍可用。`Aqua` 同样不能证明应用已登录。
+
+设置页「终端 agent 可靠性」分别展示运行时与各代 PTY 宿主的会话类型。以下命令只显示各进程的检测结果、宿主 PID 和固定提示。
+
+```sh
+kanban diagnostics agent-session-pty-hosts --json | jq '{
+  runtime: .macOSLoginSession,
+  hosts: [.generations[].hostStatus | select(.) | {pid: .hostProcessId, session: .macOSLoginSession}],
+  warnings: .macOSLoginSessionWarnings
+}'
+```
+
+- 只有 `interaction_not_allowed` 表示系统明确拒绝登录钥匙串交互，才会警告。看板仍可启动、部署、重启和派生 agent。
+- `settings_readable` 表示能读取钥匙串设置。`unknown` 或缺少字段可能来自超时、旧版进程或隔离环境。它们都不会触发警告。探测不读取条目、不解锁、不改登录配置。
+- 确认登录是否可用，要在**实际受影响的 agent 会话里**核对对应应用。以 [GitHub CLI](https://cli.github.com/manual/gh_auth_status) 为例，以下命令禁用自动刷新，只报告当前登录检查结果。旧版若不支持 `--no-refresh`，应保留未确认结论。不要加 `--json`，该模式下认证失败也可能返回成功退出码。检查失败还可能与网络等因素有关。
+
+```sh
+if gh auth status --no-refresh --active --hostname github.com >/dev/null 2>&1; then
+  echo "当前会话的 GitHub 登录检查通过"
+else
+  echo "未能确认当前会话的 GitHub 登录"
+fi
+```
+
+热交接会保留已有宿主。遇到告警时先对照新旧宿主及桌面终端的应用检查结果，避免把运行时的状态套用到旧会话。需要重建时等相关会话自然结束，在获准的维护窗口从桌面终端启动看板专用 tmux 服务，复查新会话。日常探活不检查钥匙串。正常检测结果最多缓存 30 秒，异常可在 2 秒后重新查询。需要复查时重新打开设置页或再次运行诊断命令。
+
 ## 历史接受与 Agent 交回
 
 原件保存到 runtime home 的 `hosted-session-runtime-adoption-acceptance-receipts/`，绑定接受事件、runtime 实例、实际入口摘要、session incarnation、native ID、host key 和进程创建时刻。部署再关联本次重启意图、候选及产物。后续正常回收不抹掉历史接受；当前状态、下一动作资格与自然 I/O 另行呈现。缺少自然活动时仍为 unknown。

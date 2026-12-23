@@ -15,6 +15,7 @@ import {
 	RUNTIME_NODE_BINARY_PATH,
 	RUNTIME_RELEASE_LAUNCHER_PATH,
 } from "../../state/runtime-loaded-entrypoint-identity";
+import { readMacOSLoginSession } from "../host-process/macos-login-session";
 import type { AgentSessionPtyHostModeEnablementDecision } from "./agent-session-pty-host-mode-enablement";
 import {
 	type AgentSessionPtyHostRuntimeIdentity,
@@ -57,9 +58,10 @@ export function registerAgentSessionPtyHostRuntimeDiagnosticsProvider(
 
 export async function queryCurrentRuntimeAgentSessionPtyHostDiagnostics(): Promise<AgentSessionPtyHostDiagnostics> {
 	if (!runtimeDiagnosticsProvider) throw new Error("当前 runtime 未提供独立 PTY host 诊断");
-	const report = await runtimeDiagnosticsProvider();
+	const [report, macOSLoginSession] = await Promise.all([runtimeDiagnosticsProvider(), readMacOSLoginSession()]);
 	return await withCurrentPersistentPreference({
 		...report,
+		macOSLoginSession,
 		// 只有正在应答的本 build 能做这个承诺。离线快照不补写，避免把旧证据看成新能力。
 		enforcesAuthorizedUnretainableSessionHandoverBinding: true,
 		acceptsPlannedHandoverRestartWithAuthorizedUnretainableSessions: true,
@@ -216,11 +218,16 @@ export async function queryAgentSessionPtyHostDiagnosticsWithoutRuntime(
 		reportGeneratedAtEpochMs: Date.now(),
 		runtimeIdentity: identity,
 		runtimeProcessStatus: runtimeStillPresent ? "unknown" : "offline",
+		// 快照中的登录会话属于上次应答的进程，查询 CLI 的会话也不能代替运行时。
+		macOSLoginSession: undefined,
 		newSessionHostingMode: "runtime_offline",
 		runtimePtySessions: report.runtimePtySessions.map((session) => ({ ...session, ownership: "ownership_unknown" })),
 		generations: await Promise.all(
 			listAgentSessionPtyHostGenerationSocketPaths(identity).map(async (socketPath) => {
-				const status = await queryAgentSessionPtyHostReadOnlyStatus({ agentSessionPtyHostSocketPath: socketPath });
+				const status = await queryAgentSessionPtyHostReadOnlyStatus({
+					agentSessionPtyHostSocketPath: socketPath,
+					includeMacOSLoginSession: true,
+				});
 				return "hostProcessId" in status
 					? {
 							socketPath,
