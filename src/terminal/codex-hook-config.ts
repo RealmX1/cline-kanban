@@ -228,6 +228,7 @@ const verifiedCompactionHookCapabilityByBinary = new Map<string, Promise<boolean
 export async function supportsVerifiedCodexAutomaticCompactionPhaseHooks(
 	binary: string,
 	environment: NodeJS.ProcessEnv,
+	observeReflection = false,
 ): Promise<boolean> {
 	let executableIdentity: string | null = null;
 	for (const candidate of isAbsolute(binary)
@@ -243,11 +244,14 @@ export async function supportsVerifiedCodexAutomaticCompactionPhaseHooks(
 		}
 	}
 	if (!executableIdentity) return false;
-	const key = executableIdentity;
+	const key = executableIdentity + String(observeReflection);
 	let probe = verifiedCompactionHookCapabilityByBinary.get(key);
 	if (!probe) {
 		probe = readCodexVersion(binary, ["--version"], { env: environment, timeout: 3_000, maxBuffer: 4_096 })
-			.then(({ stdout }) => stdout.trim() === "codex-cli 0.164.0")
+			.then(
+				({ stdout }) =>
+					stdout.trim() === "codex-cli 0.164.0" || (observeReflection && stdout.trim() === "codex-cli 0.172.0"),
+			)
 			.catch(() => false);
 		verifiedCompactionHookCapabilityByBinary.set(key, probe);
 		void probe.then((supported) => {

@@ -64,6 +64,12 @@ import type { RuntimeTrpcContext } from "./app-router";
 import { canTransitionTaskForHookEvent } from "./hook-event-task-transition-gate";
 
 export interface CreateHooksApiDependencies {
+	beforeContextCompaction?: (
+		workspaceId: string,
+		summary: RuntimeTaskSessionSummary,
+		request: RuntimeHookIngestRequest,
+		replayed: boolean,
+	) => Promise<void>;
 	recoverableHookReviewLifecycleEventDeliveries?: RecoverableHookReviewLifecycleEventDeliveries;
 	resolveCurrentTaskConversationSessionSummaryForLifecycle?: (
 		workspaceId: string,
@@ -402,8 +408,19 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 						body.agentNativeConversationSessionIdentity.transcriptPath)
 			)
 				return respondAfterRememberingAppliedHookDelivery({ ok: true });
-			if (event === "main_agent_conversation_context_compaction_started")
+			if (event === "main_agent_conversation_context_compaction_started") {
+				try {
+					await deps.beforeContextCompaction?.(
+						workspaceId,
+						summary,
+						body,
+						deps.ingestsHookEventsReplayedFromAgentSessionPtyHostSpool === true,
+					);
+				} catch {
+					/* 反思与主会话的压缩决策无关。 */
+				}
 				return respondAfterRememberingAppliedHookDelivery({ ok: true });
+			}
 
 			// 身份先落盘再确认 hook；内存已更新但保存失败时，下次仍须比较磁盘并重试。
 			let nativeIdentityPersistenceError: Error | null = null;

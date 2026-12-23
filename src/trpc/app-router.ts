@@ -772,6 +772,13 @@ import {
 	formatQuotaBlindPromptEgressRejectionMessage,
 	scanOutboundWorkingAgentPromptForQuotaLeakage,
 } from "../core/quota-blind-prompt-egress-firewall";
+import {
+	reflectionApprovalSchema,
+	reflectionConfigSchema,
+	reflectionPageRequestSchema,
+	reflectionPageSchema,
+	reflectionStatusSchema,
+} from "../core/self-reflection-contract";
 import type { InactivityReclaimedTaskSessionProgrammaticWakeOutcome } from "../core/session-activity";
 import {
 	type ClaudeStatusLineRateLimitsIngestInput,
@@ -1089,6 +1096,7 @@ import {
 } from "../prompts/agent-system-prompt-editor-query";
 import { SystemPromptSettingsConflictError, saveSystemPromptSetting } from "../prompts/agent-system-prompt-settings";
 import { getTaskRvfHistory } from "../rvf-task-review-history/task-rvf-history-query-service";
+import type { ReflectionService } from "../self-reflection/service";
 import { buildConditionalWorkspaceChangesResponse } from "../server/conditional-workspace-changes";
 import type { TaskSessionStartAuthorization } from "../server/task-main-session-handover-start-eligibility";
 import { assertWorkspaceHasNotBeenConsolidated } from "../state/duplicate-project-consolidation-status";
@@ -1123,6 +1131,7 @@ export interface RuntimeTrpcWorkspaceScope {
 }
 
 export interface RuntimeTrpcContext {
+	reflection?: Pick<ReflectionService, "status" | "configure" | "read" | "approvals" | "resumeProfile">;
 	taskEditorCreationSubmissionApi?: TaskEditorCreationSubmissionService;
 	taskCommandExecutionApi?: TaskCommandExecutionService;
 	dailyWorkProgressStatisticsApi?: Pick<
@@ -2385,6 +2394,49 @@ const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNo
 		});
 	},
 );
+
+// 报告和实验预算均为本项目私有，不进入项目广播、通用设置或跨实例白名单。
+const reflectionProcedure = workspaceProcedure.use(({ ctx, next }) => {
+	if (
+		!isVerifiedHumanBrowserSession(ctx) ||
+		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin ||
+		ctx.browserViewingPeerKanbanInstanceProjectId ||
+		ctx.requestedWorkspaceId !== ctx.workspaceScope.workspaceId
+	)
+		throw new TRPCError({ code: "FORBIDDEN", message: "请从本机项目的看板页面查看反思。" });
+	if (!ctx.reflection) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "反思服务暂不可用。" });
+	return next({ ctx: { reflection: ctx.reflection } });
+});
+const reflectionRouter = t.router({
+	resumeProfile: reflectionProcedure
+		.input(z.strictObject({ profile: z.string().regex(/^[0-9a-f]{64}$/u), at: z.int().positive() }))
+		.output(z.boolean())
+		.mutation(({ ctx, input }) =>
+			ctx.reflection.resumeProfile(ctx.workspaceScope.workspaceId, input.profile, input.at),
+		),
+	listApprovals: reflectionProcedure
+		.output(z.array(reflectionApprovalSchema))
+		.query(({ ctx }) => ctx.reflection.approvals.list(ctx.workspaceScope.workspaceId)),
+	decide: reflectionProcedure
+		.input(z.strictObject({ id: z.uuid(), accepted: z.boolean() }))
+		.output(z.boolean())
+		.mutation(({ ctx, input }) =>
+			ctx.reflection.approvals.decide(ctx.workspaceScope.workspaceId, input.id, input.accepted),
+		),
+	status: reflectionProcedure
+		.output(reflectionStatusSchema)
+		.query(({ ctx }) => ctx.reflection.status(ctx.workspaceScope.workspaceId)),
+	configure: reflectionProcedure
+		.input(z.strictObject({ revision: z.int().nonnegative(), config: reflectionConfigSchema }))
+		.output(reflectionStatusSchema)
+		.mutation(({ ctx, input }) =>
+			ctx.reflection.configure(ctx.workspaceScope.workspaceId, input.revision, input.config),
+		),
+	read: reflectionProcedure
+		.input(reflectionPageRequestSchema)
+		.output(reflectionPageSchema)
+		.query(({ ctx, input }) => ctx.reflection.read(ctx.workspaceScope.workspaceId, input)),
+});
 
 const optionalTaskWorkspaceInfoRequestSchema = runtimeTaskWorkspaceInfoRequestSchema.nullable().optional();
 const gitSyncActionInputSchema = z.object({
@@ -6310,6 +6362,7 @@ type RuntimeAppRouterProcedureRecord = {
 	chiefTrial: typeof trialRouter;
 	chiefConversation: typeof conversationRouter;
 	cockpit: typeof cockpitRouter;
+	reflection: typeof reflectionRouter;
 	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
 	notificationIntelligence: typeof runtimeApplicationNotificationIntelligenceProcedureRouter;
 	support: typeof runtimeApplicationSupportProcedureRouter;
@@ -6348,6 +6401,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	chiefTrial: trialRouter,
 	chiefConversation: conversationRouter,
 	cockpit: cockpitRouter,
+	reflection: reflectionRouter,
 	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,
 	notificationIntelligence: runtimeApplicationNotificationIntelligenceProcedureRouter,
 	support: runtimeApplicationSupportProcedureRouter,
