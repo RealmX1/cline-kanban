@@ -3,10 +3,12 @@ import { constants } from "node:fs";
 import { open, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { readControllerHealth } from "../../scripts/train-controller.mjs";
 import {
 	type MainlineTestTrainWarning,
 	mainlineTestTrainWarningSchema,
 } from "../core/mainline-test-train-warning-contract";
+import { validationPlatformKey } from "../validation-cache/shared-validation-receipt-store";
 import { writeJsonAtomically } from "../validation-cache/validation-cache-io";
 import { resolveMainlineTestTrainRepoStateDirectory } from "./mainline-test-train-watermark-store";
 
@@ -121,6 +123,23 @@ export async function readMainlineTestTrainWarnings(
 		// 同一平台上已有更具体的列车故障时，优先展示原因，避免重复提示。
 		if (warning && (warning.reason !== "fallback" || !warnings.has(slotKey(warning))))
 			warnings.set(slotKey(warning), warning);
+	}
+	// 引导层故障时列车自身可能连告警模块都无法加载。这里只投影可用性，不改验证结论和处置资格。
+	const controller = scope.stateRootDirectory ? null : readControllerHealth(scope.gitCommonDirectory);
+	if (controller && controller.pendingSinceMs !== null) {
+		const first = controller.firstObservedLocalTip;
+		const last = controller.lastObservedLocalTip;
+		const warning: MainlineTestTrainWarning = {
+			baseRef: "main",
+			platformKey: controller.platformKey ?? validationPlatformKey(),
+			sinceMs: controller.pendingSinceMs,
+			reason: controller.status === "unavailable" ? "environment_blocked" : "stalled",
+			severity: first && last && first !== last ? "error" : "warning",
+		};
+		const key = slotKey(warning);
+		const existing = warnings.get(key);
+		if (!existing || existing.reason === "fallback" || existing.reason === "environment_blocked")
+			warnings.set(key, warning);
 	}
 	return [...warnings.values()]
 		.sort(

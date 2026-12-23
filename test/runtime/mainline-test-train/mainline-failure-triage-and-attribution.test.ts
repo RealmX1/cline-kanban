@@ -767,6 +767,12 @@ describe("mainline-failure-triage-and-attribution (Monitor AI Workstream 4)", ()
 			stateRootDirectory: stateRoot,
 		});
 		expect(mixedReport.report.firstBadCommitSha).toBe(secondCommitWithNewTest);
+		expect(JSON.parse(readFileSync(`${mixedReport.reportPath}.selection.json`, "utf8"))).toMatchObject({
+			firstBadCommitSha: secondCommitWithNewTest,
+			attributionTestFile: "test/runtime/newly-added.test.ts",
+			baselineExcludedTestFiles: ["test/runtime/existing.test.ts"],
+		});
+		expect(mixedReport.report).not.toHaveProperty("attributionTestFile");
 		expect(mixedReport.report.failureCategory).toBe("deep_behavioral_regression");
 		expect(mixedReport.report.remediationAction).toBe("dispatch_back_to_active_task");
 		expect(mixedReport.report.taskMessageDispatchPlan?.taskId).toBe("88abc");

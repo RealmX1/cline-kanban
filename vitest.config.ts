@@ -3,6 +3,7 @@ import { isAgent } from "std-env";
 import { defineConfig } from "vitest/config";
 import { AgentReporter } from "vitest/node";
 
+import { developmentValidationReporters } from "./test/output-mode/development-validation-reporter.js";
 import { resolveTestOutputMode } from "./test/output-mode/test-output-mode.js";
 import { createCompactVitestReporter } from "./test/output-mode/vitest-compact-reporter.js";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "./test/runtime-integration-serial-files";
@@ -19,6 +20,7 @@ const runtimeIntegrationParallelMaxWorkers = holdsExclusiveHeavyTestSlot && host
 const outputMode = resolveTestOutputMode(process.env);
 const defaultReporter = outputMode === undefined && isAgent ? "agent" : "default";
 const supplementalReporters = [
+	...developmentValidationReporters(__dirname),
 	...(process.env.GITHUB_ACTIONS === "true" ? ["github-actions"] : []),
 	new LoadSensitiveSoftDeadlineExceededEndOfRunSummaryReporter(),
 ];

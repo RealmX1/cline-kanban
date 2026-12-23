@@ -4,6 +4,7 @@ import {
 	environments,
 	freezeOperationPlan,
 	freezePlan,
+	hasCurrentHandbackPackage,
 } from "../src/mainline-test-train/handback-plan";
 import { findTracker } from "../src/mainline-test-train/handback-tracking";
 
@@ -52,6 +53,7 @@ import {
 	evaluateSharedValidationReceiptSafetyGate,
 	hasPackagedDistributionArtifact,
 	resolveGitCommonDirectory,
+	rootTestExecutionEnvironment,
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { acquireSqliteKernelLock } from "../src/validation-cache/sqlite-kernel-lock";
 import { runReadOnlyGit } from "../src/validation-cache/validation-cache-io";
@@ -100,8 +102,11 @@ async function withIsolatedCandidate<T>(
 		if (
 			snapshot.commitSha !== commit ||
 			(commit === plan.binding.candidateHeadSha && snapshot.contentManifestSha256 !== plan.manifest) ||
-			!evaluateSharedValidationReceiptSafetyGate({ suiteScope: "root-tests", repositoryPath: isolated.path })
-				.allowed ||
+			!evaluateSharedValidationReceiptSafetyGate({
+				suiteScope: "root-tests",
+				repositoryPath: isolated.path,
+				env: rootTestExecutionEnvironment(),
+			}).allowed ||
 			env.rootEnvironment !== plan.rootEnvironment ||
 			env.webEnvironment !== plan.webEnvironment ||
 			findInstalledDependencyLockfileMismatches(isolated.path).length
@@ -203,7 +208,10 @@ async function main([mode, source, ...args]: string[]) {
 			try {
 				if (existsSync(join(dir, `${source}.supplement`))) throw new Error("补证机会已用尽");
 				const initial = evaluateHandback(plan, evidence, Date.now(), false);
-				if (!["missing_probes", "missing_advice", "interrupted"].includes(initial.reason))
+				const packageOnly =
+					["strict_checks_passed", "tracking_unconfirmed", "incomplete_coverage"].includes(initial.reason) &&
+					!!remainingHandbackCoverage(root, plan, evidence);
+				if (!packageOnly && !["missing_probes", "missing_advice", "interrupted"].includes(initial.reason))
 					throw new Error("当前结论不可追加补证");
 				if (record.source === "train" && evidence.segments.some(isHandbackInterruption))
 					throw new Error("列车补验中断且已有真实失败，禁止缩减原计划");
@@ -253,6 +261,8 @@ async function main([mode, source, ...args]: string[]) {
 		if (evidenceDigest(readObservations(dir, source).evidence) !== evidenceDigest(evidence))
 			throw new Error("复核期间证据变化");
 		const preview = previewHandback(plan, evidence, Date.now(), tracker);
+		if ((preview.decision || preview.disposition === "passed") && !hasCurrentHandbackPackage(root, plan, evidence))
+			throw new Error("打包产物已有变化或缺少实跑摘要，请仅补当前专项");
 		process.stdout.write(`${JSON.stringify({ ...preview, originalExitCode: record.originalExitCode })}\n`);
 		process.exitCode = preview.decision || preview.disposition === "passed" ? 0 : 2;
 		return;
@@ -369,6 +379,30 @@ async function diagnoseRegression(root: string, plan: HandbackPlan, evidence: Ob
 	}
 }
 
+export function remainingHandbackCoverage(
+	root: string,
+	plan: HandbackPlan,
+	evidence: Observations,
+): HandbackCoverage | null {
+	const interrupted = evidence.segments.some(isHandbackInterruption);
+	const missingPackage = !hasCurrentHandbackPackage(root, plan, evidence);
+	if (!interrupted && !missingPackage) return null;
+	const completed = new Set(
+		evidence.segments
+			.filter((segment) => !isHandbackInterruption(segment) && segment.name !== "packaged")
+			.flatMap((segment) => segment.files?.map((file) => file.file) ?? []),
+	);
+	const missingFiles = [...plan.rootFiles, ...plan.webFiles].some((file) => !completed.has(file));
+	if (missingFiles && !interrupted) return null;
+	if (!missingFiles && !missingPackage) return null;
+	const completedStatic = new Set(
+		evidence.segments
+			.filter((segment) => segment.exitCode === 0 && segment.signal === null && segment.files?.length === 0)
+			.map((segment) => segment.name),
+	);
+	return { completed, completedStatic, rootFiles: plan.rootFiles, webFiles: plan.webFiles, segments: [] };
+}
+
 async function completeEvidence(
 	root: string,
 	plan: HandbackPlan,
@@ -379,34 +413,22 @@ async function completeEvidence(
 	const { candidateHeadSha, fixedBaseCommitSha } = plan.binding;
 	if (!candidateHeadSha || !fixedBaseCommitSha) throw new Error("缺少固定提交");
 	const progress = () => evaluateHandback(plan, mergeSupplement(evidence, delta), Date.now(), false);
-	if (evidence.segments.some(isHandbackInterruption)) {
-		const done = new Set(
-			evidence.segments
-				.filter((s) => !isHandbackInterruption(s) && s.name !== "packaged")
-				.flatMap((s) => s.files?.map((f) => f.file) ?? []),
-		);
-		const missing = [...plan.rootFiles, ...plan.webFiles].filter((f) => !done.has(f));
-		if (missing.length) {
-			const observed: HandbackCoverage = {
-				completed: done,
-				rootFiles: plan.rootFiles,
-				webFiles: plan.webFiles,
-				segments: [],
-			};
-			try {
-				const status = await runIncrementalFullCheckCli(
-					["--ledger", `handback-${randomUUID()}`, ...(plan.webFiles.length ? [] : ["--skip-web"])],
-					observed,
-				);
-				signal.throwIfAborted();
-				if (status !== 0 && !observed.segments.some((s) => s.exitCode !== 0)) throw new Error("补跑未取得可靠结果");
-			} finally {
-				for (const segment of observed.segments) {
-					const repeatedGuard =
-						(!segment.files?.length || segment.name === "packaged") &&
-						evidence.segments.some((s) => s.name === segment.name && s.exitCode === 0);
-					if (!repeatedGuard || segment.exitCode !== 0) delta.segments.push(segment);
-				}
+	const observed = remainingHandbackCoverage(root, plan, evidence);
+	if (observed) {
+		try {
+			const status = await runIncrementalFullCheckCli(
+				["--ledger", `handback-${randomUUID()}`, ...(plan.webFiles.length ? [] : ["--skip-web"])],
+				observed,
+			);
+			signal.throwIfAborted();
+			if (status !== 0 && !observed.segments.some((s) => s.exitCode !== 0)) throw new Error("补跑未取得可靠结果");
+		} finally {
+			for (const segment of observed.segments) {
+				const repeatedGuard =
+					!segment.files?.length &&
+					segment.name !== "packaged" &&
+					evidence.segments.some((s) => s.name === segment.name && s.exitCode === 0);
+				if (!repeatedGuard || segment.exitCode !== 0) delta.segments.push(segment);
 			}
 		}
 	}

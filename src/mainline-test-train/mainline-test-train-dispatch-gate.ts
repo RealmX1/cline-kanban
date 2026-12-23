@@ -1143,8 +1143,12 @@ export async function evaluateMainlineTrainDispatchEligibility(
 		const pending =
 			delta.environmentChangedSinceWatermark ||
 			(delta.changedFileCount > 0 && !(appliedPolicy.skipDocsOnlyDelta && delta.docsOnly));
+		// 手工解冲突可能只在合并提交中留下净变化。它不增加非合并有效提交数，但要继承停摆时的等待。
+		const waiting = delta.pendingCommitShas ?? [];
 		const since = await options.batchClock?.(
-			delta.pendingCommitShas ?? [],
+			pending && !waiting.length && delta.changedFileCount > 0 && !delta.docsOnly
+				? [delta.targetCommitSha]
+				: waiting,
 			nowMs,
 			pending ? delta.baselineCommitSha : null,
 		);

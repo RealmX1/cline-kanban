@@ -16,7 +16,14 @@ import {
 import * as planner from "../../../src/mainline-test-train/handback-plan";
 import * as tracking from "../../../src/mainline-test-train/handback-tracking";
 import { assessHandback, prepareHandbackRecheck } from "../../../src/mainline-test-train/handback-validation";
+import {
+	assessTaskValidation,
+	prepareTaskValidationRecheck,
+	WORK_VALIDATION_CAPABILITY,
+} from "../../../src/mainline-test-train/task-validation-reuse";
 import * as supervision from "../../../src/mainline-test-train/train-supervision";
+import { capturePackagedCliSnapshot } from "../../../src/validation-cache/shared-validation-receipt-store";
+import { DIST_TRIGGERED_RUNTIME_TEST } from "../../runtime-integration-serial-files";
 import { createHandbackWorkspace, fixture, withTrain } from "./handback-fixture";
 
 afterEach(() => {
@@ -47,6 +54,7 @@ async function setup(
 		| "dependency"
 		| "reporter"
 		| "alternate-node" = "candidate",
+	packaged = false,
 ) {
 	const local = kind.startsWith("local");
 	const { ws } = createHandbackWorkspace();
@@ -70,6 +78,7 @@ async function setup(
 		write(join(root, "src/policy.ts"), 'export {a} from "./example";');
 		write(join(root, "src/example.ts"), "export const a=2;");
 	}
+	if (packaged) write(join(root, ".gitignore"), "dist\n");
 	const base = commit("base");
 	git("remote", "add", "origin", origin.repositoryPath);
 	git("push", "origin", "main");
@@ -133,6 +142,20 @@ async function setup(
 		evidence.exitCode = 143;
 		evidence.segments.push({ name: "collection_interrupted", signal: "SIGTERM", files: null, exitCode: 143 });
 		evidence.advice = null;
+	}
+	const packageProof = (content: string) => {
+		write(join(root, "dist/cli.js"), content);
+		return {
+			name: "packaged",
+			exitCode: 0,
+			signal: null,
+			files: [{ file: DIST_TRIGGERED_RUNTIME_TEST, passed: 1, total: 1, failures: [] }],
+			packagedCliSha256: capturePackagedCliSnapshot(root)?.sha256,
+		};
+	};
+	if (packaged) {
+		plan.packaged = true;
+		evidence.segments.push(packageProof("original"));
 	}
 	const gitDir = git("rev-parse", "--absolute-git-dir");
 	const dir = join(gitDir, "base-branch-sync", "durable-operations", operationId);
@@ -219,7 +242,7 @@ async function setup(
 		write(statePath, JSON.stringify({ ...state, failureAssessments: [{ ...attempt, ...fields }] }));
 	}
 	register();
-	function registerSupplement() {
+	function registerSupplement(supersededPackageDecisionSha256?: string) {
 		const id2 = "b".repeat(32);
 		const sub = join(dir, "commands", id2);
 		const sha256 = write(
@@ -236,6 +259,7 @@ async function setup(
 			}),
 		);
 		register({
+			supersededPackageDecisionSha256,
 			supplement: { id: id2, commandId: id2, sha256, exitCode: evidence.exitCode },
 			supplementSha256: digest(readFileSync(join(records, `${id}.supplement`), "utf8")),
 		});
@@ -265,6 +289,8 @@ async function setup(
 		root,
 		context,
 		registerSupplement,
+		packageProof,
+		git,
 		issue,
 		statePath,
 		assess,
@@ -286,6 +312,157 @@ async function setup(
 		frozen,
 	};
 }
+
+async function pairedPublication() {
+	const f = await setup("both");
+	const { dir, statePath, root, candidate, base } = f;
+	const state = () => JSON.parse(readFileSync(statePath, "utf8"));
+	const failureReference = `${f.context}/${await f.issue()}`;
+	write(statePath, JSON.stringify({ ...state(), handbackMode: WORK_VALIDATION_CAPABILITY }));
+	const tree = f.plan.binding.candidateTreeOid;
+	const context = JSON.stringify({
+		schemaVersion: 2,
+		capability: WORK_VALIDATION_CAPABILITY,
+		taskId,
+		operationId,
+		base,
+		candidate,
+		tree,
+		history: "clear",
+		failureReference,
+	});
+	const key = digest(context);
+	write(join(dir, "handback", `${key}.json`), context);
+	write(join(dir, "handback/current-task.json"), JSON.stringify(key));
+	const taskValidation = await assessTaskValidation(root, taskId, `${operationId}/${key}`);
+	const assessmentSha256 = digest(JSON.stringify(taskValidation));
+	const taskReference = `${operationId}/${key}/${assessmentSha256}`;
+	const argv = ["/node/npm", "run", "check:task", "--", "--base", base];
+	const coverage = ["lint", "typecheck", "affected-tests"];
+	const plan = JSON.stringify({
+		schemaVersion: 2,
+		requiredExecutorCapabilities: [WORK_VALIDATION_CAPABILITY],
+		validationScope: "affected",
+		taskValidation,
+		candidateBinding: f.plan.binding,
+		commands: [{ name: "tier1-affected-check", argv, coverage }],
+		obligations: {
+			role: "primary",
+			carried: [],
+			required: coverage,
+			inputs: {},
+			selection: { rootTests: [], guards: [], overflow: [], webMode: "skip" },
+		},
+	});
+	const planSha256 = digest(plan);
+	write(join(dir, "handback", `${planSha256}.plan.json`), plan);
+	const commandId = "b".repeat(32);
+	const exec = join(dir, "commands", commandId);
+	const stdoutPath = join(exec, "stdout"),
+		stderrPath = join(exec, "stderr");
+	const logs = {
+		stdoutPath,
+		stderrPath,
+		stdoutSha256: write(stdoutPath, "passed"),
+		stderrSha256: write(stderrPath, ""),
+	};
+	const sourceCommandRecordPath = join(exec, "command.json");
+	const record = {
+		kind: "base-branch-sync-current-tree-validation",
+		schemaVersion: 1,
+		operationId,
+		taskId,
+		worktree: root,
+		sessionId: "session",
+		context: "task-tree",
+		fixedBaseTip: base,
+		candidateHeadSha: candidate,
+		treeOid: tree,
+		contentManifestSha256: f.plan.manifest,
+		planSha256,
+		argv,
+		coverage,
+	};
+	const sourceCommandRecordSha256 = write(
+		sourceCommandRecordPath,
+		JSON.stringify({
+			stage: "validation",
+			status: "COMPLETED",
+			returncode: 0,
+			argv,
+			validationBinding: record,
+			completionObservation: { contentStable: true, tests: [] },
+			...logs,
+		}),
+	);
+	const path = join(exec, "current-tree-validation.json");
+	const sha256 = write(
+		path,
+		JSON.stringify({
+			...record,
+			sourceCommandRecordPath,
+			sourceCommandRecordSha256,
+			status: "passed",
+			exitCode: 0,
+			...logs,
+		}),
+	);
+	write(
+		statePath,
+		JSON.stringify({
+			...state(),
+			validationRecords: [{ path, sha256 }],
+			taskValidationResult: {
+				assessmentSha256,
+				validationScope: "affected",
+				planSha256,
+				execution: { operationId, planSha256, records: [{ commandId, sha256 }] },
+			},
+		}),
+	);
+	const publish = async (confirm: () => Promise<boolean>) =>
+		syncTask(
+			root,
+			{
+				mode: "publish",
+				validated: candidate,
+				handbackRecheck: await prepareHandbackRecheck(root, taskId, failureReference, taskReference),
+				recheckTaskValidation: await prepareTaskValidationRecheck(root, taskId, taskReference, failureReference),
+			},
+			confirm,
+		);
+	return { ...f, failureReference, taskReference, publish, stdoutPath, key, planSha256 };
+}
+
+describe("失败处置与任务资格共同交回", () => {
+	it("两份原件不能拆用；保留真实非零，核实后仅向隔离仓库交回", async () => {
+		const f = await pairedPublication();
+		await expect(prepareHandbackRecheck(f.root, taskId, f.failureReference)).rejects.toThrow(/任务验证资格/u);
+		await expect(prepareTaskValidationRecheck(f.root, taskId, f.taskReference)).rejects.toThrow(/失败处置/u);
+		await expect(f.publish(async () => true)).resolves.toMatchObject({ outcome: "integrated" });
+		expect(f.origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(f.candidate);
+		expect(JSON.parse(readFileSync(f.statePath, "utf8")).failureAssessments[0].originalExitCode).toBe(1);
+	}, 30000);
+	it.each(["task", "failure", "plan", "log", "stop"] as const)(
+		"确认期间 %s 失效，停止本次写入",
+		async (which) => {
+			const f = await pairedPublication();
+			await expect(
+				f.publish(async () => {
+					if (which === "task") write(join(f.dir, "handback", `${f.key}.revoked`), "");
+					if (which === "plan") write(join(f.dir, "handback", `${f.planSha256}.plan.revoked`), "");
+					if (which === "failure")
+						write(join(f.dir, "handback", `${f.failureReference.split("/")[2]}.decision.revoked`), "");
+					if (which === "log") write(f.stdoutPath, "changed");
+					if (which === "stop") f.tracker.mockRejectedValue(new Error("任务已停止"));
+					return true;
+				}),
+			).rejects.toThrow(/撤销|变化|停止/u);
+			expect(f.origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(f.base);
+		},
+		30000,
+	);
+});
 
 describe("正式交回原件复核", () => {
 	it("已审查的展示断言失败可以带原始非零交回，不写绿水位或部署证明", async () => {
@@ -432,6 +609,17 @@ describe("正式交回原件复核", () => {
 		await expect(f.assess()).rejects.toThrow(/日志/);
 		write(f.commandPath, "{}");
 		await expect(f.assess()).rejects.toThrow(/摘要/);
+	}, 30000);
+	it("本地换包补证不能改变原决定的协调仓地址，即使列车引用相同", async () => {
+		const f = await setup("local-train", true);
+		const original = await f.issue();
+		saveSupplement(f.records, f.id, { segments: [f.packageProof("updated")], probes: [], advice: null });
+		f.registerSupplement(original);
+		expect((await f.assess()).assessmentSha256).not.toBe(original);
+		const replacement = `file://${f.privateRepo?.repositoryPath}`;
+		f.git("remote", "set-url", "fixture", replacement);
+		vi.mocked(coordination.resolveVerifiedCoordinationRemote).mockResolvedValue(replacement);
+		await expect(f.assess()).rejects.toThrow(/协调仓地址已变化/);
 	}, 30000);
 	it.each(["local", "local-train"] as const)(
 		"本地锁只重读已登记决定并精确核对落地意图和列车引用 %s",

@@ -83,6 +83,7 @@ import {
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { tryRunGit } from "../src/validation-cache/validation-cache-io";
 import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concurrency-gate";
+import { readControllerHealth, startTrainCommand } from "./train-controller.mjs";
 
 /** 宿主缺少测试必需工具，未形成质量结论；与测试失败的退出码 1 区分。 */
 const MAINLINE_TRAIN_ENVIRONMENT_BLOCKED_EXIT_CODE = 3;
@@ -397,7 +398,7 @@ export function buildTrainStatusLatestAlertSummary(
 	};
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
 	if (args.subcommand !== "status" && isRvfReviewerSession(process.env)) {
 		process.stderr.write(
@@ -580,6 +581,7 @@ async function main(): Promise<void> {
 					platformKey: runtimeEnv.platformKey,
 					baseRef: args.baseRef,
 					runtimeCompatibility: abiProbe,
+					controller: readControllerHealth(gitCommonDirectory),
 					coordination,
 					reuseBlocker:
 						latestRun?.status === "failed"
@@ -824,9 +826,7 @@ async function main(): Promise<void> {
 }
 
 const currentFilePath = fileURLToPath(import.meta.url);
+export const start = () => startTrainCommand(main, "mainline-test-train");
 if (process.argv[1] && resolve(process.argv[1]) === resolve(currentFilePath)) {
-	void main().catch((error: unknown) => {
-		process.stderr.write(`[mainline-test-train] 失败：${error instanceof Error ? error.message : String(error)}\n`);
-		process.exit(1);
-	});
+	void start();
 }

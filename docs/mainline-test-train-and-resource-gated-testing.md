@@ -2,6 +2,12 @@
 
 本文件记录多任务并行开发在测试阶段的阻塞根因、Phase 1 立即止血机制（资源并发闸门、隔离增量 `tsc`、`runtime-integration` 并行拆档、`npm run check:task` / `test:affected`、RVF 瘦身与 `base-branch-sync` 5 维适用性决策点），以及 Phase 2 基线集中测试列车（Mainline Test Train）与 Monitor AI 的长期契约。
 
+## 现行交回入口
+
+已协商 `task_validation_reuse_v2` 的 Remote-first（原 Public-first）任务按[工作版本与验证实绩](task-work-validation.md)交回。每次主线推进仍需 Agent 复核。列车红灯、不可用、水位落后或生产者未配置不重开无关任务的验证。核验缺项之前先查有效原件。原计划和第一版任务资格继续保留各自路由，以下五维矩阵的全量回落只适用于这些兼容入口。
+
+[列车启动恢复与增量选测对照](mainline-test-train-controller-and-shadow.md)说明旧执行器回退、持久积压、告警与观察边界。完整验证仍是绿点与部署依据。
+
 ## 1. 背景与根因（2026-12-08 实测基线）
 
 - 根测试集规模增至 784 文件（616 `precommit-safe` + 168 `runtime-integration`），其中 `runtime-integration` 较 2026-10 增长 4.2× 且全部 `maxWorkers: 1` 串行，导致单次 `npm run check` 膨胀至 43.8–44.3 分钟；
@@ -76,7 +82,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 修复循环中优先快败重跑上轮失败文件，再按「纯测试文件改动仅重跑改动测试 / 源码改动走运行时 AST 反向图 + 领域集成映射精确失活 / 全局测试配置与环境变化保守整套重置」收敛重跑范围，`web:test` 命中 `web-ui-subtree` 收据 0 秒跳过；
    - 诚实区分 `direct-full-tree`（仅 0 结转直通时签发共享收据）与 `incremental-composite`（复合证明口径，不冒充单树直通收据）。
    - 交回前直通全量若仅因 `dist/cli.js` 在场受阻，先在原工作树单独跑由打包产物触发的串行用例，须有实际通过的断言。再在同一提交的临时 detached 工作树执行默认根套件，按列车规则挂接依赖，不挂接 dist。原树保留静态检查、Web 测试和账本归属。打包态补测不计入默认套件的通过数或收据日志，失败、中断或漂移均阻止签发。新增随本地打包产物自动启用的用例时须同步更新补测范围。
-   - 候选脏、存在 opt-in 开关、隔离失败或依赖及测试清单不等价时，仍在原树执行检查并输出拒签原因。只有默认套件通过验证才能按整树和环境指纹供列车复用。主线红灯期间的交回前检查要求保持不变。
+   - 候选脏、存在 opt-in 开关、隔离失败或依赖及测试清单不等价时，仍在原树执行检查并输出拒签原因。只有默认套件通过验证才能按整树和环境指纹供列车复用。普通全量与增量共用这一策略。打包摘要单独核实，排队中换包用最新产物，运行中换包则不沿用该段结果。账本 v2 读取旧版逐文件实绩，缺少摘要只补当前打包专项。
 3. **基线集中测试列车与分平台水位（`src/mainline-test-train/`、`scripts/run-mainline-test-train.ts`）**：
    - 入口：`npm run train:run` / `npm run train:status` / `npm run train:triage`（独立 producer，可直接运行或交由通用 `task command-execution` 托管，不在 Kanban 运行时内置调度器）；
    - 执行槽锁隔离新旧目标；在独立 detached worktree（`~/.cline/kanban-test-ephemeral/mainline-test-train/<repoKey>/worktrees/<platformKey>[-overlap]`）合批验证 `main`，不污染主工作区及任何任务 worktree；
@@ -100,7 +106,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 2. **确定性验证规划器（`npm run sync:plan-validation` / `npm run sync:tier1-contract-gate`）**：
    - 实现位于 `src/mainline-test-train/base-branch-sync-validation-planner.ts`、`scripts/plan-base-branch-sync-validation.ts` 与 `scripts/run-sync-tier1-with-contract-guards.ts`。
    - 须在 `base-branch-sync` **完成吸收与 WIP 边界验证之后（锁外）**调用，输出带 `candidateBinding`（`baseRef`、`fixedBaseCommitSha`、`candidateHeadSha`、`candidateTreeOid`、`policySha256`、`worktreeDirty`）的 `validation-plan.json`；命中 `contract_fast_gate` 且有未覆盖契约护栏单测时通过 `sync:tier1-contract-gate` 原子串联 `check:task --base <fixedBaseCommitSha>` 与护栏单测，防止通用授权模板跳过护栏。
-   - 维度 1 对 Producer 运转采用严格 fail-closed：仅当已加载且目标仓库与 `baseRef` 精确匹配的 `launchd` 代理或调用方显式传 `--allow-bootstrap-trigger` 承诺落地后触发时，才允许 `defer_heavy_to_train`。
+   - 未协商工作版本时，维度 1 对 Producer 运转采用严格 fail-closed：仅当已加载且目标仓库与 `baseRef` 精确匹配的 `launchd` 代理或调用方显式传 `--allow-bootstrap-trigger` 承诺落地后触发时，才允许 `defer_heavy_to_train`。
    - 独立拆分 `webTypecheckAffected` 与 `webRuntimeAffected`（基于 `web-ui/vitest.config.ts` 真实运行时值引用别名与相对导入，严格排除纯类型 `@runtime-trpc`），消除纯后端契约卡陪跑 `web:test:full` 与 `check:task` 后重复 `web:typecheck`。
    - 如实报告 `checkTaskEntersHeavyTestPool` 及命中的 `RUNTIME_INTEGRATION_SERIAL_FILES`；落入 `inline_full_before_handback` 时默认优先推荐带稳定 `--ledger` 的 `npm run check:full:incremental`（纯后端附 `--skip-web`），与 `base-branch-sync` 漂移 Fail-Fast 配合消除快路径活锁。
 3. **原生运行时 ABI 实探护栏（`src/mainline-test-train/native-runtime-abi-guard.ts`）**：
@@ -159,7 +165,7 @@ npm run train:trigger -- --dry-run
 1. **严格向后兼容与损坏 fail-closed**
    - 冻结全部既有 v1 `z.strictObject` 状态文件（`runs/*.json`、`watermarks-*/*.json`、`trigger-state-*.json`、`latest-alert-*.json`），确保并行存量任务工作树零破坏兼容；
    - 扩展可观测性与复验预算全部写入独立 sidecar：`runs/<runId>.telemetry.json`（记录 `triageStatus`、失败发布/归因起止时间、launchd `ProcessType`/`LowPriorityIO`/`Nice`/plist sha256 与宿主闸门等待摘要）与 `reverify-budget-<baseRefHash>-<platformKey>.json`；
-   - `readPlatformMainlineTrainStateDetailed` 区分 `missing` 与 `corrupted`（含 `latestRunId` 悬挂引用），规划器遇损坏一律 fail-closed 返回 `dim1:state_corrupted` 并回落内联全量，绝不滑入冷启动。
+   - `readPlatformMainlineTrainStateDetailed` 区分 `missing` 与 `corrupted`（含 `latestRunId` 悬挂引用），旧规划路径遇损坏返回 `dim1:state_corrupted` 并回落内联全量，绝不滑入冷启动。
 2. **失败立即发布、四维纯函数健康视图与单飞复验解锁**
    - 列车完成可信失败判定后立即写入平台槽位 `latestRunId` 并在 telemetry sidecar 标记 `triageStatus=pending`，不再等待 37–85 分钟锁内归因结束才对外暴露红灯；
    - `deriveMainlineHealthAssessment` 作为规划器、发车器与 `train:status` 共用的单一纯函数四维派生器（最新失败事实、确定性回归范围、严格 `0/2` 完整性校验、以及直接由 Git `rev-list --first-parent <lastGreen>..HEAD` 派生的待验提交债务，拆出 `lastGreenAgeHours` / `redDurationHours` / `sinceFixLandedHours`）；

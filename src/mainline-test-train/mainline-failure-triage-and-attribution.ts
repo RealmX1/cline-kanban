@@ -2,9 +2,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { z } from "zod";
+import { trainHostRepositoryRoot } from "../../scripts/train-controller.mjs";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../../test/runtime-integration-serial-files";
 import {
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
@@ -417,7 +417,7 @@ async function defaultStageBisectProbeRunner(input: {
 			const actualDistDir = existsSync(join(distDir, "cli.js")) ? distDir : join(input.worktreePath, "dist");
 			const harnessRepoRoot = resolvePackagedBrowserHarnessRepositoryRoot(
 				input.worktreePath,
-				resolve(dirname(fileURLToPath(import.meta.url)), "../.."),
+				trainHostRepositoryRoot(import.meta.url),
 			);
 			const browserResult = await runOrReusePackagedBrowserAcceptance({
 				distributionDirectoryPath: actualDistDir,
@@ -1179,6 +1179,19 @@ export async function triageAndAttributeMainlineFailure(options: {
 		`${options.runRecord.runId.replace(/[^a-zA-Z0-9._-]/gu, "_")}.triage.json`,
 	);
 	await writeJsonAtomically(reportPath, report);
+	// v1 严格报告只有整趟的首坏提交。另存真正参与基线核对和二分的文件，避免将同趟的
+	// 其他 2/2 文件也算作该提交引入的独立回归。观察缺失不能改变归因或派修。
+	if (isolationTriages.length) {
+		await writeJsonAtomically(`${reportPath}.selection.json`, {
+			schemaVersion: 1,
+			runId: report.runId,
+			target: report.targetCommitSha,
+			createdAtIso: report.createdAtIso,
+			firstBadCommitSha,
+			attributionTestFile: firstBadCommitSha ? attributionTestFile : null,
+			baselineExcludedTestFiles: [...baselineExcludedTestFiles],
+		}).catch(() => {});
+	}
 	if (deployImpactEvidence) await writeTriageDeployImpactEvidence(reportPath, deployImpactEvidence);
 	return { report, reportPath };
 }

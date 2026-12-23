@@ -6,9 +6,11 @@ import { publicMainRef } from "../cross-device-sync/public-first";
 import { findInstalledDependencyLockfileMismatches } from "../validation-cache/full-test-suite-host-tool-preflight";
 import {
 	captureCleanCandidateTreeSnapshot,
+	capturePackagedCliSnapshot,
 	computeValidationRuntimeEnvironment,
 	evaluateSharedValidationReceiptSafetyGate,
 	hasPackagedDistributionArtifact,
+	rootTestExecutionEnvironment,
 } from "../validation-cache/shared-validation-receipt-store";
 import { runReadOnlyGit } from "../validation-cache/validation-cache-io";
 import type { BaseBranchSyncValidationPlanDecision, HandbackScope } from "./base-branch-sync-validation-planner";
@@ -17,8 +19,8 @@ import {
 	mainlineTestTrainPolicyFileSchema,
 	resolveLocalImportTarget,
 } from "./base-branch-sync-validation-planner";
-import { FAILURE_CAPABILITIES, type HandbackPlan } from "./handback-assessment";
-import { evidenceDigest } from "./handback-evidence";
+import { FAILURE_CAPABILITIES, type HandbackPlan, type Observations } from "./handback-assessment";
+import { evidenceDigest, isPassedPackagedSegment } from "./handback-evidence";
 import { operationId } from "./handback-operation";
 import { loadValidationTypeScript } from "./validation-typescript";
 
@@ -89,6 +91,19 @@ export function hasRequiredWebInventory(scope: HandbackScope, webRuntimeAffected
 	);
 }
 
+/** 计划只冻结打包态义务。实际产物可能在排队时更新，临交回对照获槽后真正运行的那一份。 */
+export function hasCurrentHandbackPackage(root: string, plan: HandbackPlan, evidence: Observations) {
+	if (!plan.packaged) return true;
+	const matches = evidence.segments.filter((segment) => segment.name === "packaged");
+	const [segment] = matches;
+	return (
+		matches.length === 1 &&
+		isPassedPackagedSegment(segment) &&
+		!!segment.packagedCliSha256 &&
+		capturePackagedCliSnapshot(root)?.sha256 === segment.packagedCliSha256
+	);
+}
+
 export function freezePlan(
 	root: string,
 	source: "train" | "candidate",
@@ -103,7 +118,8 @@ export function freezePlan(
 		)
 	)
 		throw new Error("仅允许传入原始基线、全量及语义约束");
-	const safety = evaluateSharedValidationReceiptSafetyGate({ suiteScope: "root-tests", repositoryPath: root });
+	const env = rootTestExecutionEnvironment();
+	const safety = evaluateSharedValidationReceiptSafetyGate({ suiteScope: "root-tests", repositoryPath: root, env });
 	if (!safety.allowed && safety.reason !== "packaged_dist_present") throw new Error("交回采证环境不适用");
 	const snapshot = captureCleanCandidateTreeSnapshot(root);
 	const decision: BaseBranchSyncValidationPlanDecision & {
@@ -113,7 +129,7 @@ export function freezePlan(
 		execFileSync(
 			process.execPath,
 			["--import", "tsx", "scripts/plan-base-branch-sync-validation.ts", "--json", "--handback-scope", ...flags],
-			{ cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 150_000 },
+			{ cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 150_000, env },
 		),
 	);
 	const { handbackScope: scope, conditionalValidationPreview: train } = decision;

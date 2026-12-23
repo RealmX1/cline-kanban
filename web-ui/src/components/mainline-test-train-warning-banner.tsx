@@ -5,8 +5,8 @@ type Warning = NonNullable<RuntimeProjectSummary["mainlineTestTrainWarnings"]>[n
 
 const guidance: Record<Warning["reason"], { title: string; action: string }> = {
 	fallback: {
-		title: "交回前全量测试",
-		action: "此平台的任务交回前需逐项跑全量。检查最近的列车记录，修复阻塞并复验主线。",
+		title: "主线列车覆盖待恢复",
+		action: "查看最近的列车记录，恢复后集中补验主线。各任务按本次交回计划核验。",
 	},
 	persistent_failure: {
 		title: "主线测试持续失败",

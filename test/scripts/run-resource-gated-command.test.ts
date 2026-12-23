@@ -312,6 +312,7 @@ describe("run-resource-gated-command 共享收据与 canary 结构化闭环回�
 			});
 			expect(driftResult.postSlotBaselineMatched).toBe(false);
 			expect(driftResult.postExecBaselineMatched).toBe(false);
+			expect(driftResult).toMatchObject({ exitCode: 2, originalChildExitCode: null });
 
 			// 3b. 获槽后依赖环境指纹漂移（即使树指纹一致）：postSlotBaselineMatched 必须为 false
 			process.env[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR] =
@@ -324,6 +325,7 @@ describe("run-resource-gated-command 共享收据与 canary 结构化闭环回�
 			});
 			expect(envDriftResult.postSlotBaselineMatched).toBe(false);
 			expect(envDriftResult.postExecBaselineMatched).toBe(false);
+			expect(envDriftResult).toMatchObject({ exitCode: 2, originalChildExitCode: null });
 			process.env[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR] = cleanEnvKey;
 
 			// 4. 启动不存在的命令：spawnError 精确为 true

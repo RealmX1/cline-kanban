@@ -3,8 +3,9 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { readControllerHealth } from "../../scripts/train-controller.mjs";
 import { acquireSqliteKernelLock } from "../validation-cache/sqlite-kernel-lock";
-import { writeJsonAtomically } from "../validation-cache/validation-cache-io";
+import { tryRunGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
 import { isDedicatedTrain } from "./dedicated-train";
 import { writeMainlineTestTrainWarning } from "./mainline-test-train-warning";
 import {
@@ -100,7 +101,13 @@ function outage(state: State, now: number) {
 
 export async function readTrainOutage(scope: Scope) {
 	try {
-		return outage(await readState(scope), Date.now());
+		const current = outage(await readState(scope), Date.now());
+		if (!current && scope.baseRef === "main" && !scope.stateRootDirectory) {
+			const health = readControllerHealth(scope.gitCommonDirectory);
+			if (health.status === "unavailable") return "environment_blocked" as const;
+			if (health.pendingSinceMs !== null) return "stalled" as const;
+		}
+		return current;
 	} catch {
 		return "integrity" as const;
 	}
@@ -114,15 +121,42 @@ export async function pendingBatchSince(
 	baseline: string | null,
 	record: boolean,
 ) {
+	// 仅让实际待验集合与停摆时已观察到的提交交集继承等待。不能用本地 tip 代替公开主线，
+	// 也不能因同一时间上游另有工作就提前消费整轮的调度间隔。
+	const controller =
+		scope.baseRef === "main" && !scope.stateRootDirectory ? readControllerHealth(scope.gitCommonDirectory) : null;
+	const first = controller?.firstObservedLocalTip;
+	const sinceOutage = controller?.pendingSinceMs;
+	const seen =
+		baseline &&
+		first &&
+		first !== baseline &&
+		sinceOutage &&
+		commits.length &&
+		tryRunGit(scope.gitCommonDirectory, ["--no-replace-objects", "merge-base", "--is-ancestor", baseline, first]) !==
+			null
+			? new Set(
+					tryRunGit(scope.gitCommonDirectory, [
+						"--no-replace-objects",
+						"rev-list",
+						`${baseline}..${first}`,
+					])?.split("\n"),
+				)
+			: null;
 	const observe = async () => {
 		const state = await readState(scope);
 		const previous = state.batch;
-		const observed = Object.fromEntries(commits.map((sha) => [sha, Math.min(previous?.observed[sha] ?? now, now)]));
+		const observed = Object.fromEntries(
+			commits.map((sha) => [
+				sha,
+				Math.min(previous?.observed[sha] ?? now, seen?.has(sha) ? (sinceOutage ?? now) : now, now),
+			]),
+		);
 		// 水位不动时整批共用时钟，包括仅合并解冲突的变化。水位推进时只继承未覆盖提交的等待。
-		const since =
-			baseline && previous?.baseline === baseline
-				? Math.min(previous.since, now)
-				: Object.values(observed).reduce((earliest, at) => Math.min(earliest, at), now);
+		const since = Object.values(observed).reduce(
+			(earliest, at) => Math.min(earliest, at),
+			baseline && previous?.baseline === baseline ? Math.min(previous.since, now) : now,
+		);
 		if (record && (baseline || previous?.baseline) && (!previous || previous.checked <= now)) {
 			state.batch = { baseline, checked: now, since, observed };
 			await writeJsonAtomically(`${pathFor(scope)}.json`, state);

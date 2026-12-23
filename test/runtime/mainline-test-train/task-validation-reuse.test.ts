@@ -12,6 +12,7 @@ import { planBaseBranchSyncValidation } from "../../../src/mainline-test-train/b
 import {
 	assessTaskValidation,
 	prepareTaskValidationRecheck,
+	prepareUnreferencedPublicationCheck,
 	TASK_VALIDATION_CAPABILITY,
 	type TaskValidationAssessment,
 } from "../../../src/mainline-test-train/task-validation-reuse";
@@ -285,3 +286,23 @@ describe("隔离 Public-first 任务验证资格", () => {
 		expect(plan(assessment, true)).toMatchObject({ validationScope: "full" });
 	}, 30000);
 });
+it("旧会话无协商记录时可继续，确认中出现已协商工作时不能只传候选 SHA", async () => {
+	const { root, ops, git, first } = await setup();
+	const head = git("rev-parse", "HEAD");
+	const check = await prepareUnreferencedPublicationCheck(root, taskId, head);
+	check(first.snapshot.base, head);
+	const path = join(ops, op, "operation-state.json");
+	const prior = JSON.parse(readFileSync(path, "utf8"));
+	write(path, JSON.stringify({ ...prior, publicCandidate: head, handbackMode: "task_validation_reuse_v2" }));
+	expect(() => check(first.snapshot.base, head)).toThrow(/已协商/u);
+	write(
+		path,
+		JSON.stringify({
+			...prior,
+			fixedBaseTip: "0".repeat(40),
+			status: "QUALITY_VALIDATION_FAILED",
+			handbackMode: "task_validation_reuse_v2",
+		}),
+	);
+	expect(() => check(first.snapshot.base, head)).toThrow(/已协商/u);
+}, 30000);

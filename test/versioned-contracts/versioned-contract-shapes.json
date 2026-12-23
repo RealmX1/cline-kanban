@@ -161,8 +161,9 @@
 		"compatibleChangeReason": "决定可选记操作和来源。首启前重签沿用登记记录增加可选出处，旧读取器会把版本不符标为待核实，不能用它解除旧版拦截。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
-		"version": 1,
-		"shapeSha256": "896cb3106c77f78e794f54a290a96ceeb3f9c5adb5c743a750b9f0b581ef7c42"
+		"version": 2,
+		"shapeSha256": "eb4fbd5d7d64f4c62ce21800c4e8832d955dfc7ccf674725b0e50ca840cb4b41",
+		"compatibleChangeReason": "第 2 版发布前补充可选的失败收据和逐文件实跑断言摘要。继续读取第 1 版，旧记录不解除同树失败。"
 	},
 	"src/validation-cache/shared-validation-receipt-store.ts#SHARED_VALIDATION_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,

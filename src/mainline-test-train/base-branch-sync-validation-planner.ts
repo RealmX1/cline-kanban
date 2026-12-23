@@ -21,7 +21,11 @@ import {
 import type { MonitorAiTriageAndAttributionReport } from "./mainline-failure-triage-and-attribution";
 import { type MainlineHealthAssessment, redRecoveryPolicySchema } from "./mainline-test-train-health-and-reverify";
 import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-test-train-watermark-store";
-import { TASK_VALIDATION_CAPABILITY, type TaskValidationAssessment } from "./task-validation-reuse";
+import {
+	TASK_VALIDATION_CAPABILITY,
+	type TaskValidationAssessment,
+	WORK_VALIDATION_CAPABILITY,
+} from "./task-validation-reuse";
 import { isReviewedPresentationTest } from "./train-conditional-scope";
 import { type FailureExecutionEvidence, matchesFailureDecision } from "./train-failure-assessment";
 import { loadValidationTypeScript } from "./validation-typescript";
@@ -236,6 +240,24 @@ export interface BaseBranchSyncValidationCommandSpec {
 	coverage: string[];
 }
 
+export interface WorkObligations {
+	role: "primary" | "supplement" | "review_only";
+	carried: string[];
+	required: string[];
+	deferred: string[];
+	selection: {
+		rootTests: string[];
+		webMode: AffectedChecksJsonPlanInput["webTestMode"];
+		webInputs: string[];
+		guards: string[];
+		recoveryTests?: string[];
+		deferredConsumers?: string[];
+		overflow: string[];
+		unknownReasons: string[];
+	};
+	inputs: Record<string, string[]>;
+}
+
 export type BaseBranchSyncValidationPlanDocument = {
 	candidateBinding: ValidationPlanCandidateBinding;
 	commands: BaseBranchSyncValidationCommandSpec[];
@@ -243,9 +265,10 @@ export type BaseBranchSyncValidationPlanDocument = {
 	| { schemaVersion: 1 }
 	| {
 			schemaVersion: 2;
-			requiredExecutorCapabilities: [typeof TASK_VALIDATION_CAPABILITY];
+			requiredExecutorCapabilities: [typeof TASK_VALIDATION_CAPABILITY | typeof WORK_VALIDATION_CAPABILITY];
 			taskValidation: TaskValidationAssessment;
-			validationScope: "full" | "affected";
+			validationScope: "full" | "affected" | "targeted" | "review_only";
+			obligations?: WorkObligations;
 			postHandback: "mainline_train" | "train_on_recovery" | "none";
 			remainingImpact?: { unknownReasons: string[]; deferredCount: number };
 	  }
@@ -274,6 +297,8 @@ export interface SyncValidationPlanningInput {
 	taskValidation?: TaskValidationAssessment;
 	mainlineDelta?: AffectedChecksJsonPlanInput;
 	mainlineDeletions?: boolean;
+	validationConsumers?: string[];
+	deferredConsumers?: string[];
 	policy: MainlineTestTrainPolicyFile;
 	policySha256: string;
 	affectedPlan: AffectedChecksJsonPlanInput;
@@ -373,6 +398,12 @@ export interface HandbackScope {
 
 export interface BaseBranchSyncValidationPlanDecision {
 	conditionalValidationPreview?: ConditionalValidationPreview;
+	mainlineObservation?: {
+		quality: string;
+		availability: string;
+		implicatedTests: string[];
+		unknownReasons: string[];
+	};
 	route: ValidationRoutingRoute;
 	reasons: string[];
 	warnings: string[];
@@ -757,6 +788,34 @@ function parseNpmScriptCommand(rawCommand: string | undefined, fallbackScript: s
 	return ["run", fallbackScript];
 }
 
+// 记录专项实际使用的本地输入。复核者可另列非导入的运行时消费者。
+function testInputs(root: string | undefined, tests: Set<string>, declared: string[]) {
+	const graph = new Map<string, string[]>();
+	const inputs: Record<string, string[]> = {};
+	for (const test of tests) {
+		const paths = new Set([test, ...declared]);
+		if (root)
+			for (const file of paths) {
+				if (!/\.[cm]?[jt]sx?$/u.test(file)) continue;
+				const path = join(root, file);
+				if (!isExistingRegularFile(path)) continue;
+				const dependencies =
+					graph.get(file) ??
+					collectRuntimeLocalImportSpecifiersFromSource(
+						file,
+						readFileSync(path, "utf8"),
+						loadValidationTypeScript(root),
+					)
+						.map((spec) => resolveLocalImportTarget(file, spec, root))
+						.filter((p): p is string => p !== null);
+				graph.set(file, dependencies);
+				for (const child of dependencies) paths.add(child);
+			}
+		inputs[test] = [...paths].sort();
+	}
+	return inputs;
+}
+
 /**
  * 纯函数：按 5 维适用性决策矩阵生成确定性 base-branch-sync validation-plan.json 与推荐执行参数。
  */
@@ -780,6 +839,8 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	)
 		throw new Error("交回资格与当前任务、基线或策略不符");
 
+	const work = taskValidation?.work;
+	if (work && !policy.enabled) throw new Error("工作版本协议已停用，保留原操作，不能在接续时切换到旧版");
 	const highBlastRadiusGlobs = policy.highBlastRadiusPathGlobs ?? [];
 	const contractFastGateGlobs = policy.contractFastGatePathGlobs ?? [];
 	const contractFastGateRequiredTests = policy.contractFastGateRequiredTests ?? [];
@@ -797,13 +858,13 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	);
 
 	const hasWebSupplement = taskValidation?.supplementalTests.some((file) => file.startsWith("web-ui/")) ?? false;
-	const webTypecheckAffected = affectedPlan.runWebTypecheck;
+	const webTypecheckAffected = affectedPlan.runWebTypecheck || !!work?.requireWebRecovery;
 	const webRuntimeEval = evaluateWebRuntimeAffected({
 		changedFiles,
 		webRuntimeDirectEntryPaths: input.webRuntimeDirectEntryPaths,
 		webRuntimeDependencyGraph: input.webRuntimeDependencyGraph,
 	});
-	const webRuntimeAffected = webRuntimeEval.webRuntimeAffected || hasWebSupplement;
+	const webRuntimeAffected = webRuntimeEval.webRuntimeAffected || hasWebSupplement || !!work?.requireWebRecovery;
 
 	const matchedSerialIntegrationFiles = affectedPlan.selectedIntegrationTestFiles
 		.map(normalizeRepoRelativePath)
@@ -933,6 +994,11 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		}
 	}
 
+	// v2 中主线故障只影响列车恢复。平台与主线质量单列，即使处于同一个红灯期也可能同时发生。
+	if (work && !dim1.ok) {
+		dim1 = { ...dim1, detail: `列车状态 ${dim1.status}，主线保留待验区间。按任务自身风险安排检查。` };
+		warnings.push(dim1.detail);
+	}
 	// 维度 2：改动风险分级
 	const dim2: ValidationDimensionAssessment["dimension2ChangeRisk"] =
 		highBlastRadiusMatches.length > 0
@@ -942,7 +1008,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 				: { tier: "standard", highBlastRadiusMatches: [], contractFastGateMatches: [] };
 
 	// 维度 3：语义冲突风险
-	const highSemanticConflict = Boolean(input.highSemanticConflict);
+	const highSemanticConflict = Boolean(input.highSemanticConflict && !work?.priorConflictValidated);
 	const dim3: ValidationDimensionAssessment["dimension3SemanticConflictRisk"] = {
 		highRisk: highSemanticConflict,
 		detail: highSemanticConflict
@@ -1005,7 +1071,8 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		latestRun?.status !== "failed" &&
 		!conditional &&
 		dim5.covered;
-	if (!dim1.ok && !(fulfilled && pendingRecovery)) reasons.push(`dim1:${dim1.status}:${dim1.detail}`);
+	const currentFull = work && fulfilled && taskValidation?.testedSnapshot?.tree === taskValidation?.snapshot.tree;
+	if (!work && !dim1.ok && !(fulfilled && pendingRecovery)) reasons.push(`dim1:${dim1.status}:${dim1.detail}`);
 	if (pendingRecovery && fulfilled) warnings.push("本任务已完成一次全量。整合树仍需在主线列车恢复后补验。");
 	if (taskValidation) {
 		const hints = changedFiles.filter((file) =>
@@ -1018,7 +1085,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 				throw new Error("已采纳建议的候选已变更，请核实适用性并更新或撤回原裁决");
 			reasons.push(`review:full:${review.reason}`);
 		}
-		if (outcome === "revalidate" || (outcome === "reuse" && !fulfilled))
+		if (!work && (outcome === "revalidate" || (outcome === "reuse" && !fulfilled)))
 			warnings.push(
 				`原全量不适用，按当前风险重新规划（${outcome === "reuse" ? "coverage_changed" : taskValidation.reason}）。`,
 			);
@@ -1028,9 +1095,11 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		);
 	}
 	if (highBlastRadiusMatches.length) warnings.push(`高扇出改动需复核影响范围：${highBlastRadiusMatches.join(", ")}`);
-	if (dim3.highRisk) reasons.push(`dim3:high_semantic_conflict:${dim3.detail}`);
-	if (dim4.requireFull) reasons.push(`dim4:require_full:${dim4.detail}`);
-	if (!dim5.covered) reasons.push(`dim5:platform_gap:${dim5.detail}`);
+	if (work?.scope === "full" && !currentFull) reasons.push("review:full:语义复核要求全量");
+	if (dim3.highRisk && !currentFull) reasons.push(`dim3:high_semantic_conflict:${dim3.detail}`);
+	if (dim4.requireFull && !currentFull) reasons.push(`dim4:require_full:${dim4.detail}`);
+	const newPlatformImpact = work && platformSpecificMatches.some((file) => work.incrementalPaths.includes(file));
+	if (!dim5.covered && !(work && fulfilled && !newPlatformImpact)) reasons.push(`dim5:platform_gap:${dim5.detail}`);
 
 	const route: ValidationRoutingRoute = reasons.length === 0 ? "defer_heavy_to_train" : "inline_full_before_handback";
 
@@ -1038,7 +1107,49 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	const commands: BaseBranchSyncValidationCommandSpec[] = [];
 	let remainingImpact: { unknownReasons: string[]; deferredCount: number } | undefined;
 
-	if (route === "defer_heavy_to_train") {
+	let obligations: WorkObligations | undefined;
+	const carried = taskValidation?.outcome === "reuse" ? [...new Set(priorCoverage)] : [];
+	const supplementOnly = work && (work.scope === "review_only" || work.scope === "targeted" || currentFull);
+	const guards = contractFastGateMatches.length ? [...contractFastGateRequiredTests] : [];
+	const supplemental = new Set(taskValidation?.supplementalTests);
+	const recoveryTests: string[] = [];
+	if (route === "defer_heavy_to_train" && taskValidation?.recovery && !supplementOnly) {
+		// 受影响检查已经明确选中的失败文件以实跑报告履约，省去同一计划中的第二次调用。
+		for (const file of affectedPlan.selectedPrecommitTestFiles)
+			if (supplemental.delete(file)) recoveryTests.push(file);
+	}
+
+	if (route === "defer_heavy_to_train" && supplementOnly) {
+		const coveredByFull = carried.includes("root-full-tests") || carried.includes("root-full-tests-incremental");
+		const priorTests = new Set(taskValidation?.priorTests);
+		if (!coveredByFull && !carried.includes("contract-fast-gate-guards")) {
+			for (const file of guards) if (!priorTests.has(file)) supplemental.add(file);
+		}
+		for (const file of input.validationConsumers ?? []) supplemental.add(file);
+		const currentChecks = new Set(work.currentChecks);
+		const changed = work.relationship === "changed" || !carried.length;
+		const webChanged =
+			changed && webRuntimeEval.matchedPaths.some((path) => !carried.length || work.incrementalPaths.includes(path));
+		if (work.lint || currentChecks.has("lint") || !carried.length)
+			commands.push({ name: "lint", argv: [npmExe, "run", "lint"], coverage: ["lint"] });
+		if (work.typecheck || currentChecks.has("typecheck") || !carried.length || work.relationship === "changed")
+			commands.push({ name: "typecheck", argv: [npmExe, "run", "typecheck"], coverage: ["typecheck"] });
+		if (
+			currentChecks.has("web:typecheck") ||
+			webChanged ||
+			(webTypecheckAffected && (!carried.includes("web:typecheck") || changed))
+		)
+			commands.push({ name: "web-typecheck", argv: [npmExe, "run", "web:typecheck"], coverage: ["web:typecheck"] });
+		const priorWeb = carried.includes("web:test:full") || [...priorTests].some((path) => path.startsWith("web-ui/"));
+		if (webRuntimeEval.webRuntimeAffected && (webChanged || !priorWeb) && !hasWebSupplement)
+			commands.push({ name: "web-test-full", argv: [npmExe, "run", "web:test:full"], coverage: ["web:test:full"] });
+		if (!commands.length && !supplemental.size && !carried.length) throw new Error("仅复核需要已有工作验证原件");
+		reasons.push(
+			commands.length || supplemental.size
+				? "targeted:只补尚未履行的检查"
+				: "review_only:沿用原工作证明，当前整合树交列车覆盖",
+		);
+	} else if (route === "defer_heavy_to_train") {
 		const needsGuards = contractFastGateMatches.length > 0;
 		reasons.push(
 			needsGuards
@@ -1114,13 +1225,14 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 				});
 			}
 		}
+	}
+	if (route === "defer_heavy_to_train") {
 		if (taskValidation) {
-			const supplemental = new Set(taskValidation.supplementalTests);
 			const overflow = [
 				...affectedPlan.truncatedPrecommitOverflowFiles,
 				...affectedPlan.truncatedIntegrationOverflowFiles,
 			];
-			if (overflow.length && taskValidation.outcome === "reuse") {
+			if (!work && overflow.length && taskValidation.outcome === "reuse") {
 				if (!input.mainlineDelta) throw new Error("缺少主线改动的影响集");
 				const affectedByMain = computeUnbudgetedSafetyImpactSet(input.mainlineDelta, {
 					allLiveRootTestFiles: input.allLiveRootTestFiles,
@@ -1140,20 +1252,8 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 					);
 				}
 			}
-			for (const web of [false, true]) {
-				const tests = [...supplemental].filter((file) => file.startsWith("web-ui/") === web).sort();
-				if (!tests.length) continue;
-				const name = web ? "integration-web-tests" : "integration-root-tests";
-				commands.push({
-					name,
-					argv: web
-						? [npmExe, "run", "web:test", "--", ...tests.map((file) => file.slice(7))]
-						: [npmExe, "test", "--", ...tests],
-					coverage: [name],
-				});
-			}
 		}
-	} else if (input.forceNonIncrementalFull) {
+	} else if (input.forceNonIncrementalFull || (work && requireFull)) {
 		const fullNpmArgs = parseNpmScriptCommand(policy.fullValidationCommand, "check:full");
 		commands.push({
 			name: "root-full-check",
@@ -1199,8 +1299,117 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		});
 	}
 
+	if (
+		(work?.requireWebTypecheck || work?.currentChecks?.includes("web:typecheck")) &&
+		!commands.some((command) => command.coverage.includes("web:typecheck"))
+	)
+		commands.push({ name: "web-typecheck", argv: [npmExe, "run", "web:typecheck"], coverage: ["web:typecheck"] });
+	// 默认全量没有逐项跳过证明。处置明确失败时仍核实原文件或其替代项。
+	const explicitTests = route === "defer_heavy_to_train" ? supplemental : new Set(taskValidation?.retryTests);
+	for (const web of [false, true]) {
+		const tests = [...explicitTests].filter((file) => file.startsWith("web-ui/") === web).sort();
+		if (!tests.length) continue;
+		const name = web ? "integration-web-tests" : "integration-root-tests";
+		commands.push({
+			name,
+			argv: web
+				? [npmExe, "run", "web:test", "--", ...tests.map((file) => file.slice(7))]
+				: [npmExe, "test", "--", ...tests],
+			coverage: [name],
+		});
+	}
 	const recommendedRequiredValidationCoverage = [...new Set(commands.flatMap((cmd) => cmd.coverage))];
 
+	let mainlineObservation: BaseBranchSyncValidationPlanDecision["mainlineObservation"];
+	const validationScope =
+		route === "inline_full_before_handback"
+			? "full"
+			: !supplementOnly
+				? "affected"
+				: commands.length
+					? "targeted"
+					: "review_only";
+	if (work && taskValidation) {
+		const safety = computeUnbudgetedSafetyImpactSet(affectedPlan, {
+			repositoryRootPath: input.worktreeRootPath,
+			allLiveRootTestFiles: input.allLiveRootTestFiles,
+		});
+		const impact = new Set([...changedFiles, ...safety.allImpactedTestFiles, ...guards, ...supplemental]);
+		const implicatedTests =
+			latestRun?.status === "failed" ? latestRun.failingTestFiles.filter((test) => impact.has(test)) : [];
+		const unknownReasons = [...safety.unknownReasons];
+		if (input.mainlineDeletions) unknownReasons.push("deleted_or_type_changed_input");
+		if (input.mainlineDelta) {
+			const upstream = computeUnbudgetedSafetyImpactSet(input.mainlineDelta, {
+				repositoryRootPath: input.worktreeRootPath,
+				allLiveRootTestFiles: input.allLiveRootTestFiles,
+			});
+			unknownReasons.push(...upstream.unknownReasons);
+			const shared = upstream.allImpactedTestFiles.filter((test) => impact.has(test));
+			if (shared.length)
+				warnings.push(`请复核累计交互，双方共同影响 ${shared.length} 项，包括 ${shared.slice(0, 8).join(", ")}`);
+		}
+		mainlineObservation = {
+			quality: trainReadiness.mainlineHealth?.latestFailureFact.kind ?? latestRun?.status ?? "unknown",
+			availability: trainReadiness.stateIntegrityCorruptedReason
+				? "integrity"
+				: !producerAvailable
+					? "no_producer_configured"
+					: (trainReadiness.trainOutage ?? "available"),
+			implicatedTests,
+			unknownReasons: [...new Set(unknownReasons)].sort(),
+		};
+		if (implicatedTests.length)
+			warnings.push(`本任务可能影响主线失败项，请核对具体失败原因和交互风险：${implicatedTests.join(", ")}`);
+		const role =
+			validationScope === "review_only"
+				? "review_only"
+				: validationScope === "targeted" && taskValidation.outcome === "reuse"
+					? "supplement"
+					: "primary";
+		const affected = validationScope === "affected";
+		const overflow = [
+			...affectedPlan.truncatedPrecommitOverflowFiles,
+			...affectedPlan.truncatedIntegrationOverflowFiles,
+		];
+		const pending = [...new Set([...overflow, ...(input.deferredConsumers ?? [])])].filter(
+			(test) => !supplemental.has(test),
+		);
+		remainingImpact = { unknownReasons: mainlineObservation.unknownReasons, deferredCount: pending.length };
+		obligations = {
+			role,
+			carried: role === "primary" ? [] : carried.sort(),
+			required: recommendedRequiredValidationCoverage,
+			deferred: ["mainline-combination"],
+			selection: {
+				rootTests: [
+					...new Set(
+						[
+							...(affected
+								? [...affectedPlan.selectedPrecommitTestFiles, ...affectedPlan.selectedIntegrationTestFiles]
+								: []),
+							...supplemental,
+						].filter((path) => path.startsWith("test/")),
+					),
+				].sort(),
+				webMode: affected
+					? affectedPlan.webTestMode
+					: commands.some((c) => c.coverage.includes("web:test:full"))
+						? "full"
+						: "skip",
+				webInputs: affected ? [...affectedPlan.webRelatedInputFiles] : [],
+				guards: guards.sort(),
+				...(recoveryTests.length ? { recoveryTests } : {}),
+				...(input.deferredConsumers?.length ? { deferredConsumers: input.deferredConsumers } : {}),
+				overflow: pending.sort(),
+				unknownReasons: mainlineObservation.unknownReasons,
+			},
+			inputs:
+				validationScope === "targeted" || affected
+					? testInputs(input.worktreeRootPath, supplemental, work.integrationInputs)
+					: {},
+		};
+	}
 	const recommendedSyncFlags = taskValidation
 		? route === "inline_full_before_handback"
 			? ["--serialize-heavy-handback", "--heavy-handback-wait-timeout-seconds", "60"]
@@ -1347,6 +1556,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	return {
 		route,
 		...(conditionalValidationPreview ? { conditionalValidationPreview } : {}),
+		...(mainlineObservation ? { mainlineObservation } : {}),
 		reasons,
 		warnings,
 		trainBootstrapPending,
@@ -1371,14 +1581,19 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		validationPlan: taskValidation
 			? {
 					schemaVersion: 2,
-					requiredExecutorCapabilities: [TASK_VALIDATION_CAPABILITY],
+					requiredExecutorCapabilities: [work ? WORK_VALIDATION_CAPABILITY : TASK_VALIDATION_CAPABILITY],
 					taskValidation,
-					validationScope: route === "inline_full_before_handback" ? "full" : "affected",
-					postHandback: pendingRecovery
-						? "train_on_recovery"
-						: dim1.ok && dim5.covered
+					validationScope,
+					...(obligations ? { obligations } : {}),
+					postHandback: work
+						? mainlineObservation?.availability === "available"
 							? "mainline_train"
-							: "none",
+							: "train_on_recovery"
+						: pendingRecovery
+							? "train_on_recovery"
+							: dim1.ok && dim5.covered
+								? "mainline_train"
+								: "none",
 					...(remainingImpact ? { remainingImpact } : {}),
 					candidateBinding,
 					commands,
