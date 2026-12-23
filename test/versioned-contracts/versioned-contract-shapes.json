@@ -40,8 +40,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "687fe50ad49efb0e7d2b9564d0fc4ef64e151692edadbef46044303df5322228",
-		"compatibleChangeReason": "握手中的 supportsTaskTopics、supportsTaskEvidenceSearch 和 supportsCockpit 均为可选字段。旧端忽略新增字段，新端仅在协议兼容、对端声明对应能力且授权满足时发起请求。能力缺失时，检索标明未覆盖，驾驶舱提示版本过旧。"
+		"shapeSha256": "1b9442c5e4847ac29431f06ca79aa1657e73879ca61987cc1403b72dbd446d48",
+		"compatibleChangeReason": "握手中的 supportsTaskTopics、supportsTaskEvidenceSearch、supportsCockpit 与 fileExchangeCapabilities 均可选，旧端忽略新增字段。新端只向协议兼容、明确通告相应能力且已授权的设备发起请求。缺少检索能力时标为未覆盖，驾驶舱和文件交换缺能力时提示升级。文件元数据、回执和只读查询仅供新通道使用。旧设置及握手缺少 acceptsPeerFileTransfers 时按关闭处理，推送还需 operate 授权与接收端显式开启。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
@@ -91,7 +91,8 @@
 	},
 	"src/file-exchange/file-exchange-contract.ts#FILE_EXCHANGE_MANIFEST_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "564e470ac8cbaae1b159b7e492e8b9c7627043961233a6367b38dc69165818d5"
+		"shapeSha256": "4a3fe38a2cc239b5a8cd408ba5e41b8fe311cbbacbde0d6a4be059c090b3cf19",
+		"compatibleChangeReason": "来源归属新增可选 peerGrantId，旧清单可省略，旧端按原结构读取并忽略新增字段。跨实例读取未发布的收件记录必须匹配该授权，缺字段不会获得访问权。归档字节格式与既有字段不变。"
 	},
 	"src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker.mjs#INTER_WORK_UNIT_RELATION_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

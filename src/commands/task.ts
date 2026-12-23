@@ -3362,7 +3362,7 @@ export function registerTaskCommand(program: Command): void {
 	registerTaskFileCommands(task, {
 		resolveWorkspace: async (projectPath) =>
 			resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd())),
-		createClient: createRuntimeTrpcClient,
+		createClient: (workspaceId, clientOptions) => createRuntimeTrpcClient(workspaceId, clientOptions),
 		run: runTaskCommand,
 	});
 	registerTaskPeerClaimCommands(task, {
