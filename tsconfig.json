@@ -8,6 +8,7 @@
     "src/**/*.ts",
     "test/**/*.ts",
     "vitest.config.ts",
+    "scripts/ade-handback-replay/**/*.ts",
     "scripts/codex-conversation-protocol-comparison.ts",
     "scripts/codex-acp-owned-app-server-bridge.ts",
     "scripts/run-resource-gated-command.ts",
