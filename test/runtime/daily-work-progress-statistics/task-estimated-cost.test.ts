@@ -11,6 +11,7 @@ import {
 } from "../../../src/daily-work-progress-statistics/daily-work-progress-token-usage-collector";
 import {
 	type DailyWorkProgressTokenUsageDatabase,
+	type DailyWorkProgressTokenUsageTaskSessionLifetimeRow,
 	openDailyWorkProgressTokenUsageDatabase,
 } from "../../../src/daily-work-progress-statistics/daily-work-progress-token-usage-database";
 import { createDailyWorkProgressTokenUsageTracker } from "../../../src/daily-work-progress-statistics/daily-work-progress-token-usage-tracker";
@@ -39,7 +40,7 @@ describe("task session estimated cost (token-usage-v2)", () => {
 		const now = Date.UTC(2026, 11, 15, 12, 0, 0);
 		const taskCreatedAt = now - 5 * 3_600_000;
 
-		// 1. Claude main session (with an inline sidechain record) + subagents/agent-1.jsonl
+		// 1. Claude 主会话、内联分支、直属及 Workflow 目录下的子代理。
 		const claudeMainPath = join(root, "claude-session.jsonl");
 		const claudeSubagentDir = join(root, "claude-session", "subagents");
 		mkdirSync(claudeSubagentDir, { recursive: true });
@@ -86,12 +87,26 @@ describe("task session estimated cost (token-usage-v2)", () => {
 				timestamp: new Date(now - 15 * 60_000).toISOString(),
 				message: {
 					id: "msg-subagent-file",
-					model: "claude-opus-5-5",
+					model: "claude-opus-5-6",
 					usage: { input_tokens: 3_000_000, output_tokens: 3_000_000 },
 				},
 			})}\n`,
 		);
 
+		const workflowDir = join(claudeSubagentDir, "workflows", "wf_42");
+		mkdirSync(workflowDir, { recursive: true });
+		writeFileSync(
+			join(workflowDir, "agent-nested.jsonl"),
+			`${JSON.stringify({
+				type: "assistant",
+				timestamp: new Date(now - 35 * 60_000).toISOString(),
+				message: {
+					id: "msg-workflow",
+					model: "claude-sonnet-5-6",
+					usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 },
+				},
+			})}\n`,
+		);
 		// 2. Kimi collaborator side session on the SAME task (agents/main/wire.jsonl + agents/sub1/wire.jsonl)
 		const kimiAgentsDir = join(root, "kimi-session", "agents");
 		mkdirSync(join(kimiAgentsDir, "main"), { recursive: true });
@@ -244,7 +259,7 @@ describe("task session estimated cost (token-usage-v2)", () => {
 			// Detail for t1 (60m window):
 			// Claude direct: $24 (2h ago) + $7 (20m ago) = $31 total, $7 recent
 			// Kimi direct: $7 (30m ago) = $7 total, $7 recent
-			// Combined t1: $38 total, $14 recent (subagents & sidechains completely excluded!)
+			// Combined t1 direct: $38 total, $14 recent (subagents & sidechains are reported separately, never mixed in)
 			const t1Detail = tracker.getTaskEstimatedCostDetail(
 				{ workspaceId: "ws1", taskId: "t1", recentWindowMinutes: 60 },
 				context,
@@ -263,6 +278,26 @@ describe("task session estimated cost (token-usage-v2)", () => {
 			expect(t1Detail.summary?.sessions?.[1]?.role).toBe("task_collaborator");
 			expect(t1Detail.summary?.sessions?.[1]?.totalEstimatedCostUsd).toBeCloseTo(7, 6);
 
+			// Agent-spawned subagents (all within 60m):
+			// Claude: inline sidechain 2M+2M = $48, agent-helper 3M+3M = $72, nested Workflow 1M+1M = $12 -> $132, 3 requests
+			// Kimi: worker-x 5M+1M = $20, sub1 4M+1M = $18 -> $38, 2 requests
+			const t1Subagents = t1Detail.summary?.agentSpawnedSubagentUsage;
+			expect(t1Subagents?.totalEstimatedCostUsd).toBeCloseTo(170, 6);
+			expect(t1Subagents?.recentWindowEstimatedCostUsd).toBeCloseTo(170, 6);
+			expect(t1Subagents?.totalRequestCount).toBe(5);
+			expect(t1Subagents?.totalTokens).toBe(23_000_000);
+			expect(t1Subagents?.unpricedTokens).toBe(0);
+			expect(t1Subagents?.lastUsageObservedAtEpochMs).toBe(now - 10 * 60_000);
+			expect(t1Detail.summary?.sessions?.[0]?.agentSpawnedSubagentUsage?.totalEstimatedCostUsd).toBeCloseTo(132, 6);
+			expect(t1Detail.summary?.sessions?.[1]?.agentSpawnedSubagentUsage?.totalEstimatedCostUsd).toBeCloseTo(38, 6);
+
+			// 卡片批量接口与详情口径一致
+			const batchT1 = tracker
+				.getTaskEstimatedCostBatch({ recentWindowMinutes: 60 }, ["ws1"], context)
+				.items.find((item) => item.taskId === "t1");
+			expect(batchT1?.totalEstimatedCostUsd).toBeCloseTo(38, 6);
+			expect(batchT1?.agentSpawnedSubagentUsage).toEqual(t1Subagents);
+
 			// Narrower 25m window for t1: excludes Kimi (30m ago), includes only Claude (20m ago = $7)
 			const t1ShortWindow = tracker.getTaskEstimatedCostDetail(
 				{ workspaceId: "ws1", taskId: "t1", recentWindowMinutes: 25 },
@@ -270,6 +305,16 @@ describe("task session estimated cost (token-usage-v2)", () => {
 			);
 			expect(t1ShortWindow.summary?.recentWindowEstimatedCostUsd).toBeCloseTo(7, 6);
 			expect(t1ShortWindow.summary?.recentWindowRequestCount).toBe(1);
+			// 12m window: only the inline sidechain (10m ago = $48) is recent on the subagent side
+			const t1SubagentOnlyWindow = tracker.getTaskEstimatedCostDetail(
+				{ workspaceId: "ws1", taskId: "t1", recentWindowMinutes: 12 },
+				context,
+			);
+			expect(t1SubagentOnlyWindow.summary?.recentWindowEstimatedCostUsd).toBe(0);
+			expect(t1SubagentOnlyWindow.summary?.agentSpawnedSubagentUsage?.recentWindowEstimatedCostUsd).toBeCloseTo(
+				48,
+				6,
+			);
 
 			// Codex task t2 (90m ago): 500k uncached input ($1 @ standard; wait: total prompt=1M > 272k -> longPrompt $4/MTok!)
 			// Long prompt (>272k) for gpt-6.1-sol: 500k uncached * $4 = $2.00 + 500k cached * $0.20 = $0.10 + 100k output * $15 = $1.50 -> $3.60
@@ -281,6 +326,19 @@ describe("task session estimated cost (token-usage-v2)", () => {
 			expect(t2Detail.summary?.totalEstimatedCostUsd).toBeCloseTo(3.6, 6);
 			expect(t2Detail.summary?.recentWindowEstimatedCostUsd).toBe(0);
 			expect(t2Detail.summary?.recentWindowRequestCount).toBe(0);
+			// 没有子代理时小计仍在场且为零值；缺失只留给旧版对端
+			expect(t2Detail.summary?.agentSpawnedSubagentUsage).toEqual({
+				totalEstimatedCostUsd: 0,
+				recentWindowEstimatedCostUsd: 0,
+				totalTokens: 0,
+				recentWindowTokens: 0,
+				unpricedTokens: 0,
+				recentWindowUnpricedTokens: 0,
+				totalRequestCount: 0,
+				recentWindowRequestCount: 0,
+				lastUsageObservedAtEpochMs: null,
+				unpricedModelIds: [],
+			});
 
 			// Today's global daily-work-progress summary STILL counts the subagents (no regression to existing semantics)
 			const dailySummary = tracker.getSummary({ workspaceId: "ws1", dateKey: "2026-12-15", timeZone: "UTC" }, 240, [
@@ -414,6 +472,14 @@ describe("task session estimated cost (token-usage-v2)", () => {
 					model: "kimi-code/kimi-k3.1-pro",
 					usage: { inputOther: 500_000, inputCacheCreation: 0, inputCacheRead: 0, output: 0 },
 				}),
+				JSON.stringify({
+					type: "usage.record",
+					usageScope: "turn",
+					time: now - 5 * 60_000,
+					agentId: "worker-unpriced",
+					model: "kimi-code/kimi-for-coding",
+					usage: { inputOther: 40_000, inputCacheCreation: 0, inputCacheRead: 0, output: 2_000 },
+				}),
 			].join("\n")}\n`,
 		);
 
@@ -448,6 +514,15 @@ describe("task session estimated cost (token-usage-v2)", () => {
 			expect(detail.summary?.totalEstimatedCostUsd).toBeCloseTo(1.0, 6);
 			expect(detail.summary?.coverage.unpricedTokens).toBe(600_000);
 			expect(detail.summary?.coverage.unpricedModelIds).toEqual(["kimi-for-coding"]);
+			// 子代理全部未定价：费用为 null 而不是 0，未定价 token 不混入直接会话
+			expect(detail.summary?.agentSpawnedSubagentUsage).toMatchObject({
+				totalEstimatedCostUsd: null,
+				recentWindowEstimatedCostUsd: null,
+				unpricedTokens: 42_000,
+				recentWindowUnpricedTokens: 42_000,
+				totalRequestCount: 1,
+				unpricedModelIds: ["kimi-for-coding"],
+			});
 		} finally {
 			tracker.close();
 		}
@@ -606,6 +681,10 @@ describe("task session estimated cost (token-usage-v2)", () => {
 			);
 			expect(kimiDetail.summary?.totalRequestCount).toBe(0);
 			expect(kimiDetail.summary?.totalEstimatedCostUsd).toBeNull();
+			// 该记录归入子代理小计，且只有子代理用量的会话不抬高会话数与覆盖数
+			expect(kimiDetail.summary?.agentSpawnedSubagentUsage?.totalEstimatedCostUsd).toBeCloseTo(7, 6);
+			expect(kimiDetail.summary?.coverage.directManagedSessionCount).toBe(0);
+			expect(kimiDetail.summary?.coverage.coveredSessionCount).toBe(0);
 
 			// F11: Duplicate project consolidation moves task to ws-new with same physical transcript file
 			await tracker.refresh({
@@ -948,5 +1027,117 @@ describe("task session estimated cost (token-usage-v2)", () => {
 		expect(summaries[0]?.coverage.unpricedTokens).toBe(0);
 		// gpt-6.3-astra (8 + 0.4 + 40) + gpt-6.2-sol ultrafast 3x ((2 + 10) * 3) = 48.4 + 36 = 84.4
 		expect(summaries[0]?.totalEstimatedCostUsd).toBeCloseTo(84.4);
+	});
+
+	it("orders session breakdowns by the combined cost and skips rows whose attribution scope is unknown", () => {
+		const row: DailyWorkProgressTokenUsageTaskSessionLifetimeRow = {
+			workspaceId: "ws1",
+			taskId: "t1",
+			taskIncarnationCreatedAtEpochMs: 100_000,
+			conversationSessionId: "side-direct",
+			attributionScope: "direct_managed_session",
+			providerId: "anthropic",
+			planLabel: "",
+			modelId: "claude-opus-5-5",
+			speed: "standard",
+			inferenceGeo: "",
+			promptSizeClass: "up_to_272k",
+			uncachedInputTokens: 1_000_000,
+			cacheWrite5mInputTokens: 0,
+			cacheWrite1hInputTokens: 0,
+			cacheWriteUnspecifiedInputTokens: 0,
+			cacheReadInputTokens: 0,
+			outputTokens: 0,
+			reasoningOutputTokens: 0,
+			requestCount: 1,
+			lastOccurredAtEpochMs: 200_000,
+		};
+		const [summary] = buildTaskEstimatedCostSummaries({
+			lifetimeRows: [
+				{ ...row, uncachedInputTokens: 2_000_000 },
+				{ ...row, conversationSessionId: "side-subagents" },
+				{
+					...row,
+					conversationSessionId: "side-subagents",
+					attributionScope: "agent_spawned_subagent",
+					outputTokens: 1_000_000,
+				},
+				// 较新版本的运行时写入了本版本不认识的归属
+				{
+					...row,
+					conversationSessionId: "side-future",
+					attributionScope: "future_scope" as "direct_managed_session",
+				},
+			],
+			recentMinuteRows: [
+				{ ...row, bucketStartEpochMs: 180_000, attributionScope: "future_scope" as "direct_managed_session" },
+			],
+			nowEpochMs: 210_000,
+			recentWindowMinutes: 60,
+			directManagedSessionsByTaskKey: {},
+			taskIncarnationCreatedAtByTaskKey: {},
+			coverageSignalByTaskKey: () => ({
+				unsupportedAgentIds: [],
+				missingTranscriptSessionCount: 0,
+				unreadableTranscriptSessionCount: 0,
+				oversizedLinesSkipped: 0,
+				isBackfillPending: false,
+			}),
+			includeSessionBreakdown: true,
+		});
+		// side-direct 直接 $8；side-subagents 直接 $4 + 子代理 $24 = $28，应排在前面
+		expect(summary?.sessions?.map((session) => session.conversationSessionId)).toEqual([
+			"side-subagents",
+			"side-direct",
+		]);
+		expect(summary?.totalEstimatedCostUsd).toBeCloseTo(12, 6);
+		expect(summary?.agentSpawnedSubagentUsage?.totalEstimatedCostUsd).toBeCloseTo(24, 6);
+		expect(summary?.coverage.directManagedSessionCount).toBe(2);
+		expect(summary?.recentWindowRequestCount).toBe(0);
+		expect(summary?.agentSpawnedSubagentUsage?.recentWindowEstimatedCostUsd).toBe(0);
+	});
+
+	it("treats recent subagent cost as unknown when its whole history is unpriced, like direct sessions", () => {
+		const unpricedRow: DailyWorkProgressTokenUsageTaskSessionLifetimeRow = {
+			workspaceId: "ws1",
+			taskId: "t1",
+			taskIncarnationCreatedAtEpochMs: 100_000,
+			conversationSessionId: "t1",
+			attributionScope: "direct_managed_session",
+			providerId: "kimi-code",
+			planLabel: "",
+			modelId: "kimi-for-coding",
+			speed: "standard",
+			inferenceGeo: "",
+			promptSizeClass: "up_to_272k",
+			uncachedInputTokens: 1_000,
+			cacheWrite5mInputTokens: 0,
+			cacheWrite1hInputTokens: 0,
+			cacheWriteUnspecifiedInputTokens: 0,
+			cacheReadInputTokens: 0,
+			outputTokens: 0,
+			reasoningOutputTokens: 0,
+			requestCount: 1,
+			lastOccurredAtEpochMs: 200_000,
+		};
+		const [summary] = buildTaskEstimatedCostSummaries({
+			lifetimeRows: [unpricedRow, { ...unpricedRow, attributionScope: "agent_spawned_subagent" }],
+			recentMinuteRows: [],
+			nowEpochMs: 210_000,
+			recentWindowMinutes: 60,
+			directManagedSessionsByTaskKey: {},
+			taskIncarnationCreatedAtByTaskKey: {},
+			coverageSignalByTaskKey: () => ({
+				unsupportedAgentIds: [],
+				missingTranscriptSessionCount: 0,
+				unreadableTranscriptSessionCount: 0,
+				oversizedLinesSkipped: 0,
+				isBackfillPending: false,
+			}),
+			includeSessionBreakdown: false,
+		});
+		expect(summary?.recentWindowEstimatedCostUsd).toBeNull();
+		expect(summary?.agentSpawnedSubagentUsage?.totalEstimatedCostUsd).toBeNull();
+		expect(summary?.agentSpawnedSubagentUsage?.recentWindowEstimatedCostUsd).toBeNull();
 	});
 });

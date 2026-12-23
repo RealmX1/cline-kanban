@@ -11,18 +11,43 @@ async function openIsolatedDoneWorkbench(page: Page, mobile: boolean, deepLink =
 	});
 	await page.route("**/api/**", async (route) => {
 		const request = route.request();
+		const url = new URL(request.url());
+		const procedures = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
+		const batched = url.searchParams.get("batch") === "1";
+		// 页面初始化和驾驶舱只读查询也使用 POST。仅模拟这三个入口，其他非 GET 请求都记为写入。
+		if (
+			request.method() === "POST" &&
+			procedures.length > 0 &&
+			procedures.every((name) =>
+				[
+					"runtime.issueKanbanWebUiPageLoadRequestOriginNonce",
+					"chiefTrial.status",
+					"cockpit.getInboxBadgeSummary",
+				].includes(name),
+			)
+		) {
+			const replies = procedures.map((name) => {
+				const data =
+					name === "chiefTrial.status"
+						? null
+						: name === "cockpit.getInboxBadgeSummary"
+							? { counts: { pending: 0 }, complete: true }
+							: { kanbanWebUiPageLoadIssuedRequestOriginNonce: "isolated-page-nonce" };
+				return { result: { data } };
+			});
+			await route.fulfill({ json: batched ? replies : replies[0] });
+			return;
+		}
 		if (request.method() !== "GET") {
 			writes.push(request.url());
 			await route.abort();
 			return;
 		}
-		const url = new URL(request.url());
-		const procedures = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
 		const inputs = JSON.parse(url.searchParams.get("input") ?? "{}");
 		const responses = [];
 		for (const [index, procedure] of procedures.entries()) {
 			if (procedure === "runtime.getTaskConversationHistoryPage") {
-				const input = inputs[String(index)];
+				const input = batched ? inputs[String(index)] : inputs;
 				historySessions.push(input.taskConversationSessionId);
 				const unavailable = input.workspaceTaskId === "second-done-task";
 				responses.push({
@@ -69,7 +94,7 @@ async function openIsolatedDoneWorkbench(page: Page, mobile: boolean, deepLink =
 				);
 			}
 		}
-		await route.fulfill({ json: responses });
+		await route.fulfill({ json: batched ? responses : responses[0] });
 	});
 	await page.route("**/isolated-done-workbench*", (route) =>
 		route.fulfill({
@@ -119,12 +144,12 @@ async function showWorkbenchModule(
 						? "cross_task_relations"
 						: module === "exploration"
 							? "exploration_map"
-							: "prompt_tools",
+							: module === "queue"
+								? "prompt_queue"
+								: "prompt_tools",
 			);
-		if (["commands", "queue", "prompts"].includes(module))
-			await page
-				.getByRole("tab", { name: module === "commands" ? "Commands" : module === "queue" ? /^Queue/ : "Prompts" })
-				.click();
+		if (["commands", "prompts"].includes(module))
+			await page.getByRole("tab", { name: module === "commands" ? "Commands" : "Prompts" }).click();
 	}
 }
 
@@ -153,11 +178,13 @@ for (const mobile of [false, true]) {
 		);
 		await showWorkbenchModule(page, mobile, "queue");
 		await expect(page.getByText("完成任务保留的队列正文", { exact: true })).toBeVisible();
-		await expect(page.getByRole("button", { name: "Keep", exact: true })).toBeDisabled();
+		await expect(page.getByRole("button", { name: "保留", exact: true })).toBeDisabled();
 		await showWorkbenchModule(page, mobile, "relations");
 		const relations = page.getByRole("region", { name: "Relations", exact: true });
-		const toggle = relations.getByRole("button", { expanded: false }).first();
-		if (await toggle.count()) await toggle.click();
+		if (mobile) {
+			const toggle = relations.getByRole("button", { name: /^Relations/, expanded: false }).first();
+			if (await toggle.count()) await toggle.click();
+		}
 		await expect(relations.getByText("Child card in Done", { exact: true })).toBeVisible();
 		expect(evidence.historySessions).toContain("main-after-handover");
 		expect(evidence.writes).toEqual([]);

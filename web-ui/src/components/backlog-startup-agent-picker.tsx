@@ -2,6 +2,7 @@ import { incompatibleTaskStartupSettings } from "@runtime-task-state";
 import { type ComponentProps, useEffect, useState } from "react";
 import { buildTaskAgentOptions, TaskAgentModelPicker } from "@/components/task-agent-model-picker";
 import { formatBacklogStartupAgent } from "@/components/task-agent-selection-summary-label";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import {
 	AlertDialog,
@@ -103,8 +104,11 @@ export function BacklogStartupAgentPicker(props: Props) {
 					}}
 				>
 					<AlertDialogHeader>
-						<AlertDialogTitle>
-							切换为「{formatBacklogStartupAgent(pending.agentId ?? null, defaultAgentId)}」？
+						<AlertDialogTitle className="inline-flex items-center gap-1.5">
+							{(pending.agentId ?? defaultAgentId) ? (
+								<AgentBrandIcon agentId={pending.agentId ?? defaultAgentId} size={15} />
+							) : null}
+							<span>切换为「{formatBacklogStartupAgent(pending.agentId, defaultAgentId)}」？</span>
 						</AlertDialogTitle>
 					</AlertDialogHeader>
 					<AlertDialogBody>

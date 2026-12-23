@@ -898,6 +898,7 @@ const messageNotDeliveredRule: MonitoringRule = {
 			const targetGone = isSessionProcessGone(session);
 			const targetIdleSinceAt = session.lastHandoffAt ?? session.summaryUpdatedAt;
 			const targetIdleLongEnough =
+				!session.holdsQueuedMessagesAfterFailure &&
 				isTargetIdleForProgrammaticDelivery(session) &&
 				now - targetIdleSinceAt >= MONITORING_RULE_THRESHOLDS.deliveryQueuedWhileTargetIdleMs;
 			// 另一份证据，不依赖「系统认为它忙不忙」（队列用的就是那个判断，它错了规则不能跟着错）：
@@ -905,6 +906,7 @@ const messageNotDeliveredRule: MonitoringRule = {
 			const targetSilentWhileQueued =
 				!targetGone &&
 				!targetIdleLongEnough &&
+				!session.holdsQueuedMessagesAfterFailure &&
 				session.parkedOnExecutionIds === null &&
 				!EXPLICIT_USER_WAIT_TURN_KINDS.has(session.userTurnKind) &&
 				now - oldestWaiting.createdAt >= MONITORING_RULE_THRESHOLDS.deliveryQueuedWhileTargetSilentMs &&

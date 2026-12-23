@@ -5,6 +5,7 @@ import {
 	type RuntimeIdleContextCompactionConfig,
 	type RuntimeTaskSessionSummary,
 } from "../../../src/core/api-contract";
+import { createDefaultIdleCompactionReadinessJudge } from "../../../src/server/agent-idle-compaction-readiness-judge";
 import {
 	createAgentSessionIdleCompactionScheduler,
 	type IdleContextCompactionCandidateSession,
@@ -86,6 +87,30 @@ function makeSnapshot(tokens = 310_000): AgentConversationCurrentContextSnapshot
 }
 
 describe("agent-session-idle-compaction-scheduler", () => {
+	it("保守档必须同时满足本地检查和辅助分类，不越过仅本地设置", async () => {
+		const classify = vi
+			.fn()
+			.mockResolvedValue({ status: "succeeded", data: { classification: "safe_idle_milestone", reason: "done" } });
+		const judge = createDefaultIdleCompactionReadinessJudge({ classifyAssistantReplyExcerpt: classify });
+		const input = {
+			taskId: "strict",
+			taskTitle: null,
+			contextSnapshot: makeSnapshot(380_000),
+			requiresStrictReadiness: true,
+			guardMode: "deterministic_and_lightweight_classifier" as const,
+		};
+		expect(await judge.judge({ ...input, guardMode: "deterministic_only" })).toMatchObject({ decision: "skip" });
+		expect(
+			await judge.judge({
+				...input,
+				contextSnapshot: { ...makeSnapshot(380_000), lastAssistantMessageTailExcerpt: "请确认是否继续？" },
+			}),
+		).toMatchObject({ reason: "awaiting_user_reply" });
+		expect(classify).not.toHaveBeenCalled();
+		expect(await judge.judge(input)).toMatchObject({ decision: "allow" });
+		expect(classify).toHaveBeenCalledOnce();
+	});
+
 	it("supports dry_run -> enabled upgrade and preserves per-turn idempotency once compacted", async () => {
 		const baseAnchor = 1_700_000_000_000;
 		const nowMs = baseAnchor + 55 * MINUTE_MS;
@@ -106,7 +131,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				...createDefaultRuntimeIdleContextCompactionConfig(),
 				mode,
 			}),
-			readCurrentContextSnapshot: async () => makeSnapshot(320_000),
+			readCurrentContextSnapshot: async () => makeSnapshot(380_000),
 			readinessJudge: { judge: async () => ({ decision: "allow", detail: "Safe milestone" }) },
 			findCompactionRecordById: async (_ws, id) => records.get(id) ?? null,
 			upsertCompactionRecord: async (_ws, input) => {
@@ -139,6 +164,32 @@ describe("agent-session-idle-compaction-scheduler", () => {
 		expect(executeSilentCompaction).toHaveBeenCalledTimes(1);
 	});
 
+	it("实际压缩前重读最新用量，旧判断不能跨越人工压缩或用量变化", async () => {
+		const anchor = 1700000000000;
+		const candidate = makeCandidate(anchor);
+		const executeSilentCompaction = vi.fn();
+		const read = vi.fn().mockResolvedValueOnce(makeSnapshot(350000)).mockResolvedValueOnce(makeSnapshot(90000));
+		const judge = vi.fn().mockResolvedValue({ decision: "allow", detail: "ok" });
+		const scheduler = createAgentSessionIdleCompactionScheduler({
+			listCandidateSessions: () => [candidate],
+			getLiveCandidateSynchronously: () => candidate,
+			executeSilentCompaction,
+			readIdleCompactionConfig: async () => ({
+				...createDefaultRuntimeIdleContextCompactionConfig(),
+				mode: "enabled",
+			}),
+			readCurrentContextSnapshot: read,
+			readinessJudge: { judge },
+			findCompactionRecordById: async () => null,
+			settleStaleInFlightRecords: async () => 0,
+			upsertCompactionRecord: vi.fn(),
+			now: () => anchor + 55 * MINUTE_MS,
+		});
+		await scheduler.runSweepNow();
+		expect(judge).toHaveBeenCalledWith(expect.objectContaining({ requiresStrictReadiness: true }));
+		expect(read).toHaveBeenCalledTimes(2);
+		expect(executeSilentCompaction).not.toHaveBeenCalled();
+	});
 	it("aborts compaction on synchronous TOCTOU state change before execution", async () => {
 		const baseAnchor = 1_700_000_000_000;
 		const nowMs = baseAnchor + 55 * MINUTE_MS;
@@ -156,7 +207,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				...createDefaultRuntimeIdleContextCompactionConfig(),
 				mode: "enabled",
 			}),
-			readCurrentContextSnapshot: async () => makeSnapshot(320_000),
+			readCurrentContextSnapshot: async () => makeSnapshot(380_000),
 			readinessJudge: { judge: async () => ({ decision: "allow", detail: "ok" }) },
 			findCompactionRecordById: async () => null,
 			upsertCompactionRecord: async (_ws, input) => ({
@@ -194,7 +245,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				...createDefaultRuntimeIdleContextCompactionConfig(),
 				mode: "enabled",
 			}),
-			readCurrentContextSnapshot: async () => makeSnapshot(320_000),
+			readCurrentContextSnapshot: async () => makeSnapshot(380_000),
 			readinessJudge: { judge: async () => ({ decision: "allow", detail: "ok" }) },
 			findCompactionRecordById: async () => null,
 			upsertCompactionRecord: async (_ws, input) => ({
@@ -297,7 +348,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				...createDefaultRuntimeIdleContextCompactionConfig(),
 				mode,
 			}),
-			readCurrentContextSnapshot: async () => makeSnapshot(320_000),
+			readCurrentContextSnapshot: async () => makeSnapshot(380_000),
 			readinessJudge: { judge: async () => ({ decision: "allow", detail: "ok" }) },
 			findCompactionRecordById: async () => null,
 			upsertCompactionRecord: async (_ws, input) => ({
@@ -326,7 +377,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				...createDefaultRuntimeIdleContextCompactionConfig(),
 				mode: "dry_run",
 			}),
-			readCurrentContextSnapshot: async () => makeSnapshot(320_000),
+			readCurrentContextSnapshot: async () => makeSnapshot(380_000),
 			readinessJudge: { judge: async () => ({ decision: "allow", detail: "ok" }) },
 			findCompactionRecordById: async () => null,
 			upsertCompactionRecord: async (_ws, input) => ({
@@ -358,6 +409,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				...createDefaultRuntimeIdleContextCompactionConfig(),
 				mode: "enabled",
 				defaultMinContextTokens: minTokens,
+				conservativeMinContextTokens: 150_000,
 			}),
 			readCurrentContextSnapshot: async () => makeSnapshot(200_000),
 			readinessJudge: { judge: async () => ({ decision: "allow", detail: "ok" }) },
@@ -395,7 +447,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				...createDefaultRuntimeIdleContextCompactionConfig(),
 				mode: "enabled",
 			}),
-			readCurrentContextSnapshot: async () => makeSnapshot(320_000),
+			readCurrentContextSnapshot: async () => makeSnapshot(380_000),
 			readinessJudge: { judge: async () => ({ decision: "allow", detail: "ok" }) },
 			findCompactionRecordById: async () => null,
 			upsertCompactionRecord: async (_ws, input) => ({
@@ -474,7 +526,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				...createDefaultRuntimeIdleContextCompactionConfig(),
 				mode: "enabled",
 			}),
-			readCurrentContextSnapshot: async () => makeSnapshot(320_000),
+			readCurrentContextSnapshot: async () => makeSnapshot(380_000),
 			readinessJudge: { judge: async () => ({ decision: "allow", detail: "ok" }) },
 			findCompactionRecordById: async () => null,
 			upsertCompactionRecord: async (_ws, input) => {
@@ -510,7 +562,7 @@ describe("agent-session-idle-compaction-scheduler", () => {
 				mode: "enabled",
 				awaitingUserReplyGuardMode: guardMode,
 			}),
-			readCurrentContextSnapshot: async () => makeSnapshot(320_000),
+			readCurrentContextSnapshot: async () => makeSnapshot(380_000),
 			readinessJudge: {
 				judge: async () => {
 					guardMode = "deterministic_and_lightweight_classifier";

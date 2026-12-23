@@ -143,7 +143,7 @@ for (const width of [320, 390, 900]) {
 			new Date(QUEUE_BROWSER_ENQUEUED_AT).toISOString(),
 		);
 		await page.getByRole("button", { name: "模拟队列推送更新" }).click();
-		await expect(pending).toContainText("尝试次数：1");
+		await expect(pending.getByRole("img", { name: "尝试次数：1" })).toBeVisible();
 		await expect(
 			pending.locator(`time[datetime="${new Date(QUEUE_BROWSER_ENQUEUED_AT + 120_000).toISOString()}"]`),
 		).toBeVisible();
@@ -217,7 +217,7 @@ for (const width of [320, 900]) {
 		await expect(page.locator("[data-queued-prompt-entry-id]")).toHaveCount(5);
 		const immediate = page.locator('[data-queued-prompt-entry-id="immediate-browser-injection"]');
 		await expect(immediate).toContainText("自动注入");
-		await expect(immediate).toContainText("即时");
+		await expect(immediate.getByRole("img", { name: "即时" })).toBeVisible();
 		await expect(immediate).toContainText("等待提交确认");
 		await expect(immediate.getByRole("button", { name: "Move queued prompt up" })).toHaveCount(0);
 		await expect(page.locator('[data-queued-prompt-entry-id="startup-browser-unconfirmed"]')).toContainText(

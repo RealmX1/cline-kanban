@@ -1606,6 +1606,10 @@ const claudeAdapter: AgentSessionAdapter = {
 						},
 					],
 					Stop: [{ hooks: [{ type: "command", command: buildHookCommand("to_review", { source: "claude" }) }] }],
+					// 触限、5xx、断网、登录或账单错误让回合结束时不发 Stop，只发它（stdin 的 `error` 是错误类型）。
+					StopFailure: [
+						{ hooks: [{ type: "command", command: buildHookCommand("to_review", { source: "claude" }) }] },
+					],
 					SubagentStart: [
 						{ hooks: [{ type: "command", command: buildHookCommand("activity", { source: "claude" }) }] },
 					],
@@ -1665,6 +1669,12 @@ const claudeAdapter: AgentSessionAdapter = {
 						{
 							matcher: "permission_prompt",
 							hooks: [{ type: "command", command: buildHookCommand("to_review", { source: "claude" }) }],
+						},
+						{
+							// 等到限额恢复后 Claude 自己继续：此时的 UserPromptSubmit 在转录里不是真人输入，永远等不到接受
+							// 确认，只有这条通知能明确说明新的一轮已经开始。
+							matcher: "quota_auto_resume_fired",
+							hooks: [{ type: "command", command: buildHookCommand("to_in_progress", { source: "claude" }) }],
 						},
 						{
 							matcher: "*",

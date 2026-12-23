@@ -354,8 +354,14 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 				await act(async () => root.render(management(1)));
 			}
 			const text = document.body.textContent ?? "";
-			expect(text.match(/Antigravity Gemini Models5h 未知周 27\.5%/gu)).toHaveLength(2);
-			expect(text.match(/Antigravity Claude and GPT models5h 41\.0%周 未知/gu)).toHaveLength(2);
+			const agyIcons = [...document.body.querySelectorAll('[data-agent-brand-icon="antigravity"]')];
+			expect(agyIcons).toHaveLength(4);
+			for (const icon of agyIcons) {
+				expect(icon.getAttribute("aria-label")).toBe("Antigravity");
+				expect(icon.closest("strong")?.classList.contains("w-full")).toBe(false);
+			}
+			expect(text.match(/Gemini Models5h 未知周 27\.5%/gu)).toHaveLength(2);
+			expect(text.match(/Claude and GPT models5h 41\.0%周 未知/gu)).toHaveLength(2);
 			expect(text.match(/a\*\*\*@example.com已登录采样/gu)).toHaveLength(4);
 			expect(text.match(/2 台共用/gu)).toHaveLength(6);
 			expect(text).toContain("3h 未知周 未知");
@@ -484,7 +490,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			await act(async () => root.render(render(1)));
 		}
 		const text = document.body.textContent ?? "";
-		expect(text.match(/Codex/g)).toHaveLength(2);
+		expect(document.body.querySelectorAll('[data-agent-brand-icon="codex"]')).toHaveLength(2);
 		expect(text.match(/2 台共用/g)).toHaveLength(2);
 		expect(text.match(/已登录/g)).toHaveLength(2);
 		expect(text).toContain("3h 18%");
@@ -524,7 +530,8 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 				peers: data.peers.map((peer) => ({ ...peer, status: "access_denied" })),
 			});
 			await act(async () => root.render(render(3)));
-			expect(container.textContent).toContain("Codex · 无权访问");
+			expect(container.querySelector('[title="Codex · 无权访问"]')).not.toBeNull();
+			expect(container.querySelector('[title="Codex · 无权访问"] [data-agent-brand-icon="codex"]')).not.toBeNull();
 			expect(container.textContent).not.toContain("周重置");
 			expect(container.textContent).not.toContain("台共用");
 		}

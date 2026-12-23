@@ -2,6 +2,7 @@
 // 退避重试、崩溃中断的回收重跑、以及扫描重入保护。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS } from "../../../src/core/agent-turn-failure-reported-by-harness";
 import type { RuntimeAgentSessionReclamationOutcome, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import {
 	type AgentSessionReclamationRequest,
@@ -265,6 +266,94 @@ describe("原生回合补证先于重启恢复回收", () => {
 		});
 		await scheduler.runSweepNow();
 		expect(harness.reclaimRequests.map((request) => request.record.taskId)).toEqual(["task-b"]);
+	});
+});
+
+describe("触限后等待恢复的会话", () => {
+	const TURN_ENDED_AT = NOW - ONE_HOUR_MS;
+	const failedSummary = (
+		failure: Partial<NonNullable<RuntimeTaskSessionSummary["agentTurnFailureReportedByHarness"]>> = {},
+	) =>
+		makeDeadlineBearingSummary({
+			userTurnKind: "error",
+			agentTurnFailureReportedByHarness: {
+				failureType: "rate_limit",
+				observedAtMs: TURN_ENDED_AT,
+				runtimeSessionIncarnationId: INCARNATION,
+				turnSequence: 1,
+				...failure,
+			},
+		});
+	const sweepAt = async (harness: SchedulerHarness, nowMs: number, options = {}) =>
+		await createScheduler(harness, { nowMs, ...options }).runSweepNow();
+
+	it("空闲超过 60 分钟不回收、不改账本，到上限后照常回收", async () => {
+		const harness = createHarness();
+		const record = makeRecord();
+		harness.records = [record];
+		harness.summaryByTaskId.set("task-a", failedSummary());
+		const protectionEndsAt = TURN_ENDED_AT + USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS;
+		for (const nowMs of [NOW, NOW + ONE_HOUR_MS, protectionEndsAt - 1]) {
+			// 每次都换一个新的调度器：看板重启后仍要成立，判断只能来自持久摘要。
+			expect((await sweepAt(harness, nowMs)).reclaimedCount).toBe(0);
+		}
+		expect(harness.reclaimRequests).toEqual([]);
+		expect(harness.progressUpdates).toEqual([]);
+		expect(harness.records[0]?.reclamationEligibleAt).toBe(record.reclamationEligibleAt);
+
+		expect((await sweepAt(harness, protectionEndsAt)).reclaimedCount).toBe(1);
+		expect(harness.reclaimRequests).toHaveLength(1);
+	});
+
+	it.each(["server_error", "authentication_failed"])("%s 不享受保护，60 分钟后照常回收", async (failureType) => {
+		const harness = createHarness();
+		harness.records = [makeRecord()];
+		harness.summaryByTaskId.set("task-a", failedSummary({ failureType }));
+		expect((await sweepAt(harness, NOW)).reclaimedCount).toBe(1);
+	});
+
+	it("恢复后正常完工：记录已清除，从那次完工起 60 分钟回收", async () => {
+		const harness = createHarness();
+		const finishedAt = NOW + 2 * ONE_HOUR_MS;
+		harness.records = [
+			makeRecord({
+				recordId: `task-a:${INCARNATION}:2`,
+				agentResponseGenerationTurnSequence: 2,
+				retentionAnchorAt: finishedAt,
+				reclamationEligibleAt: finishedAt + ONE_HOUR_MS,
+			}),
+		];
+		harness.summaryByTaskId.set(
+			"task-a",
+			makeDeadlineBearingSummary({
+				agentResponseGenerationTurnSequence: 2,
+				agentTurnFailureReportedByHarness: null,
+			}),
+		);
+		expect((await sweepAt(harness, finishedAt + ONE_HOUR_MS - 1)).reclaimedCount).toBe(0);
+		expect((await sweepAt(harness, finishedAt + ONE_HOUR_MS)).reclaimedCount).toBe(1);
+	});
+
+	it("上一个活体留下的触限记录不保护重启出来的新会话", async () => {
+		const harness = createHarness();
+		harness.records = [makeRecord()];
+		harness.summaryByTaskId.set("task-a", failedSummary({ runtimeSessionIncarnationId: "incarnation-0" }));
+		expect((await sweepAt(harness, NOW)).reclaimedCount).toBe(1);
+	});
+
+	it("回收已经开始后才报告触限：终止前的同步复核仍拦得住", async () => {
+		const harness = createHarness();
+		harness.records = [makeRecord()];
+		harness.summaryByTaskId.set("task-a", makeDeadlineBearingSummary());
+		await sweepAt(harness, NOW, {
+			markPendingUserDecisionsReclaimed: async () => {
+				harness.summaryByTaskId.set("task-a", failedSummary({ observedAtMs: NOW }));
+				return 1;
+			},
+		});
+		expect(harness.pendingUserDecisionReclaimMarkings).toHaveLength(1);
+		expect(harness.reclaimRequests).toEqual([]);
+		expect(harness.records[0]?.reclamationState).toBe("grace_running");
 	});
 });
 

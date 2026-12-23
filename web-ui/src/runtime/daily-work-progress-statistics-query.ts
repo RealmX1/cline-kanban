@@ -16,7 +16,10 @@ export function setDailyWorkProgressWorkDayStart(input: RuntimeSetDailyWorkProgr
 	return getRuntimeTrpcClient(null).dailyWorkProgressStatistics.setWorkDayStart.mutate(input);
 }
 export function readDailyWorkProgressTokenUsageSummary(input: RuntimeDailyWorkProgressRequest) {
-	return getRuntimeTrpcClient(null).dailyWorkProgressStatistics.getTokenUsageSummary.query(input);
+	// 跨机 token 汇总可能等待远端对端（最长 6 秒），走独立 HTTP 请求避免阻塞同批的本机 getSummary。
+	return getRuntimeTrpcClient(null).dailyWorkProgressStatistics.getTokenUsageSummary.query(input, {
+		context: { sendAsIndependentHttpRequest: true },
+	});
 }
 export function readTaskEstimatedCostBatch(input: RuntimeTaskEstimatedCostBatchRequest) {
 	return getRuntimeTrpcClient(null).dailyWorkProgressStatistics.getTaskEstimatedCostBatch.query(input);

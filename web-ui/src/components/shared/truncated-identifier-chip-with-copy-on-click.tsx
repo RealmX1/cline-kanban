@@ -1,5 +1,5 @@
 import { Check } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { showAppToast } from "@/components/app-toaster";
 import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -19,11 +19,13 @@ const COPIED_CONFIRMATION_VISIBLE_MS = 1500;
 export function TruncatedIdentifierChipWithCopyOnClick({
 	identifierLabel,
 	identifierValue,
+	leadingIcon,
 	className,
 }: {
 	// 这个标识符是什么（"Session"、"claude" 等）。渲染在芯片左侧，并进入 tooltip 与复制成功提示。
 	identifierLabel: string;
 	identifierValue: string;
+	leadingIcon?: ReactNode;
 	className?: string;
 }): React.ReactElement {
 	const [isCopied, setIsCopied] = useState(false);
@@ -87,6 +89,7 @@ export function TruncatedIdentifierChipWithCopyOnClick({
 					className,
 				)}
 			>
+				{leadingIcon}
 				<span className="shrink-0 opacity-70">{identifierLabel}</span>
 				<span className="truncate">{identifierValue}</span>
 				{isCopied ? <Check size={10} className="shrink-0 text-status-green" /> : null}

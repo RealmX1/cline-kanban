@@ -56,7 +56,8 @@ describe("当前部署提交覆盖指标", () => {
 		);
 		const button = trigger();
 		expect(button.getAttribute("aria-label")).toBe("部署覆盖：2/5 个已知提交");
-		expect(button.textContent).toBe("部署 2/5");
+		expect(button.textContent).toBe("2/5");
+		expect(button.querySelector("svg.lucide-rocket")).not.toBeNull();
 		await act(async () => button.click());
 		const details = document.querySelector<HTMLElement>('[role="dialog"][aria-label="当前部署的提交覆盖"]');
 		expect(details).not.toBeNull();
@@ -78,7 +79,7 @@ describe("当前部署提交覆盖指标", () => {
 				/>,
 			),
 		);
-		expect(trigger().textContent).toBe("部署 5/5");
+		expect(trigger().textContent).toBe("5/5");
 		act(() =>
 			root.render(
 				<TaskCommitCoverageInCurrentDeploymentIndicator
@@ -86,9 +87,9 @@ describe("当前部署提交覆盖指标", () => {
 				/>,
 			),
 		);
-		expect(trigger().textContent).toBe("部署 5/6");
+		expect(trigger().textContent).toBe("5/6");
 		act(() => root.render(<TaskCommitCoverageInCurrentDeploymentIndicator />));
-		expect(trigger().textContent).toBe("部署 ?");
+		expect(trigger().textContent).toBe("?");
 	});
 
 	it("确认没有已知提交时不展示；旧版本缺少字段可显示未知", () => {

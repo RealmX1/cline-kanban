@@ -93,7 +93,8 @@ for (const scope of ["current", "all"] as const) {
 			await page.getByRole("button", { name: "切换工具执行" }).click();
 			await expect(notice).toHaveCount(running ? 1 : 0);
 			if (running) {
-				await expect(notice).toHaveText("工具执行中");
+				await expect(notice).toHaveAttribute("aria-label", "命令/工具执行中");
+				await expect(notice.locator("svg")).toBeVisible();
 				await expect(notice).toHaveAttribute("title", /命令\/工具执行中/);
 				await expect(
 					preceding.locator("[data-cross-project-task-switcher-compact-row-open-task]"),

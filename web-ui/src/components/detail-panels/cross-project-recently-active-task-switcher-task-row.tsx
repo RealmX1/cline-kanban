@@ -13,7 +13,20 @@ import {
 } from "@runtime-session-activity";
 import { resolveTaskPinboardPinRevisitState } from "@runtime-task-pinboard-pinning";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
-import { Pin, PinOff } from "lucide-react";
+import {
+	AlertOctagon,
+	BellRing,
+	Cpu,
+	Hourglass,
+	ListOrdered,
+	Moon,
+	Pencil,
+	Pin,
+	PinOff,
+	Target,
+	Users,
+	Wrench,
+} from "lucide-react";
 import { type ReactElement, type ReactNode, type RefObject, useCallback, useLayoutEffect, useRef } from "react";
 import {
 	BacklogTaskCardBatchStartSelectionCheckbox,
@@ -39,6 +52,7 @@ import {
 import { TaskCardCornerStatusIndicators } from "@/components/task-card-corner-status-indicators";
 import { TaskMessageDraftBadge } from "@/components/task-message-draft/task-message-draft-badge";
 import { TaskPromptSubmissionAcceptanceNotice } from "@/components/task-prompt-submission-acceptance-notice";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
@@ -47,28 +61,70 @@ import type { CrossProjectTaskSwitcherRowHoverExpansionTriggerProps } from "@/ho
 import { useCallbackRefHandingOffInListExpansionToggleKeyboardFocusWhenElementIsRemoved } from "@/hooks/use-cross-project-task-switcher-row-in-list-expansion-toggle-keyboard-focus-handoff";
 import { useLocalPersistentKanbanInstanceId } from "@/hooks/use-local-persistent-kanban-instance-id";
 import { useSharedFineClockTimestampMs } from "@/hooks/use-shared-fine-clock";
-import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
+import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 import { describePeerInstanceReleaseDestination } from "@/utils/peer-task-claim-card-presentation";
 
+function describeInterruptedMidWorkNotice(entry: RuntimeCrossProjectTaskSwitcherEntry): {
+	shortLabel: string;
+	label: string;
+	explanation: string;
+} {
+	if (entry.userTurnKind === "error" && entry.agentTurnFailureType === "rate_limit")
+		return {
+			shortLabel: "触限",
+			label: "已达到使用上限",
+			explanation: "这一轮因用量限额停下，尚未交付审查；限制解除后可继续",
+		};
+	if (entry.userTurnKind === "error" || entry.liveness === "failed")
+		return {
+			shortLabel: "出错",
+			label: entry.agentTurnFailureType ? `执行出错中断（${entry.agentTurnFailureType}）` : "执行出错中断",
+			explanation: "任务在代理工作到一半时出错中断，尚未交付审查；打开任务可恢复继续执行",
+		};
+	return {
+		shortLabel: "中断",
+		label: "工作中途被打断",
+		explanation: "任务在代理工作到一半时被打断，尚未交付审查；打开任务可恢复继续执行",
+	};
+}
+
 function describeActiveLegalBackgroundWorkNotice(
 	entry: CrossProjectTaskSwitcherEntryInProject["entry"],
-): { label: string; description: string } | null {
+): { icon: ReactElement; label: string; description: string } | null {
 	const bg = entry.activeBackgroundWork;
 	if (bg) {
 		if (bg.runningSubagentCount > 0)
 			return {
-				label: `子代理 ×${bg.runningSubagentCount}`,
+				icon: <Users size={10} className="shrink-0" aria-hidden="true" />,
+				label: `×${bg.runningSubagentCount}`,
 				description: `子代理运行中 (${bg.runningSubagentCount})`,
 			};
 		if (bg.runningTaskCount > 0)
-			return { label: `后台 ×${bg.runningTaskCount}`, description: `后台任务运行中 (${bg.runningTaskCount})` };
+			return {
+				icon: <Cpu size={10} className="shrink-0" aria-hidden="true" />,
+				label: `×${bg.runningTaskCount}`,
+				description: `后台任务运行中 (${bg.runningTaskCount})`,
+			};
 		if (bg.hasLiveShellToolProcess || bg.inFlightToolCallCount > 0)
-			return { label: "工具执行中", description: "命令/工具执行中" };
+			return {
+				icon: <Wrench size={10} className="shrink-0" aria-hidden="true" />,
+				label: "",
+				description: "命令/工具执行中",
+			};
 		if (bg.pendingInputCount > 0)
-			return { label: `排队 ×${bg.pendingInputCount}`, description: `排队消息待执行 (${bg.pendingInputCount})` };
+			return {
+				icon: <ListOrdered size={10} className="shrink-0" aria-hidden="true" />,
+				label: `×${bg.pendingInputCount}`,
+				description: `排队消息待执行 (${bg.pendingInputCount})`,
+			};
 	}
-	if (entry.isParkedAwaitingDispatchedBackgroundWork) return { label: "等待后台", description: "等待后台任务" };
+	if (entry.isParkedAwaitingDispatchedBackgroundWork)
+		return {
+			icon: <Hourglass size={10} className="shrink-0" aria-hidden="true" />,
+			label: "",
+			description: "等待后台任务",
+		};
 	return null;
 }
 
@@ -221,6 +277,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			: null;
 	const isEntryInterruptedMidWork =
 		!isShownAsMovedOutToPeerInstance && isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry);
+	const interruptedNotice = describeInterruptedMidWorkNotice(entry);
 	const rowContainerAttributes = {
 		"data-cross-project-task-switcher-section": isOutsideSectionsFocusedTaskCopy ? undefined : sectionId,
 		"data-cross-project-task-switcher-workspace-id": workspaceId,
@@ -364,18 +421,23 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								promptCacheWarmthEstimate={promptCacheWarmthEstimate}
 							/>
 							<CrossProjectTaskSwitcherRowAgentAndTitle
-								entryInProject={entryInProject}
+								entry={entry}
 								trailingStatus={
 									legalBackgroundWorkNotice && (
 										<span
+											role="img"
 											className={cn(
-												"pointer-events-auto max-w-[40%] select-none self-center truncate text-[10px] leading-snug text-status-blue",
+												"pointer-events-auto inline-flex max-w-[40%] select-none items-center gap-0.5 self-center truncate text-[10px] leading-snug text-status-blue",
 												isOutsideSectionsFocusedTaskCopy ? "cursor-default" : "cursor-pointer",
 											)}
 											data-task-card-legal-background-work-notice=""
+											aria-label={legalBackgroundWorkNotice.description}
 											title={`${legalBackgroundWorkNotice.description}，等待期间保持正常运行状态`}
 										>
-											{legalBackgroundWorkNotice.label}
+											{legalBackgroundWorkNotice.icon}
+											{legalBackgroundWorkNotice.label ? (
+												<span className="truncate">{legalBackgroundWorkNotice.label}</span>
+											) : null}
 										</span>
 									)
 								}
@@ -415,34 +477,41 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							{/* 条目事实：任务处于 Running（agent 持有回合）时才有意义，与它落在哪个分区无关。 */}
 							{isEntryRunning && isAgentRunningQuiet && runningQuietState?.quietForMs !== null ? (
 								<span
-									className="shrink-0 text-status-orange"
+									role="img"
+									className="pointer-events-auto inline-flex shrink-0 items-center gap-0.5 text-status-orange"
 									data-task-card-running-quiet-notice=""
-									title="超过 15 分钟无有效对话推进，且未观测到在途后台脚本、子代理或挂起任务，可能停滞或等待输入"
+									aria-label={`静默 ${formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs, 1)}`}
+									title={`静默 ${formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs, 1)}：超过 15 分钟无有效对话推进，且未观测到在途后台脚本、子代理或挂起任务，可能停滞或等待输入`}
 								>
-									{`静默 ${formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs, 1)}`}
+									<Moon size={10} className="shrink-0" aria-hidden="true" />
+									<span>{formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs, 1)}</span>
 								</span>
 							) : null}
 							{isEntryInterruptedMidWork ? (
 								<span
-									className="shrink-0 text-status-red"
+									role="img"
+									className="pointer-events-auto inline-flex shrink-0 items-center gap-0.5 text-status-red"
 									data-task-card-interrupted-notice=""
-									title="任务在代理工作到一半时被打断或出错，尚未交付审查；打开任务可恢复继续执行"
+									aria-label={interruptedNotice.label}
+									title={`${interruptedNotice.label}：${interruptedNotice.explanation}`}
 								>
-									{entry.userTurnKind === "error" || entry.liveness === "failed"
-										? "执行出错中断"
-										: "工作中途被打断"}
+									<AlertOctagon size={10} className="shrink-0" aria-hidden="true" />
+									<span>{interruptedNotice.shortLabel}</span>
 								</span>
 							) : null}
 							{isCrossProjectTaskSwitcherEntryRunning(entry, nowMs) &&
 								entry.codexNativeTurnVerificationPending && (
-									<span className="text-status-orange">
-										{entry.codexNativeTurnVerificationPending.reason === "native_execution_unavailable"
-											? "待核验原生回合"
-											: "待核验原生失败原因"}
-										{" · "}
-										预计{" "}
-										{new Date(entry.codexNativeTurnVerificationPending.nextCheckAtMs).toLocaleTimeString()}{" "}
-										重查
+									<span className="inline-flex items-center gap-1 text-status-orange">
+										<AgentBrandIcon agentId="codex" size={10} />
+										<span>
+											{entry.codexNativeTurnVerificationPending.reason === "native_execution_unavailable"
+												? "待核验原生回合"
+												: "待核验原生失败原因"}
+											{" · "}
+											预计{" "}
+											{new Date(entry.codexNativeTurnVerificationPending.nextCheckAtMs).toLocaleTimeString()}{" "}
+											重查
+										</span>
 									</span>
 								)}
 							{entry.ownedBackgroundWorkWaitingStatus && (
@@ -459,13 +528,19 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							{entry.longRunningProgressDigest &&
 								(() => {
 									const d = entry.longRunningProgressDigest;
+									const isTargetDigest = !(d.s === "blocked" && d.h) && d.t > 0;
+									const isBgDigest =
+										!(d.s === "blocked" && d.h) &&
+										d.t <= 0 &&
+										d.bg > 0 &&
+										!entry.ownedBackgroundWorkWaitingStatus;
 									const text =
 										d.s === "blocked" && d.h
 											? d.h
-											: d.t > 0
-												? `目标 ${d.a}/${d.t}${d.dv > 1 ? ` · ${d.dv}设备` : ""}`
-												: d.bg > 0 && !entry.ownedBackgroundWorkWaitingStatus
-													? `后台×${d.bg}${d.dv > 1 ? ` · ${d.dv}设备` : ""}`
+											: isTargetDigest
+												? `${d.a}/${d.t}${d.dv > 1 ? ` · ${d.dv}设备` : ""}`
+												: isBgDigest
+													? `×${d.bg}${d.dv > 1 ? ` · ${d.dv}设备` : ""}`
 													: !entry.ownedBackgroundWorkWaitingStatus
 														? (d.h ?? "")
 														: "";
@@ -474,7 +549,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 										<span
 											data-task-row-progress-digest-pill=""
 											className={cn(
-												"truncate",
+												"pointer-events-auto inline-flex items-center gap-0.5 truncate",
 												d.s === "blocked"
 													? "text-status-red"
 													: d.s === "warning"
@@ -483,9 +558,18 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 															? "text-status-purple"
 															: "text-text-secondary",
 											)}
-											title={d.h ?? undefined}
+											title={
+												d.h ??
+												(isTargetDigest
+													? `目标 ${d.a}/${d.t}`
+													: isBgDigest
+														? `后台任务 ×${d.bg}`
+														: undefined)
+											}
 										>
-											{text}
+											{isTargetDigest ? <Target size={10} className="shrink-0" aria-hidden="true" /> : null}
+											{isBgDigest ? <Cpu size={10} className="shrink-0" aria-hidden="true" /> : null}
+											<span className="truncate">{text}</span>
 										</span>
 									);
 								})()}
@@ -496,13 +580,18 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 						{revisitState ? (
 							<span
 								className={cn(
-									"pointer-events-auto relative truncate text-[11px] cursor-default",
+									"pointer-events-auto relative inline-flex items-center gap-0.5 truncate text-[11px] cursor-default",
 									revisitState.isDue ? "text-status-orange" : "text-text-secondary",
 								)}
-								title={`上次关注：${new Date(revisitState.lastAttentionAt).toLocaleString()}\nRevisit 到期：${new Date(revisitState.revisitDueAt).toLocaleString()}`}
+								title={`${revisitState.isDue ? "需 revisit · " : ""}上次关注：${new Date(revisitState.lastAttentionAt).toLocaleString()}\nRevisit 到期：${new Date(revisitState.revisitDueAt).toLocaleString()}`}
 							>
-								{revisitState.isDue ? "需 revisit · " : ""}
-								{revisitLastAttentionText}
+								{revisitState.isDue ? (
+									<>
+										<BellRing size={10} className="shrink-0" aria-hidden="true" />
+										<span className="sr-only">需 revisit · </span>
+									</>
+								) : null}
+								<span className="truncate">{revisitLastAttentionText}</span>
 							</span>
 						) : null}
 						{isCopyOfMainRow && entry.taskPinboardPinReason ? (
@@ -523,14 +612,13 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 						{focusedTaskSourcePositionReturnAction}
 						{isCopyOfMainRow && onEditTaskPinboardPinReason ? (
 							<Button
+								icon={<Pencil size={12} />}
 								variant="ghost"
 								size="xs"
 								onClick={onEditTaskPinboardPinReason}
 								aria-label="Edit pin reason"
 								title="Edit pin reason"
-							>
-								Edit
-							</Button>
+							/>
 						) : null}
 						{/* 已迁出的卡不给置顶（Pinboard 也不收它们，同单项目看板）。 */}
 						{isShownAsMovedOutToPeerInstance ? null : (

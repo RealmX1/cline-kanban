@@ -16,6 +16,7 @@ import {
 	resolveLaunchSupportedAgentCatalogEntry,
 } from "@/components/task-agent-selection-summary-label";
 import { cn } from "@/components/ui/cn";
+import { Spinner } from "@/components/ui/spinner";
 import { Tooltip } from "@/components/ui/tooltip";
 import { fetchTerminalAgentModelSelectionOptions } from "@/runtime/runtime-config-query";
 import { readTaskAgentModelListCache, writeTaskAgentModelListCache } from "@/runtime/task-agent-model-list-cache";
@@ -586,7 +587,7 @@ export function TaskAgentModelPicker({
 	);
 
 	const selectedAgentSummaryLabel = showStartupAgentLabels
-		? formatBacklogStartupAgent(agentId ?? null, resolvedDefaultAgentId)
+		? formatBacklogStartupAgent(agentId, resolvedDefaultAgentId)
 		: formatSelectedTaskAgentSummaryLabel({
 				agentId,
 				defaultAgentId,
@@ -639,10 +640,7 @@ export function TaskAgentModelPicker({
 							iconAgentId !== undefined &&
 							!peerInstalledAgentIdSet.has(iconAgentId);
 						const agentButtonAccessibleName = showStartupAgentLabels
-							? formatBacklogStartupAgent(
-									(option.value || null) as RuntimeAgentId | null,
-									resolvedDefaultAgentId,
-								).replace(/^默认/, "跟随默认")
+							? formatBacklogStartupAgent(option.value ? iconAgentId : undefined, resolvedDefaultAgentId)
 							: option.value
 								? option.label
 								: isPeerWorkspace
@@ -730,8 +728,9 @@ export function TaskAgentModelPicker({
 		<>
 			{showTerminalAgentModelPicker ? (
 				<div className="flex flex-col gap-1">
-					<span className="text-[11px] text-text-secondary">
-						Model{isLoadingTerminalAgentModels ? " (loading\u2026)" : ""}
+					<span className="inline-flex items-center gap-1.5 text-[11px] text-text-secondary">
+						<span>Model</span>
+						{isLoadingTerminalAgentModels ? <Spinner size={10} aria-label="Loading models" /> : null}
 					</span>
 					<div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Agent model">
 						{latestTrackingAliasModelOptions.map((option) => (

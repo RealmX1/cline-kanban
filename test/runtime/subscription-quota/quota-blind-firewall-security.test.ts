@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { TRPCError } from "@trpc/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	runtimeAgentTurnFailureReportedByHarnessSchema,
 	runtimeLiveTaskResourceUsageSnapshotSchema,
 	runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema,
 	runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema,
@@ -153,13 +154,22 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 	});
 
 	it("L1 Schema Guard (F02): RuntimeTaskSessionSummary, ResourceUsageSnapshot, and shared WS quota update carry zero quota telemetry fields", () => {
-		const summaryBase = runtimeTaskSessionSummarySchema.in as { shape: Record<string, unknown> };
+		const { in: summaryBase } = runtimeTaskSessionSummarySchema as unknown as {
+			in: { shape: Record<string, unknown> };
+		};
 		const summaryKeys = Object.keys(summaryBase.shape);
 		const resourceKeys = Object.keys(runtimeLiveTaskResourceUsageSnapshotSchema.shape);
 		expect(summaryKeys.length).toBeGreaterThan(10);
 		for (const key of [...summaryKeys, ...resourceKeys]) {
 			expect(key).not.toMatch(/quota|rateLimit|resetCredit|burnRate/i);
 		}
+		// 触限的恢复时刻是账号级配额信息：失败记录只说错在哪、何时、哪个活体与回合。
+		expect(Object.keys(runtimeAgentTurnFailureReportedByHarnessSchema.shape).sort()).toEqual([
+			"failureType",
+			"observedAtMs",
+			"runtimeSessionIncarnationId",
+			"turnSequence",
+		]);
 		// F02: Shared WS message ONLY carries { type, revision }, zero quota numbers or visibility flags!
 		const wsKeys = Object.keys(runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema.shape).sort();
 		expect(wsKeys).toEqual(["revision", "type"]);

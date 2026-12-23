@@ -1798,12 +1798,20 @@ describe("prepareAgentLaunch hook strategies", () => {
 		const settingsPath = launch.args[launch.args.indexOf("--settings") + 1] ?? "";
 		expect(settingsPath).toMatch(/[/\\]\.cline[/\\]kanban[/\\]hooks[/\\]claude[/\\]settings-[0-9a-f]{12}\.json$/);
 		const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as {
-			hooks?: Record<string, unknown>;
+			hooks?: Record<string, Array<{ matcher?: string; hooks: Array<{ command: string }> }>>;
 		};
 		expect(settings.hooks?.PermissionRequest).toBeDefined();
 		expect(settings.hooks?.PreToolUse).toBeDefined();
 		expect(settings.hooks?.PostToolUse).toBeDefined();
 		expect(settings.hooks?.PostToolUseFailure).toBeDefined();
+		// 触限、5xx、断网等让回合结束时不发 Stop，只发 StopFailure；不带 matcher（所有错误类型都收）。
+		expect(settings.hooks?.StopFailure).toHaveLength(1);
+		expect(settings.hooks?.StopFailure?.[0]?.matcher).toBeUndefined();
+		expect(settings.hooks?.StopFailure?.[0]?.hooks[0]?.command).toContain("to_review");
+		// 限额恢复后 Claude 自己继续时只有这条通知能说明新的一轮已开始。
+		expect(
+			settings.hooks?.Notification?.find((entry) => entry.matcher === "quota_auto_resume_fired")?.hooks[0]?.command,
+		).toContain("to_in_progress");
 		// 压缩完成推进 Cache warm 起点：不带 matcher（manual / auto 都收）。
 		expect(JSON.stringify(settings.hooks?.PostCompact)).toContain(
 			"main_agent_conversation_context_compaction_completed",

@@ -15,6 +15,7 @@ import {
 } from "@/components/task-editor-setting-groups";
 import { TaskNameInputWithAiSuggestions } from "@/components/task-name-input-with-ai-suggestions";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogFooter } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -49,6 +50,7 @@ const BY_THE_WAY_CREATION_AGENT_IDS = ["claude", "codex"] as const;
 const SIDE_SESSION_CREATION_PENDING_STATUSES = new Set(["reserved", "launch_requested", "awaiting_startup_evidence"]);
 const SIDE_SESSION_CREATION_POLL_INTERVAL_MS = 400;
 const SIDE_SESSION_CREATION_MAX_POLLS = 45;
+const SIDE_SESSION_LAUNCH_STAGE = "启动 Agent 会话并核验证据";
 const SIDE_SESSION_LIST_SYNC_TIMEOUT_MS = 5000;
 type SideSessionCreationRole = "task_collaborator" | "by_the_way";
 
@@ -241,6 +243,10 @@ function SideSessionCreationWorkbenchForm({
 				? "主会话尚未落盘可读转录，暂不可提取关键上下文。"
 				: null;
 	const canExtractFromMain = extractedContextUnavailableReason === null;
+	// 保留复刻被拒的具体原因。可提取时，去掉旧提示中只建议全新上下文的结尾。
+	const forkRejectionReason = canExtractFromMain
+		? (forkSelection.forkRejectionReason?.replace(/，请(?:使用全新上下文|从全新上下文开始)。$/, "。") ?? null)
+		: forkSelection.forkRejectionReason;
 	const effectiveContextSource: "fresh" | "current_main" | "extracted_from_main" =
 		request.contextSource === "fresh"
 			? "fresh"
@@ -362,11 +368,17 @@ function SideSessionCreationWorkbenchForm({
 		setIsSubmitting(true);
 		setError(null);
 		const sessionRoleLabel = frozenDraft.request.sessionRole === "by_the_way" ? "By the way" : "Peer";
+		const contextSource = frozenDraft.pendingSubmission?.contextSource ?? effectiveContextSource;
+		const sourceId = frozenDraft.pendingSubmission?.contextSourceTaskConversationSessionId;
+		const source =
+			sourceId && sourceId !== target.mainSessionSummary.taskId
+				? target.taskSessions[sourceId]
+				: target.mainSessionSummary;
 		submissionProgress.begin({
 			currentStageLabel: "正在登记会话创建请求…",
 			stages: [
 				{ id: "register", label: "核验并登记会话创建请求" },
-				{ id: "launch", label: "启动 Agent 会话并核验证据" },
+				{ id: "launch", label: SIDE_SESSION_LAUNCH_STAGE },
 				{ id: "sync_session", label: "同步会话列表并切换" },
 			],
 			activeStageId: "register",
@@ -376,8 +388,14 @@ function SideSessionCreationWorkbenchForm({
 				taskId: target.task.id,
 				sessionRole: frozenDraft.request.sessionRole,
 				agentId: frozenDraft.pendingSubmission?.agentId ?? agentId,
+				contextSource,
+				sourceAgentId:
+					contextSource === "fresh"
+						? undefined
+						: (source?.agentNativeConversationSessionIdentity?.sourceAgentId ?? source?.agentId),
 			},
 		});
+		let waitingForLaunch = false;
 		try {
 			const geometry = resolveAgentTerminalGeometryForTaskSessionSpawn(target.task.id);
 			const frozen = frozenDraft.pendingSubmission ?? {
@@ -391,45 +409,40 @@ function SideSessionCreationWorkbenchForm({
 				rows: geometry.rows,
 			};
 			// 请求发出前写盘；响应丢失和重启先核验原请求，不能换目标、设置或首条消息。
-			persist({ ...frozenDraft, pendingSubmission: frozen });
+			if (!frozenDraft.pendingSubmission) {
+				const pending = { ...frozenDraft, pendingSubmission: frozen };
+				persistSideSessionCreationDraft(target, pending, frozen.sessionRole);
+				latestDraft.current = pending;
+				setDraft(pending);
+			}
 			let result = await submitOrRecoverTaskConversationSessionCreation(target.workspaceId, frozen);
 			if (abortController.signal.aborted || !mounted.current) return;
 			let creation = result.creation;
 			if (!result.ok && !creation) persist({ ...frozenDraft, pendingSubmission: undefined });
-			if (creation && SIDE_SESSION_CREATION_PENDING_STATUSES.has(creation.status)) {
+			for (let poll = 0; creation; poll += 1) {
+				waitingForLaunch = SIDE_SESSION_CREATION_PENDING_STATUSES.has(creation.status);
 				submissionProgress.advanceStage("launch", {
-					currentStageLabel: describePendingSideSessionCreationStatus(creation.status),
+					currentStageLabel: waitingForLaunch
+						? describePendingSideSessionCreationStatus(creation.status)
+						: SIDE_SESSION_LAUNCH_STAGE,
 					detail: creation.notice,
 					diagnostics: {
 						requestId: creation.requestId,
 						sessionId: creation.taskConversationSessionId,
 						status: creation.status,
 						notice: creation.notice,
+						pollAttempt: poll,
 					},
 				});
-				for (let poll = 0; poll < SIDE_SESSION_CREATION_MAX_POLLS; poll += 1) {
-					const waited = await abortableDelay(SIDE_SESSION_CREATION_POLL_INTERVAL_MS, abortController.signal);
-					if (!waited || !mounted.current) return;
-					const latest = await lookupTaskConversationSessionCreation(target.workspaceId, frozen);
-					if (abortController.signal.aborted || !mounted.current) return;
-					if (!latest) break;
-					result = latest;
-					creation = latest.creation;
-					if (!creation || !SIDE_SESSION_CREATION_PENDING_STATUSES.has(creation.status)) {
-						break;
-					}
-					submissionProgress.advanceStage("launch", {
-						currentStageLabel: describePendingSideSessionCreationStatus(creation.status),
-						detail: creation.notice,
-						diagnostics: {
-							requestId: creation.requestId,
-							sessionId: creation.taskConversationSessionId,
-							status: creation.status,
-							notice: creation.notice,
-							pollAttempt: poll + 1,
-						},
-					});
-				}
+				if (!waitingForLaunch) break;
+				if (poll >= SIDE_SESSION_CREATION_MAX_POLLS) throw new Error("等待会话启动结果超时，请稍后核验原提交。");
+				const waited = await abortableDelay(SIDE_SESSION_CREATION_POLL_INTERVAL_MS, abortController.signal);
+				if (!waited || !mounted.current) return;
+				const latest = await lookupTaskConversationSessionCreation(target.workspaceId, frozen);
+				if (abortController.signal.aborted || !mounted.current) return;
+				if (!latest?.creation) throw new Error(latest?.error ?? "暂未查到创建记录，请稍后核验原提交。");
+				result = latest;
+				creation = latest.creation;
 			}
 			// 确定失败或明确未启动的禁止结果要换新草稿，否则同一幂等请求会占住入口。
 			// 尚未启动或启动结果未知则保留原提交，不能当成成功关掉窗口。
@@ -465,6 +478,7 @@ function SideSessionCreationWorkbenchForm({
 				setError(timeoutMessage);
 				submissionProgress.fail(timeoutMessage, {
 					stageId: "sync_session",
+					progressPercent: null,
 					currentStageLabel: "会话已启动（等待列表同步超时）",
 					diagnostics: {
 						requestId: creation.requestId,
@@ -484,12 +498,16 @@ function SideSessionCreationWorkbenchForm({
 			if (mounted.current && !abortController.signal.aborted) {
 				const message = cause instanceof Error ? cause.message : String(cause);
 				setError(message);
+				if (waitingForLaunch) {
+					submissionProgress.advanceStage("launch", {
+						currentStageLabel: SIDE_SESSION_LAUNCH_STAGE,
+						detail: message,
+						diagnostics: { notice: null },
+					});
+				}
 				submissionProgress.fail(message, {
-					diagnostics: {
-						workspaceId: target.workspaceId,
-						taskId: target.task.id,
-						sessionRole: frozenDraft.request.sessionRole,
-					},
+					progressPercent: null,
+					currentStageLabel: latestDraft.current.pendingSubmission ? "会话创建结果待核验" : "会话创建失败",
 				});
 			}
 		} finally {
@@ -554,6 +572,7 @@ function SideSessionCreationWorkbenchForm({
 					createSideSessionCreationDraft(target, nextRole, nextPlanPreference),
 				);
 			setDraft(nextDraft);
+			submissionProgress.clear();
 			setError(null);
 			setPreview(null);
 		} catch (cause) {
@@ -605,41 +624,51 @@ function SideSessionCreationWorkbenchForm({
 							onTaskNameChange={(conversationSessionName) => update({ conversationSessionName })}
 							taskDescription={request.initialMessage}
 						/>
-						<TaskPromptComposer
-							key={`side-session-prompt:${draft.draftId}`}
-							id={`${sessionFieldIdPrefix}-creation-workbench-side-session-prompt`}
-							workspaceId={target.workspaceId}
-							targetAgentId={agentId}
-							minimumTextareaHeight={112}
-							placeholder="首条消息可留空，创建后再输入…"
-							value={request.initialMessage}
-							onValueChange={(initialMessage) => update({ initialMessage })}
-							images={request.images ?? []}
-							onImagesChange={(value) => {
-								// 发起读取的表单卸载后，内存里的 latestDraft 仍是关闭前正文。只能把后到的图片并入当前草稿。
-								const ownerDraftId = draft.draftId;
-								const ownerRole = role;
-								const thisInstanceStillShowsDraft =
-									mounted.current &&
-									latestDraft.current.draftId === ownerDraftId &&
-									latestDraft.current.request.sessionRole === ownerRole;
-								if (thisInstanceStillShowsDraft) {
-									update({ images: value });
-									return;
-								}
-								const liveTarget = [...liveSideSessionDraftImageTargets].find((candidate) =>
-									candidate.matches(ownerDraftId, ownerRole),
-								);
-								const liveShowsDraft = liveTarget?.matches(ownerDraftId, ownerRole) ?? false;
-								const baseImages = liveShowsDraft
-									? liveTarget?.currentImages()
-									: readActiveSideSessionCreationDraft(target, ownerRole)?.request.images;
-								const images = mergeSideSessionDraftImages(baseImages, value);
-								updatePersistedSideSessionCreationDraftRequest(target, ownerRole, ownerDraftId, { images });
-								if (liveShowsDraft) liveTarget?.applyImages(images);
-							}}
-							onImagePreparationPendingChange={setIsPreparingImages}
-						/>
+						<div className="space-y-1">
+							<TaskPromptComposer
+								key={`side-session-prompt:${draft.draftId}`}
+								id={`${sessionFieldIdPrefix}-creation-workbench-side-session-prompt`}
+								workspaceId={target.workspaceId}
+								targetAgentId={agentId}
+								minimumTextareaHeight={112}
+								placeholder="首条消息可留空，创建后再输入…"
+								value={request.initialMessage}
+								onValueChange={(initialMessage) => update({ initialMessage })}
+								images={request.images ?? []}
+								onImagesChange={(value) => {
+									// 发起读取的表单卸载后，内存里的 latestDraft 仍是关闭前正文。只能把后到的图片并入当前草稿。
+									const ownerDraftId = draft.draftId;
+									const ownerRole = role;
+									const thisInstanceStillShowsDraft =
+										mounted.current &&
+										latestDraft.current.draftId === ownerDraftId &&
+										latestDraft.current.request.sessionRole === ownerRole;
+									if (thisInstanceStillShowsDraft) {
+										update({ images: value });
+										return;
+									}
+									const liveTarget = [...liveSideSessionDraftImageTargets].find((candidate) =>
+										candidate.matches(ownerDraftId, ownerRole),
+									);
+									const liveShowsDraft = liveTarget?.matches(ownerDraftId, ownerRole) ?? false;
+									const baseImages = liveShowsDraft
+										? liveTarget?.currentImages()
+										: readActiveSideSessionCreationDraft(target, ownerRole)?.request.images;
+									const images = mergeSideSessionDraftImages(baseImages, value);
+									updatePersistedSideSessionCreationDraftRequest(target, ownerRole, ownerDraftId, { images });
+									if (liveShowsDraft) liveTarget?.applyImages(images);
+								}}
+								onImagePreparationPendingChange={setIsPreparingImages}
+							/>
+							{effectiveContextSource === "extracted_from_main" && (
+								<p className="text-xs text-text-secondary">
+									主会话上下文将单独保存为只读文件，供 Agent 读取。首条消息不会附加上下文正文。
+									{!request.initialMessage.trim() &&
+										!request.images?.length &&
+										"留空时，部分 Agent 也可能主动读取。"}
+								</p>
+							)}
+						</div>
 						<CreationWorkbenchStartupSettings
 							active
 							workspaceId={target.workspaceId}
@@ -706,7 +735,7 @@ function SideSessionCreationWorkbenchForm({
 																? target.mainSessionSummary.taskId
 																: undefined,
 													}),
-												forkRejectionReason: forkSelection.forkRejectionReason,
+												forkRejectionReason,
 												extractedContextUnavailableReason,
 											}}
 										/>
@@ -717,9 +746,12 @@ function SideSessionCreationWorkbenchForm({
 						{agentId === "omp" && (
 							<label
 								htmlFor={`${sessionFieldIdPrefix}-side-session-creation-transport`}
-								className="block text-xs text-text-secondary"
+								className="block space-y-1 text-xs text-text-secondary"
 							>
-								会话通道
+								<span className="inline-flex items-center gap-1.5">
+									<AgentBrandIcon agentId="omp" size={12} />
+									<span>会话通道</span>
+								</span>
 								<NativeSelect
 									id={`${sessionFieldIdPrefix}-side-session-creation-transport`}
 									value={request.requestedAgentSessionTransport ?? ""}

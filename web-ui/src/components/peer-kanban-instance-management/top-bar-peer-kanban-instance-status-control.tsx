@@ -1,4 +1,4 @@
-import { Network } from "lucide-react";
+import { AlertTriangle, Network } from "lucide-react";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -27,9 +27,13 @@ export function TopBarPeerKanbanInstanceStatusControl({
 	const buttonLabel =
 		topBarStatusSummary.totalPeerCount === 0
 			? ""
+			: `${topBarStatusSummary.reachablePeerCount}/${topBarStatusSummary.totalPeerCount}`;
+	const statusTooltip =
+		topBarStatusSummary.totalPeerCount === 0
+			? "跨实例互联状态与管理"
 			: topBarStatusSummary.overallTone === "error"
-				? "异常"
-				: `${topBarStatusSummary.reachablePeerCount}/${topBarStatusSummary.totalPeerCount}`;
+				? `跨实例互联异常（可达 ${topBarStatusSummary.reachablePeerCount}/${topBarStatusSummary.totalPeerCount}）`
+				: `跨实例互联状态与管理（可达 ${topBarStatusSummary.reachablePeerCount}/${topBarStatusSummary.totalPeerCount}）`;
 
 	return (
 		<Button
@@ -45,17 +49,21 @@ export function TopBarPeerKanbanInstanceStatusControl({
 				<span className="relative inline-flex items-center">
 					<Network size={16} aria-hidden="true" />
 					{topBarStatusSummary.totalPeerCount > 0 ? (
-						<span
-							className={cn(
-								"absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-surface-1",
-								indicatorDotClass,
-							)}
-						/>
+						topBarStatusSummary.overallTone === "error" ? (
+							<AlertTriangle size={10} className="absolute -right-1 -top-1 text-status-red" aria-hidden="true" />
+						) : (
+							<span
+								className={cn(
+									"absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-surface-1",
+									indicatorDotClass,
+								)}
+							/>
+						)
 					) : null}
 				</span>
 			}
-			aria-label="跨实例互联状态与管理"
-			title="跨实例互联状态与管理"
+			aria-label={statusTooltip}
+			title={statusTooltip}
 			data-testid="top-bar-peer-instance-status-trigger"
 			data-verification-anchor="top-bar-peer-instance-status-control"
 			className={cn(

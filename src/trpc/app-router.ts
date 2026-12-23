@@ -1082,6 +1082,7 @@ import {
 	getLastPeerKanbanInstanceIngressListenerFailure,
 	reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import { getPeerKanbanInstanceLastReadTokenUsageStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-token-usage-store";
 import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import {
 	createBacklogTaskCardForPeerKanbanInstance,
@@ -2619,6 +2620,13 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 		.query(({ ctx, input }) => {
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			if (
+				ctx.peerKanbanInstanceAccessorPrincipal &&
+				input.workspaceId !== null &&
+				looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)
+			) {
+				throw new TRPCError({ code: "BAD_REQUEST", message: "对端入口只接受所属实例的裸项目 ID。" });
+			}
 			return ctx.dailyWorkProgressStatisticsApi.getTokenUsageSummary(input);
 		}),
 	getTaskEstimatedCostBatch: peerKanbanInstanceIngressGuardedBaseProcedure
@@ -3000,7 +3008,10 @@ const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
 	saveProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(saveKanbanModelProviderProfileRequestSchema)
 		.output(saveKanbanModelProviderProfileResponseSchema)
-		.mutation(async ({ input }) => ({ ok: true as const, provider: await saveKanbanModelProviderProfile(input) })),
+		.mutation(async ({ input }) => {
+			const { sharedRoute, ...provider } = await saveKanbanModelProviderProfile(input);
+			return { ok: true as const, provider, sharedRoute };
+		}),
 	// 只按已保存档案 ID 探活；不进对端实例入口白名单（跨实例默认拒绝）。
 	testProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(testKanbanModelProviderConnectionRequestSchema)
@@ -5376,6 +5387,9 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			disconnectLivePeerTerminalForwardingsForPeer(peer.persistentKanbanInstanceId, "已移除该所属实例的配对关系。");
 			await removePeerKanbanInstanceProjectCatalogSnapshot(peer.persistentKanbanInstanceId).catch(() => undefined);
 			await getPeerKanbanInstanceLastReadWorkspaceBoardStore()
+				.removeAllOfPeer(peer.persistentKanbanInstanceId)
+				.catch(() => undefined);
+			await getPeerKanbanInstanceLastReadTokenUsageStore()
 				.removeAllOfPeer(peer.persistentKanbanInstanceId)
 				.catch(() => undefined);
 			await getTaskConversationHistoryCacheStore()

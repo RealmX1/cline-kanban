@@ -7,6 +7,7 @@ import {
 	AgentRaisedUserDecisionQuestionPrompt,
 } from "@/components/detail-panels/agent-raised-user-decision-question-content";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
+import { AgentBrandIcon, resolveAgentDisplayName } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import type { PendingUserDecisionQuestionAnswerDraft } from "@/hooks/use-agent-raised-pending-user-decision";
 import { useAgentRaisedPendingUserDecisionAnswerDraft } from "@/hooks/use-agent-raised-pending-user-decision-answer-draft";
@@ -168,7 +169,21 @@ export function AgentRaisedPendingUserDecisionPanel({
 			data-verification-anchor="agent-raised-pending-user-decision-panel"
 		>
 			<div className="flex items-center gap-2 px-3 py-2">
-				<CircleHelp size={16} className="shrink-0 text-status-gold" />
+				{decision.agentId ? (
+					<AgentBrandIcon
+						agentId={decision.agentId}
+						size={16}
+						title={resolveAgentDisplayName(decision.agentId)}
+						badge={
+							<span
+								className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-accent"
+								aria-hidden="true"
+							/>
+						}
+					/>
+				) : (
+					<CircleHelp size={16} className="shrink-0 text-status-gold" />
+				)}
 				<button
 					type="button"
 					className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 text-left"

@@ -157,7 +157,7 @@ for (const width of [390, 1280]) {
 		).toHaveClass(/verification-spotlight-active/);
 		await page.getByRole("button", { name: "实际界面操作", exact: true }).click();
 		await expect(page.getByLabel("实际交互次数")).toHaveText("1");
-		await page.getByRole("button", { name: "看到预期 ✓", exact: true }).click();
+		await page.getByRole("button", { name: "看到预期", exact: true }).click();
 		await expect(page.getByRole("dialog", { name: "移入 Done 前核对", exact: true })).toBeVisible();
 		await page.getByRole("button", { name: "运行验证脚本", exact: true }).click();
 		await expect(page.getByRole("button", { name: "继续填写未完成原因", exact: true })).toBeDisabled();

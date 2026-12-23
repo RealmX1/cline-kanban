@@ -2,6 +2,7 @@ import {
 	resolveAgentCurrentWorkPhaseGoalForDisplay,
 	resolveAgentWorkProgressEntriesForDisplay,
 } from "@runtime-session-activity";
+import { CheckCircle2, CircleDot, HelpCircle, XCircle } from "lucide-react";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
 export function AgentWorkProgress({
@@ -15,10 +16,10 @@ export function AgentWorkProgress({
 	const entries = resolveAgentWorkProgressEntriesForDisplay(summary);
 	if (entries.length) {
 		const renderProgressEntry = (entry: (typeof entries)[number]) => (
-			<div key={entry.progressEntryId} className="flex min-w-0 gap-1" title={entry.outcomeExplanation}>
+			<div key={entry.progressEntryId} className="flex min-w-0 items-start gap-1" title={entry.outcomeExplanation}>
 				<span
 					role="img"
-					className="shrink-0 text-text-tertiary"
+					className="mt-0.5 inline-flex shrink-0 items-center"
 					aria-label={
 						entry.outcome === "completed"
 							? "已完成"
@@ -29,13 +30,15 @@ export function AgentWorkProgress({
 									: "正在进行"
 					}
 				>
-					{entry.outcome === "completed"
-						? "✓"
-						: entry.outcome === "abandoned"
-							? "✗"
-							: entry.outcome === "outcome_unknown"
-								? "?"
-								: "●"}
+					{entry.outcome === "completed" ? (
+						<CheckCircle2 size={11} className="text-status-green" aria-hidden="true" />
+					) : entry.outcome === "abandoned" ? (
+						<XCircle size={11} className="text-status-red" aria-hidden="true" />
+					) : entry.outcome === "outcome_unknown" ? (
+						<HelpCircle size={11} className="text-text-tertiary" aria-hidden="true" />
+					) : (
+						<CircleDot size={11} className="text-status-blue" aria-hidden="true" />
+					)}
 				</span>
 				<span className={entry.outcome === "abandoned" ? "break-words line-through" : "break-words"}>
 					{entry.isHistorical ? "上次进展：" : ""}

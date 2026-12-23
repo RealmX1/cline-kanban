@@ -1,4 +1,4 @@
-import { GitMerge, Pin } from "lucide-react";
+import { ArrowRight, GitMerge, Pin } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogDescription, DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -354,8 +354,11 @@ export function PublicMainConfirmationDialog({
 							<p className="break-all text-text-secondary" dir="ltr">
 								{request.target}
 							</p>
-							<p className="break-all font-mono" dir="ltr">
-								{request.base} → {request.candidate}
+							<p className="flex flex-wrap items-center gap-1 break-all font-mono" dir="ltr">
+								<span>{request.base}</span>
+								<ArrowRight size={12} className="shrink-0 text-text-secondary" aria-hidden="true" />
+								<span className="sr-only"> 到 </span>
+								<span>{request.candidate}</span>
 							</p>
 						</div>
 						<p className="text-xs text-text-secondary">

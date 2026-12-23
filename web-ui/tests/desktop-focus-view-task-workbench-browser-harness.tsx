@@ -18,6 +18,18 @@ const openTerminal = Terminal.prototype.open;
 Terminal.prototype.open = function (parent) { openTerminal.call(this, parent); terminals.push(this); };
 Object.assign(window, {readWorkbenchTerminalCount: () => terminals.length, readWorkbenchTerminalColumns: () => terminals[0]?.cols});
 Object.assign(window, { readWorkbenchTerminalGeometry: () => [terminals[0]?.cols, terminals[0]?.rows] });
+Object.assign(window, {
+	writeWorkbenchOptions: async () => {
+		const terminal = terminals[0]!;
+		const options = ["1. Continue", "2. Cancel", "3. Go back"];
+		const start = terminal.rows - options.length;
+		await new Promise<void>((resolve) => terminal.write(
+			"\x1b[" + (start + 1) + ";1H" + options.join("\r\n"), resolve,
+		));
+		const buffer = terminal.buffer.active;
+		return options.map((_, i) => buffer.getLine(buffer.viewportY + start + i)?.translateToString(true));
+	},
+});
 const scenario = new URLSearchParams(location.search);
 const focusedTaskProject: RuntimeProjectSummary = {
 	id: "isolated-workbench",

@@ -57,10 +57,12 @@ import { getWorkspaceTaskExecutionFenceRegistry } from "../state/workspace-task-
 //   - 兜底 sweep 额外对一次账：已落定的程序化条目，账本却还 pending 的，补写。
 
 import { randomUUID } from "node:crypto";
+import { readClaudeCodeUsageLimitResetsAtMs } from "../agent-session-history/claude-code-usage-limit-reset-time-reader";
 import {
 	NativeIndependentUserTurnDeliveryError,
 	readCurrentTuiNativeConversationTurns,
 } from "../codex-native-session-protocol/native-independent-user-turn-delivery-gate";
+import { classifyAgentTurnFailureType } from "../core/agent-turn-failure-reported-by-harness";
 import type {
 	QueuedTaskPromptDeliveryEntry,
 	QueuedTaskPromptDispatchBlockReason,
@@ -79,6 +81,7 @@ import {
 	isQueuedTaskPromptDeliveryAwaitingDispatch,
 	isQueuedTaskPromptDeliveryClaimStillCurrentForSession,
 	resolveQueuedPromptDispatchBlockReason,
+	resolveQueuedTaskPromptAgentTurnFailureDeliveryHold,
 	resolveReclaimedAgentSessionWakeAttemptKey,
 	shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead,
 } from "../core/queued-task-prompt-delivery-dispatch-eligibility";
@@ -280,6 +283,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		projectedEntriesByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
 	) => void;
 	readNativeConversationTurns?: typeof readCurrentTuiNativeConversationTurns;
+	readClaudeCodeUsageLimitResetsAtMs?: typeof readClaudeCodeUsageLimitResetsAtMs;
 	nativeTurnCompletionPollIntervalMs?: number;
 	now?: () => number;
 	createDispatchIdempotencyKey?: () => string;
@@ -399,7 +403,10 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 	const handedOffAtTurnKeyByTaskKey = new Map<string, string>();
 	const inFlightAttemptByTaskKey = new Map<string, Promise<void>>();
 	const rerunRequestedTaskKeys = new Set<string>();
-	const lastObservedHeadBlockReasonByTaskKey = new Map<string, QueuedTaskPromptDispatchBlockReason | null>();
+	// 队首「为什么还没发」的上一次观察：阻塞原因，加上暂扣的错误类型（暂扣借用 agent_still_generating，只比原因看不出变化）。
+	const lastObservedHeadWaitByTaskKey = new Map<string, string>();
+	// 触限的恢复时刻是账号级配额信息，不进会话摘要、投影与推流；只在这里按需从 agent 自己的转录读，留在内存。
+	const usageLimitResetByTaskKey = new Map<string, { failureObservedAtMs: number; resetsAtMs: number | null }>();
 	const lastBroadcastProjectionFingerprintByWorkspaceId = new Map<string, string>();
 	const projectionRebroadcastTimerByWorkspaceId = new Map<string, NodeJS.Timeout>();
 	const programmaticInjectionDeadlineTimerByWorkspaceId = new Map<
@@ -545,6 +552,48 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		return snapshot;
 	};
 
+	const readKnownUsageLimitResetsAtMs = (
+		workspaceId: string,
+		summary: RuntimeTaskSessionSummary | null,
+	): number | null => {
+		const known = summary && usageLimitResetByTaskKey.get(buildTaskKey(workspaceId, summary.taskId));
+		return known && known.failureObservedAtMs === summary.agentTurnFailureReportedByHarness?.observedAtMs
+			? known.resetsAtMs
+			: null;
+	};
+
+	// 每次失败只读一回（读取方自己会等转录落盘）。读到之前、读不到时都按固定上限暂扣。
+	const readUsageLimitResetTimeOnce = (workspaceId: string, summary: RuntimeTaskSessionSummary): void => {
+		const taskKey = buildTaskKey(workspaceId, summary.taskId);
+		const failure = summary.agentTurnFailureReportedByHarness;
+		if (!failure || classifyAgentTurnFailureType(failure.failureType) !== "usage_limit") {
+			usageLimitResetByTaskKey.delete(taskKey);
+			return;
+		}
+		const failureObservedAtMs = failure.observedAtMs;
+		const transcriptPath = summary.agentNativeConversationSessionIdentity?.transcriptPath;
+		if (!transcriptPath || usageLimitResetByTaskKey.get(taskKey)?.failureObservedAtMs === failureObservedAtMs) return;
+		usageLimitResetByTaskKey.set(taskKey, { failureObservedAtMs, resetsAtMs: null });
+		void track(
+			(deps.readClaudeCodeUsageLimitResetsAtMs ?? readClaudeCodeUsageLimitResetsAtMs)({
+				transcriptPath,
+				failureObservedAtMs,
+			}).then((resetsAtMs) => {
+				if (
+					resetsAtMs === null ||
+					usageLimitResetByTaskKey.get(taskKey)?.failureObservedAtMs !== failureObservedAtMs
+				)
+					return;
+				usageLimitResetByTaskKey.set(taskKey, { failureObservedAtMs, resetsAtMs });
+				requestDispatchAttempt(workspaceId, summary.taskId);
+				// 恢复时刻可能已经过了：队首若又被别的原因挡住，投递尝试不会广播，界面会一直说触限。
+				scheduleProjectionRebroadcast(workspaceId);
+			}),
+		).catch((error: unknown) => {
+			warn(`[queued-prompt] usage-limit-reset-time-read-failed workspaceId=${workspaceId} reason=${String(error)}`);
+		});
+	};
+
 	const resolveSessionBlockReasonForEntry = (
 		workspaceId: string,
 		entry: QueuedTaskPromptDeliveryEntry,
@@ -560,12 +609,25 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				entry.taskId,
 			),
 			nowEpochMs: now(),
+			usageLimitResetsAtMs: readKnownUsageLimitResetsAtMs(workspaceId, summary),
 			thisRuntimeProcessInstanceId: custody?.thisRuntimeProcessInstanceId ?? null,
 			isTaskExecutionFencedByPeerInstanceOwnershipTransfer:
 				getWorkspaceTaskExecutionFenceRegistry(workspaceId).readTaskExecutionFence(
 					summary?.taskConversationSessionMetadata?.workspaceTaskId ?? entry.workspaceTaskId ?? entry.taskId,
 				) !== null,
 		});
+
+	const resolveFailureHoldForEntry = (
+		workspaceId: string,
+		entry: QueuedTaskPromptDeliveryEntry,
+		summary: RuntimeTaskSessionSummary | null,
+	) =>
+		resolveQueuedTaskPromptAgentTurnFailureDeliveryHold(
+			entry,
+			summary,
+			now(),
+			readKnownUsageLimitResetsAtMs(workspaceId, summary),
+		);
 
 	const resolveBlockReasonForEntry = (
 		workspaceId: string,
@@ -623,6 +685,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 							.flatMap((column) => column.cards)
 							.find((card) => card.id === (entry.workspaceTaskId ?? entry.taskId))?.agentId,
 				),
+			resolveAgentTurnFailureDeliveryHoldForQueuedEntry: (entry) =>
+				resolveFailureHoldForEntry(workspaceId, entry, deps.getTaskSessionSummary(workspaceId, entry.taskId)),
 			currentPromptLibraryEntryTextSha256ByEntryId: promptLibraryShaByEntryId,
 			nowEpochMs: now(),
 		});
@@ -844,6 +908,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			}
 		}
 		const summary = deps.getTaskSessionSummary(workspaceId, taskId);
+		if (summary) readUsageLimitResetTimeOnce(workspaceId, summary);
 		const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 		const headEntry = awaitingEntries[0];
 		let deliveryLock: (() => void) | undefined;
@@ -1601,15 +1666,19 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 		const head = listAwaitingDispatchEntries(cached, summary.taskId, now())[0];
 		if (!head) {
-			lastObservedHeadBlockReasonByTaskKey.delete(taskKey);
+			lastObservedHeadWaitByTaskKey.delete(taskKey);
 			return;
 		}
 		const headBlockReason = resolveBlockReasonForEntry(workspaceId, head, summary);
 		// 用户回合内被回收时没有新的交棒，模态待答甚至不会改变阻塞原因。
 		if (isOfflineMonitoringRecipient(head, summary)) requestDispatchAttempt(workspaceId, summary.taskId);
-		const previousHeadBlockReason = lastObservedHeadBlockReasonByTaskKey.get(taskKey);
-		if (previousHeadBlockReason !== headBlockReason) {
-			lastObservedHeadBlockReasonByTaskKey.set(taskKey, headBlockReason);
+		const headWait = `${headBlockReason}:${
+			headBlockReason === "agent_still_generating"
+				? resolveFailureHoldForEntry(workspaceId, head, summary)?.failureType
+				: undefined
+		}`;
+		if (lastObservedHeadWaitByTaskKey.get(taskKey) !== headWait) {
+			lastObservedHeadWaitByTaskKey.set(taskKey, headWait);
 			scheduleProjectionRebroadcast(workspaceId);
 			// 同一用户回合内阻塞解除（例：Claude 中断后模态待答被交还为普通用户回合）没有新的停止边沿，
 			// 这里补一次出队尝试，不必等兜底巡检；「一轮至多交出一次」仍由 runDispatchAttempt 把关。
@@ -1747,7 +1816,11 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					nativeTurnPollTimerByTaskKey.delete(key);
 				}
 			}
-			for (const map of [previousStopEventIdentityByTaskKey, lastObservedHeadBlockReasonByTaskKey]) {
+			for (const map of [
+				previousStopEventIdentityByTaskKey,
+				lastObservedHeadWaitByTaskKey,
+				usageLimitResetByTaskKey,
+			]) {
 				for (const key of map.keys()) {
 					if (key.startsWith(prefix)) {
 						map.delete(key);

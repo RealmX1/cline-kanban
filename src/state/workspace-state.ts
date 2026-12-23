@@ -3,11 +3,13 @@ import { channel } from "node:diagnostics_channel";
 import { lstat, readFile, realpath, stat, statfs } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { captureRepositoryBaselinesForNewBacklogTaskCards } from "../backlog-task-start-readiness/backlog-task-creation-repository-baseline";
 import { isSameAgentNativeConversationSessionIdentity } from "../commands/hook-events/agent-native-conversation-session-identity-extraction";
 import { preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot } from "../core/agent-work-progress";
 import {
+	type RuntimeAgentNativeConversationSessionIdentity,
 	type RuntimeBoardColumnId,
 	type RuntimeBoardData,
 	type RuntimeGitBranch,
@@ -488,6 +490,7 @@ function preservePersistedTaskSessionFactsAgainstStaleSnapshots(
 				reconciledSummary = mergeSummaryWithFacets(reconciledSummary, {
 					...resolveSessionFacets(persistedSummary),
 					reviewReason: persistedSummary.reviewReason,
+					agentTurnFailureReportedByHarness: persistedSummary.agentTurnFailureReportedByHarness,
 					lastAgentConversationUserHandoffObservation:
 						persistedSummary.lastAgentConversationUserHandoffObservation,
 					currentAgentProcessUserTurnIdleRetentionStarted:
@@ -1329,6 +1332,78 @@ export async function probeHookReviewLifecycleWorkspaceSnapshotCommitReadiness(w
 	}
 }
 
+// 同一次启动内身份与会话状态都没变时，盘上快照最多比最新一次确认早这么久。
+const RECONFIRMED_NATIVE_IDENTITY_PERSISTENCE_INTERVAL_MS = 60_000;
+
+// 随工具调用不断变化、重启后稍旧也不影响判断的观测值。其余字段（含以后新增的）一有变化就立即落盘，
+// 所以新增这类观测值时要加进来，否则每个工具 hook 又会重写整份快照。
+const OBSERVATIONS_ALLOWED_TO_LAG_ON_DISK = {
+	updatedAt: undefined,
+	lastOutputAt: undefined,
+	lastHookAt: undefined,
+	latestHookActivity: undefined,
+	lastEffectiveAgentConversationActivityObservation: undefined,
+	lastAgentConversationPromptCacheReferenceObservation: undefined,
+	contextUsage: undefined,
+} satisfies Partial<Record<keyof RuntimeTaskSessionSummary, undefined>>;
+
+function omitObservationsAllowedToLagOnDisk(summary: RuntimeTaskSessionSummary): unknown {
+	// 盘上是 JSON，比较前同样去掉 undefined 属性。
+	return JSON.parse(
+		JSON.stringify({
+			...summary,
+			...OBSERVATIONS_ALLOWED_TO_LAG_ON_DISK,
+			// 后台工作里只有在途工具数与 shell 探测随工具调用变化；子代理数接回后还用来判断是否卡住，不能滞后。
+			activeBackgroundWork: {
+				runningTaskCount: 0,
+				runningSubagentCount: 0,
+				pendingInputCount: 0,
+				...summary.activeBackgroundWork,
+				inFlightToolCallCount: undefined,
+				hasLiveShellToolProcess: undefined,
+			},
+			agentNativeConversationSessionIdentity: {
+				...summary.agentNativeConversationSessionIdentity,
+				observedAt: undefined,
+			},
+		}),
+	);
+}
+
+interface PersistedNativeIdentityConfirmation {
+	launch: string;
+	identity: RuntimeAgentNativeConversationSessionIdentity;
+	// 盘上的确认不早于这一刻，之后的确认才可以不写盘。
+	mayLagFrom: number;
+}
+
+// 本进程里各会话最近一次写进盘里的身份确认；写盘失败的不算。
+const lastPersistedNativeIdentityConfirmationByTask = new Map<string, PersistedNativeIdentityConfirmation>();
+
+function resolveNativeIdentityConfirmation(
+	lastPersisted: PersistedNativeIdentityConfirmation | undefined,
+	summary: RuntimeTaskSessionSummary,
+	identity: RuntimeAgentNativeConversationSessionIdentity,
+	savedIdentity: RuntimeAgentNativeConversationSessionIdentity | null | undefined,
+): PersistedNativeIdentityConfirmation {
+	const launch = `${summary.runtimeSessionIncarnationId}/${summary.startedAt}`;
+	// 换了身份的，之后一分钟内仍逐次落盘（重新拉起也不缩短）：旧身份的 hook 可能这时才捕获、重启后才送达，
+	// 只有盘上是最新的确认时间才拒绝得了它。别的写入可能已先把新身份带进盘里，所以也和本进程上次写的比。
+	const replacesAnotherIdentity = [savedIdentity, lastPersisted?.identity].some(
+		(known) => known != null && !isSameAgentNativeConversationSessionIdentity(known, identity),
+	);
+	if (replacesAnotherIdentity) {
+		return {
+			launch,
+			identity,
+			mayLagFrom: identity.observedAt + RECONFIRMED_NATIVE_IDENTITY_PERSISTENCE_INTERVAL_MS,
+		};
+	}
+	// 每次启动的首次确认都落盘。
+	if (lastPersisted?.launch === launch) return lastPersisted;
+	return { launch, identity, mayLagFrom: Math.max(identity.observedAt, lastPersisted?.mayLagFrom ?? 0) };
+}
+
 // 身份是重启寻址所需的会话事实，不能等待浏览器保存 board 或正常关机才落盘。
 export async function persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(
 	workspaceId: string,
@@ -1347,8 +1422,9 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 		if (!identity || identity.sourceAgentId !== parsedSummary.agentId) {
 			throw new Error(`Native conversation identity does not match session "${taskId}".`);
 		}
-		const savedIdentity = sessions[taskId]?.agentNativeConversationSessionIdentity;
-		// 同身份的新确认也要落盘，跨重启保留拒绝迟到旧身份的时间水位。
+		const savedSummary = sessions[taskId];
+		const savedIdentity = savedSummary?.agentNativeConversationSessionIdentity;
+		// 同身份的新确认也要推进盘上水位（同一次启动内可滞后，见下），跨重启保留拒绝迟到旧身份的依据。
 		if (
 			savedIdentity?.sourceAgentId === identity.sourceAgentId &&
 			(savedIdentity.observedAt > identity.observedAt ||
@@ -1357,11 +1433,29 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 		) {
 			return "already_persisted_without_write";
 		}
+		const confirmationKey = `${workspaceId}/${taskId}`;
+		const confirmation = resolveNativeIdentityConfirmation(
+			lastPersistedNativeIdentityConfirmationByTask.get(confirmationKey),
+			parsedSummary,
+			identity,
+			savedIdentity,
+		);
 		const nextSessions = { ...sessions, [taskId]: parsedSummary };
 		// 同一身份的再次确认（每个带 session id 的 hook 都会来一次）只推进 observedAt 水位：不动 revision。
 		// 推 revision 会让所有客户端整板重水合、让在途的整板保存冲突，曾把浏览器里尚未落盘的新卡整张抹掉（cf427）。
 		// 迟到的陈旧快照仍拿不回旧水位：saveWorkspaceState 在同一把目录锁内按 observedAt 保留较新的盘上身份。
 		if (savedIdentity && isSameAgentNativeConversationSessionIdentity(savedIdentity, identity)) {
+			// 每次提交都重写整份快照，短时间内只有观测值变化时不写。
+			if (
+				savedIdentity.observedAt >= confirmation.mayLagFrom &&
+				identity.observedAt - savedIdentity.observedAt < RECONFIRMED_NATIVE_IDENTITY_PERSISTENCE_INTERVAL_MS &&
+				isDeepStrictEqual(
+					omitObservationsAllowedToLagOnDisk(savedSummary),
+					omitObservationsAllowedToLagOnDisk(parsedSummary),
+				)
+			) {
+				return "already_persisted_without_write";
+			}
 			await commitWorkspaceStateSnapshotWithinLock(
 				workspaceId,
 				board,
@@ -1369,6 +1463,7 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 				{ ...currentMeta, updatedAt: Date.now() },
 				{ boardJsonText: await readWorkspaceBoardFileRawText(workspaceId) },
 			);
+			lastPersistedNativeIdentityConfirmationByTask.set(confirmationKey, confirmation);
 			return "persisted_reconfirmed_identity_observation_time_without_revision_change";
 		}
 		await commitWorkspaceStateSnapshotWithinLock(
@@ -1378,6 +1473,7 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 			{ revision: currentMeta.revision + 1, updatedAt: Date.now() },
 			{ boardJsonText: await readWorkspaceBoardFileRawText(workspaceId) },
 		);
+		lastPersistedNativeIdentityConfirmationByTask.set(confirmationKey, confirmation);
 		getRegisteredWorkspaceBoardPersistenceFunnelTaskMutationEventCapture()?.recordAgentConversationSessionNativeIdentityPersistedWithoutBlocking(
 			{
 				workspaceId,

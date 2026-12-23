@@ -32,6 +32,7 @@ export interface IdleCompactionReadinessJudgeInput {
 	taskId: string;
 	taskTitle: string | null;
 	guardMode: RuntimeIdleContextCompactionAwaitingUserReplyGuardMode;
+	requiresStrictReadiness?: boolean;
 	contextSnapshot: AgentConversationCurrentContextSnapshot;
 	abortSignal?: AbortSignal;
 }
@@ -167,6 +168,20 @@ export function createDefaultIdleCompactionReadinessJudge(
 
 			const excerpt = input.contextSnapshot.lastAssistantMessageTailExcerpt?.trim() ?? "";
 
+			if (input.requiresStrictReadiness) {
+				if (!excerpt || input.guardMode === "deterministic_only")
+					return {
+						decision: "skip",
+						reason: "readiness_classifier_unavailable_fail_closed",
+						detail: "Unverified recovery requires explicit confirmation from the lightweight classifier.",
+					};
+				if (looksLikeAwaitingUserReplyDeterministically(excerpt))
+					return {
+						decision: "skip",
+						reason: "awaiting_user_reply",
+						detail: "Strict guard detected a pending user decision.",
+					};
+			}
 			if (input.guardMode === "deterministic_only") {
 				if (excerpt.length > 0 && looksLikeAwaitingUserReplyDeterministically(excerpt)) {
 					return {

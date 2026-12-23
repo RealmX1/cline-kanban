@@ -1,5 +1,10 @@
 import { resolveLastAgentConversationPromptCacheReferenceObservation } from "./agent-conversation-activity-observation";
-import type { RuntimeAgentId, RuntimeIdleContextCompactionConfig, RuntimeTaskSessionSummary } from "./api-contract";
+import type {
+	RuntimeAgentId,
+	RuntimeConversationContextUsage,
+	RuntimeIdleContextCompactionConfig,
+	RuntimeTaskSessionSummary,
+} from "./api-contract";
 import {
 	CODING_AGENT_PROMPT_CACHE_RETENTION_MEASURED_LOWER_BOUND_BY_AGENT_ID,
 	type CodingAgentPromptCacheRetentionMeasuredLowerBound,
@@ -161,7 +166,35 @@ export type IdleContextCompactionSkipReason =
 	| "native_execution_still_active"
 	| "composer_occupied";
 
+type Recovery = RuntimeConversationContextUsage["recovery"];
+
+export function isMeasuredAntigravityModel(modelId?: string | null): boolean {
+	return !!modelId && ANTIGRAVITY_MEASURED_NEON_MODEL_PATTERN.test(modelId);
+}
+// 仅对已验证的原生执行渠道和精确版本放宽。见 docs/idle-context-compaction.md。
+export function resolveCompactionRecovery(summary: RuntimeTaskSessionSummary): Recovery {
+	if (
+		summary.agentId === "antigravity" &&
+		summary.runtimeSessionIncarnationId &&
+		summary.antigravityCliVersionAtLaunch === "1.5.32" &&
+		isMeasuredAntigravityModel(
+			resolveLastAgentConversationPromptCacheReferenceObservation(summary)?.antigravityNativeResponse?.modelId,
+		)
+	)
+		return "same_session";
+	const endpoint = summary.codexNativeSessionControlEndpoint;
+	if (
+		summary.agentId === "codex" &&
+		endpoint?.cliVersion === "0.172.0" &&
+		endpoint.conversationSessionId === summary.taskId &&
+		endpoint.runtimeSessionIncarnationId === summary.runtimeSessionIncarnationId
+	)
+		return "same_session";
+	return "unknown";
+}
+
 export interface EffectiveIdleContextCompactionSettingsForAgent {
+	requiresStrictReadiness: boolean;
 	enabled: boolean;
 	skipReason: IdleContextCompactionSkipReason | null;
 	capability: IdleContextCompactionHarnessCapability;
@@ -173,51 +206,25 @@ export interface EffectiveIdleContextCompactionSettingsForAgent {
 export function resolveEffectiveIdleContextCompactionSettingsForAgent(
 	config: RuntimeIdleContextCompactionConfig,
 	agentId: RuntimeAgentId,
+	recovery: Recovery = "unknown",
 ): EffectiveIdleContextCompactionSettingsForAgent {
 	const capability = IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES[agentId];
 	const override = config.harnessOverrides[agentId];
-	const minContextTokens = override?.minContextTokens ?? config.defaultMinContextTokens;
-	const leadTimeBeforeExpiryMs = config.leadTimeBeforeExpiryMinutes * MINUTE_MS;
-	const idleMinutesOverride = override?.idleMinutesOverride ?? null;
-
-	if (config.mode === "off") {
-		return {
-			enabled: false,
-			skipReason: "mode_off",
-			capability,
-			minContextTokens,
-			leadTimeBeforeExpiryMs,
-			idleMinutesOverride,
-		};
-	}
-	if (capability.nativeIdleCompactionManagedByHarness) {
-		return {
-			enabled: false,
-			skipReason: "native_idle_compaction_managed_by_harness",
-			capability,
-			minContextTokens,
-			leadTimeBeforeExpiryMs,
-			idleMinutesOverride,
-		};
-	}
-	if (!capability.supported) {
-		return {
-			enabled: false,
-			skipReason: "harness_unsupported",
-			capability,
-			minContextTokens,
-			leadTimeBeforeExpiryMs,
-			idleMinutesOverride,
-		};
-	}
-	const enabled = override?.enabled ?? capability.defaultEnabled;
+	const normal = override?.minContextTokens ?? config.defaultMinContextTokens;
+	const requiresStrictReadiness = recovery !== "same_session";
+	let skipReason: IdleContextCompactionSkipReason | null = null;
+	if (config.mode === "off") skipReason = "mode_off";
+	else if (capability.nativeIdleCompactionManagedByHarness) skipReason = "native_idle_compaction_managed_by_harness";
+	else if (!capability.supported) skipReason = "harness_unsupported";
+	else if (!(override?.enabled ?? capability.defaultEnabled)) skipReason = "harness_disabled_by_override";
 	return {
-		enabled,
-		skipReason: enabled ? null : "harness_disabled_by_override",
+		enabled: skipReason === null,
+		skipReason,
 		capability,
-		minContextTokens,
-		leadTimeBeforeExpiryMs,
-		idleMinutesOverride,
+		requiresStrictReadiness,
+		minContextTokens: requiresStrictReadiness ? Math.max(normal, config.conservativeMinContextTokens) : normal,
+		leadTimeBeforeExpiryMs: config.leadTimeBeforeExpiryMinutes * MINUTE_MS,
+		idleMinutesOverride: override?.idleMinutesOverride ?? null,
 	};
 }
 
@@ -274,7 +281,7 @@ export function computeIdleContextCompactionTiming(input: {
 	}
 	if (measuredLowerBound.promptCacheWarmthAnchorSignal === "completed_antigravity_native_planner_response") {
 		const modelId = cacheReferenceObservation.antigravityNativeResponse?.modelId;
-		if (!modelId || !ANTIGRAVITY_MEASURED_NEON_MODEL_PATTERN.test(modelId)) {
+		if (!isMeasuredAntigravityModel(modelId)) {
 			return { status: "skip", reason: "antigravity_model_unmeasured" };
 		}
 	}
@@ -391,7 +398,11 @@ export function evaluateSessionIdleContextCompactionEligibility(input: {
 		return { eligible: false, reason: "agent_id_missing" };
 	}
 
-	const effectiveSettings = resolveEffectiveIdleContextCompactionSettingsForAgent(config, summary.agentId);
+	const effectiveSettings = resolveEffectiveIdleContextCompactionSettingsForAgent(
+		config,
+		summary.agentId,
+		resolveCompactionRecovery(summary),
+	);
 	if (!effectiveSettings.enabled) {
 		return { eligible: false, reason: effectiveSettings.skipReason ?? "harness_unsupported" };
 	}

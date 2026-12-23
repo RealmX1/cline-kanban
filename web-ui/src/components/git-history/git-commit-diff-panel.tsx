@@ -1,6 +1,15 @@
-import { AlertCircle, ChevronDown, ChevronRight, ChevronsDown, ChevronsUp, GitCommit, GitCompare } from "lucide-react";
+import {
+	AlertCircle,
+	Binary,
+	ChevronDown,
+	ChevronRight,
+	ChevronsDown,
+	ChevronsUp,
+	GitCommit,
+	GitCompare,
+} from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FileTreePanel } from "@/components/detail-panels/file-tree-panel";
+import { FileChangeStatusIcon, FileTreePanel } from "@/components/detail-panels/file-tree-panel";
 import {
 	buildUnifiedDiffRows,
 	parsePatchToRows,
@@ -10,6 +19,7 @@ import {
 } from "@/components/shared/diff-renderer";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip } from "@/components/ui/tooltip";
 import { ResizeHandle } from "@/resize/resize-handle";
 import { useGitCommitDiffLayout } from "@/resize/use-git-commit-diff-layout";
 import { useResizeDrag } from "@/resize/use-resize-drag";
@@ -435,10 +445,12 @@ export function GitCommitDiffPanel({
 						// working-copy 数据来自被 per-file 体积上限 cap 的 getChanges：超限文件 oldText/newText 被置 null、
 						// contentOmittedForSize=true → buildUnifiedDiffRows 得 0 行。此时必须显示「文件过大」占位，
 						// 而非误导性的「No textual diff available.」（暗示无改动）。与 DiffViewerPanel 占位保持一致。
-						const contentOmittedForSize =
+						const workingCopyFile =
 							diffSource?.type === "working-copy"
-								? (diffSource.files.find((file) => file.path === path)?.contentOmittedForSize ?? false)
-								: false;
+								? diffSource.files.find((file) => file.path === path)
+								: undefined;
+						const fileStatus = commitFile?.status ?? workingCopyFile?.status;
+						const contentOmittedForSize = workingCopyFile?.contentOmittedForSize ?? false;
 
 						return (
 							<section
@@ -477,17 +489,26 @@ export function GitCommitDiffPanel({
 									) : (
 										<ChevronRight size={12} className="shrink-0" />
 									)}
+									<FileChangeStatusIcon status={fileStatus} size={13} />
 									<span className="truncate flex-1" title={path}>
 										{truncatePathMiddle(path)}
 									</span>
-									<span className="shrink-0 text-xs">
+									<span className="inline-flex shrink-0 items-center gap-1 text-xs">
 										{stats.additions > 0 ? (
 											<span className="text-status-green">+{stats.additions}</span>
 										) : null}
 										{stats.additions > 0 && stats.deletions > 0 ? " " : null}
 										{stats.deletions > 0 ? <span className="text-status-red">-{stats.deletions}</span> : null}
 										{stats.additions === 0 && stats.deletions === 0 && isBinaryFile ? (
-											<span className="text-text-tertiary">Binary</span>
+											<Tooltip content="Binary file" side="top">
+												<span
+													role="img"
+													aria-label="Binary"
+													className="inline-flex items-center text-text-tertiary"
+												>
+													<Binary size={12} aria-hidden="true" />
+												</span>
+											</Tooltip>
 										) : null}
 									</span>
 								</button>

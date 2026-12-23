@@ -761,7 +761,7 @@ describe("CardDetailView", () => {
 		}
 	});
 
-	it("defaults to Sessions and Prompts without collecting workspace changes", async () => {
+	it("defaults to Relations and standalone Queue without collecting workspace changes", async () => {
 		const sessionSummary = createSessionSummary();
 		await act(async () => {
 			root.render(
@@ -783,9 +783,20 @@ describe("CardDetailView", () => {
 		});
 
 		expect(mockUseRuntimeWorkspaceChanges.mock.calls.at(-1)?.[0]).toBeNull();
-		expect(container.textContent).toContain("Sessions");
-		expect(container.textContent).toContain("Main session");
-		expect(container.querySelector('[data-testid="prompt-library-panel"]')).not.toBeNull();
+		expect(
+			container.querySelector('[data-task-workbench-module="cross_task_relations"]')?.hasAttribute("hidden"),
+		).toBe(false);
+		expect(container.querySelector('[data-task-workbench-module="prompt_queue"]')?.hasAttribute("hidden")).toBe(
+			false,
+		);
+		expect(container.querySelector('[data-task-workbench-module="task_sessions"]')?.hasAttribute("hidden")).toBe(
+			true,
+		);
+		expect(container.querySelector('[data-task-workbench-module="prompt_tools"]')?.hasAttribute("hidden")).toBe(true);
+		// Prompts 内只保留 Prompts / Commands，不再嵌套 Queue 子页签。
+		const promptToolsModule = container.querySelector('[data-task-workbench-module="prompt_tools"]');
+		expect(promptToolsModule?.querySelector('[data-testid="prompt-library-panel"]')).not.toBeNull();
+		expect(promptToolsModule?.textContent).not.toContain("Queue");
 		expect(container.querySelector('[data-testid="diff-viewer-panel"]')).toBeNull();
 		expect(container.querySelector("[data-mobile-focused-task-card-header]")).toBeNull();
 	});
@@ -2741,7 +2752,15 @@ describe("CardDetailView", () => {
 			{ id: "validation", title: "Validation", cards: [] },
 			{ id: "trash", title: "Done", cards: [] },
 		];
-		const idleSummary = createSessionSummary("remote-backlog-1", { agentId: null, state: "idle" });
+		const idleSummary = createSessionSummary("remote-backlog-1", {
+			agentId: null,
+			state: "idle",
+			pid: null,
+			startedAt: null,
+			lastOutputAt: null,
+			turnOwner: null,
+			liveness: "none",
+		});
 
 		// 1. Focus View 手机卡头展开：本机 selectedAgentId="antigravity"，所属设备默认 "claude" → 应展示 Claude Code，不展示 Antigravity。
 		try {
@@ -2780,7 +2799,9 @@ describe("CardDetailView", () => {
 			});
 			const expandBtn = container.querySelector<HTMLButtonElement>('button[aria-label="展开任务卡"]');
 			await act(async () => expandBtn?.click());
-			expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Claude Code");
+			expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe(
+				"跟随默认 · Claude Code",
+			);
 
 			// 所属设备未通告 defaultAgentId（null）时，应保持中性未知态，不得回退到本机 Antigravity。
 			await act(async () => {
@@ -2947,7 +2968,7 @@ describe("CardDetailView", () => {
 				</TooltipProvider>,
 			);
 		});
-		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Claude Code");
+		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("跟随默认 · Claude Code");
 
 		await act(async () => {
 			root.render(
@@ -2973,7 +2994,9 @@ describe("CardDetailView", () => {
 				</TooltipProvider>,
 			);
 		});
-		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Google Antigravity");
+		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe(
+			"跟随默认 · Google Antigravity",
+		);
 	});
 
 	it("renders distinct icons for Prompts (FileText) and Commands (SquareTerminal) tabs and CirclePause on contention banner", async () => {

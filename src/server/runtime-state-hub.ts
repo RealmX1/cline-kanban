@@ -218,6 +218,7 @@ function reconcilePeerProjectsForClientAwaitingBaseline(
 }
 
 export { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
+export { getPeerKanbanInstanceLastReadTokenUsageStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-token-usage-store";
 export { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 
 // 启动入口只懒加载本模块，顺带从这里取远端状态源的构造函数。
@@ -316,6 +317,10 @@ export interface RuntimeStateHub {
 	isPeerKanbanInstanceKnownUnavailable?: (persistentKanbanInstanceId: string) => boolean;
 	// 对端实例连接代次（每次重连递增，供 Git 扇出冷却在升级重连后自动失效）。
 	getPeerKanbanInstanceConnectionGeneration?: (persistentKanbanInstanceId: string) => number;
+	// 监听对端实例可达状态或连接代次变化（用于跨机 token 用量扇出清冷却与刷新通知）。
+	registerPeerKanbanInstanceReachabilityObserver?: (
+		observer: (changedPeerIds: readonly string[]) => void,
+	) => () => void;
 	// 所属实例修改 acceptsNewTasksFromPeerInstances / releasesTasksToPeerInstances 等对端能力开关后，
 	// 立即向已连接的对端状态流客户端重发 peer_projects_updated。
 	notifyPeerAccessSettingsChanged?: () => void;
@@ -607,6 +612,25 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					observation.nativeAgentResponsePromptCacheReferenceObservation,
 				nativeAgentResponseAcceptedUserInputEventId: observation.nativeAgentResponseAcceptedUserInputEventId,
 			});
+		},
+		onConversationRewind: (observation) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.invalidateContextAfterRewind(
+					observation.conversationSessionId,
+					observation.runtimeSessionIncarnationId,
+					observation.nativeSessionId,
+				);
+		},
+		onContextUsage: (observation, usage) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.recordContextUsage(
+					observation.conversationSessionId,
+					observation.runtimeSessionIncarnationId,
+					observation.nativeSessionId,
+					usage,
+				);
 		},
 		onAntigravityPromptCacheReference: (observation, reference) => {
 			terminalManagersByWorkspaceId
@@ -2456,6 +2480,17 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(existing.workspaceId);
 		}
 	};
+	const peerKanbanInstanceReachabilityObservers = new Set<(changedPeerIds: readonly string[]) => void>();
+	peerKanbanInstanceRuntimeStateSource?.setPeerReachabilityChangedListener?.((changedPeerIds) => {
+		if (changedPeerIds.length === 0) return;
+		for (const observer of peerKanbanInstanceReachabilityObservers) {
+			try {
+				observer(changedPeerIds);
+			} catch {
+				// 单个观察者异常不影响对端状态流处理。
+			}
+		}
+	});
 	peerKanbanInstanceRuntimeStateSource?.setProjectCatalogsChangedListener(() => {
 		const reachablePeerWorkspaceIds = new Set(
 			(peerKanbanInstanceRuntimeStateSource.listPeerProjectSummaries() ?? [])
@@ -3946,6 +3981,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			peerKanbanInstanceRuntimeStateSource?.isPeerKnownUnavailable?.(persistentKanbanInstanceId) ?? false,
 		getPeerKanbanInstanceConnectionGeneration: (persistentKanbanInstanceId) =>
 			peerKanbanInstanceRuntimeStateSource?.getPeerConnectionGeneration?.(persistentKanbanInstanceId) ?? 0,
+		registerPeerKanbanInstanceReachabilityObserver: (observer) => {
+			peerKanbanInstanceReachabilityObservers.add(observer);
+			return () => peerKanbanInstanceReachabilityObservers.delete(observer);
+		},
 		broadcastSystemLoadAndRuntimeStatusUpdated,
 		broadcastSubscriptionQuotaForecastUpdated,
 		broadcastClaudeAccountUsageMonitorUpdated,

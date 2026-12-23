@@ -2,6 +2,7 @@
 // 以及新 runtime 接管被 host 回收的会话后补记账（账本 reclaimed、待答决策标回收、summary 写回收结果）。
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as runtimeConfig from "../../../src/config/runtime-config";
+import { USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS } from "../../../src/core/agent-turn-failure-reported-by-harness";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { recordHostedSessionsReclaimedByAgentSessionPtyHostWhileRuntimeWasAbsent } from "../../../src/server/agent-session-pty-host-orphan-reclamation-bookkeeping-after-runtime-restart";
 import {
@@ -89,6 +90,40 @@ describe("resolveHostedSessionOrphanReclamationEligibleAtFromReclamationDeadline
 				buildStoppedClaudeSummary(),
 			),
 		).toBeNull();
+	});
+});
+
+describe("触限后等待恢复的会话交给 host 托管时", () => {
+	const OBSERVED_AT = 1_700_000_000_000;
+	const failedSummary = (failureType: string, runtimeSessionIncarnationId = "incarnation-1") =>
+		buildStoppedClaudeSummary({
+			userTurnKind: "error",
+			agentTurnFailureReportedByHarness: {
+				failureType,
+				observedAtMs: OBSERVED_AT,
+				runtimeSessionIncarnationId,
+				turnSequence: 3,
+			},
+		});
+	const eligibleAt = (record: PersistedAgentSessionReclamationDeadlineRecord, summary: RuntimeTaskSessionSummary) =>
+		resolveHostedSessionOrphanReclamationEligibleAtFromReclamationDeadlineRecords([record], summary);
+
+	it("期限推到保护上限；保护更早结束时以账本为准", () => {
+		const oneHourDeadline = buildDeadlineRecord({ reclamationEligibleAt: OBSERVED_AT + 60 * 60_000 });
+		expect(eligibleAt(oneHourDeadline, failedSummary("rate_limit"))).toBe(
+			OBSERVED_AT + USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS,
+		);
+		const longerDeadline = OBSERVED_AT + 12 * 60 * 60_000;
+		expect(
+			eligibleAt(buildDeadlineRecord({ reclamationEligibleAt: longerDeadline }), failedSummary("rate_limit")),
+		).toBe(longerDeadline);
+	});
+
+	it("其他错误、换过活体的触限不延长；显式无期限仍是无期限", () => {
+		const oneHourDeadline = buildDeadlineRecord({ reclamationEligibleAt: OBSERVED_AT + 60 * 60_000 });
+		expect(eligibleAt(oneHourDeadline, failedSummary("server_error"))).toBe(OBSERVED_AT + 60 * 60_000);
+		expect(eligibleAt(oneHourDeadline, failedSummary("rate_limit", "incarnation-0"))).toBe(OBSERVED_AT + 60 * 60_000);
+		expect(eligibleAt(buildDeadlineRecord({ reclamationEligibleAt: null }), failedSummary("rate_limit"))).toBeNull();
 	});
 });
 

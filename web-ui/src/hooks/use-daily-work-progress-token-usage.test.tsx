@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
 	calculateDailyWorkProgressProviderShares,
+	describeDailyWorkProgressPeerEntry,
 	describeDailyWorkProgressTokenUsageProvider,
 	formatDailyWorkProgressCacheHitRate,
+	formatDailyWorkProgressPeerStatusLabel,
 } from "@/components/daily-work-progress-token-usage";
 import { summarizeDailyWorkProgressTokenUsageWindow } from "@/hooks/use-daily-work-progress-token-usage";
 import type { RuntimeDailyWorkProgressTokenUsageSummary } from "@/runtime/types";
@@ -158,5 +160,42 @@ describe("token 缓存命中率与 Provider 占比", () => {
 		expect(
 			calculateDailyWorkProgressProviderShares([{ estimatedCostUsd: 0, totalTokens: 0, unpricedTokens: 0 }]),
 		).toEqual({ basis: "tokens", shares: [0] });
+	});
+});
+
+describe("跨机设备同步状态文案", () => {
+	it("按在线、离线缓存（含时间）、不可达、待升级与已关闭格式化标签与详情", () => {
+		const capturedAt = Date.parse("2026-12-23T08:05:00Z");
+		expect(formatDailyWorkProgressPeerStatusLabel({ status: "live", capturedAtEpochMs: capturedAt }, "UTC")).toBe(
+			"在线",
+		);
+		expect(
+			formatDailyWorkProgressPeerStatusLabel({ status: "cached_offline", capturedAtEpochMs: capturedAt }, "UTC"),
+		).toBe("离线缓存 08:05");
+		expect(formatDailyWorkProgressPeerStatusLabel({ status: "cached_offline", capturedAtEpochMs: null }, "UTC")).toBe(
+			"离线缓存",
+		);
+		expect(formatDailyWorkProgressPeerStatusLabel({ status: "unavailable", capturedAtEpochMs: null }, "UTC")).toBe(
+			"不可达",
+		);
+		expect(formatDailyWorkProgressPeerStatusLabel({ status: "unsupported", capturedAtEpochMs: null }, "UTC")).toBe(
+			"待升级",
+		);
+		expect(formatDailyWorkProgressPeerStatusLabel({ status: "disabled", capturedAtEpochMs: null }, "UTC")).toBe(
+			"已关闭",
+		);
+		expect(
+			describeDailyWorkProgressPeerEntry(
+				{
+					persistentKanbanInstanceId: "ws-a",
+					displayName: "ws-a",
+					status: "cached_offline",
+					capturedAtEpochMs: capturedAt,
+					priceSnapshotAsOfDate: "2026-12-23",
+					reason: "所属实例当前离线",
+				},
+				"UTC",
+			),
+		).toBe("ws-a：离线缓存 08:05 · 价目 2026-12-23 · 所属实例当前离线");
 	});
 });

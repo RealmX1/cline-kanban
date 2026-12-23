@@ -276,7 +276,7 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 			);
 		});
 
-		expect(container.textContent).toContain("Claude");
+		expect(container.querySelector('[data-agent-brand-icon="claude"]')).not.toBeNull();
 		expect(container.textContent).toContain("5h 12.5%");
 		expect(container.textContent).toContain("周 24.0%");
 		expect(container.querySelector('[data-testid="claude-account-usage-monitor-anomaly-badge"]')).toBeNull();
