@@ -55,6 +55,7 @@ import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/deta
 import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
 import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
+import { TaskFileExchangePanel } from "@/components/detail-panels/task-file-exchange-panel";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskLongRunningProgressPanel } from "@/components/detail-panels/task-long-running-progress-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
@@ -2422,7 +2423,7 @@ export function CardDetailView({
 			: visibleMobileTab === "visualizations"
 				? ["task_visualizations"]
 				: visibleMobileTab === "sessions"
-					? ["task_sessions", "exploration_map", "cross_task_relations"]
+					? ["task_sessions", "file_exchange", "exploration_map", "cross_task_relations"]
 					: visibleMobileTab === "queue"
 						? ["prompt_queue"]
 						: isDetailUtilityTab(visibleMobileTab)
@@ -3067,6 +3068,48 @@ export function CardDetailView({
 															{sessionFindingsSection}
 														</>
 													),
+													file_exchange: (headerNavigationContent, headerEndActions, isModuleVisible) => {
+														const isRemoteProject = looksLikePeerKanbanInstanceQualifiedWorkspaceId(
+															currentProjectId ?? "",
+														);
+														const isTaskOwnershipWithheld =
+															isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card);
+														const isTaskDone = isDoneTaskReadOnly || selection.column.id === "trash";
+														const isRemoteFileTransferSwitchDisabled =
+															isRemoteProject &&
+															owningPeerKanbanInstance?.acceptsPeerFileTransfers !== true;
+														const isRemoteUploadBlocked =
+															isPeerInstanceWriteDisabled || isRemoteFileTransferSwitchDisabled;
+														const canUploadToTask =
+															!isTaskDone && !isTaskOwnershipWithheld && !isRemoteUploadBlocked;
+														const canUploadToWs = !isRemoteUploadBlocked;
+														const uploadDisabledReason = isPeerInstanceWriteDisabled
+															? "当前远端项目为只读或离线状态，暂不支持上传文件（仍可浏览与下载已发布文件）。"
+															: isRemoteFileTransferSwitchDisabled
+																? `所属设备「${owningPeerKanbanInstance?.displayName ?? "远端实例"}」未开启「允许其他设备向本机推送文件」（acceptsPeerFileTransfers）开关，当前仅支持浏览与下载。`
+																: isTaskOwnershipWithheld
+																	? "当前任务受跨实例认领单活围栏保护（已迁出或流转中），不允许向本实例任务 Inbox 写入文件（仍可下载或上传至 Workspace Inbox）。"
+																	: isTaskDone
+																		? "当前任务处于只读状态（Done），不允许继续向任务 Inbox 写入文件（仍可下载或上传至 Workspace Inbox）。"
+																		: null;
+														return (
+															<TaskFileExchangePanel
+																key={`${currentProjectId ?? ""}:${selection.card.id}:${selection.card.createdAt}`}
+																workspaceId={currentProjectId}
+																taskId={selection.card.id}
+																taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
+																isRemotePeerProject={isRemoteProject}
+																isVisible={
+																	isModuleVisible && (isMobile || !isFocusViewWorkbenchSidebarHidden)
+																}
+																canUploadToTaskInbox={canUploadToTask}
+																canUploadToWorkspaceInbox={canUploadToWs}
+																uploadDisabledReason={uploadDisabledReason}
+																headerNavigationContent={headerNavigationContent}
+																headerEndActions={headerEndActions}
+															/>
+														);
+													},
 													task_visualizations: taskVisualizationPanel,
 												}}
 											/>

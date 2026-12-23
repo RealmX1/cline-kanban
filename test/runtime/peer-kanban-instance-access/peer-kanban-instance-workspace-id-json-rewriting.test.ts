@@ -51,6 +51,14 @@ describe("发往所属实例的请求：限定 ID → 裸 ID", () => {
 });
 
 describe("所属实例的响应：裸 ID → 限定 ID", () => {
+	it("收件清单只限定接收项目，保留发送实例的原始项目 ID", () => {
+		const sourceAttribution = { instanceId: OTHER, workspaceId: "sender" };
+		const response = { entry: { workspaceId: "inbox", sourceAttribution } };
+		expect(qualifyBareWorkspaceIdsFromOwningKanbanInstance(response, OWNER)).toEqual({
+			entry: { workspaceId: `${OWNER}~inbox`, sourceAttribution },
+		});
+	});
+
 	it("给各层项目 ID 加上所属实例的限定，包括数组和以项目 ID 为键的映射", () => {
 		const response = [
 			{

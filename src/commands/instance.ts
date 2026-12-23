@@ -240,6 +240,10 @@ export function registerInstanceCommand(program: Command) {
 			"是否允许来访实例把本实例上的任务认领走（连同工作树、会话与执行权迁到对方；与访问权限相互独立，默认关）。",
 		)
 		.option(
+			"--accepts-file-transfers <true|false>",
+			"是否允许已配对实例向本实例受管只读 Inbox 推送文件（与访问权限相互独立，默认关）。",
+		)
+		.option(
 			"--ingress-host <host>",
 			"对端入口监听地址，例如本机的 tailnet IP 或 127.0.0.1；须与 --ingress-port 同时给出。",
 		)
@@ -255,6 +259,7 @@ export function registerInstanceCommand(program: Command) {
 			async (options: {
 				acceptsNewTasks?: string;
 				releasesTasks?: string;
+				acceptsFileTransfers?: string;
 				ingressHost?: string;
 				ingressPort?: string;
 				ingressTls?: string;
@@ -309,6 +314,14 @@ export function registerInstanceCommand(program: Command) {
 							? {}
 							: {
 									releasesTasksToPeerInstances: parseBooleanOption("--releases-tasks", options.releasesTasks),
+								}),
+						...(options.acceptsFileTransfers === undefined
+							? {}
+							: {
+									acceptsPeerFileTransfers: parseBooleanOption(
+										"--accepts-file-transfers",
+										options.acceptsFileTransfers,
+									),
 								}),
 						...ingressListenerPatch,
 					};

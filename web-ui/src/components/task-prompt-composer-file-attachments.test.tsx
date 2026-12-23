@@ -10,11 +10,20 @@ import type { TaskImage } from "@/types";
 vi.mock("@/runtime/agent-prompt-file-attachment-query", () => ({
 	agentPromptFileAttachmentQueries: { save: vi.fn() },
 }));
+vi.mock("@/runtime/kanban-web-ui-page-load-request-origin-nonce-store", () => ({
+	readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests: () => "test-nonce",
+}));
 let container: HTMLDivElement;
 let root: Root;
 const submit = vi.fn();
 const pendingChanged = vi.fn();
-function Harness({ allowFileAttachments = true }: { allowFileAttachments?: boolean }) {
+function Harness({
+	allowFileAttachments = true,
+	remoteCreatedAt,
+}: {
+	allowFileAttachments?: boolean;
+	remoteCreatedAt?: number;
+}) {
 	const [prompt, setPrompt] = useState("初始正文");
 	const [images, setImages] = useState<TaskImage[]>([]);
 	return (
@@ -25,6 +34,16 @@ function Harness({ allowFileAttachments = true }: { allowFileAttachments?: boole
 				images={images}
 				onImagesChange={setImages}
 				allowFileAttachments={allowFileAttachments}
+				workspaceId={remoteCreatedAt == null ? null : "peer12345678~ws-alpha"}
+				remoteFileExchangeUploadTarget={
+					remoteCreatedAt == null
+						? null
+						: {
+								targetKind: "task_inbox",
+								taskId: "t-1",
+								expectedTargetTaskIncarnationCreatedAtEpochMs: remoteCreatedAt,
+							}
+				}
 				onAttachmentPreparationPendingChange={pendingChanged}
 				onSubmit={submit}
 				onSubmitAndStart={submit}
@@ -139,6 +158,47 @@ it("失败显示错误且可重新选择同一文件，超限文件不读取", a
 	await selectFiles([oversize]);
 	expect(readFile).not.toHaveBeenCalled();
 	expect(container.querySelector('[role="alert"]')?.textContent).toContain("20MB");
+});
+
+it("远端任务内联图片仍限 20MB，其他附件附带任务代次并显示冲突原因", async () => {
+	const upload = vi
+		.fn<typeof fetch>()
+		.mockResolvedValue(new Response(JSON.stringify({ error: "任务代次已改变" }), { status: 409 }));
+	vi.stubGlobal("fetch", upload);
+	const createdAt = 1_700_000_000_000;
+	await act(async () => root.render(<Harness remoteCreatedAt={createdAt} />));
+	const image = new File([], "large.png", { type: "image/png" });
+	const pdf = new File([], "large.pdf", { type: "application/pdf" });
+	for (const file of [image, pdf]) Object.defineProperty(file, "size", { value: 20 * 1024 * 1024 + 1 });
+	await selectFiles([image]);
+	expect(container.querySelector('[role="alert"]')?.textContent).toContain("20MB");
+	expect(upload).not.toHaveBeenCalled();
+	await selectFiles([pdf]);
+	await waitUntilUploadCompletes();
+	expect(upload).toHaveBeenCalledOnce();
+	const url = new URL(String(upload.mock.calls[0]![0]), "http://localhost");
+	expect(url.searchParams.get("taskId")).toBe("t-1");
+	expect(url.searchParams.get("expectedTargetTaskIncarnationCreatedAtEpochMs")).toBe(String(createdAt));
+	expect(container.querySelector('[role="alert"]')?.textContent).toContain("任务代次已改变");
+	expect(agentPromptFileAttachmentQueries.save).not.toHaveBeenCalled();
+});
+
+it("同号远端任务换代后忽略旧上传结果并停止本批剩余文件", async () => {
+	let finishUpload!: (response: Response) => void;
+	const upload = vi.fn<typeof fetch>().mockReturnValue(
+		new Promise((resolve) => {
+			finishUpload = resolve;
+		}),
+	);
+	vi.stubGlobal("fetch", upload);
+	await act(async () => root.render(<Harness remoteCreatedAt={1000} />));
+	await selectFiles([new File(["a"], "a.txt"), new File(["b"], "b.txt")]);
+	expect(upload).toHaveBeenCalledOnce();
+	await act(async () => root.render(<Harness remoteCreatedAt={2000} />));
+	await act(async () => finishUpload(new Response(JSON.stringify({ ok: true, landedFilePath: "/old/a.txt" }))));
+	expect(upload).toHaveBeenCalledOnce();
+	expect(container.querySelector("textarea")?.value).toBe("初始正文");
+	expect(pendingChanged).toHaveBeenLastCalledWith(false);
 });
 
 it.each(["error", "abort"])("图片读取 %s 时返回失败，不留下悬挂的读取", async (eventType) => {

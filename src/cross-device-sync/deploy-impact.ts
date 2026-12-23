@@ -156,7 +156,10 @@ export async function classifyDeployImpact(input: {
 			}
 			if (
 				currentPath === "src/core/peer-kanban-instance-access-contract.ts" &&
-				/^[+-]\s*supports\w+:\s*z\.boolean\(\)\.optional\(\)/u.test(line)
+				(/^[+-]\s*supports\w+:\s*z\.boolean\(\)\.optional\(\)/u.test(line) ||
+					/^[+-]\s*fileExchangeCapabilities:\s*peerKanbanInstanceFileExchangeCapabilitiesSchema\.optional\(\)/u.test(
+						line,
+					))
 			) {
 				categories.add("peer-protocol");
 				evidence.push(`peer-protocol: ${currentPath} 可选能力变化`);
