@@ -1,4 +1,6 @@
-import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
@@ -25,6 +27,19 @@ import {
 	isWorkspaceHomeUserShellTerminalSessionTaskId,
 	parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId,
 } from "../core/user-shell-terminal-session-task-id";
+import {
+	PEER_FILE_EXCHANGE_ENTRY_FILE_PATH,
+	PEER_FILE_EXCHANGE_FORMAT_HEADER,
+	PEER_FILE_EXCHANGE_INBOUND_PATH,
+	PEER_FILE_EXCHANGE_MANIFEST_HEADER,
+	PEER_FILE_EXCHANGE_MAX_META_HEADER_BYTES,
+	PEER_FILE_EXCHANGE_META_HEADER,
+	PEER_FILE_EXCHANGE_OUTBOX_STREAM_PATH_PREFIX,
+	PEER_FILE_EXCHANGE_SHA256_HEADER,
+	type PeerFileExchangeInboundMetadataHeader,
+	peerFileExchangeInboundMetadataHeaderSchema,
+} from "../file-exchange/file-exchange-contract";
+import { FileExchangePolicyError } from "../file-exchange/file-exchange-policy";
 import {
 	authenticatePeerKanbanInstanceAccessGrantByAccessToken,
 	findIssuedPeerKanbanInstanceAccessGrantById,
@@ -120,13 +135,14 @@ function normalizeTlsSettingsKey(listener: PeerKanbanInstanceIngressListenerSett
 function buildLocalPeerAccessPolicySignature(
 	localSettings: Pick<
 		PeerKanbanInstanceAccessLocalSettings,
-		"acceptsNewTasksFromPeerInstances" | "releasesTasksToPeerInstances"
+		"acceptsNewTasksFromPeerInstances" | "releasesTasksToPeerInstances" | "acceptsPeerFileTransfers"
 	>,
 	advertisedAgents: { defaultAgentId: RuntimeAgentId | null; installedAgentIds: RuntimeAgentId[] | undefined },
 ): string {
 	return JSON.stringify([
 		localSettings.acceptsNewTasksFromPeerInstances,
 		localSettings.releasesTasksToPeerInstances,
+		localSettings.acceptsPeerFileTransfers,
 		advertisedAgents.defaultAgentId,
 		advertisedAgents.installedAgentIds ?? null,
 	]);
@@ -304,7 +320,11 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		string,
 		Map<Socket, { permissionLevelAtConnect: PeerKanbanInstanceAccessPermissionLevel }>
 	>();
-	type LiveTransfer = { abort: () => void; minimumPermission: "operate" | "read" };
+	type LiveTransfer = {
+		abort: () => void;
+		minimumPermission: "operate" | "read";
+		kind: "material" | "visualization" | "inbound" | "download";
+	};
 	const liveMaterialStreamsByGrantId = new Map<string, Set<LiveTransfer>>();
 	let liveConnectionGrantRecheckTimer: NodeJS.Timeout | null = null;
 	let lastObservedLocalPeerAccessPolicySignature: string | null = null;
@@ -406,6 +426,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			}
 			// 鉴权通过后立即登记活跃句柄，覆盖后续异步解析材料期间的撤权/降权窗口，防止撤权后仍开流发送数据。
 			untrackStream = trackLiveMaterialStream(principal.grantId, {
+				kind: "material",
 				minimumPermission: "operate",
 				abort: () => {
 					abortedByGrantRevocation = true;
@@ -584,6 +605,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			)
 				return fail(400);
 			const untrack = trackLiveMaterialStream(principal.grantId, {
+				kind: "visualization",
 				minimumPermission: "read",
 				abort: () => response.destroy(),
 			});
@@ -615,20 +637,856 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		}
 	};
 
-	const requestListener = (request: IncomingMessage, response: ServerResponse) => {
-		let pathname: string;
+	// 跨实例安全文件交换：POST /api/peer-file-exchange/inbound（operate 档 + acceptsPeerFileTransfers 开关）。
+	// 零内存缓冲流式落盘暂存 → 二次鉴权/开关复核 → 接收端凭据与路径硬校验 → 0o400 只读原子落位；
+	// 全程纳入撤权/降档/关开关即时掐流与来访审计日志，中断时自动清理半截暂存文件。
+	const handleFileExchangeInboundRequest = async (
+		request: IncomingMessage,
+		response: ServerResponse,
+	): Promise<void> => {
+		let auditContext: {
+			principal: PeerKanbanInstanceAccessorPrincipal;
+			workspaceId: string | null;
+			taskId: string | null;
+		} | null = null;
+		const recordAudit = (outcome: "succeeded" | "failed", failureCode: string | null) => {
+			if (!auditContext) return;
+			recordPeerKanbanInstanceIngressAccess({
+				grantId: auditContext.principal.grantId,
+				accessorPersistentKanbanInstanceId: auditContext.principal.accessorPersistentKanbanInstanceId,
+				accessorDisplayName: auditContext.principal.accessorDisplayName,
+				grantedPermissionLevel: auditContext.principal.permissionLevel,
+				event: "procedure_call",
+				procedurePath: "fileExchange.peerInboundPush",
+				workspaceId: auditContext.workspaceId,
+				taskId: auditContext.taskId,
+				claimIds: [],
+				forwardedActorAsDeclaredByAccessor: null,
+				outcome,
+				failureCode,
+				terminalChannel: null,
+				terminalInboundByteCount: null,
+			});
+		};
+		let untrackStream: (() => void) | null = null;
+		let stagingFilePath: string | null = null;
+		let activeWriteStream: ReturnType<typeof createWriteStream> | null = null;
+		let abortedByPolicy = false;
 		try {
-			pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+			const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (!authentication.authenticated) {
+				writeJson(response, authentication.httpStatus, { error: authentication.message });
+				return;
+			}
+			const { principal } = authentication;
+			// 鉴权通过后立刻初始化审计上下文，确保所有后续 403/400/413/426 拒收请求也完整入审计日志。
+			const rawWorkspaceHeader = Array.isArray(request.headers["x-kanban-workspace-id"])
+				? request.headers["x-kanban-workspace-id"][0]
+				: request.headers["x-kanban-workspace-id"];
+			auditContext = {
+				principal,
+				workspaceId: rawWorkspaceHeader?.trim() || null,
+				taskId: null,
+			};
+			if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, [])) {
+				recordAudit("failed", "PROTOCOL_VERSION_MISMATCH");
+				writeJson(response, 426, {
+					error: "来访实例与本实例的跨实例协议版本不一致；请把两台设备升级到相同版本。",
+					owningPeerProtocolVersion: PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+				});
+				return;
+			}
+			if (request.method !== "POST") {
+				recordAudit("failed", "METHOD_NOT_ALLOWED");
+				writeJson(response, 405, { error: "只支持 POST 推送入站文件流。" });
+				return;
+			}
+			if (
+				principal.accessorPersistentKanbanInstanceId === null ||
+				!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "operate")
+			) {
+				recordAudit("failed", "PERMISSION_DENIED");
+				writeJson(response, 403, { error: "当前访问令牌的权限档位不足，推送文件需要 operate 及以上档位。" });
+				return;
+			}
+			const localSettings = await readPeerKanbanInstanceAccessLocalSettings();
+			if (!localSettings.acceptsPeerFileTransfers) {
+				recordAudit("failed", "FILE_TRANSFERS_DISABLED");
+				writeJson(response, 403, { error: "所属实例未开启接收跨实例文件传输（acceptsPeerFileTransfers=false）。" });
+				return;
+			}
+			untrackStream = trackLiveMaterialStream(principal.grantId, {
+				minimumPermission: "operate",
+				kind: "inbound",
+				abort: () => {
+					abortedByPolicy = true;
+					if (activeWriteStream && !activeWriteStream.destroyed) activeWriteStream.destroy();
+					if (!request.destroyed) request.destroy();
+					if (response.headersSent && !response.destroyed) response.destroy();
+				},
+			});
+
+			const rawMetaHeader = request.headers[PEER_FILE_EXCHANGE_META_HEADER];
+			const metaHeaderValue = Array.isArray(rawMetaHeader) ? rawMetaHeader[0] : rawMetaHeader;
+			if (
+				!metaHeaderValue ||
+				Buffer.byteLength(metaHeaderValue, "utf8") > PEER_FILE_EXCHANGE_MAX_META_HEADER_BYTES
+			) {
+				recordAudit("failed", "INVALID_METADATA_HEADER");
+				writeJson(response, 400, { error: `缺少或过长的请求头 ${PEER_FILE_EXCHANGE_META_HEADER}。` });
+				return;
+			}
+			let meta: PeerFileExchangeInboundMetadataHeader;
+			try {
+				const parsedJson = JSON.parse(Buffer.from(metaHeaderValue.trim(), "base64url").toString("utf8")) as unknown;
+				meta = peerFileExchangeInboundMetadataHeaderSchema.parse(parsedJson);
+			} catch (metaError) {
+				recordAudit("failed", "INVALID_METADATA_HEADER");
+				writeJson(response, 400, {
+					error: `文件交换元数据头格式不合法：${metaError instanceof Error ? metaError.message : String(metaError)}`,
+				});
+				return;
+			}
+
+			const ctx = await deps.createTrpcContextForPeerKanbanInstanceAccessor(request, principal);
+			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (!ctx.workspaceScope || !origin) {
+				recordAudit("failed", "MISSING_WORKSPACE_SCOPE");
+				writeJson(response, 400, { error: "缺少有效的项目作用域头 x-kanban-workspace-id。" });
+				return;
+			}
+			auditContext = {
+				principal,
+				workspaceId: ctx.workspaceScope.workspaceId,
+				taskId: meta.targetKind === "task_inbox" ? (meta.targetTaskId ?? null) : null,
+			};
+			if (!ctx.fileExchangeApi) {
+				recordAudit("failed", "SERVICE_UNAVAILABLE");
+				writeJson(response, 503, { error: "文件交换服务未启动。" });
+				return;
+			}
+			const maxTransferBytes = ctx.fileExchangeApi.getMaxTransferBytes();
+			if (meta.payloadBytes > maxTransferBytes) {
+				recordAudit("failed", "PAYLOAD_TOO_LARGE");
+				writeJson(response, 413, {
+					error: `声明的入站文件大小（${meta.payloadBytes} 字节）超出上限（${maxTransferBytes} 字节）。`,
+				});
+				return;
+			}
+
+			stagingFilePath = await ctx.fileExchangeApi.createStagingFilePath("peer-inbound");
+			if (abortedByPolicy || request.destroyed) throw new Error("CLIENT_DISCONNECTED");
+			const writeStream = createWriteStream(stagingFilePath, { flags: "wx", mode: 0o600 });
+			activeWriteStream = writeStream;
+			const hash = createHash("sha256");
+			let receivedBytes = 0;
+			let bodyLimitError: { status: number; code: string; message: string } | null = null;
+
+			await new Promise<void>((resolveRead, rejectRead) => {
+				let settled = false;
+				const finishResolve = () => {
+					if (settled) return;
+					settled = true;
+					resolveRead();
+				};
+				const finishReject = (err: unknown) => {
+					if (settled) return;
+					settled = true;
+					rejectRead(err);
+				};
+				writeStream.once("error", finishReject);
+				// 关入口或降档时，写流可能仍在等 drain 或刷盘，destroy 后只收到 close。
+				writeStream.once("close", () => {
+					if (!writeStream.writableFinished) finishReject(new Error("CLIENT_DISCONNECTED"));
+				});
+				request.once("error", finishReject);
+				request.once("aborted", () => {
+					if (!writeStream.destroyed) writeStream.destroy();
+					finishReject(new Error("CLIENT_DISCONNECTED"));
+				});
+				request.on("data", (chunk: Buffer | string) => {
+					if (abortedByPolicy || bodyLimitError) return;
+					const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+					receivedBytes += buf.length;
+					if (receivedBytes > maxTransferBytes || receivedBytes > meta.payloadBytes) {
+						bodyLimitError = {
+							status: 413,
+							code: "PAYLOAD_TOO_LARGE",
+							message: `实际上传字节数（${receivedBytes}）超过声明或上限（${Math.min(maxTransferBytes, meta.payloadBytes)}）。`,
+						};
+						request.pause();
+						writeStream.destroy();
+						finishResolve();
+						return;
+					}
+					hash.update(buf);
+					if (!writeStream.write(buf)) {
+						request.pause();
+						writeStream.once("drain", () => {
+							if (!abortedByPolicy && !bodyLimitError) request.resume();
+						});
+					}
+				});
+				request.once("end", () => {
+					if (abortedByPolicy || bodyLimitError) {
+						finishResolve();
+						return;
+					}
+					writeStream.end((error?: Error | null) => (error ? finishReject(error) : finishResolve()));
+				});
+			});
+
+			if (abortedByPolicy) {
+				recordAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+				if (!response.headersSent && !response.destroyed) {
+					writeJson(response, 403, { error: "访问授权或跨实例文件传输开关在传输中被撤销，已中止并清理暂存。" });
+				}
+				return;
+			}
+			if (bodyLimitError) {
+				const err: { status: number; code: string; message: string } = bodyLimitError;
+				recordAudit("failed", err.code);
+				writeJson(response, err.status, { error: err.message });
+				return;
+			}
+			if (receivedBytes !== meta.payloadBytes) {
+				recordAudit("failed", "PAYLOAD_LENGTH_MISMATCH");
+				writeJson(response, 400, {
+					error: `入站文件字节数不匹配：声明 ${meta.payloadBytes} 字节，实际接收 ${receivedBytes} 字节。`,
+				});
+				return;
+			}
+			const actualSha256 = hash.digest("hex");
+			if (actualSha256 !== meta.payloadSha256) {
+				recordAudit("failed", "PAYLOAD_SHA256_MISMATCH");
+				writeJson(response, 422, {
+					error: `入站文件 SHA-256 校验失败（期望 ${meta.payloadSha256.slice(0, 12)}…，实际 ${actualSha256.slice(0, 12)}…）。`,
+				});
+				return;
+			}
+
+			const verifyInboundStillPermitted = async (): Promise<void> => {
+				if (abortedByPolicy) {
+					throw new Error("GRANT_REVOKED_OR_SWITCH_DISABLED_BEFORE_COMMIT");
+				}
+				const [recheckAuth, recheckSettings] = await Promise.all([
+					authenticatePeerKanbanInstanceIngressRequest(request),
+					readPeerKanbanInstanceAccessLocalSettings(),
+				]);
+				if (
+					abortedByPolicy ||
+					!recheckAuth.authenticated ||
+					!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(recheckAuth.principal.permissionLevel, "operate") ||
+					!recheckSettings.acceptsPeerFileTransfers
+				) {
+					abortedByPolicy = true;
+					throw new Error("GRANT_REVOKED_OR_SWITCH_DISABLED_BEFORE_COMMIT");
+				}
+			};
+			try {
+				await verifyInboundStillPermitted();
+			} catch {
+				recordAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+				writeJson(response, 403, { error: "访问授权或接收开关在落盘前已撤销/关闭，拒绝入库。" });
+				return;
+			}
+
+			const result = await ctx.fileExchangeApi.ingestArchiveToTarget({
+				archivePath: stagingFilePath,
+				format: meta.format,
+				singleFileRelativePath: meta.singleFileRelativePath ?? null,
+				targetKind: meta.targetKind,
+				targetWorkspaceId: ctx.workspaceScope.workspaceId,
+				targetTaskId: meta.targetTaskId ?? null,
+				...(meta.expectedTargetTaskIncarnationCreatedAtEpochMs !== undefined
+					? { expectedTargetTaskIncarnationCreatedAtEpochMs: meta.expectedTargetTaskIncarnationCreatedAtEpochMs }
+					: {}),
+				idempotencyNamespace: `peer:${principal.grantId}`,
+				idempotencyKey: meta.idempotencyKey,
+				label: meta.label ?? null,
+				note: meta.note ?? null,
+				pinned: meta.pinned,
+				skippedEntries: meta.skippedEntries ?? [],
+				assertStillPermittedBeforeCommit: verifyInboundStillPermitted,
+				sourceAttribution: {
+					originKind: "peer_instance",
+					instanceId: principal.accessorPersistentKanbanInstanceId,
+					instanceDisplayName: principal.accessorDisplayName,
+					peerGrantId: principal.grantId,
+					workspaceId: meta.senderWorkspaceId ?? null,
+					taskId: meta.senderTaskId ?? null,
+					actorKind: meta.senderActorKind,
+					declaredSummary: `来自对端实例 ${principal.accessorDisplayName}（grant ${principal.grantId.slice(0, 8)}）`,
+				},
+			});
+			recordAudit("succeeded", null);
+			writeJson(response, 200, {
+				ok: true,
+				deduplicated: result.deduplicated,
+				manifest: result.manifest,
+			});
+		} catch (error) {
+			if (abortedByPolicy) {
+				recordAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+				if (!response.headersSent && !response.destroyed) {
+					writeJson(response, 403, { error: "访问授权在传输中被撤销，已中止并清理暂存。" });
+				}
+				return;
+			}
+			if (error instanceof FileExchangePolicyError) {
+				recordAudit("failed", "POLICY_REJECTED");
+				if (!response.headersSent) {
+					writeJson(response, 422, { error: error.message, violations: error.violations });
+				}
+				return;
+			}
+			const message = error instanceof Error ? error.message : String(error);
+			if (message === "CLIENT_DISCONNECTED") {
+				recordAudit("failed", "CLIENT_DISCONNECTED");
+				return;
+			}
+			const isConflict =
+				message.includes("已用于不同的文件") ||
+				message.includes("只读列") ||
+				message.includes("Done") ||
+				message.includes("代次") ||
+				message.includes("配额") ||
+				message.includes("单活围栏");
+			const isNotFound = message.includes("不存在") || message.includes("未找到");
+			const isBadRequest =
+				message.includes("不包含任何文件") ||
+				message.includes("禁止") ||
+				message.includes("文件集") ||
+				error instanceof SyntaxError ||
+				message.includes("不合法") ||
+				message.includes("缺少") ||
+				message.includes("格式");
+			const isTooLarge = /超出(?:解压硬|声明|硬)?上限|体积/u.test(message);
+			const isForbidden =
+				message.includes("已关闭 Workspace Inbox") || message.includes("安全门禁拒绝") || message.includes("无权");
+			const httpStatus = isConflict
+				? 409
+				: isForbidden
+					? 403
+					: isTooLarge
+						? 413
+						: isNotFound
+							? 404
+							: isBadRequest
+								? 400
+								: 500;
+			recordAudit("failed", httpStatus === 500 ? "INTERNAL_SERVER_ERROR" : "REQUEST_REJECTED");
+			if (httpStatus === 500) {
+				deps.warn(`对端入口文件推送失败：${message}`);
+			}
+			if (!response.headersSent) {
+				writeJson(response, httpStatus, { error: message });
+			} else if (!response.destroyed) {
+				response.end();
+			}
+		} finally {
+			untrackStream?.();
+			if (activeWriteStream && !activeWriteStream.destroyed) {
+				activeWriteStream.destroy();
+			}
+			if (stagingFilePath) {
+				await unlink(stagingFilePath).catch(() => undefined);
+			}
+		}
+	};
+
+	// 跨实例安全文件交换：GET/HEAD /api/peer-file-exchange/outbox/:taskId/:packageId（read 档 + Range 续传）。
+	// 仅暴露发送方本机已显式 publish 的不可变 Outbox 包，支持单向 read grant 反向拉取。
+	const handleFileExchangeOutboxStreamRequest = async (
+		request: IncomingMessage,
+		response: ServerResponse,
+		pathname: string,
+	): Promise<void> => {
+		let auditContext: {
+			principal: PeerKanbanInstanceAccessorPrincipal;
+			workspaceId: string | null;
+			taskId: string | null;
+		} | null = null;
+		const recordAudit = (outcome: "succeeded" | "failed", failureCode: string | null) => {
+			if (!auditContext) return;
+			recordPeerKanbanInstanceIngressAccess({
+				grantId: auditContext.principal.grantId,
+				accessorPersistentKanbanInstanceId: auditContext.principal.accessorPersistentKanbanInstanceId,
+				accessorDisplayName: auditContext.principal.accessorDisplayName,
+				grantedPermissionLevel: auditContext.principal.permissionLevel,
+				event: "procedure_call",
+				procedurePath: "fileExchange.peerOutboxPull",
+				workspaceId: auditContext.workspaceId,
+				taskId: auditContext.taskId,
+				claimIds: [],
+				forwardedActorAsDeclaredByAccessor: null,
+				outcome,
+				failureCode,
+				terminalChannel: null,
+				terminalInboundByteCount: null,
+			});
+		};
+		let untrackStream: (() => void) | null = null;
+		let activeReadStream: ReturnType<typeof createReadStream> | null = null;
+		let abortedByGrantRevocation = false;
+		try {
+			const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (!authentication.authenticated) {
+				writeJson(response, authentication.httpStatus, { error: authentication.message });
+				return;
+			}
+			const { principal } = authentication;
+			const rawWorkspaceHeader = Array.isArray(request.headers["x-kanban-workspace-id"])
+				? request.headers["x-kanban-workspace-id"][0]
+				: request.headers["x-kanban-workspace-id"];
+			auditContext = {
+				principal,
+				workspaceId: rawWorkspaceHeader?.trim() || null,
+				taskId: null,
+			};
+			if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, [])) {
+				recordAudit("failed", "PROTOCOL_VERSION_MISMATCH");
+				writeJson(response, 426, {
+					error: "来访实例与本实例的跨实例协议版本不一致；请把两台设备升级到相同版本。",
+					owningPeerProtocolVersion: PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+				});
+				return;
+			}
+			if (request.method !== "GET" && request.method !== "HEAD") {
+				recordAudit("failed", "METHOD_NOT_ALLOWED");
+				writeJson(response, 405, { error: "只支持 GET 或 HEAD 读取 Outbox 文件包。" });
+				return;
+			}
+			if (
+				principal.accessorPersistentKanbanInstanceId === null ||
+				!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "read")
+			) {
+				recordAudit("failed", "PERMISSION_DENIED");
+				writeJson(response, 403, { error: "当前访问令牌未完成握手或权限不足，无法拉取 Outbox 包。" });
+				return;
+			}
+			untrackStream = trackLiveMaterialStream(principal.grantId, {
+				minimumPermission: "read",
+				kind: "download",
+				abort: () => {
+					abortedByGrantRevocation = true;
+					if (activeReadStream && !activeReadStream.destroyed) activeReadStream.destroy();
+					if (response.headersSent && !response.destroyed) response.destroy();
+				},
+			});
+			const remainder = pathname.slice(PEER_FILE_EXCHANGE_OUTBOX_STREAM_PATH_PREFIX.length);
+			const parts = remainder.split("/");
+			if (parts.length !== 2 || !parts[0] || !parts[1]) {
+				recordAudit("failed", "INVALID_OUTBOX_PATH");
+				writeJson(response, 400, {
+					error: "Outbox 流路径格式应为 /api/peer-file-exchange/outbox/:taskId/:packageId。",
+				});
+				return;
+			}
+			let taskId: string;
+			let packageId: string;
+			try {
+				taskId = decodeURIComponent(parts[0]);
+				packageId = decodeURIComponent(parts[1]);
+			} catch {
+				recordAudit("failed", "INVALID_OUTBOX_PATH");
+				writeJson(response, 400, { error: "Outbox 流路径编码不合法。" });
+				return;
+			}
+			const ctx = await deps.createTrpcContextForPeerKanbanInstanceAccessor(request, principal);
+			if (!ctx.workspaceScope) {
+				recordAudit("failed", "MISSING_WORKSPACE_SCOPE");
+				writeJson(response, 400, { error: "缺少有效的项目作用域头 x-kanban-workspace-id。" });
+				return;
+			}
+			auditContext = {
+				principal,
+				workspaceId: ctx.workspaceScope.workspaceId,
+				taskId,
+			};
+			if (!ctx.fileExchangeApi) {
+				recordAudit("failed", "SERVICE_UNAVAILABLE");
+				writeJson(response, 503, { error: "文件交换服务未启动。" });
+				return;
+			}
+			let pkg: Awaited<
+				ReturnType<NonNullable<RuntimeTrpcContext["fileExchangeApi"]>["resolveOutboxPackageForStream"]>
+			>;
+			try {
+				pkg = await ctx.fileExchangeApi.resolveOutboxPackageForStream({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					taskId,
+					packageId,
+				});
+			} catch (error) {
+				recordAudit("failed", "NOT_FOUND");
+				writeJson(response, 404, { error: error instanceof Error ? error.message : String(error) });
+				return;
+			}
+			const preStreamAuthRecheck = abortedByGrantRevocation
+				? null
+				: await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (response.destroyed) {
+				recordAudit("failed", abortedByGrantRevocation ? "GRANT_REVOKED_OR_DOWNGRADED" : "CLIENT_DISCONNECTED");
+				return;
+			}
+			if (
+				abortedByGrantRevocation ||
+				!preStreamAuthRecheck?.authenticated ||
+				!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(preStreamAuthRecheck.principal.permissionLevel, "read")
+			) {
+				recordAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+				writeJson(response, 403, { error: "访问授权在开流前已撤销。" });
+				return;
+			}
+			const range = parseSingleByteRangeHeader(request.headers.range, pkg.byteLength);
+			if (range.status === 416) {
+				recordAudit("failed", "RANGE_NOT_SATISFIABLE");
+				response.writeHead(416, {
+					"Content-Type": "application/json; charset=utf-8",
+					"Content-Range": `bytes */${pkg.byteLength}`,
+					"Cache-Control": "no-store",
+				});
+				response.end(JSON.stringify({ error: "请求的字节范围超出 Outbox 包长度。" }));
+				return;
+			}
+			const encodedManifest = Buffer.from(JSON.stringify(pkg.manifest), "utf8").toString("base64url");
+			const contentLength = pkg.byteLength === 0 ? 0 : range.end - range.start + 1;
+			response.writeHead(pkg.byteLength === 0 ? 200 : range.status, {
+				"Content-Type": "application/vnd.kanban.file-exchange-archive",
+				"Content-Length": String(contentLength),
+				"Accept-Ranges": "bytes",
+				"Cache-Control": "no-store",
+				"Content-Encoding": "identity",
+				[PEER_FILE_EXCHANGE_FORMAT_HEADER]: pkg.format,
+				[PEER_FILE_EXCHANGE_SHA256_HEADER]: pkg.payloadSha256,
+				...(encodedManifest.length <= 12 * 1024 ? { [PEER_FILE_EXCHANGE_MANIFEST_HEADER]: encodedManifest } : {}),
+				...(pkg.byteLength > 0 && range.status === 206
+					? { "Content-Range": `bytes ${range.start}-${range.end}/${pkg.byteLength}` }
+					: {}),
+			});
+			if (request.method === "HEAD" || pkg.byteLength === 0) {
+				response.end();
+				recordAudit("succeeded", null);
+				return;
+			}
+			const stream = createReadStream(pkg.payloadPath, { start: range.start, end: range.end });
+			activeReadStream = stream;
+			let completedNormally = false;
+			if (abortedByGrantRevocation) {
+				stream.destroy();
+				if (!response.destroyed) response.destroy();
+			} else {
+				await new Promise<void>((resolveStream, rejectStream) => {
+					const onClose = () => {
+						if (!stream.destroyed) stream.destroy();
+						resolveStream();
+					};
+					response.once("close", onClose);
+					response.once("finish", () => {
+						completedNormally = true;
+						response.off("close", onClose);
+						resolveStream();
+					});
+					stream.once("error", (streamError) => {
+						response.off("close", onClose);
+						rejectStream(streamError);
+					});
+					stream.pipe(response);
+				});
+			}
+			if (abortedByGrantRevocation) {
+				recordAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+			} else if (completedNormally) {
+				recordAudit("succeeded", null);
+			} else {
+				recordAudit("failed", "CLIENT_DISCONNECTED");
+			}
+		} catch (error) {
+			recordAudit("failed", "INTERNAL_SERVER_ERROR");
+			deps.warn(`对端入口 Outbox 流拉取失败：${error instanceof Error ? error.message : String(error)}`);
+			if (!response.headersSent) writeJson(response, 500, { error: "Internal error" });
+			else if (!response.destroyed) response.end();
+		} finally {
+			untrackStream?.();
+		}
+	};
+
+	// 跨实例单文件下载（read 档）：从受管 Task Inbox / Task Outbox / Workspace Inbox 读取指定文件供聚合方浏览器下载。
+	const handleFileExchangeEntryFileRequest = async (
+		request: IncomingMessage,
+		response: ServerResponse,
+		requestUrl: URL,
+	): Promise<void> => {
+		let auditContext: {
+			principal: PeerKanbanInstanceAccessorPrincipal;
+			workspaceId: string | null;
+			taskId: string | null;
+		} | null = null;
+		const recordAudit = (outcome: "succeeded" | "failed", failureCode: string | null) => {
+			if (!auditContext) return;
+			recordPeerKanbanInstanceIngressAccess({
+				grantId: auditContext.principal.grantId,
+				accessorPersistentKanbanInstanceId: auditContext.principal.accessorPersistentKanbanInstanceId,
+				accessorDisplayName: auditContext.principal.accessorDisplayName,
+				grantedPermissionLevel: auditContext.principal.permissionLevel,
+				event: "procedure_call",
+				procedurePath: "fileExchange.peerEntryFileDownload",
+				workspaceId: auditContext.workspaceId,
+				taskId: auditContext.taskId,
+				claimIds: [],
+				forwardedActorAsDeclaredByAccessor: null,
+				outcome,
+				failureCode,
+				terminalChannel: null,
+				terminalInboundByteCount: null,
+			});
+		};
+		let untrackStream: (() => void) | null = null;
+		let activeReadStream: ReturnType<typeof createReadStream> | null = null;
+		let cleanupExtracted: (() => Promise<void>) | null = null;
+		let abortedByGrantRevocation = false;
+		const extraction = new AbortController();
+		const abortExtraction = () => extraction.abort();
+		response.once("close", abortExtraction);
+		try {
+			const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (!authentication.authenticated) {
+				writeJson(response, authentication.httpStatus, { error: authentication.message });
+				return;
+			}
+			const { principal } = authentication;
+			const rawWorkspaceHeader = Array.isArray(request.headers["x-kanban-workspace-id"])
+				? request.headers["x-kanban-workspace-id"][0]
+				: request.headers["x-kanban-workspace-id"];
+			auditContext = {
+				principal,
+				workspaceId: rawWorkspaceHeader?.trim() || null,
+				taskId: requestUrl.searchParams.get("taskId")?.trim() || null,
+			};
+			if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, [])) {
+				recordAudit("failed", "PROTOCOL_VERSION_MISMATCH");
+				writeJson(response, 426, {
+					error: "来访实例与本实例的跨实例协议版本不一致；请把两台设备升级到相同版本。",
+					owningPeerProtocolVersion: PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+				});
+				return;
+			}
+			if (request.method !== "GET" && request.method !== "HEAD") {
+				recordAudit("failed", "METHOD_NOT_ALLOWED");
+				writeJson(response, 405, { error: "只支持 GET 或 HEAD 下载单文件。" });
+				return;
+			}
+			if (
+				principal.accessorPersistentKanbanInstanceId === null ||
+				!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "read")
+			) {
+				recordAudit("failed", "PERMISSION_DENIED");
+				writeJson(response, 403, { error: "当前访问令牌未完成握手或权限不足。" });
+				return;
+			}
+			untrackStream = trackLiveMaterialStream(principal.grantId, {
+				minimumPermission: "read",
+				kind: "download",
+				abort: () => {
+					abortedByGrantRevocation = true;
+					abortExtraction();
+					if (activeReadStream && !activeReadStream.destroyed) activeReadStream.destroy();
+					if (response.headersSent && !response.destroyed) response.destroy();
+				},
+			});
+			const scopeRaw = requestUrl.searchParams.get("scope");
+			const entryId = requestUrl.searchParams.get("entryId")?.trim() ?? "";
+			const relativePath = requestUrl.searchParams.get("file")?.trim() ?? "";
+			const taskId = requestUrl.searchParams.get("taskId")?.trim() || null;
+			if (
+				(scopeRaw !== "task_inbox" && scopeRaw !== "task_outbox" && scopeRaw !== "workspace_inbox") ||
+				!entryId ||
+				!relativePath
+			) {
+				recordAudit("failed", "INVALID_ENTRY_FILE_PARAMETERS");
+				writeJson(response, 400, { error: "缺少合法的 scope、entryId 或 file 参数。" });
+				return;
+			}
+			const ctx = await deps.createTrpcContextForPeerKanbanInstanceAccessor(request, principal);
+			if (!ctx.workspaceScope) {
+				recordAudit("failed", "MISSING_WORKSPACE_SCOPE");
+				writeJson(response, 400, { error: "缺少有效的项目作用域头 x-kanban-workspace-id。" });
+				return;
+			}
+			auditContext = {
+				principal,
+				workspaceId: ctx.workspaceScope.workspaceId,
+				taskId,
+			};
+			if (!ctx.fileExchangeApi) {
+				recordAudit("failed", "SERVICE_UNAVAILABLE");
+				writeJson(response, 503, { error: "文件交换服务未启动。" });
+				return;
+			}
+			let resolved: Awaited<
+				ReturnType<NonNullable<RuntimeTrpcContext["fileExchangeApi"]>["resolveEntryFileForDownload"]>
+			>;
+			try {
+				resolved = await ctx.fileExchangeApi.resolveEntryFileForDownload({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					scope: scopeRaw,
+					taskId,
+					entryId,
+					relativePath,
+					peerGrantIdFilter: principal.grantId,
+					metadataOnly: request.method === "HEAD",
+					signal: extraction.signal,
+				});
+				cleanupExtracted = resolved.cleanup;
+			} catch (error) {
+				if (abortedByGrantRevocation || extraction.signal.aborted) {
+					recordAudit("failed", abortedByGrantRevocation ? "GRANT_REVOKED_OR_DOWNGRADED" : "CLIENT_DISCONNECTED");
+					if (!response.destroyed) writeJson(response, 403, { error: "传输已中止。" });
+					return;
+				}
+				if (error instanceof Error && "code" in error && error.code === "OUTBOX_DOWNLOAD_BUSY") {
+					recordAudit("failed", "OUTBOX_DOWNLOAD_BUSY");
+					writeJson(response, 503, { error: error.message });
+					return;
+				}
+				if (error instanceof FileExchangePolicyError) {
+					recordAudit("failed", "POLICY_REJECTED");
+					writeJson(response, 422, { error: error.message });
+					return;
+				}
+				const errMsg = error instanceof Error ? error.message : String(error);
+				if (errMsg.includes("无权")) {
+					recordAudit("failed", "PERMISSION_DENIED");
+					writeJson(response, 403, { error: errMsg });
+					return;
+				}
+				recordAudit("failed", "NOT_FOUND");
+				writeJson(response, 404, { error: errMsg });
+				return;
+			}
+			// 开流及写响应头前二次复核撤权状态与实时鉴权（覆盖解压期间撤权或外部改盘撤权，且阻断 HEAD/0 字节误返回 200）。
+			const preStreamAuthRecheck = abortedByGrantRevocation
+				? null
+				: await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (response.destroyed || extraction.signal.aborted) {
+				recordAudit("failed", abortedByGrantRevocation ? "GRANT_REVOKED_OR_DOWNGRADED" : "CLIENT_DISCONNECTED");
+				return;
+			}
+			if (
+				abortedByGrantRevocation ||
+				!preStreamAuthRecheck?.authenticated ||
+				!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(preStreamAuthRecheck.principal.permissionLevel, "read")
+			) {
+				recordAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+				writeJson(response, 403, { error: "访问授权在开流前已撤销。" });
+				return;
+			}
+			const range = parseSingleByteRangeHeader(request.headers.range, resolved.byteLength);
+			if (range.status === 416) {
+				recordAudit("failed", "RANGE_NOT_SATISFIABLE");
+				response.writeHead(416, {
+					"Content-Type": "application/json; charset=utf-8",
+					"Content-Range": `bytes */${resolved.byteLength}`,
+					"Cache-Control": "no-store",
+				});
+				response.end(JSON.stringify({ error: "请求的字节范围超出文件长度。" }));
+				return;
+			}
+			const encodedFileName = encodeURIComponent(resolved.fileName);
+			const asciiFallbackName = resolved.fileName.replace(/[^\x20-\x7e]/gu, "_").replace(/["\\]/gu, "_");
+			const contentLength = resolved.byteLength === 0 ? 0 : range.end - range.start + 1;
+			response.writeHead(resolved.byteLength === 0 ? 200 : range.status, {
+				"Content-Type": "application/octet-stream",
+				"Content-Length": String(contentLength),
+				"Content-Disposition": `attachment; filename="${asciiFallbackName}"; filename*=UTF-8''${encodedFileName}`,
+				"X-Content-Type-Options": "nosniff",
+				"Accept-Ranges": "bytes",
+				"Cache-Control": "no-store",
+				"Content-Encoding": "identity",
+				[PEER_FILE_EXCHANGE_SHA256_HEADER]: resolved.sha256,
+				...(resolved.byteLength > 0 && range.status === 206
+					? { "Content-Range": `bytes ${range.start}-${range.end}/${resolved.byteLength}` }
+					: {}),
+			});
+			if (request.method === "HEAD" || resolved.byteLength === 0) {
+				response.end();
+				recordAudit("succeeded", null);
+				return;
+			}
+			const stream = createReadStream(resolved.filePath, { start: range.start, end: range.end });
+			activeReadStream = stream;
+			let completedNormally = false;
+			if (abortedByGrantRevocation) {
+				stream.destroy();
+				if (!response.destroyed) response.destroy();
+			} else {
+				await new Promise<void>((resolveStream, rejectStream) => {
+					const onClose = () => {
+						if (!stream.destroyed) stream.destroy();
+						resolveStream();
+					};
+					response.once("close", onClose);
+					response.once("finish", () => {
+						completedNormally = true;
+						response.off("close", onClose);
+						resolveStream();
+					});
+					stream.once("error", (streamError) => {
+						response.off("close", onClose);
+						rejectStream(streamError);
+					});
+					stream.pipe(response);
+				});
+			}
+			if (abortedByGrantRevocation) {
+				recordAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+			} else if (completedNormally) {
+				recordAudit("succeeded", null);
+			} else {
+				recordAudit("failed", "CLIENT_DISCONNECTED");
+			}
+		} catch (error) {
+			recordAudit("failed", "INTERNAL_SERVER_ERROR");
+			deps.warn(`对端入口单文件下载失败：${error instanceof Error ? error.message : String(error)}`);
+			if (!response.headersSent) writeJson(response, 500, { error: "Internal error" });
+			else if (!response.destroyed) response.end();
+		} finally {
+			untrackStream?.();
+			response.off("close", abortExtraction);
+			if (cleanupExtracted) {
+				await cleanupExtracted().catch(() => undefined);
+			}
+		}
+	};
+
+	const requestListener = (request: IncomingMessage, response: ServerResponse) => {
+		let parsedUrl: URL;
+		try {
+			parsedUrl = new URL(request.url ?? "/", "http://localhost");
 		} catch {
 			writeJson(response, 400, { error: "Malformed request URL." });
 			return;
 		}
+		const { pathname } = parsedUrl;
 		if (pathname.startsWith(PEER_VISUALIZATION_INGRESS)) {
 			void readVisualizationResource(request, response, pathname);
 			return;
 		}
 		if (pathname.startsWith(PEER_TASK_RELEASE_BINARY_MATERIAL_STREAM_PATH_PREFIX)) {
 			void handleBinaryMaterialStreamRequest(request, response, pathname);
+			return;
+		}
+		if (pathname === PEER_FILE_EXCHANGE_INBOUND_PATH) {
+			void handleFileExchangeInboundRequest(request, response);
+			return;
+		}
+		if (pathname.startsWith(PEER_FILE_EXCHANGE_OUTBOX_STREAM_PATH_PREFIX)) {
+			void handleFileExchangeOutboxStreamRequest(request, response, pathname);
+			return;
+		}
+		if (pathname === PEER_FILE_EXCHANGE_ENTRY_FILE_PATH) {
+			void handleFileExchangeEntryFileRequest(request, response, parsedUrl);
 			return;
 		}
 		compressedTrpcRequestListener(request, response);
@@ -640,6 +1498,16 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			...liveStateStreamSocketsByGrantId.keys(),
 			...liveMaterialStreamsByGrantId.keys(),
 		]);
+		let cachedLocalSettingsForFileExchange: PeerKanbanInstanceAccessLocalSettings | null | undefined;
+		const readLocalSettingsOnce = async (): Promise<PeerKanbanInstanceAccessLocalSettings | null> => {
+			if (cachedLocalSettingsForFileExchange !== undefined) return cachedLocalSettingsForFileExchange;
+			try {
+				cachedLocalSettingsForFileExchange = await readPeerKanbanInstanceAccessLocalSettings();
+			} catch {
+				cachedLocalSettingsForFileExchange = null;
+			}
+			return cachedLocalSettingsForFileExchange;
+		};
 		for (const grantId of grantIds) {
 			let grant: Awaited<ReturnType<typeof findIssuedPeerKanbanInstanceAccessGrantById>> = null;
 			try {
@@ -682,7 +1550,8 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 					if (
 						isGrantActive &&
 						grant &&
-						doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, handle.minimumPermission)
+						doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, handle.minimumPermission) &&
+						(handle.kind !== "inbound" || (await readLocalSettingsOnce())?.acceptsPeerFileTransfers)
 					)
 						continue;
 					handle.abort();
@@ -760,6 +1629,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				grantedPermissionLevel: grant.permissionLevel,
 				acceptsNewTasksFromPeerInstances: localSettings.acceptsNewTasksFromPeerInstances,
 				releasesTasksToPeerInstances: localSettings.releasesTasksToPeerInstances,
+				acceptsPeerFileTransfers: localSettings.acceptsPeerFileTransfers,
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
 				supportsTaskEvidenceSearch: true,
@@ -797,6 +1667,12 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		await Promise.all([
 			new Promise<void>((resolveClose) => {
 				stopping.server.close(() => resolveClose());
+				// HTTP 请求体可能已收完，关闭 socket 之外也要让待落盘的接收任务看到中止标记。
+				for (const streams of liveMaterialStreamsByGrantId.values()) {
+					for (const handle of streams) handle.abort();
+				}
+				liveMaterialStreamsByGrantId.clear();
+				stopLiveConnectionGrantRecheckWhenIdle();
 				// server.close 要等所有连接结束，而已升级成 WebSocket 的连接不在 closeAllConnections 的管辖内：
 				// 逐个销毁，否则换监听会被一条开着的终端连接卡住，入口在此期间整体不可用。
 				for (const socket of socketsToClose) socket.destroy();
@@ -856,7 +1732,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		let materialStreamCount = 0;
 		for (const [grantId, streams] of liveMaterialStreamsByGrantId) {
 			if (streams.size === 0) continue;
-			const materials = [...streams].filter((stream) => stream.minimumPermission === "operate").length;
+			const materials = [...streams].filter((stream) => stream.kind !== "visualization").length;
 			if (!materials) continue;
 			materialStreamCount += materials;
 			ensureGrantEntry(grantId).materialStreamCount = materials;
@@ -924,6 +1800,9 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				lastObservedLocalPeerAccessPolicySignature = nextPolicySignature;
 				if (policyChanged && liveStateStreamSocketsByGrantId.size > 0) {
 					deps.onPeerAccessSettingsChanged?.();
+				}
+				if (policyChanged && liveMaterialStreamsByGrantId.size > 0) {
+					await disconnectLiveConnectionsNoLongerPermittedByTheirGrant();
 				}
 			}
 			return active?.listener ?? null;
