@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { displayTrialNotice, isTrialNotice, TrialBar, useTrialMessageGuard } from "./trial";
+import { TrialBar, useTrialMessageGuard } from "./trial";
 
 const rpc = vi.hoisted(() => ({ status: vi.fn(), act: vi.fn(), renew: vi.fn(async () => null) }));
 vi.mock("@/runtime/trpc-client", () => ({
@@ -59,17 +59,6 @@ function button(name: string) {
 	if (!b) throw Error(`缺少按钮 ${name}`);
 	return b;
 }
-it("兼认旧服务端的系统提示，显示新名称，不改其他消息", () => {
-	const legacy = "这张卡现在由助理管，要直接跟它说话，先结束试用。";
-	expect(isTrialNotice(legacy)).toBe(true);
-	expect(isTrialNotice("这张卡现在由助理管")).toBe(true);
-	const shown = displayTrialNotice(legacy);
-	expect(displayTrialNotice("这张卡现在由助理管。")).toBe(shown);
-	expect(shown).toContain("全局 Agent");
-	expect(shown).not.toContain("助理");
-	expect(isTrialNotice(shown)).toBe(true);
-	expect(displayTrialNotice("任务上有其他消息。")).toBe("任务上有其他消息。");
-});
 it("默认没有试用控制项", async () => {
 	rpc.status.mockResolvedValue(null);
 	await act(async () => root.render(<TrialBar />));

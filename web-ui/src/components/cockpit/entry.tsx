@@ -9,17 +9,6 @@ import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 
 export class SessionExpired extends Error {}
 
-/** 只转换看板生成的角色和状态标签，不应用到用户引文、问题或评论。 */
-export function cockpitLabel(text: string) {
-	return text === "助理" ? "全局 Agent" : text.replace(/^助理判断 · /u, "全局 Agent 判断 · ");
-}
-
-export function cockpitEvidenceText(source: string, part: { partId: string; text: string }) {
-	return source === "conflict" && part.partId === "count"
-		? part.text.replace(" · 助理 ", " · 全局 Agent ")
-		: part.text;
-}
-
 export async function cockpitClient(renew = false) {
 	if (renew) {
 		const status = await fetch("/api/passcode/status", { credentials: "same-origin", cache: "no-store" });

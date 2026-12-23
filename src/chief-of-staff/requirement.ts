@@ -8,8 +8,10 @@ const recall =
 	/^(?:请|帮我|请帮我|我想)?(?:查一下|查查|查找|查询|搜一下|搜索|看一下|看看|列出|找回|回顾|告诉我|核实一下)|^(?:我|我们)?(?:以前|之前|当时|原来).*(?:怎么|哪|什么|吗|是否|过没|[?？])/u;
 const change =
 	/我改主意|改[成为]|换成|调整[为成]|(?:请|现在|还是|只|先|要|别|再)改|^(?:请)?(?:取消|作废|撤回|撤销)|(?:现在|以后|今后|这次)只/u;
+const disclaimer =
+	/举例|打比方|比如说|引用|[他她]说|有人说|不是让|(?:别|(?<!要)不要|不用|不必|不需要|不是要)(?:改|撤|取消)|不撤|不取消/u;
 const ambiguity =
-	/举例|打比方|比如说|引用|[他她]说|有人说|假设|要不要|先别改|不是让|不要撤|不撤|别取消|不取消|其[他余]不变|剩下的照旧|同上|按刚才|按原来|还是原|除此之外|^(?:就|改成|换成|按|用)?(?:那个|那种|那样|另一个)[。！!]?$/u;
+	/假设|要不要|其[他余]不变|剩下的照旧|同上|按刚才|按原来|还是原|除此之外|^(?:就|改成|换成|按|用)?(?:那个|那种|那样|另一个)[。！!]?$/u;
 const acknowledgement =
 	/^(?:好的?|行|可以|没问题|就这样|对的?|是的?|嗯+|收到|同意|都可[以]?|就按这个|没错|确认|继续|开始吧?|照做|ok|yes)[啊呀吧了。！!.，,～~\s]*$/iu;
 const mixed =
@@ -26,13 +28,86 @@ export function needsContext(text: string) {
 	);
 }
 
-export const clarification =
-	"还没有确认改口。请在原讨论里用一条消息写清新的完整要求，把问题、引述和改动分开；若不改，请明确说「要求不变」。";
+export const clarification = "还没有确认改口。请核对要改动的内容，若不改，可以直接说「要求不变」。";
 
-/** 避免把“显示哪里失败”等陈述误作问句。询问历史与要求变更混在一起时先回问。 */
+const asks = /[?？]|(?:吗|么|是不是|好不好|行不行)[。！!]?$/u;
+/** 仅给无改动的普通讨论使用。征求意见的口吻也可能是在追问记录或现状。 */
+export function asksOpinion(text: string): boolean {
+	const value = text.trim();
+	if (
+		history.test(value) ||
+		change.test(value) ||
+		recall.test(value) ||
+		/上次|曾经|记录|已经|是否已|有没有|哪天|何时|什么时候|多少|在哪|哪里|谁|(?:上线|部署|生效|完成|通过|发布)(?:了|过)?(?:吗|么|没)/u.test(
+			value,
+		)
+	)
+		return false;
+	return /你觉得|你认为|你建议|你怎么看|有(?:什么|何|哪些)(?:建议|想法|看法)|给(?:我)?(?:点|些|一些)(?:建议|思路)|帮(?:我|忙)想(?:想|一想)|(?:要|应当|应该|需要)注意(?:什么|哪些)|你理解|你明白|聊聊|你在吗/u.test(
+		value,
+	);
+}
+/** 附问必须逐字来自本条消息的一端，不能把句中的否定、主语或条件偷偷删掉。 */
+export function splitQuestion(text: string, reading: Interpretation) {
+	const stripThanks = (value: string) =>
+		value
+			.trim()
+			.replace(/(?:[，,]\s*)?(?:多谢|谢谢|辛苦了)[！!。]*$/u, "")
+			.trim();
+	const question = stripThanks(("question" in reading && reading.question) || "");
+	const value = stripThanks(text);
+	if (
+		!question ||
+		(!asks.test(question) &&
+			!recall.test(question) &&
+			!/^(?:另外|再|也|顺便|还有|帮我|请|接下来)|进度|进展|做到哪|查一下|还有什么|怎么样|结果如何/u.test(question))
+	)
+		return;
+	const boundary = /[，,。；;!?？！\n]/u;
+	const head = value.startsWith(question);
+	if (!head && !value.endsWith(question)) return;
+	const left = head ? question : value.slice(0, -question.length).trim();
+	const right = head ? value.slice(question.length).trim() : question;
+	if (!boundary.test(left.slice(-1)) && !boundary.test(right[0] ?? "")) return;
+	const statement = (head ? right : left).replace(/^[，,。；;!?？！\s]+|[，,；;\s]+$/gu, "");
+	if (!statement || asks.test(statement)) return;
+	return { statement, question };
+}
+
+/** 明确的附问单独查证，决定仍引用真实整条输入。禁止把拆出的片段冒充整条键入。 */
 export function classify(text: string, reading: Interpretation, bound: boolean): Interpretation {
 	const value = text.trim();
-	const question = /[?？]|(?:吗|么|是不是|好不好|行不行)[。！!]?$/u.test(value);
+	const question = asks.test(value);
+	const hypothetical =
+		question &&
+		/^(?:请问|想了解|我想知道)?(?:如果|假如|假设|要是|万一|倘若)/u.test(value) &&
+		!/[？?。！!]\s*\S/u.test(value);
+	// 未跟进卡时，判读模型还没看过目录，不能凭“与当前讨论无关”排除查证。
+	if (question && reading.kind === "unrelated" && asksOpinion(value)) return reading;
+	if (hypothetical || (!bound && (question || (reading.kind === "lookup" && recall.test(value)))))
+		return reading.kind === "lookup" ? reading : { kind: "lookup", terms: [] };
+	const parts = bound && splitQuestion(text, reading);
+	// 先排除单句假设，再按原文边界核实附问。附问里的历史词不影响改动待确认状态。
+	if (parts && reading.kind === "clarify") return reading;
+	if (parts && (reading.kind === "revise" || reading.kind === "withdraw")) {
+		const { statement } = parts;
+		// 连在同一句里的反问可能修饰整条要求。独立附问的假设只影响附问，否定和转述仍查全文。
+		const separate = /[。！？!?]$/u.test(value.startsWith(parts.question) ? parts.question : statement);
+		if (
+			reading.quote !== text ||
+			needsContext(statement) ||
+			disclaimer.test(value) ||
+			/^(?:要不要|能不能|可不可以|是不是|行不行|好不好|可以吗)(?:这样|这么|改|做|办|调整)*[呢吗吧？?。!！\s]*$/u.test(
+				parts.question,
+			) ||
+			ambiguity.test(separate ? statement : value) ||
+			/^(?:[“「『"]|如果|假如|要是|能否|可否|是否|假如说|万一|假使)/u.test(statement) ||
+			/^(?:请问|怎么|为什么|有没|能不能|先前|原先|以往|以前|之前|当时|过去|记得)/u.test(statement) ||
+			(reading.kind === "withdraw" && !/(撤销|撤回|取消|作废|废止)/u.test(statement))
+		)
+			return { kind: "clarify" };
+		return { kind: reading.kind, quote: text };
+	}
 	const historical = recall.test(value) && history.test(value);
 	const changing = change.test(value);
 	if (reading.kind === "continue" && !question && !historical && !changing) return reading;
@@ -52,6 +127,7 @@ export function classify(text: string, reading: Interpretation, bound: boolean):
 	if (reading.kind === "revise" || reading.kind === "withdraw" || reading.kind === "issue") {
 		if (
 			question ||
+			disclaimer.test(value) ||
 			ambiguity.test(value) ||
 			/^[“「『"]/u.test(value) ||
 			!reading.quote.trim() ||

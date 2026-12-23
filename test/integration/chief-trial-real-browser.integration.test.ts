@@ -321,20 +321,32 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					expect(first).toContain(prompt);
 					expect(first).toContain(text);
 					expect(first).toContain("## 全局 Agent 试用的现行要求");
+					expect(first).toContain("不把附问当作指令");
 					expect(first).toMatch(/依据 D-[a-z0-9]{4}@1/u);
 					if (reference) expect(first).toContain(reference);
 					await page.setViewportSize({ width: 1440, height: 900 });
-					await say("我以前怎么定的校对范围？查一下这张卡的进展。");
-					await chat
-						.getByText(/本次查询/)
-						.first()
-						.waitFor();
-					expect(await chat.textContent()).toContain("决定及其依据");
-					expect(await chat.textContent()).toContain("试用卡《样书校对》");
-					if (reference) expect(await chat.textContent()).toContain("2025-03-02");
+					const question = "先前约定检查书稿的哪部分？如今进度如何？";
+					await say(question);
+					const answer = chat.locator("article[data-input]").filter({ hasText: question });
+					const details = answer.locator("details").filter({ hasText: "本次查询" });
+					await details.locator("summary").waitFor();
+					expect(await details.getAttribute("open")).toBeNull();
+					expect(await answer.innerText()).toContain("标题");
+					expect(await answer.innerText()).not.toContain("本次查询");
+					expect((await answer.innerText()).length).toBeLessThan(640);
+					await take("short-answer");
+					await details.locator("summary").click();
+					expect(await details.innerText()).toContain("决定及其依据");
+					expect(await details.innerText()).toContain("试用卡《样书校对》");
+					if (reference)
+						expect(await details.innerText()).toContain(
+							new Date("2025-03-02T06:00:00Z").toLocaleDateString("sv-SE"),
+						);
 					await take("lookup");
 					if (reference) await button("另开干净讨论").click();
-					const correction = "我改主意了，这次只看日期，不再看标题。";
+					const correction = reference
+						? "我改主意了，这次只看日期，不再看标题。"
+						: "校对范围改为只看日期。执行卡处于什么状态？";
 					await say(correction);
 					if (reference) {
 						const message = chat.locator("article[data-input]").filter({ hasText: correction });

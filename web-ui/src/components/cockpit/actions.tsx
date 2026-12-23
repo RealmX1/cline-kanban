@@ -9,7 +9,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
-import { cockpitClient, cockpitEvidenceText, cockpitLabel } from "./entry";
+import { cockpitClient } from "./entry";
 import { QuestionNote, QuestionOptions } from "./question";
 import { accessLost, confirmAccess, hasPendingSubmission, type OnChange, requestKey, useRequest } from "./request";
 
@@ -519,7 +519,7 @@ export function CockpitActions({
 								旧版 ·{" "}
 							</a>
 						) : null}
-						{c.seenStatus && c.seenStatus !== item.sourceStatus ? `当时${cockpitLabel(c.seenStatus)} · ` : null}
+						{c.seenStatus && c.seenStatus !== item.sourceStatus ? `当时${c.seenStatus} · ` : null}
 						{c.point && `图中 ${Math.round(c.point.x * 100)}%, ${Math.round(c.point.y * 100)}% · `}
 						{c.partId && c.revision !== item.revision
 							? "原件位置"
@@ -566,7 +566,7 @@ export function CockpitActions({
 				<DialogHeader title={editing === "hold" ? "什么时候再看？" : `评论 · ${selectedPart?.label ?? "整件事"}`} />
 				<DialogBody className="space-y-4">
 					<p className="line-clamp-3 text-sm text-text-secondary">
-						{reply?.text ?? (selectedPart ? cockpitEvidenceText(item.source, selectedPart) : item.headline)}
+						{reply?.text ?? selectedPart?.text ?? item.headline}
 					</p>
 					{editing === "hold" ? (
 						<>

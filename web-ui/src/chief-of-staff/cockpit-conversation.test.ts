@@ -90,3 +90,20 @@ it("原话核对走试用入口，只传原输入号和版本，拒绝或失联�
 	expect(api.issue).not.toHaveBeenCalled();
 	expect(api.send).not.toHaveBeenCalled();
 });
+it.each(["confirmChange", "keepChange"] as const)("选择 %s 只回传原消息和选项标识，不带提案或原文", async (action) => {
+	const decide = transport.decideChange;
+	if (!decide) throw Error("缺少确认入口");
+	const choice = { action, inputId: "original", revision: "version", selectionId: "selection" };
+	const fromSnapshot = { ...choice, expected: "old", proposal: "加上色标。" };
+	api.act
+		.mockResolvedValueOnce({})
+		.mockRejectedValueOnce(Object.assign(new TRPCClientError("诊断"), { data: { code: "PRECONDITION_FAILED" } }))
+		.mockRejectedValueOnce(failure(403));
+	await decide(fromSnapshot);
+	await expect(decide(fromSnapshot)).rejects.toBeInstanceOf(StaleReference);
+	await expect(decide(fromSnapshot)).rejects.toBeInstanceOf(BrowserAccessLost);
+	expect(api.act.mock.calls.map(([input]) => input)).toEqual([choice, choice, choice]);
+	expect(api.act.mock.calls[0]?.[1].context).toEqual({ sendAsIndependentHttpRequest: true });
+	expect(api.send).not.toHaveBeenCalled();
+	expect(api.issue).not.toHaveBeenCalled();
+});

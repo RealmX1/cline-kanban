@@ -1,7 +1,14 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { BrowserAccessLost, ConversationPanel, RejectedInput, StaleReference } from "./conversation-panel";
+import {
+	BrowserAccessLost,
+	ConversationPanel,
+	type ConversationTransport,
+	RejectedInput,
+	type Snapshot,
+	StaleReference,
+} from "./conversation-panel";
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -910,6 +917,176 @@ it("抽屉隐藏时接收的新引用在重新可见和简版加载后跟到底�
 	expect(top).toBe(height - viewport);
 	await act(async () => root.render(null));
 	expect(listeners.size).toBe(0);
+});
+
+const shortAnswer = "封底先用浅灰。标注还没有定。\n3 月 8 日「封底暂用浅灰。」";
+const materials = "本次查询（3 月 10 日）\n范围 · 样张\n\n本次查询（附录）\n印刷记录";
+const proposal = "样张加上色标。\n封底的右下角留空。";
+async function mountLookup(
+	decide?: NonNullable<ConversationTransport["decideChange"]>,
+	wait: ConversationTransport["wait"] = () => new Promise<string>(() => {}),
+) {
+	const pendingChange: NonNullable<Snapshot["messages"][number]["pendingChange"]> = {
+		revision: "current",
+		expected: "prior",
+		selectionId: "choice",
+		proposal,
+	};
+	const base = {
+		recordedAt: 1,
+		text: "封底定了什么颜色？",
+		composed: false,
+		inputStatus: "completed" as const,
+		lookup: true as const,
+	};
+	const snapshot = vi.fn(async () => ({
+		cursor: pendingChange.result ? 5 : 4,
+		generation: pendingChange.result ? "two" : "one",
+		writable: true,
+		inputStatus: "not_found" as const,
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		messages: [
+			{ ...base, inputId: "old", reply: materials },
+			{ ...base, inputId: "plain", lookup: undefined, reply: `原样输出\n\n${materials}` },
+			{ ...base, inputId: "gap", reply: "这次未能读取样张。" },
+			{
+				...base,
+				inputId: "latest",
+				reply: `${shortAnswer}\n\n${materials}`,
+				pendingChange: decide ? { ...pendingChange } : undefined,
+			},
+		],
+	}));
+	const transport = {
+		snapshot,
+		wait,
+		send: vi.fn(),
+		stop: vi.fn(),
+		decideChange: vi.fn(decide),
+	};
+	await act(async () => root.render(<ConversationPanel embedded={transport} />));
+	const latest = container.querySelector<HTMLElement>('article[data-input="latest"]');
+	if (!latest) throw new Error("缺少最新回复");
+	return { ...transport, latest, pendingChange };
+}
+it("查询先显示短答和短引文，材料从首个标题折叠，展开时停在出处开头", async () => {
+	let resize = () => {};
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			constructor(update: () => void) {
+				resize = update;
+			}
+			observe() {}
+			disconnect() {}
+		},
+	);
+	const { latest } = await mountLookup();
+	const region = latest.closest<HTMLElement>(".overflow-y-auto");
+	const details = latest.querySelector("details");
+	if (!region || !details) throw new Error("缺少查询材料");
+	expect(details.open).toBe(false);
+	expect(details.querySelector("summary")?.textContent).toBe("查看出处和查询范围");
+	expect(details.previousElementSibling?.textContent).toBe(shortAnswer);
+	expect(container.querySelector('article[data-input="plain"]')?.textContent).toContain(`原样输出\n\n${materials}`);
+	expect(container.querySelector('article[data-input="gap"]')?.textContent).toContain("这次未能读取样张。");
+	expect(container.querySelectorAll("article details")).toHaveLength(2);
+	let height = 800;
+	Object.defineProperties(region, {
+		clientHeight: { value: 300 },
+		scrollHeight: { get: () => height },
+	});
+	act(() => resize());
+	const top = region.scrollTop;
+	expect(top).toBeGreaterThan(0);
+	act(() => details.querySelector("summary")?.click());
+	expect(details.open).toBe(true);
+	expect(details.querySelector("p")?.textContent).toBe(materials);
+	height += 900;
+	act(() => resize());
+	expect(region.scrollTop).toBe(top);
+});
+it("旧查询说明未保存单独回答，展开后可读到完整记录", async () => {
+	await mountLookup();
+	const old = container.querySelector<HTMLDetailsElement>('article[data-input="old"] details');
+	if (!old) throw new Error("缺少旧查询记录");
+	expect(old.open).toBe(false);
+	expect(old.previousElementSibling?.textContent).toBe("这条旧查询没有单独的回答，展开可查看当时的查询记录。");
+	act(() => old.querySelector("summary")?.click());
+	expect(old.open).toBe(true);
+	expect(old.querySelector("p")?.textContent).toBe(materials);
+});
+it.each([
+	["确认改动", "confirmChange", "已采用新要求。"],
+	["保持原要求", "keepChange", "已保留原要求。"],
+] as const)("%s 仅提交一次，响应丢失时从原消息恢复结果，并保留同一轮的短答", async (label, action, result) => {
+	const { latest, pendingChange, send, snapshot, decideChange } = await mountLookup(async () => {
+		pendingChange.result = result;
+		throw Error("回执丢失");
+	});
+	expect(latest.textContent).toContain("把这张卡的要求改成下面这句吗？");
+	expect(latest.textContent).toContain(proposal);
+	const buttons = [...latest.querySelectorAll("button")];
+	expect(buttons.map((b) => b.textContent)).toEqual(["确认改动", "保持原要求"]);
+	await act(async () => {
+		buttons.find((b) => b.textContent === label)?.click();
+		buttons.find((b) => b.textContent !== label)?.click();
+	});
+	expect(decideChange.mock.calls).toEqual([
+		[{ action, inputId: "latest", revision: "current", selectionId: "choice" }],
+	]);
+	expect(send).not.toHaveBeenCalled();
+	expect(snapshot).toHaveBeenCalledTimes(2);
+	expect(latest.textContent).toContain(shortAnswer);
+	expect(latest.textContent).toContain(result);
+	expect(latest.textContent).not.toContain("核对结果未知");
+	expect(latest.querySelector("button")).toBeNull();
+});
+it("其他操作使选择失效时，收到更新后从快照显示过期原因并移除按钮", async () => {
+	vi.useFakeTimers();
+	try {
+		let wake: (generation: string) => void = () => {};
+		const { latest, pendingChange, decideChange, snapshot } = await mountLookup(
+			async () => {},
+			() =>
+				new Promise<string>((resolve) => {
+					wake = resolve;
+				}),
+		);
+		expect(latest.querySelectorAll("button:enabled")).toHaveLength(2);
+		pendingChange.result = "要求已更新，这次选择已过期。";
+		await act(async () => {
+			wake("two");
+			await vi.advanceTimersByTimeAsync(1);
+		});
+		expect(snapshot).toHaveBeenCalledTimes(2);
+		expect(latest.textContent).toContain(pendingChange.result);
+		expect(latest.querySelector("button")).toBeNull();
+		expect(decideChange).not.toHaveBeenCalled();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+it("过期后禁用两种旧选择，重签后同一条提案可按新版本提交", async () => {
+	const { latest, pendingChange, ...transport } = await mountLookup(async () => {
+		throw new StaleReference("这次核对已过期，请查看当前试用状态。");
+	});
+	await act(async () => latest.querySelector("button")?.click());
+	expect(latest.textContent).toContain("这次核对已过期");
+	expect(latest.querySelectorAll("button:disabled")).toHaveLength(2);
+	expect(transport.decideChange).toHaveBeenCalledOnce();
+	pendingChange.revision = "renewed";
+	await act(async () => root.render(<ConversationPanel embedded={transport} />));
+	expect(latest.querySelectorAll("button:enabled")).toHaveLength(2);
+	await act(async () => latest.querySelector("button")?.click());
+	expect(transport.decideChange).toHaveBeenLastCalledWith({
+		action: "confirmChange",
+		inputId: "latest",
+		revision: "renewed",
+		selectionId: "choice",
+	});
 });
 
 async function mountOutsideTrial(reconsider: (inputId: string, revision: string) => Promise<void>) {

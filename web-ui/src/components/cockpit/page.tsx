@@ -32,7 +32,6 @@ import { useMedia } from "@/utils/react-use";
 import { CockpitActions, clearAnswerDrafts } from "./actions";
 import { Annotations } from "./annotations";
 import { ConversationDock, delivery } from "./conversation";
-import { cockpitEvidenceText, cockpitLabel } from "./entry";
 import { Context, type Mark, Original } from "./evidence";
 import { QuestionOptions } from "./question";
 import { accessLost, type OnChange, readCockpit } from "./request";
@@ -150,9 +149,7 @@ function Detail({
 			<div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 md:p-6">
 				<div className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
 					<span className="rounded bg-status-blue/10 px-2 py-1 font-medium text-status-blue">
-						{item.waitingOn && item.section === "pending"
-							? `在等${cockpitLabel(item.waitingOn)}`
-							: sections[item.section]}
+						{item.waitingOn && item.section === "pending" ? `在等${item.waitingOn}` : sections[item.section]}
 					</span>
 					<span>
 						{[
@@ -170,7 +167,7 @@ function Detail({
 				{item.historical && (
 					<div className="flex items-center gap-2 text-xs text-text-secondary">
 						<span>
-							{item.capabilities.includes("comment") ? "历史修订" : "只读"} · {cockpitLabel(item.sourceStatus)}
+							{item.capabilities.includes("comment") ? "历史修订" : "只读"} · {item.sourceStatus}
 						</span>
 						{(item.currentRevision || item.source === "decision") && (
 							<Button
@@ -202,7 +199,7 @@ function Detail({
 						<ClipboardCheck size={16} />
 						核验材料
 						<span className="ml-auto text-xs font-normal text-text-secondary">
-							{item.confidence ?? cockpitLabel(item.sourceStatus)}
+							{item.confidence ?? item.sourceStatus}
 						</span>
 					</h2>
 					{item.evidence.map((e) => (
@@ -239,7 +236,7 @@ function Detail({
 									].includes(e.partId) ? (
 										<EvidenceText text={e.text} />
 									) : (
-										<span className="whitespace-pre-wrap">{cockpitEvidenceText(item.source, e)}</span>
+										<span className="whitespace-pre-wrap">{e.text}</span>
 									)}
 									{e.originalKind && (
 										<Original
@@ -291,7 +288,7 @@ function Detail({
 					</p>
 					<p>原始发现　{item.detectedAt === null ? "未知" : new Date(item.detectedAt).toLocaleString()}</p>
 					<p>最早迹象　{item.earliestSignAt === null ? "未知" : new Date(item.earliestSignAt).toLocaleString()}</p>
-					<p>来源现状　{cockpitLabel(item.sourceStatus)}</p>
+					<p>来源现状　{item.sourceStatus}</p>
 				</details>
 			</div>
 			<div

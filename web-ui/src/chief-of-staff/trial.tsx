@@ -118,12 +118,8 @@ function useTrial(target?: Target) {
 
 export const trialManaged = "这张卡由全局 Agent 管理";
 const trialBlocked = `${trialManaged}。要直接给执行卡发消息，请先结束试用。`;
-// 保留旧服务端拒绝提示的识别。只转换系统提示，不改草稿、历史消息或用户原文。
-export function displayTrialNotice(text: string) {
-	return text.replace(/这张卡现在由助理管(?:[，,。 ]*要直接跟它说话[，,。 ]*先结束试用)?[，,。.!！]?/u, trialBlocked);
-}
 export function isTrialNotice(text?: string | null) {
-	return !!text && displayTrialNotice(text).includes(trialManaged);
+	return !!text && text.includes(trialManaged);
 }
 /** 保留草稿和终端。仅阻止任务页直接派送，用户可在原位拿回这张卡。 */
 export function useTrialMessageGuard(target: TaskMessageDraftTarget, notice?: string) {

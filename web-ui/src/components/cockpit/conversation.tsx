@@ -7,7 +7,6 @@ import { CockpitConversation, type ConversationReference } from "@/chief-of-staf
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { CockpitActions } from "./actions";
-import { cockpitLabel } from "./entry";
 import { accessLost, type OnChange, readCockpit } from "./request";
 
 type Subject = Omit<ConversationReference, "inputId">;
@@ -221,9 +220,9 @@ export function ConversationCard({
 						) : item.section === "review" ? (
 							"待核对"
 						) : item.section === "pending" && item.waitingOn ? (
-							`在等${cockpitLabel(item.waitingOn)}`
+							`在等${item.waitingOn}`
 						) : (
-							cockpitLabel(item.sourceStatus)
+							item.sourceStatus
 						)}
 						{item.historical && <span>历史修订</span>}
 						{delivery[item.deliveryOutcome] && (

@@ -8,7 +8,8 @@ import { LocalControl } from "../../../src/chair/local";
 import { trialStorage } from "../../../src/chief-of-staff/board-port";
 import { ConversationService, submission } from "../../../src/chief-of-staff/conversation";
 import { type HostOptions, launchHost, type TrialHost } from "../../../src/chief-of-staff/host";
-import { classify } from "../../../src/chief-of-staff/requirement";
+import { parseSelection } from "../../../src/chief-of-staff/native";
+import { classify, splitQuestion } from "../../../src/chief-of-staff/requirement";
 import { loadDecisionLedger } from "../../../src/user-intent-records/decision-ledger";
 import { createKanbanHostAccess } from "../../../src/user-intent-records/kanban-host-access";
 import { createRecordsStorage } from "../../../src/user-intent-records/records-storage";
@@ -458,6 +459,7 @@ it("历史问题不会写决定或清掉待澄清项。撤回后仍可查原话"
 	const question = await send(host, "我以前说过撤回目录吗？");
 	expect((await read()).decisions[0].currentVersion).toBe(1);
 	expect((await control.read()).inputs.find((i) => i.id === unsure)?.result).toBe("clarify");
+	expect((await host.connection.snapshot()).messages.find((m) => m.inputId === unsure)?.pendingChange).toBeUndefined();
 	const answered = (await host.connection.snapshot()).messages.find((m) => m.inputId === question);
 	expect(answered?.lookup).toBe(true);
 	expect(answered?.reply).toContain("只核对目录。");
@@ -603,4 +605,167 @@ it("重核传输失败不消费原按钮，恢复后仍按原号处理", async (
 	expect((await host.connection.snapshot()).messages.at(-1)?.outsideTrial?.result).toBeUndefined();
 	await host.reconsider(off, revision);
 	expect((await read()).decisions[0].currentVersion).toBe(2);
+});
+it("没有跟进卡时，询问规则能否执行只查证，不能当成首启要求", async () => {
+	const { launch, read } = await trial();
+	const host = await launch();
+	await send(host, "如果我改主意，排版规则还能生效吗？");
+	const last = (await host.connection.snapshot()).messages.at(-1);
+	expect(last?.lookup).toBe(true);
+	expect(await host.basis()).toBeNull();
+	expect((await read()).decisions).toHaveLength(0);
+});
+
+it("同一条中的独立改动按整条原话生效，附问可查且不签发第二份决定", async () => {
+	const { launch, activate, read, control } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const text = "改为只校对页眉。还能查到上一版吗？";
+	const id = await send(host, text);
+	const last = (await host.connection.snapshot()).messages.at(-1);
+	expect(last?.lookup).toBe(true);
+	expect(last?.reply).toContain("已按这句原话更新要求");
+	expect(last?.reply).toContain("本次查询");
+	expect(last?.pendingChange).toBeUndefined();
+	expect((await read()).decisions[0].versions[1]).toMatchObject({ content: text, status: "有效" });
+	expect((await control.read()).inputs.find((i) => i.id === id)?.result).toBe("revised");
+});
+
+it("改动不明确时先答附问。只消费一次原输入的本人选择，不以模型归纳代替键入", async () => {
+	const { launch, activate, read, storage } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const id = await send(host, "封面也算在内吧。校完了没有？");
+	const last = (await host.connection.snapshot()).messages.at(-1);
+	expect(last?.reply).toContain("本次查询");
+	const choice = last?.pendingChange;
+	if (!choice) throw Error("未显示候选要求");
+	expect(choice.proposal).toBe("校对目录和封面。");
+	await expect(host.confirmChange(id, choice.revision, randomUUID(), "session", true)).rejects.toThrow();
+	await expect(host.confirmChange(id, randomUUID(), choice.selectionId, "session", true)).rejects.toThrow();
+	await expect(host.confirmChange(id, choice.revision, choice.selectionId, "", true)).rejects.toThrow();
+	expect((await read()).decisions[0].currentVersion).toBe(1);
+	const click = () => host.confirmChange(id, choice.revision, choice.selectionId, "session", true);
+	const results = await Promise.allSettled([click(), click()]);
+	expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+	expect((await read()).decisions[0].versions[1]).toMatchObject({
+		content: choice.proposal,
+		status: "有效",
+		strength: "chosen_by_user",
+	});
+	expect((await loadUtteranceIndex(storage)).utterances.filter((u) => u.kind === "option_answer")).toHaveLength(1);
+	expect((await host.connection.snapshot()).messages.at(-1)?.pendingChange?.result).toContain("已按你确认");
+	await expect(click()).rejects.toThrow();
+});
+it("旧按钮不能修改后来的要求；保持原要求只解除点选这一条", async () => {
+	const { launch, activate, read, control } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const pending = async (text: string) => {
+		const id = await send(host, text);
+		const choice = (await host.connection.snapshot()).messages.at(-1)?.pendingChange;
+		if (!choice) throw Error("没有确认选项");
+		return {
+			id,
+			click: (accept: boolean) => host.confirmChange(id, choice.revision, choice.selectionId, "session", accept),
+		};
+	};
+	const a = await pending("封面也算。");
+	const b = await pending("封面也算在校对范围内吗，拿不准。");
+	await b.click(false);
+	const entries = (await control.read()).inputs;
+	expect(entries.find((i) => i.id === a.id)?.result).toBe("clarify");
+	expect(entries.find((i) => i.id === b.id)?.result).toBe("resolved");
+	await send(host, "改为只看页脚。");
+	await expect(a.click(true)).rejects.toThrow();
+	expect((await host.connection.snapshot()).messages.find((m) => m.inputId === a.id)?.pendingChange?.result).toContain(
+		"已失效",
+	);
+	expect((await read()).decisions[0].currentVersion).toBe(2);
+});
+it("对改变后果的假设不阻止跟进，不能借提问片段把条件当成指令", () => {
+	const text = "假如只检查图表，会花更少时间吗？";
+	expect(classify(text, { kind: "revise", quote: text, question: "会花更少时间吗？" }, true).kind).toBe("lookup");
+	const unclear = "以前是按页数排，改版后是否还适用？";
+	expect(classify(unclear, { kind: "revise", quote: unclear, question: "改版后是否还适用？" }, true).kind).not.toBe(
+		"revise",
+	);
+});
+it("换讨论时保留附问查询，按原输入重新核对后才改要求", async () => {
+	const { launch, activate, read } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const id = await send(host, "改为只校对页眉。还能查到上一版吗？", { fresh: true });
+	const item = (await host.connection.snapshot()).messages.at(-1);
+	if (!item?.outsideTrial) throw Error("没有核对入口");
+	expect(item.reply).toContain("本次查询");
+	expect((await read()).decisions[0].currentVersion).toBe(1);
+	await host.reconsider(id, item.outsideTrial.revision);
+	expect((await read()).decisions[0].currentVersion).toBe(2);
+});
+it("目录回包中多余行与超长短句不抹去可验编号", () => {
+	const ids = Array.from({ length: 20 }, (_, i) => `W${i}`);
+	const result = parseSelection(
+		JSON.stringify({
+			words: ids,
+			decisions: ["x".repeat(70), "D-abcd@1"],
+			cards: [],
+			phrases: ["x".repeat(300), "书签"],
+		}),
+	);
+	expect(result.words).toEqual(ids.slice(0, 12));
+	expect(result.decisions).toEqual(["D-abcd@1"]);
+	expect(result.phrases).toEqual(["书签"]);
+});
+it("一般讨论仍可提问，附问允许客套尾句和不带问号的查进度", () => {
+	expect(classify("你有什么建议吗？", { kind: "unrelated" }, false).kind).toBe("unrelated");
+	expect(classify("读者在哪里归还借阅证？", { kind: "unrelated" }, false).kind).toBe("lookup");
+	const text = "改为按作者排。现在做到哪了。谢谢！";
+	const reading = { kind: "revise" as const, quote: text, question: "现在做到哪了。" };
+	expect(splitQuestion(text, { ...reading, question: "现在做到哪了。谢谢！" })?.question).toBe("现在做到哪了。");
+	expect(splitQuestion(text, reading)).toMatchObject({ statement: "改为按作者排。", question: reading.question });
+	expect(classify(text, reading, true).kind).toBe("revise");
+});
+it("重签时暂时查不到依据仍保留候选，不能把读取失败当成已过期", async () => {
+	const { launch, activate, control, delegationId } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const id = await send(host, "封面也算。");
+	const pending = (await host.connection.snapshot()).messages.at(-1)?.pendingChange;
+	if (!pending) throw Error("缺少候选");
+	vi.spyOn(control, "activeReference").mockRejectedValueOnce(new Error("临时不可读"));
+	await host.recover?.(control, delegationId, pending.revision);
+	const after = (await host.connection.snapshot()).messages.at(-1)?.pendingChange;
+	expect(after?.selectionId).toBe(pending.selectionId);
+	expect(after?.result).toBeUndefined();
+	await host.confirmChange(id, pending.revision, pending.selectionId, "phone", false);
+});
+it("暂停后不给过期候选重新放出可点击入口", async () => {
+	const { launch, activate } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	await send(host, "封面也算。");
+	await host.close();
+	const paused = await launch({ readOnly: true });
+	expect((await paused.connection.snapshot()).messages.at(-1)?.pendingChange?.result).toContain("当前不能确认");
+});
+it("含进度词的附问不会吞掉候选，在本人作答前不放行跟进", async () => {
+	const { launch, activate, control, followUp, read } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const id = await send(host, "页眉或页脚也加一个吧。进度如何？");
+	const last = (await host.connection.snapshot()).messages.at(-1);
+	expect(last?.reply).toContain("本次查询");
+	expect(last?.pendingChange?.proposal).toBe("校对目录和页眉。");
+	expect((await control.read()).inputs.find((i) => i.id === id)?.result).toBe("clarify");
+	await send(host, "请转告：核对清单。");
+	expect(followUp).not.toHaveBeenCalled();
+	expect((await read()).decisions[0].currentVersion).toBe(1);
 });

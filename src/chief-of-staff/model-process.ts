@@ -7,10 +7,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { privateDirectory, safeForPreview } from "./board-port";
 import { type ConversationDriver, DriverError } from "./conversation";
-import { inference, interpretationResult, type ModelRequest, modelResponse } from "./model-protocol";
+import { inference, interpretationResult, lookupSelection, type ModelRequest, modelResponse } from "./model-protocol";
 import { choice } from "./topics";
 
 export interface ModelProcess extends ConversationDriver {
+	pick(catalog: string, question: string, signal: AbortSignal): Promise<z.infer<typeof lookupSelection>>;
 	interpret(
 		text: string,
 		subject: string | null,
@@ -155,6 +156,10 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 	const text = z.string().refine(safeForPreview).nullable();
 	return {
 		close,
+		async pick(catalog, question, signal) {
+			if (![catalog, question, catalog + question].every(safeForPreview)) throw failure();
+			return lookupSelection.parse(await ask({ kind: "pick", catalog, question }, signal));
+		},
 		async choose(prompt, signal) {
 			if (!safeForPreview(prompt)) return;
 			const result = await ask({ kind: "choose", text: prompt }, signal);

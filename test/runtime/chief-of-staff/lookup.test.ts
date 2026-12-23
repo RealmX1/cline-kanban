@@ -39,7 +39,7 @@ async function fixture() {
 		await board.record({
 			text,
 			inputId,
-			recordedAt: Date.UTC(2025, 9, day),
+			recordedAt: new Date(2025, 9, day, 21, 15).getTime(),
 			inputStatus: "received",
 			composed: false,
 			browserSessionId: "person",
@@ -77,7 +77,13 @@ it("先取代再撤回仍能按旧关键词找出三个时间点，引用原话�
 		const answer = await lookup(ask);
 		expect(answer).toContain(`${decisionId}@1（已被 ${decisionId}@2 取代）`);
 		expect(answer).toContain("整条决定已撤回");
-		for (const u of all) expect(answer).toContain(`${u.utteredAt?.slice(0, 10)}T00:00:00Z 「${u.text}」`);
+		for (const [day, u] of [
+			[2, old],
+			[6, next],
+			[8, cancel],
+		] as const)
+			expect(answer).toContain(`2025-10-0${day} 21:15:00 「${u.text}」`);
+		expect(answer.split("\n\n本次查询（")[0]).not.toContain("目前有效");
 		expect(answer).not.toContain("2026-07-01T00:00:00Z");
 	}
 	await retractUtterance(storage, cancel.utteranceId, "作废引文");
@@ -376,7 +382,7 @@ it("问这张卡时按委托的引用读回早先的有效原话，必须是原�
 		.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly")
 		.mockResolvedValue(cardSnapshot(1));
 	const ask = { ...request("这张卡的校对范围怎么定的？", "校对范围"), task, reference: `${old.decisionId}@1` };
-	expect(await lookup(ask)).toContain("2025-10-04T00:00:00Z 「这次校对只看标题。」");
+	expect(await lookup(ask)).toContain("2025-10-04 21:15:00 「这次校对只看标题。」");
 	view.mockResolvedValue(cardSnapshot(20));
 	expect(await lookup(ask)).not.toContain("这次校对只看标题。");
 });
@@ -441,7 +447,7 @@ it("长原话全文检查后才取有日期的命中原文节选，不让不在�
 	]);
 	const result = await lookup(request("之前怎么定的？", "插页"));
 	expect(result).toContain("决定及其依据");
-	expect(result).toContain("2025-10-01T00:00:00Z （原文节选）");
+	expect(result).toContain("2025-10-01 21:15:00 （原文节选）");
 	expect(result).toContain("插页只保留黑白图");
 	expect(result).not.toContain("必须隐藏本段");
 	expect(result.length).toBeLessThan(2400);
@@ -457,7 +463,7 @@ it("另一段含本地路径时，已核实且安全的决定引文仍有原始�
 		quotes: [{ ...data.quotes[0], quoteText: text }],
 	});
 	const answer = await lookup(request(decisionId, "图例"));
-	expect(answer).toContain("2025-10-03T00:00:00Z 「图例用蓝色。」");
+	expect(answer).toContain("2025-10-03 21:15:00 「图例用蓝色。」");
 	expect(answer).not.toContain("/private");
 });
 it("首条不符必须明确，进度词未匹配标题仍提供试用卡状态。只有用户写出编号时才提示指定编号缺失", async () => {
@@ -530,4 +536,335 @@ it("节选外存在拆开的受限文字时，原话和整条决定都不能借�
 	const answer = await lookup(request(`查 ${decisionId}`, "蓝色外封"));
 	expect(answer).toContain("内容受限");
 	expect(answer).not.toContain("蓝色外封");
+});
+
+const noMatch = { decisions: [], words: [], cards: [], phrases: [] };
+const firstScreen = (answer: string) => answer.split("\n\n本次查询（")[0] ?? "";
+
+it("按意思选取与问题不同词的现行决定，查回短句、原始日期和同属卡片，不直接展示模型输出", async () => {
+	const { storage, record, lookup } = await fixture();
+	const u = await record("扉页留白。重印时保持原有行距。", 1);
+	const d = await proposeDecision(storage, [u], basis(u));
+	const reference = `${d.decisionId}@1`;
+	const other = await record("封面改用橘红色。", 6);
+	await proposeDecision(storage, [other], basis(other));
+	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
+	const ask = request("再版的排版约定做好了吗？", "再版", "排版");
+	const pick = vi.fn(async (_catalog: string, _question: string) => ({
+		decisions: ["D-nope@9", reference],
+		words: ["未登记的编号"],
+		cards: ["C1"],
+		phrases: ["臆造的页数", "重印时保持原有行距"],
+	}));
+	const result = await lookup({ ...ask, pick, task });
+	const [catalog, question] = pick.mock.calls[0] ?? [];
+	expect(question).toBe(ask.text);
+	expect(catalog).toContain(reference);
+	expect(catalog).toContain(other.text);
+	expect(catalog).toContain("样书校对");
+	expect(catalog).not.toMatch(/请确认标题|配额|快用完|private/);
+	const summary = firstScreen(result);
+	expect(summary).toContain("重印时保持原有行距");
+	expect(summary).toContain("2025-10-01");
+	expect(summary).toContain("出处");
+	expect(summary).toContain(reference);
+	expect(summary).toContain("进行中");
+	expect(summary).toContain("交付结果未知");
+	expect(summary).toContain("没有核查实际部署");
+	expect(summary.length).toBeLessThan(280);
+	expect(result).toContain("\n\n本次查询（");
+	expect(result).not.toMatch(/橘红色|D-nope|臆造|未登记的编号/);
+});
+
+it("先过滤整条原话和未选项，再选长文头中尾。无效编号、跨类编号和没有选中的短句都无权引用", async () => {
+	const { storage, record, lookup } = await fixture();
+	const ask = request("书末的补充图怎么放？");
+	await record("当轮提问不属于旧事", 2, ask.inputId);
+	const hidden = await record("试制版本留在档案室。", 3);
+	const data = basis(hidden);
+	const { decisionId } = await proposeDecision(storage, [hidden], {
+		...data,
+		quotes: [{ ...data.quotes[0], hidden: true }],
+	});
+	const start = "通知印厂。",
+		middle = "每张纸均需校色。",
+		end = "附录的地图放在折页。";
+	const text = start + "甲。".repeat(150) + "试样编号七。" + "乙。".repeat(450) + middle + "丙。".repeat(600) + end;
+	await record(text, 4);
+	const bad = "目录里不能出现本条。" + "乙。".repeat(450) + "rate limit exceeded";
+	await appendUtterances(storage, [
+		{
+			...hidden,
+			agent: "sample",
+			utteranceId: "sample:test#mixed",
+			messageId: "mixed",
+			text: bad,
+			textSha256: sha256Hex(bad),
+		},
+		{
+			...hidden,
+			agent: "sample",
+			utteranceId: "sample:test#answer",
+			messageId: "answer",
+			text: "答题样例",
+			textSha256: sha256Hex("答题样例"),
+			question: {
+				header: null,
+				text: "当时的选项",
+				options: ["答题样例", "usage limit"],
+				selected: ["答题样例"],
+				note: null,
+			},
+		},
+	]);
+	const pick = vi.fn(async (_catalog: string) => ({ ...noMatch, words: ["W1"], phrases: [end] }));
+	const result = await lookup({ ...ask, pick });
+	const catalog = pick.mock.calls[0]?.[0] ?? "";
+	for (const piece of [start, middle, end]) expect(catalog).toContain(piece);
+	expect(catalog).not.toMatch(/当轮提问|试制版本|试样编号|不能出现|答题样例|当时的选项|rate limit|usage limit/);
+	expect(catalog).not.toContain(decisionId);
+	expect(catalog.length).toBeLessThan(600);
+	expect(firstScreen(result)).toContain(end);
+	expect(result).toContain("长原话");
+	const missing = await lookup({
+		...ask,
+		pick: async () => ({ ...noMatch, decisions: ["W1"], words: ["W999"], phrases: [end] }),
+	});
+	expect(missing).toContain("未找到匹配");
+	expect(missing).not.toContain(end);
+	const lexical = await lookup({ ...request("「试样编号」是什么？"), pick: async () => noMatch });
+	expect(firstScreen(lexical)).toContain("试样编号七");
+});
+
+it("整批、顺带和归纳都不能当作本人单项决定，查不到时不按近期记录作答", async () => {
+	const { storage, record, lookup } = await fixture();
+	for (const [strength, expected] of [
+		["batch_approval", "整批同意"],
+		["passing_mention", "顺带提及"],
+		["agent_summary", "Agent 的归纳"],
+	] as const) {
+		const u = await record(`印制样张批次 ${expected.length}。`, 3);
+		const { decisionId } = await proposeDecision(storage, [u], { ...basis(u), strength });
+		const result = firstScreen(
+			await lookup({
+				...request("扉页的纸张定了哪类？"),
+				pick: async () => ({ ...noMatch, decisions: [`${decisionId}@1`] }),
+			}),
+		);
+		expect(result).toContain(expected);
+		expect(result).not.toMatch(/你定下|目前有效/);
+	}
+	const unknown = await lookup({ ...request("书脊宽度以前怎么定的，做好了吗？"), pick: async () => noMatch });
+	expect(firstScreen(unknown)).toContain("未找到匹配");
+	expect(firstScreen(unknown)).toContain("未指定项目");
+	expect(firstScreen(unknown)).toContain("没有核查实际部署");
+	expect(unknown).not.toMatch(/印制样张|没说过/);
+	const offline = await lookup({
+		...request("纸盒尺寸定了吗？"),
+		pick: async () => {
+			throw Error("临时故障");
+		},
+	});
+	expect(offline).toContain("按意思查找未完成");
+	expect(offline).not.toContain("临时故障");
+});
+
+it("原选项和回答一起查，未选提案与本人选择分开", async () => {
+	const { storage, record, lookup } = await fixture();
+	const base = await record("样张送审。", 2);
+	const chosen = "磨砂表面",
+		other = "丝绒表面",
+		question = "书衣选哪种工艺？";
+	await appendUtterances(storage, [
+		{
+			...base,
+			agent: "sample",
+			utteranceId: "sample:option#choice",
+			messageId: "choice",
+			kind: "option_answer",
+			text: chosen,
+			textSha256: sha256Hex(chosen),
+			question: { header: null, text: question, options: [chosen, other], selected: [chosen], note: null },
+		},
+	]);
+	const rejected = firstScreen(await lookup(request("「丝绒表面」是我选的吗？")));
+	expect(rejected).toContain(question);
+	expect(rejected).toContain("备选方案");
+	expect(rejected).toContain("没选这一项");
+	expect(rejected).toContain(chosen);
+	const selected = firstScreen(await lookup(request("「磨砂表面」是我选的吗？")));
+	expect(selected).toContain(question);
+	expect(selected).toContain("当时你选的是");
+	expect(selected).not.toContain(other);
+});
+it("只问进度可带上当前决定，指定其他主题不能拿试用卡填空。缺口显示在首屏", async () => {
+	const { record, storage, lookup } = await fixture();
+	const u = await record("只核对样书目录。", 1);
+	const ref = await proposeDecision(storage, [u], basis(u));
+	await record("索引采用拼音顺序。", 2);
+	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
+	const trial = { task, reference: `${ref.decisionId}@1` };
+	const ask = async (text: string, words: string[]) =>
+		firstScreen(await lookup({ ...request(text), ...trial, pick: async () => ({ ...noMatch, words }) }));
+	const progress = await ask("现在搞定了吗？", ["W2"]);
+	expect(progress).toContain(u.text);
+	expect(progress).toContain("进行中");
+	expect(progress).toContain("没有核查实际部署");
+	expect(await ask("那张索引怎么排的？", ["W2"])).not.toContain(u.text);
+	const unknown = await ask("灯光布置完成了吗？", []);
+	expect(unknown).toContain("未找到");
+	expect(unknown).not.toContain(u.text);
+	const gap = firstScreen(
+		await lookup({
+			...request("作者简介怎么写？"),
+			pick: async () => {
+				throw Error("broken");
+			},
+		}),
+	);
+	expect(gap).toContain("按意思查找未完成");
+	expect(gap).toContain("会话");
+	expect(gap).toContain("驾驶舱");
+});
+it("亲选决定引当时选项，不把前一条试探性的消息标成依据", async () => {
+	const { storage, record, lookup } = await fixture();
+	const original = await record("排版再想想。", 1);
+	const choice = "页码放在外侧。";
+	const answer: UtteranceRecord = {
+		...original,
+		agent: "sample",
+		utteranceId: "sample:option#confirmed",
+		messageId: "confirmed",
+		kind: "option_answer",
+		text: choice,
+		textSha256: sha256Hex(choice),
+		question: { header: null, text: "页码位置", options: [choice, "内侧"], selected: [choice], note: null },
+	};
+	await appendUtterances(storage, [answer]);
+	const decision = await proposeDecision(storage, [original, answer], {
+		...basis(answer),
+		strength: "chosen_by_user",
+		quotes: [...basis(original).quotes, ...basis(answer).quotes],
+	});
+	const summary = firstScreen(await lookup(request(decision.decisionId)));
+	expect(summary).toContain("你亲自选的是");
+	expect(summary.split("出处")[1]).toContain(choice);
+	expect(summary).not.toContain(original.text);
+});
+it("指定的字面引文优先于模型误选，历史查询不能重复当作回答", async () => {
+	const { lookup, record, storage } = await fixture();
+	const inputId = randomUUID();
+	await record("彩页怎么印？", 2, inputId);
+	const record1 = await record("使用蓝色墨水。", 3);
+	const d = await proposeDecision(storage, [record1], basis(record1));
+	await record("封底放书号。", 4);
+	const pick = async () => ({ ...noMatch, decisions: [`${d.decisionId}@1`] });
+	const answer = firstScreen(await lookup({ ...request("「封底」原来怎么放？"), pick }));
+	expect(answer).toContain("封底放书号");
+	expect(answer).not.toContain("墨水");
+	const again = await lookup({ ...request("彩页怎么印？", "彩页"), queryInputIds: [inputId] });
+	expect(again).not.toContain("彩页怎么印");
+});
+it("同轮只引用已核实的决定，后续按原话仍能查回带提问的改动", async () => {
+	const { storage, lookup, record } = await fixture();
+	const inputId = randomUUID();
+	const user = await record("改为只核对扉页。现在进展如何？", 3, inputId);
+	const { decisionId } = await proposeDecision(storage, [user], basis(user));
+	const reference = `${decisionId}@1`;
+	const now = await lookup({ ...request("现在进展如何？", "扉页"), inputId, reference });
+	expect(now).toContain(user.text);
+	expect(now).not.toContain("原话无法核实");
+	expect(now).not.toContain("已收录的原话");
+	const later = await lookup({ ...request("「扉页」原话呢？"), queryInputIds: [inputId] });
+	expect(later).toContain("已收录的原话");
+	const app = await trialStorage(root, local, storage.rootDirectory, true);
+	const source = (await app.board.opening([])).decisions[0]?.source;
+	expect(source).toContain("2025-10-03 21:15:00");
+	expect(source).toContain(user.text);
+});
+it("按编号追问状态仍查询卡片，明确引号优先，查不到说清未覆盖范围", async () => {
+	const { storage, lookup, record } = await fixture();
+	const user = await record("核对样书版权页。", 3);
+	const { decisionId } = await proposeDecision(storage, [user], basis(user));
+	const reference = `${decisionId}@1`;
+	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
+	const pick = vi.fn(async () => noMatch);
+	for (const text of [`${reference} 现在完工了吗？`, "现在做到哪一步了？", "做得怎样？", "做了没？"]) {
+		const summary = firstScreen(await lookup({ ...request(text), task, reference, pick }));
+		expect(summary).toContain(user.text);
+		expect(summary).toContain("进行中");
+		expect(summary).toContain("没有核查实际部署");
+	}
+	expect(pick).toHaveBeenCalledTimes(4);
+	const quoted = firstScreen(
+		await lookup({ ...request("「印刷」进度？"), task, pick: async () => ({ ...noMatch, cards: ["C1"] }) }),
+	);
+	expect(quoted).toContain("样书印刷");
+	expect(quoted).not.toContain("样书校对");
+	const missing = firstScreen(await lookup({ ...request("门厅照明呢？"), task, pick }));
+	expect(missing).toContain("未查其他项目");
+});
+it("查询当前卡时模型附带同项目次选，不会丢失原卡决定；单问历史没证据要显示缺口", async () => {
+	const { storage, lookup, record } = await fixture();
+	const u = await record("样书每页只印正面。", 1);
+	const d = await proposeDecision(storage, [u], basis(u));
+	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
+	const options = { task, reference: `${d.decisionId}@1`, pick: async () => ({ ...noMatch, cards: ["C1", "C2"] }) };
+	const progress = firstScreen(await lookup({ ...request("现在做好了吗？"), ...options }));
+	expect(progress).toContain(u.text);
+	expect(progress).toContain("样书校对");
+	expect(progress).toContain("没有核查实际部署");
+	const missing = firstScreen(await lookup({ ...request("这张卡以前提过墨粉颜色吗？", "墨粉"), ...options }));
+	expect(missing).toContain("未找到匹配");
+	expect(missing).toContain("未查其他项目");
+	expect(missing).not.toContain(u.text);
+});
+it("语义选出的备选方案与本人选项分别说明，点名的选择优先于模型多给的摘句", async () => {
+	const { lookup, record, storage } = await fixture();
+	const base = await record("印刷工艺待选。", 2);
+	const selected = "透明薄膜包装",
+		other = "防水纸袋包装";
+	await appendUtterances(storage, [
+		{
+			...base,
+			agent: "sample",
+			utteranceId: "sample:packaging#option",
+			messageId: "packaging",
+			kind: "option_answer",
+			text: selected,
+			textSha256: sha256Hex(selected),
+			question: { header: null, text: "如何包装？", options: [selected, other], selected: [selected], note: null },
+		},
+	]);
+	const pick = async (catalog: string) => {
+		const rows = catalog.split("\n").map((line) => JSON.parse(line) as string[]);
+		const id = rows.find((row) => row.includes(selected))?.[1];
+		return { ...noMatch, words: id ? [id] : [], phrases: [other] };
+	};
+	const summary = firstScreen(await lookup({ ...request("耐雨的包装最后选上了吗？", "包装"), pick }));
+	expect(summary).toContain("没选这一项");
+	expect(summary).toContain(other);
+	expect(summary).toContain(selected);
+	expect(firstScreen(await lookup({ ...request("「透明薄膜」选过吗？"), pick }))).not.toContain(other);
+});
+it("概览首屏说明有其他登记可展开", async () => {
+	const { lookup, record, storage } = await fixture();
+	for (const day of [1, 2, 3]) {
+		const u = await record(`第${day}期按期印刷。`, day);
+		await proposeDecision(storage, [u], basis(u));
+	}
+	const recent = firstScreen(await lookup(request("最近定了哪些规则？")));
+	expect(recent).toContain("展开");
+	expect(firstScreen(await lookup(request("最近说过哪些原话？")))).toContain("展开");
+});
+it("直接问绑定卡的依据可取回当前要求，不拿它回答缺证的具体事项", async () => {
+	const { storage, record, lookup } = await fixture();
+	const u = await record("样书只校对目录。", 2);
+	const d = await proposeDecision(storage, [u], basis(u));
+	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(cardSnapshot(1));
+	const ask = async (text: string) =>
+		firstScreen(await lookup({ ...request(text), task, reference: `${d.decisionId}@1`, pick: async () => noMatch }));
+	for (const text of ["这张卡怎么定的？", "试用卡按什么要求执行？", "本卡的依据现在是什么？", "当前卡要求改过吗？"])
+		expect(await ask(text)).toContain(u.text);
+	expect(await ask("这张卡以前说过用铜版纸吗？")).not.toContain(u.text);
 });

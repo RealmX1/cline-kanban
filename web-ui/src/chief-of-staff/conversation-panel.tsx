@@ -36,12 +36,19 @@ export type ReferenceProps = {
 	renderReference?: (reference: ConversationReference) => ReactNode;
 	restoreInputId?: string | null;
 };
+export type ChangeSelection = {
+	action: "confirmChange" | "keepChange";
+	inputId: string;
+	revision: string;
+	selectionId: string;
+};
 export interface ConversationTransport {
 	snapshot: (inputId?: string) => Promise<Snapshot | null>;
 	wait: (after: string, signal: AbortSignal) => Promise<string | null>;
 	send: (input: Pending) => Promise<Snapshot | null>;
 	stop: (inputId: string, turnId?: string) => Promise<Snapshot | null>;
 	reconsider?: (inputId: string, revision: string) => Promise<void>;
+	decideChange?: (selection: ChangeSelection) => Promise<void>;
 }
 export class RejectedInput extends Error {}
 export class BrowserAccessLost extends Error {}
@@ -571,18 +578,35 @@ function scrollPosition(el: HTMLElement) {
 	return { top: el.scrollTop, height: el.scrollHeight, viewport: el.clientHeight };
 }
 
+function LookupReply({ reply, onRead }: { reply: string; onRead: () => void }) {
+	// 旧查询只有材料，没有独立的短答。没有材料段的提示直接显示。
+	const heading = "本次查询（";
+	const separator = reply.indexOf(`\n\n${heading}`);
+	const start = reply.startsWith(heading) ? 0 : separator < 0 ? -1 : separator + 2;
+	if (start < 0) return <p className="whitespace-pre-wrap break-words">{reply}</p>;
+	return (
+		<>
+			<p className="whitespace-pre-wrap break-words">
+				{start === 0 ? "这条旧查询没有单独的回答，展开可查看当时的查询记录。" : reply.slice(0, separator)}
+			</p>
+			<details className="mt-2 text-sm leading-6 text-text-secondary">
+				<summary className="cursor-pointer py-2 text-orange-200" onClick={onRead}>
+					查看出处和查询范围
+				</summary>
+				<p className="whitespace-pre-wrap break-words">{reply.slice(start)}</p>
+			</details>
+		</>
+	);
+}
+
 function TrialCorrection({
-	inputId,
-	revision,
-	result,
-	reconsider,
+	message,
+	transport,
 	refresh,
 	disabled,
 }: {
-	inputId: string;
-	revision: string;
-	result?: string;
-	reconsider: NonNullable<ConversationTransport["reconsider"]>;
+	message: Message;
+	transport: ConversationTransport;
 	refresh: () => Promise<unknown>;
 	disabled: boolean;
 }) {
@@ -590,20 +614,34 @@ function TrialCorrection({
 	const [pending, setPending] = useState(false);
 	const [stale, setStale] = useState(false);
 	const [notice, setNotice] = useState("");
+	const { inputId, pendingChange, outsideTrial } = message;
+	const { decideChange, reconsider } = transport;
+	const result = pendingChange ? pendingChange.result : outsideTrial?.result;
 	if (result)
 		return (
 			<p role="status" className="mt-2 text-sm leading-5 whitespace-pre-wrap text-text-secondary">
 				{result}
 			</p>
 		);
-	async function check() {
+	const options: { label: string; submit: () => Promise<void> }[] = [];
+	if (pendingChange && decideChange) {
+		const { revision, selectionId } = pendingChange;
+		for (const action of ["confirmChange", "keepChange"] as const)
+			options.push({
+				label: action === "confirmChange" ? "确认改动" : "保持原要求",
+				submit: () => decideChange({ action, inputId, revision, selectionId }),
+			});
+	} else if (!pendingChange && outsideTrial && reconsider) {
+		options.push({ label: "按这张卡的改口核对", submit: () => reconsider(inputId, outsideTrial.revision) });
+	} else return null;
+	async function check(submit: () => Promise<void>) {
 		if (inFlight.current || disabled || stale) return;
 		inFlight.current = true;
 		setPending(true);
 		setNotice("");
 		try {
-			await reconsider(inputId, revision);
-			setNotice("已提交核对，等待结果。");
+			await submit();
+			setNotice(pendingChange ? "已提交选择，等待结果。" : "已提交核对，等待结果。");
 		} catch (cause) {
 			setStale(cause instanceof StaleReference);
 			setNotice(
@@ -622,19 +660,33 @@ function TrialCorrection({
 	}
 	return (
 		<div className="mt-2 min-w-0 rounded-lg bg-surface-2 px-3 py-2 text-sm leading-5">
-			<p className="text-orange-200">这句没有算作对这张卡的改口。</p>
-			<p className="text-xs text-text-secondary">可按原话重新判断，不会重发这条消息。</p>
-			<button
-				type="button"
-				className="mt-1 min-h-10 max-w-full rounded-lg border border-border-bright px-2 py-1 hover:bg-surface-3 disabled:opacity-50"
-				disabled={disabled || pending || stale}
-				onClick={() => void check()}
-			>
-				{pending ? "正在核对…" : "按这张卡的改口核对"}
-			</button>
-			{notice && !pending && (
+			{pendingChange ? (
+				<>
+					<p className="text-orange-200">把这张卡的要求改成下面这句吗？</p>
+					<p className="mt-1 whitespace-pre-wrap break-words">{pendingChange.proposal}</p>
+				</>
+			) : (
+				<>
+					<p className="text-orange-200">这句没有算作对这张卡的改口。</p>
+					<p className="text-xs text-text-secondary">可按原话重新判断，不会重发这条消息。</p>
+				</>
+			)}
+			<div className="mt-1 flex flex-wrap gap-2">
+				{options.map(({ label, submit }) => (
+					<button
+						key={label}
+						type="button"
+						className="min-h-10 max-w-full rounded-lg border border-border-bright px-2 py-1 hover:bg-surface-3 disabled:opacity-50"
+						disabled={disabled || pending || stale}
+						onClick={() => void check(submit)}
+					>
+						{label}
+					</button>
+				))}
+			</div>
+			{(notice || pending) && (
 				<p role="status" className="mt-1 text-xs text-orange-200">
-					{notice}
+					{pending ? "正在核对…" : notice}
 				</p>
 			)}
 		</div>
@@ -1253,7 +1305,17 @@ export function ConversationPanel({
 										</button>
 									)}
 								</div>
-								{m.reply ? (
+								{m.lookup && m.reply ? (
+									<LookupReply
+										reply={m.reply}
+										onRead={() => {
+											// 展开材料时保持阅读位置，避免尺寸变化把用户带到材料末尾。
+											if (!following.current) return;
+											following.current = false;
+											resumeAfter.current = current?.inputId;
+										}}
+									/>
+								) : m.reply ? (
 									<p className="whitespace-pre-wrap break-words">{m.reply}</p>
 								) : (
 									<div className="flex items-center gap-2 text-sm text-text-secondary" role="status">
@@ -1283,14 +1345,16 @@ export function ConversationPanel({
 										)}
 									</div>
 								)}
-								{!m.program && m.outsideTrial && embedded?.reconsider && (
+								{!m.program && (m.pendingChange || m.outsideTrial) && embedded && (
 									<TrialCorrection
-										key={m.outsideTrial.revision}
-										inputId={m.inputId}
-										revision={m.outsideTrial.revision}
-										result={m.outsideTrial.result}
+										key={
+											m.pendingChange
+												? `${m.pendingChange.revision}:${m.pendingChange.selectionId}`
+												: m.outsideTrial?.revision
+										}
+										message={m}
+										transport={embedded}
 										disabled={!online || !state.writable || busy || posting || !!unconfirmed}
-										reconsider={embedded.reconsider}
 										refresh={refresh}
 									/>
 								)}

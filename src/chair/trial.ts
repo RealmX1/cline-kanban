@@ -6,6 +6,7 @@ import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-sess
 import { safeForPreview } from "../chief-of-staff/board-port";
 import { launchHost, type TrialBasis, type TrialHost } from "../chief-of-staff/host";
 import { lockHost } from "../chief-of-staff/hosting";
+import { BrowserRecordError } from "../user-intent-records/browser-records";
 import { readCockpitProgress } from "../user-intent-records/cockpit-backfill";
 import {
 	answerCurrentDecision,
@@ -13,6 +14,7 @@ import {
 	formatDecisionReference,
 	loadDecisionLedger,
 	parseDecisionReference,
+	UserIntentRecordsError,
 } from "../user-intent-records/decision-ledger";
 import { createRecordsStorage, resolveUserIntentRecordsRootDirectory } from "../user-intent-records/records-storage";
 import { isSameDependentTask, loadTaskDecisionDependencies } from "../user-intent-records/task-decision-dependencies";
@@ -41,6 +43,39 @@ type Signed = { proof: Credential; control: LocalControl; work: TrialOperation; 
 function decline(text: string): never {
 	throw new TRPCError({ code: "PRECONDITION_FAILED", message: text });
 }
+// 只识别实际写入前的拒绝。断管也可能发生在决定落盘后，不能据此推断处理结果。
+const rejectedChange = new Set([
+	"请核对当前试用和原消息",
+	"不能重新处理这条输入",
+	"决定已变",
+	"找不到原输入",
+	"请核对当前试用",
+	"没有这项委托",
+	"引用不符",
+	"原决定不可用",
+	"原决定已撤回",
+	"缺少决定版本",
+	"决定并非本次委托独有，暂停核对",
+	"本人证据格式不符",
+	"缺少本人操作证据",
+	"本人输入证据缺失",
+	"未核实本人选择",
+	"预期决定已改变，请重读后判断",
+	"预期决定编号不匹配",
+	"同一来源或操作号的决定内容不一致",
+	"主持写授权已失效",
+	"主持凭证无效或已吊销",
+	"未确认接管",
+]);
+const rejectedDecisionCodes = new Set([
+	"quote_not_verified",
+	"quote_required",
+	"external_quote_not_allowed",
+	"content_rejected",
+	"content_is_empty",
+	"no_such_decision",
+	"decision_withdrawn",
+]);
 function present(text: string) {
 	return safeForPreview(text) ? text : "这段内容不宜在此显示";
 }
@@ -59,7 +94,7 @@ export class Trial {
 	readonly installation: ChairInstallation;
 	private readonly key = randomUUID();
 	private readonly storage = createRecordsStorage(resolveUserIntentRecordsRootDirectory());
-	private revision = randomUUID();
+	private revision: string = randomUUID();
 	private generation = 0;
 	private admin!: ChairAdministration;
 	private board!: Installed;
@@ -177,10 +212,9 @@ export class Trial {
 				this.notice = "有旧消息正在核对";
 			});
 	}
-	private updateRevision() {
+	private updateRevision(revision: string = randomUUID()) {
 		this.prepared = undefined;
-
-		this.revision = randomUUID();
+		this.revision = revision;
 	}
 	private invalidate() {
 		this.generation++;
@@ -610,7 +644,8 @@ export class Trial {
 		}
 		this.ensure(generation);
 		await control.bind(work.delegationId, work.selection.task, reference);
-		await host.recover?.(control);
+		const nextRevision = randomUUID();
+		await host.recover?.(control, work.delegationId, nextRevision);
 		await control.subscribe(work.delegationId, true);
 		this.ensure(generation);
 		work = { ...work, phase: "running" };
@@ -618,7 +653,7 @@ export class Trial {
 		this.passive = undefined;
 		this.signed = { proof, control, work, evidence, host };
 		this.notice = "";
-		this.updateRevision();
+		this.updateRevision(nextRevision);
 		this.wake();
 	}
 	wake() {
@@ -756,28 +791,32 @@ export class Trial {
 			(stopping ? revision !== this.revision && revision !== this.stopRevision : revision !== this.revision)
 		)
 			decline("试用状态已改变，请刷新");
-		if (action === "reconsider") {
+		if (action === "reconsider" || action === "confirmChange" || action === "keepChange") {
 			const s = this.signed;
 			if (!request.inputId || !s || !this.current(s.proof.grant)) decline("试用已暂停或变更，请核对当前要求");
 			if (this.busy || s.host.busy())
 				throw new TRPCError({ code: "CONFLICT", message: "上一轮仍在进行，请稍后再试" });
 			try {
-				await s.host.reconsider(request.inputId, revision);
+				if (action === "reconsider") await s.host.reconsider(request.inputId, revision);
+				else {
+					if (!request.selectionId || !session.trim()) decline("请核对原消息和当前要求");
+					await s.host.confirmChange(
+						request.inputId,
+						revision,
+						request.selectionId,
+						session,
+						action === "confirmChange",
+					);
+				}
 			} catch (error) {
+				if (error instanceof TRPCError && error.code === "PRECONDITION_FAILED") throw error;
 				if (error instanceof Error && error.message === "上一轮仍在进行，请稍后再试")
 					throw new TRPCError({ code: "CONFLICT", message: "上一轮仍在进行，请稍后再试" });
 				if (
-					!this.current(s.proof.grant) ||
-					(error instanceof Error &&
-						[
-							"请核对当前试用和原消息",
-							"不能重新处理这条输入",
-							"决定已变",
-							"找不到原输入",
-							"请核对当前试用",
-							"没有这项委托",
-							"引用不符",
-						].includes(error.message))
+					(error instanceof BrowserRecordError && (error.reason === "filtered" || error.reason === "conflict")) ||
+					(error instanceof UserIntentRecordsError && rejectedDecisionCodes.has(error.code)) ||
+					(error instanceof TRPCError && error.code === "FORBIDDEN") ||
+					(error instanceof Error && rejectedChange.has(error.message))
 				)
 					decline("请核对原消息和当前要求");
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "核对结果待确认，请先查看原消息。" });

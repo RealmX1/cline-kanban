@@ -4,7 +4,6 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CockpitActions, clearAnswerDrafts } from "./actions";
 import { ConversationCard } from "./conversation";
-import { cockpitEvidenceText, cockpitLabel } from "./entry";
 
 const api = vi.hoisted(() => ({
 	getInboxBadgeSummary: { mutate: vi.fn() },
@@ -337,19 +336,6 @@ it("非当前项刷新不打断正在编辑的答卷，快速收起再展开保�
 	await act(async () => root.render(card("after", false)));
 	await act(async () => root.render(card("after", true)));
 	expect(container.querySelector("textarea")?.value).toBe("另附说明");
-});
-it("仅将等待对象的角色标签统一为全局 Agent，保留引用原文", async () => {
-	const selected = { ...item, waitingOn: "助理", headline: "保留「助理」这个词吗？" };
-	await act(async () => root.render(<ConversationCard {...props} selected={selected} />));
-	expect(container.textContent).toContain("在等全局 Agent");
-	expect(container.textContent).toContain(selected.headline);
-});
-it("判断来源和发起卡数沿用新称呼，其他来源、引文和原因保持原样", () => {
-	expect(cockpitLabel("助理判断 · 频率")).toBe("全局 Agent 判断 · 频率");
-	const count = { partId: "count", text: "按任务去重 3 张 · 本人 1 · 助理 2 · 任务 agent 0" };
-	expect(cockpitEvidenceText("conflict", count)).toContain("全局 Agent 2");
-	expect(cockpitEvidenceText("native", count)).toBe(count.text);
-	expect(cockpitEvidenceText("conflict", { ...count, partId: "quote" })).toBe(count.text);
 });
 it("告知带等待对象也不催答", async () => {
 	const notice: CockpitItem = { ...item, section: "notice", source: "monitor", capabilities: [] };

@@ -42,6 +42,16 @@ const entry = z
 		program: z.literal(true).optional(),
 		programToken: z.string().uuid().optional(),
 		lookup: z.literal(true).optional(),
+		mixedQuestion: z.literal(true).optional(),
+		pendingChange: z
+			.strictObject({
+				revision: z.string().uuid(),
+				selectionId: z.string().uuid(),
+				expected: z.string().min(1),
+				proposal: z.string().min(1).max(500),
+				result: z.string().optional(),
+			})
+			.optional(),
 		outsideTrial: z.strictObject({ revision: z.string().uuid(), result: z.string().optional() }).optional(),
 		turnId: z.string().optional(),
 		replyTo: z.string().uuid().optional(),
@@ -68,9 +78,9 @@ const entry = z
 	.refine(
 		(e) => !(e.itemRef && e.conflictRef) && (e.program ? !!e.programToken && !e.browserSessionId : !e.programToken),
 	);
-export const CHIEF_CONVERSATION_SCHEMA_VERSION = 4;
+export const CHIEF_CONVERSATION_SCHEMA_VERSION = 5;
 export const conversationSchema = z.object({
-	v: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION)]),
+	v: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION)]),
 	cursor: z.number().int().nonnegative(),
 	threadId: z.string().uuid().optional(),
 	messages: z.array(entry),
@@ -257,7 +267,11 @@ export class ConversationService {
 		});
 	}
 	/** 重核独占模型管道，既不重新收录原话，也不创建新对话回合。 */
-	async reconsider(inputId: string, revision: string, decide: (message: Exchange) => Promise<string>) {
+	async reconsider(
+		inputId: string,
+		revision: string,
+		decide: (message: Exchange) => Promise<string | { result: string; pendingChange: Exchange["pendingChange"] }>,
+	) {
 		const message = this.state.messages.find((m) => m.inputId === inputId);
 		if (
 			this.busy ||
@@ -269,8 +283,43 @@ export class ConversationService {
 		)
 			throw new ConversationError("请核对当前试用和原消息");
 		await this.checkTrial(async () => {
-			const result = await decide(message);
-			await this.update({ ...message, outsideTrial: { revision, result } });
+			const review = await decide(message);
+			const { result, pendingChange } =
+				typeof review === "string" ? { result: review, pendingChange: undefined } : review;
+			await this.update({ ...message, outsideTrial: { revision, result }, pendingChange });
+		});
+	}
+	/** 浏览器仅提交显示过的选项号。题面、内容和关联的决定版本均取自持久记录。 */
+	async confirmChange(
+		inputId: string,
+		revision: string,
+		selectionId: string,
+		decide: (message: Exchange, choice: NonNullable<Exchange["pendingChange"]>) => Promise<string>,
+	) {
+		await this.checkTrial(async () => {
+			const message = this.state.messages.find((m) => m.inputId === inputId);
+			const choice = message?.pendingChange;
+			if (
+				!message ||
+				message.program ||
+				!choice ||
+				choice.result ||
+				choice.revision !== revision ||
+				choice.selectionId !== selectionId
+			)
+				throw new ConversationError("请核对当前试用和原消息");
+			const result = await decide(message, choice);
+			await this.update({ ...message, pendingChange: { ...choice, result } });
+		});
+	}
+	async restoreChoices(revision: string, results: ReadonlyMap<string, string>) {
+		await this.checkTrial(async () => {
+			for (const message of this.state.messages) {
+				const choice = message.pendingChange;
+				if (!choice || choice.result || message.program) continue;
+				const result = results.get(message.inputId);
+				await this.update({ ...message, pendingChange: { ...choice, revision, result } });
+			}
 		});
 	}
 	get cursor() {
@@ -279,6 +328,9 @@ export class ConversationService {
 	async snapshot(inputId?: string) {
 		if (inputId && this.accepting?.inputId === inputId) await this.accepting.promise;
 		const { messages, cursor } = this.state;
+		const changes = messages.some((m) => m.pendingChange && !m.pendingChange.result)
+			? await this.board.choiceResults?.(messages).catch(() => undefined)
+			: undefined;
 		const active = openTopics(messages);
 		const opening = await this.board.opening(messages);
 		if (this.persistenceError) opening.gaps.push("结果未能保存，请核对存储并重启体验服务");
@@ -287,6 +339,9 @@ export class ConversationService {
 			messages: messages.map(
 				({ browserSessionId: _session, programToken: _privateToken, topic: subject, handoff: h, ...rest }) => ({
 					...rest,
+					...(rest.pendingChange && changes?.has(rest.inputId)
+						? { pendingChange: { ...rest.pendingChange, result: changes.get(rest.inputId) } }
+						: {}),
 					...(subject
 						? {
 								topic: {
@@ -427,7 +482,13 @@ export class ConversationService {
 					stop.signal,
 				);
 				if (review && typeof review !== "string") {
-					message = { ...message, outsideTrial: review.outsideTrial, lookup: review.lookup ? true : undefined };
+					message = {
+						...message,
+						outsideTrial: review.outsideTrial,
+						pendingChange: review.pendingChange,
+						lookup: review.lookup ? true : undefined,
+						mixedQuestion: review.mixedQuestion ? true : undefined,
+					};
 					next = message;
 					if (review.outsideTrial) await this.update(next, confirmedThread);
 				}

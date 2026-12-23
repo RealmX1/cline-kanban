@@ -18,11 +18,37 @@ process.on("message", (raw) => {
 		return;
 	}
 	switch (request.kind) {
+		case "pick": {
+			const records = request.catalog.split("\n").map((line) => JSON.parse(line) as string[]);
+			const matched = records.find((row) => row[0] === "决定" && row.at(-1)?.includes("目录"));
+			process.send?.({ id, value: { decisions: matched ? [matched[1]] : [], words: [], cards: [], phrases: [] } });
+			return;
+		}
 		case "choose":
 			process.send?.({ id, value: { route: "main", id: "", label: "", correctPrevious: false } });
 			return;
 		case "interpret":
-			if (request.text === "改为只核对标题。" && request.subject && !existsSync("retry")) {
+			if (request.subject && request.text.endsWith("还能查到上一版吗？")) {
+				process.send?.({ id, value: { kind: "revise", quote: request.text, question: "还能查到上一版吗？" } });
+				return;
+			}
+			if (request.subject && request.text === "页眉或页脚也加一个吧。进度如何？") {
+				process.send?.({
+					id,
+					value: { kind: "clarify", proposal: "校对目录和页眉。", question: "进度如何？", asksProgress: true },
+				});
+				return;
+			}
+			if (request.subject && request.text.startsWith("封面也算")) {
+				process.send?.({ id, value: { kind: "clarify", proposal: "校对目录和封面。", question: "校完了没有？" } });
+				return;
+			}
+			if (
+				request.text === "改为只核对标题。" &&
+				request.subject &&
+				request.context.includes("只核对目录。") &&
+				!existsSync("retry")
+			) {
 				writeFileSync("retry", "1");
 				process.send?.({ id, failed: true });
 				return;

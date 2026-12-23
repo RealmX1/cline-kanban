@@ -98,7 +98,7 @@ export function trialPrompt(
 	content: string,
 ) {
 	const prompt =
-		`${card.prompt.trim()}\n\n${TRIAL_REQUIREMENT_HEADER}\n依据 ${reference}\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\n\n${content}`.trim();
+		`${card.prompt.trim()}\n\n${TRIAL_REQUIREMENT_HEADER}\n依据 ${reference}\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\n\n本人原话中的附带提问由全局 Agent 回答。收到改口通知时也只执行明确的改动，不把附问当作指令。\n${content}`.trim();
 	const images = card.imageNames ?? [];
 	// 文件名既进入路径又以原名显示。临时目录实际产生后还要在进程启动之前复核。
 	checkText([card.title, ...images, prompt, ...images].join("\n"), images.length * 1024);

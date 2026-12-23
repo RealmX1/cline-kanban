@@ -1,12 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setImmediate as yieldToBrowser } from "node:timers/promises";
-import { type BoardPort, type LocalPort, type Reading, safeForPreview, trialStorage } from "./board-port";
+import {
+	type BoardPort,
+	type LocalPort,
+	type Reading,
+	safeForPreview,
+	safeLookupReply,
+	trialStorage,
+} from "./board-port";
 import { ConversationConnection } from "./connection";
 import { ConversationService, type Exchange } from "./conversation";
 import type { LookupTask } from "./lookup";
 import { launchModel } from "./model-process";
-import { asChange, clarification, classify, needsContext } from "./requirement";
+import { asChange, asksOpinion, clarification, classify, needsContext, splitQuestion } from "./requirement";
 import { openTopics, ownership } from "./topics";
 
 type LocalControl = LocalPort & {
@@ -15,6 +22,15 @@ type LocalControl = LocalPort & {
 	keepRequirement(inputId: string, text: string, replyTo?: string): Promise<boolean | null>;
 	noteRevisionRetry(delegationId: string): Promise<void>;
 	reconsider(id: string, text: string, delegation: string): Promise<string>;
+	confirmChange(
+		inputId: string,
+		text: string,
+		expected: string,
+		proposal: string,
+		selectionId: string,
+		browserSessionId: string,
+		accept: boolean,
+	): Promise<void>;
 };
 type Binding = { control: LocalControl; delegationId: string; discussionId: string; revision?: string };
 export interface HostOptions {
@@ -41,8 +57,15 @@ export interface TrialHost {
 	close(): Promise<void>;
 	busy(): boolean;
 	reconsider(inputId: string, revision: string): Promise<void>;
+	confirmChange(
+		inputId: string,
+		revision: string,
+		selectionId: string,
+		session: string,
+		accept: boolean,
+	): Promise<void>;
 	ensureMainThread(): Promise<void>;
-	recover?(control: LocalControl): Promise<void>;
+	recover?(control: LocalControl, delegationId?: string, revision?: string): Promise<void>;
 	basis(reference?: string, discussionId?: string, inputId?: string): Promise<TrialBasis | null>;
 	issue(control: LocalControl, basis: TrialBasis): Promise<string>;
 	report(discussionId: string, requestId: string, text: string): Promise<string | null>;
@@ -133,15 +156,64 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 		});
 		const response = await model.interpret(message.text, subject, signal, cancelled, context);
 		signal.throwIfAborted();
-		return { reading: classify(message.text, response, subject !== null), card };
+		const reading = classify(message.text, response, subject !== null);
+		const parts = splitQuestion(message.text, response);
+		const question =
+			parts && !(reading.kind === "unrelated" && asksOpinion(parts.question)) ? parts.question : undefined;
+		const terms = (response.terms ?? []).filter((t) =>
+			(question ?? message.text).toLowerCase().includes(t.toLowerCase()),
+		);
+		const candidate = "proposal" in response && response.proposal;
+		const proposal =
+			subject &&
+			candidate &&
+			candidate !== subject &&
+			candidate !== "保持原要求" &&
+			!/[?？\n]/u.test(candidate) &&
+			response.kind !== "withdraw" &&
+			candidate.length <= 500 &&
+			!needsContext(candidate) &&
+			safeLookupReply(candidate)
+				? candidate
+				: undefined;
+		return { reading, card, question, terms, proposal, asksProgress: response.asksProgress };
 	};
-	const lookup = async (message: Exchange, terms: string[], expected?: string | null) => {
+	const lookup = async (
+		message: Exchange,
+		terms: string[],
+		signal: AbortSignal,
+		discussion: string,
+		expected?: string | null,
+		asksProgress?: boolean,
+	) => {
 		try {
+			const limit = AbortSignal.any([signal, AbortSignal.timeout(75000)]);
+			const owners = ownership(state.messages);
+			const previous = [...state.messages]
+				.reverse()
+				.find(
+					(m) => !m.program && m.inputId !== message.inputId && (owners.get(m.inputId) ?? "main") === discussion,
+				);
+			const priorQuestion =
+				previous?.lookup &&
+				previous.inputStatus === "completed" &&
+				!message.fresh &&
+				/^(?:那|所以|这个|这件事|现在|如今|目前|后来|最后|已经)/u.test(message.text.trim()) &&
+				previous.text.length <= 500 &&
+				safeLookupReply(previous.text)
+					? previous.text
+					: undefined;
 			return await store.lookup({
 				instanceId,
 				inputId: message.inputId,
 				text: message.text,
 				terms,
+				queryInputIds: state.messages
+					.filter((m) => m.lookup && !m.program && !m.pendingChange && !m.outsideTrial && !m.mixedQuestion)
+					.map((m) => m.inputId),
+				priorQuestion,
+				asksProgress,
+				pick: model ? (catalog, question) => model.pick(catalog, question, limit) : undefined,
 				reference: expected ?? options.configuredReference,
 				task: options.task,
 				cockpit: await options.cockpit?.().catch(() => null),
@@ -151,14 +223,59 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			return "所选来源的原话、决定或看板记录未能读全，暂时无法核实。";
 		}
 	};
+	const pendingChoice = (owner: Binding, expected: string, proposal?: string) =>
+		proposal ? { revision: owner.revision ?? mainAnchor, expected, proposal, selectionId: randomUUID() } : undefined;
+	const choiceResult = (accept: boolean) =>
+		accept ? "已按你确认的内容更新要求。执行卡是否收到通知以回执为准。" : "这条消息没有改动原要求。";
 	let deliveryNote = "";
 	const remember = (message: string) => {
 		deliveryNote = message;
 		return message;
 	};
+	const choiceResults = async (control: LocalControl, delegationId: string, messages: Exchange[]) => {
+		const inputs = (await control.read()).inputs;
+		// 临时读不到版本不能把待确认项永久作废。写入侧始终重新核验。
+		const reference = await control
+			.activeReference(delegationId)
+			.catch((error: unknown) => (error instanceof Error && error.message === "原决定已撤回" ? null : undefined));
+		const results = new Map<string, string>();
+		for (const message of messages) {
+			const choice = message.pendingChange;
+			if (!choice || choice.result) continue;
+			const item = inputs.find((i) => i.id === message.inputId);
+			if (item?.selectionId === choice.selectionId && (item.result === "resolved" || item.result === "revised"))
+				results.set(message.inputId, choiceResult(item.result === "revised"));
+			else if (
+				!item ||
+				item.result !== "clarify" ||
+				item.expected !== choice.expected ||
+				(reference !== undefined && reference !== choice.expected) ||
+				inputs.some((i) => i.expected === choice.expected && i.result === "withdrawn")
+			)
+				results.set(
+					message.inputId,
+					reference === null
+						? "原决定已撤回，原确认选项已失效。当前不能按这项要求继续派活。"
+						: item?.result === "clarify"
+							? "原确认选项已失效，这条改动仍待核实，跟进已暂停。请补充当前要求，若都不改可说「所有要求都不变」。"
+							: "要求已变化，原确认选项已失效。",
+				);
+		}
+		return results;
+	};
 	const board: BoardPort = {
 		...store.board,
 		readOnly,
+		async choiceResults(messages) {
+			const owner = current();
+			if (owner) return choiceResults(owner.control, owner.delegationId, messages);
+			// 仅修改展示，重签后按真实委托和版本恢复按钮。
+			return new Map(
+				messages
+					.filter((m) => m.pendingChange && !m.pendingChange.result)
+					.map((m) => [m.inputId, "试用未在跟进，当前不能确认改动。"]),
+			);
+		},
 		async reserveInput(message) {
 			if (options.accepting?.() === false) throw new Error("正在核对试用，请稍后再发");
 			reservation = undefined;
@@ -184,7 +301,17 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				}
 				const { reading, card } = determined;
 				if (reading.kind === "lookup")
-					return { answer: await lookup(message, reading.terms, pending?.expected), lookup: true };
+					return {
+						answer: await lookup(
+							message,
+							reading.terms.length ? reading.terms : determined.terms,
+							signal,
+							discussion,
+							pending?.expected,
+							determined.asksProgress,
+						),
+						lookup: true,
+					};
 				if (pending) return "原决定已撤回或暂时无法核实。可以查询记录，不能按原决定继续派活。";
 				if (!options.configuredReference && reading.kind === "clarify")
 					return "这句还不能单独作为工作要求。请用一条消息说清要改什么和改成什么，把提问和举例分开发。";
@@ -207,10 +334,35 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				await apply("unrelated");
 				const outsideTrial = { revision: owner.revision ?? mainAnchor };
 				if (request) return remember("没有转告，也没有改动要求。请回到原来讨论这张卡的对话再发。");
-				const determined = await readMeaning(message, discussion, null, signal).catch(() => null);
+				const subject = await control.subject(expected).catch(() => null);
+				const determined = await readMeaning(message, discussion, subject, signal).catch(() => null);
 				signal.throwIfAborted();
+				if (determined?.question && determined.reading.kind !== "lookup") {
+					return {
+						outsideTrial,
+						lookup: true,
+						answer: await lookup(
+							{ ...message, text: determined.question },
+							determined.terms,
+							signal,
+							discussion,
+							expected,
+							determined.asksProgress,
+						),
+					};
+				}
 				if (determined?.reading.kind === "lookup")
-					return { lookup: true, answer: await lookup(message, determined.reading.terms, expected) };
+					return {
+						lookup: true,
+						answer: await lookup(
+							message,
+							determined.reading.terms.length ? determined.reading.terms : determined.terms,
+							signal,
+							discussion,
+							expected,
+							determined.asksProgress,
+						),
+					};
 				return { outsideTrial };
 			}
 			const dispatch = async (text: string, retry: boolean) => {
@@ -251,11 +403,27 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 							: "还有要求未核实。请回复对应的消息，若均无变化，请明确写下「所有要求不变」。";
 				}
 				const subject = await control.subject(expected);
-				const { reading } = await readMeaning(message, discussion, subject, signal, retry ? cancelled : []);
+				const { reading, question, terms, proposal, asksProgress } = await readMeaning(
+					message,
+					discussion,
+					subject,
+					signal,
+					retry ? cancelled : [],
+				);
 				if (!matches(owner) || signal.aborted) return retry ? remember("试用已暂停，没有发送。") : undefined;
 				if (reading.kind === "lookup") {
 					await apply("unrelated");
-					return { answer: await lookup(message, reading.terms, expected), lookup: true };
+					return {
+						answer: await lookup(
+							message,
+							reading.terms.length ? reading.terms : terms,
+							signal,
+							discussion,
+							expected,
+							asksProgress,
+						),
+						lookup: true,
+					};
 				}
 				if (reading.kind === "continue") {
 					if (!retry) {
@@ -277,15 +445,37 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				}
 				const outcome = asChange(reading, message);
 				const applied = await control.apply(message.inputId, message.text, outcome, instanceId, message.replyTo);
-				if (outcome.kind === "clarify") return clarification;
-				if (outcome.kind === "revise" || outcome.kind === "withdraw")
-					return applied
+				// 先落改口，独立查询失败也不能抹去已写入的回执。
+				if (outcome.kind !== "unrelated" || question) {
+					const pendingChange =
+						!applied && outcome.kind !== "unrelated" ? pendingChoice(owner, expected, proposal) : undefined;
+					const receipt = applied
 						? remember(
 								outcome.kind === "withdraw"
 									? "已撤回这项要求。执行卡是否收到通知以回执为准。"
 									: "已按这句原话更新要求。执行卡是否收到通知以回执为准。",
 							)
-						: clarification;
+						: pendingChange
+							? "改动等你确认。"
+							: outcome.kind === "unrelated"
+								? ""
+								: clarification;
+					if (!question) return pendingChange ? { answer: receipt, pendingChange } : receipt;
+					const result = await lookup(
+						{ ...message, text: question },
+						terms,
+						signal,
+						discussion,
+						applied ?? expected,
+						asksProgress,
+					);
+					return {
+						answer: [receipt, result].filter(Boolean).join("\n"),
+						lookup: true,
+						mixedQuestion: true,
+						pendingChange,
+					};
+				}
 			} catch {
 				// 原话已收。坏行、共享决定、错任期或判读不明均保留待核实状态。
 				signal.throwIfAborted();
@@ -309,8 +499,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				try {
 					const { state, open } = await owner.control.status();
 					const waiting = state.inputs.filter((i) => i.result === "pending" || i.result === "clarify");
-					if (waiting.length)
-						notes.push("改口有待核实，尚不能确认已按新要求办理。请说清新的要求，或明确写下「所有要求都不变」。");
+					if (waiting.length) notes.push("改口有待核实。有确认选项时请点选。若都不改，可以说「所有要求都不变」。");
 					if (open.length) notes.push(`${open.length} 件巡检事项待处理`);
 					const reference = await owner.control.activeReference(owner.delegationId);
 					const content = await store.current(reference);
@@ -385,17 +574,53 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 		close,
 		busy: () => service.busy,
 		ensureMainThread: () => service.ensureMainThread(),
+		async confirmChange(inputId, revision, selectionId, session, accept) {
+			const owner = current();
+			if (!owner || !session.trim() || revision !== (owner.revision ?? mainAnchor))
+				throw new Error("请核对当前试用");
+			await service.confirmChange(inputId, revision, selectionId, async (message, choice) => {
+				const { control } = owner;
+				const stale = () => new Error("请核对当前试用和原消息");
+				if (!safeLookupReply(choice.proposal) || !matches(owner)) throw stale();
+				const item = (await control.read()).inputs.find((i) => i.id === inputId);
+				if (item?.selectionId === selectionId && (item.result === "resolved" || item.result === "revised"))
+					return choiceResult(item.result === "revised");
+				if (
+					!item ||
+					item.result !== "clarify" ||
+					item.expected !== choice.expected ||
+					(await control.activeReference(owner.delegationId)) !== choice.expected ||
+					!matches(owner)
+				)
+					throw stale();
+				await control.confirmChange(
+					inputId,
+					message.text,
+					choice.expected,
+					choice.proposal,
+					selectionId,
+					session,
+					accept,
+				);
+				return choiceResult(accept);
+			});
+		},
 		async reconsider(inputId, revision) {
 			const owner = current();
 			if (!owner || revision !== (owner.revision ?? mainAnchor)) throw new Error("请核对当前试用");
 			const { control } = owner;
 			await service.reconsider(inputId, revision, async (message) => {
-				if (message.lookup || forward(message)) return "原话是查询或转告，没有改动要求。请完整写下新的要求。";
+				if (forward(message)) return "这条是转告，没有改动要求。";
 				const expected = await control.reconsider(inputId, message.text, owner.delegationId);
 				let saving = false;
 				try {
 					const subject = await control.subject(expected);
-					const { reading } = await readMeaning(message, owner.discussionId, subject, AbortSignal.timeout(60000));
+					const { reading, proposal } = await readMeaning(
+						message,
+						owner.discussionId,
+						subject,
+						AbortSignal.timeout(60000),
+					);
 					if (!matches(owner)) throw new Error("试用已变化");
 					if ((await control.activeReference(owner.delegationId).catch(() => null)) !== expected) {
 						await control.apply(inputId, message.text, { kind: "unrelated" }, instanceId);
@@ -413,6 +638,13 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 							return change.kind === "withdraw"
 								? "已按这句原话撤回要求。"
 								: "已按这句原话更新要求，执行卡是否收到以回执为准。";
+					}
+					if (proposal) {
+						await control.apply(inputId, message.text, { kind: "clarify" }, instanceId);
+						return {
+							result: "已重新核对，改动等你确认。",
+							pendingChange: pendingChoice(owner, expected, proposal),
+						};
 					}
 				} catch (error) {
 					const applied = await control
@@ -433,9 +665,13 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			});
 		},
 		basis,
-		async recover(control) {
+		async recover(control, delegationId, revision) {
 			if (closed || readOnly) return;
 			await control.reconcileInputs(new Set(state.messages.filter((m) => !m.program).map((m) => m.inputId)));
+			if (delegationId && revision && state.messages.some((m) => m.pendingChange && !m.pendingChange.result)) {
+				const results = await choiceResults(control, delegationId, state.messages);
+				await service.restoreChoices(revision, results);
+			}
 		},
 		async issue(control, preview) {
 			const actual = await basis(preview.reference ?? undefined, preview.discussionId, preview.inputId);

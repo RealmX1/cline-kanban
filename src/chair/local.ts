@@ -8,8 +8,10 @@ import {
 	roleSubscriptionSchema,
 } from "../dispatched-work-monitoring/subscriptions";
 import { deliverLocalRoleReport } from "../state/managed-task-prompt-delivery-coordinator";
+import { BROWSER_UTTERANCE_SCHEMA_VERSION, collectBrowserRecord } from "../user-intent-records/browser-records";
 import {
 	answerDecisionReferenceStanding,
+	type DecisionChangeRecord,
 	decisionChangeRecordSchema,
 	formatDecisionReference,
 	loadDecisionLedger,
@@ -42,11 +44,16 @@ import {
 	type GatedCommandKind,
 	readGateMode,
 } from "../user-intent-records/tool-call-gate";
-import { loadUtteranceIndex, sha256Hex } from "../user-intent-records/utterance-index";
+import {
+	isUtteranceWithheldFromOutput,
+	loadUtteranceIndex,
+	sha256Hex,
+	type UtteranceRecord,
+} from "../user-intent-records/utterance-index";
 import type { LocalPort, Reading } from "./protocol";
 import { localTrialSources, type TrialTask, trialDependency } from "./trial-start";
 
-export const LOCAL_DELEGATION_SCHEMA_VERSION = 2;
+export const LOCAL_DELEGATION_SCHEMA_VERSION = 3;
 const key = z.string().min(1);
 const uuid = z.string().uuid();
 const at = z.number().int().nonnegative();
@@ -74,6 +81,7 @@ const input = z.object({
 	checked: at.optional(),
 	notified: at.optional(),
 	awaitingInitialFor: uuid.optional(),
+	selectionId: uuid.optional(),
 	resolvedBy: uuid.optional(),
 	result: z.enum(["resolved", "pending", "clarify", "unrelated", "issued", "revised", "withdrawn"]),
 	reference: key.optional(),
@@ -107,7 +115,7 @@ const candidate = z.object({
 	reboundFrom: uuid.optional(),
 });
 const journal = z.object({
-	v: z.union([z.literal(1), z.literal(LOCAL_DELEGATION_SCHEMA_VERSION)]),
+	v: z.union([z.literal(1), z.literal(2), z.literal(LOCAL_DELEGATION_SCHEMA_VERSION)]),
 	instanceId: key,
 	inputs: z.array(input),
 	work: z.array(work),
@@ -115,6 +123,37 @@ const journal = z.object({
 });
 type Journal = z.infer<typeof journal>;
 type Work = z.infer<typeof work>;
+type Input = Journal["inputs"][number];
+const changeQuestion = "把这张卡的要求改成下面这句吗？";
+const keepOption = "保持原要求";
+
+function browserSource(sources: readonly UtteranceRecord[], instance: string, id: string) {
+	const messageId = `${sha256Hex(JSON.stringify([instance, id]))}/1`;
+	return sources.find((u) => u.agent === "browser" && u.device === instance && u.messageId === messageId);
+}
+
+/** 亲选只证明这个选项。原输入可以含粘贴，不能把原输入升级为整条键入。 */
+function matchesSelection(entry: DecisionChangeRecord, original: UtteranceRecord, answer?: UtteranceRecord) {
+	const question = answer?.question;
+	return (
+		entry.recordType === "decision_version" &&
+		entry.strength === "chosen_by_user" &&
+		answer?.kind === "option_answer" &&
+		question?.text === changeQuestion &&
+		question.options.length === 2 &&
+		question.options[0] === entry.content &&
+		question.options[1] === keepOption &&
+		question.selected.length === 1 &&
+		question.selected[0] === entry.content &&
+		answer.text === entry.content &&
+		[original, answer].every((u) =>
+			entry.quotes.some(
+				(q) =>
+					q.source === "utterance_index" && q.utteranceId === u.utteranceId && q.quoteText === u.text && !q.hidden,
+			),
+		)
+	);
+}
 
 function unchanged(text: string) {
 	return /^(?:(?:之前|先前)?(?:所有|全部)?(?:待核实的)?(?:原|原来|当前|这张卡的)?要求)?(?:都|全部)?不变[。！!]?$/u.test(
@@ -237,8 +276,8 @@ export class LocalControl implements LocalPort {
 		const index = await loadUtteranceIndex(this.storage);
 		const ledger = await loadDecisionLedger(this.storage, index.utterances);
 		const current = ledger.decisions.find((d) => d.decisionId === decision.decisionId);
-		if (!current || current.withdrawal || index.unreadableLineCount || ledger.skippedChangeRecordCount)
-			throw new Error("原决定不可用");
+		if (!current || index.unreadableLineCount || ledger.skippedChangeRecordCount) throw new Error("原决定不可用");
+		if (current.withdrawal) throw new Error("原决定已撤回");
 		return formatDecisionReference({ decisionId: decision.decisionId, version: current.currentVersion });
 	}
 	async resolveInput(priorId: string, by: string) {
@@ -271,11 +310,47 @@ export class LocalControl implements LocalPort {
 			if (this.trialRoot) {
 				// 只核对本人的收录意图，不把断管前未判定的输入重放成指令或改口。
 				for (const item of s.inputs) if (item.result === "pending" && item.expected) item.result = "clarify";
+				for (const item of s.inputs)
+					if (item.result === "clarify" && item.selectionId && persisted.has(item.id))
+						await this.recoverSelection(s, item, item.selectionId);
 				for (const w of s.work)
 					if (w.notification && !s.inputs.some((i) => i.awaitingInitialFor === w.id))
 						w.notification = "改口通知待查原回执";
 			}
 		}, true);
+	}
+	/** 只补记决定已经落盘、委托回执尚未写完的操作。重签本身不能产生一次修订。 */
+	private async recoverSelection(state: Journal, item: Input, selectionId: string) {
+		const expected = parseDecisionReference(item.expected ?? "");
+		if (!expected) return;
+		const index = await loadUtteranceIndex(this.storage);
+		const original = browserSource(index.utterances, state.instanceId, item.id);
+		const answer = browserSource(index.utterances, state.instanceId, selectionId);
+		if (index.unreadableLineCount || original?.kind !== "typed" || sha256Hex(original.text) !== item.digest) return;
+		const changes = await readRecordLines(recordsPaths.decisionChanges(this.storage.rootDirectory));
+		const ledger = projectDecisionLedger(changes.records, localTrialSources(index.utterances, state.instanceId));
+		if (changes.unreadableLineCount || ledger.skippedChangeRecordCount) return;
+		const target = state.work.find((w) => parseDecisionReference(w.decision)?.decisionId === expected.decisionId);
+		if (!target) return;
+		for (const raw of changes.records) {
+			const entry = decisionChangeRecordSchema.parse(raw);
+			if (
+				entry.recordType !== "decision_version" ||
+				entry.command?.operationId !== item.id ||
+				entry.command.sourceId !== original.utteranceId ||
+				entry.command.expected !== item.expected ||
+				entry.decisionId !== expected.decisionId ||
+				entry.version !== expected.version + 1 ||
+				!matchesSelection(entry, original, answer)
+			)
+				continue;
+			item.reference = formatDecisionReference(entry);
+			item.result = "revised";
+			item.recorded = Date.now();
+			const standing = answerDecisionReferenceStanding(ledger, item.reference);
+			if (standing.answer === "仍是当前版本" && standing.status === "有效") this.awaitInitial(state, item, target);
+			return;
+		}
 	}
 	async noteRevisionRetry(id: string) {
 		await this.edit(async (s) => {
@@ -347,6 +422,169 @@ export class LocalControl implements LocalPort {
 			item.result = "pending";
 			return item.expected;
 		});
+	}
+	private awaitInitial(state: Journal, item: Input, target: Work) {
+		if (!this.authority.initialReceived) return;
+		// 只记录本次新登记且没有派送过的改口。新版本取代旧等待，永不借重签重发。
+		for (const previous of state.inputs)
+			if (previous.awaitingInitialFor === target.id) delete previous.awaitingInitialFor;
+		item.awaitingInitialFor = target.id;
+		target.notification = "已登记变更，正在核实首条要求和通知状态";
+	}
+	/** 与答复操作同序。保持依赖锁直到决定 API 在自己的锁内核验版本并提交。 */
+	private withTrialTask(state: Journal, expected: string, action: (target: Work) => Promise<void>) {
+		const ref = need(parseDecisionReference(expected), "缺少决定版本");
+		return this.storage.withFileLock(recordsPaths.taskDecisionDependencies(this.storage.rootDirectory), async () => {
+			const records = await loadTaskDecisionDependencies(this.storage);
+			const target = state.work.find((w) => parseDecisionReference(w.decision)?.decisionId === ref.decisionId);
+			if (
+				!target ||
+				!trialDependency(
+					{ instanceId: this.authority.instanceId, records },
+					{ ...target.task, instanceId: state.instanceId },
+					ref,
+					false,
+				) ||
+				!(await this.authority.verifyTask(target.id, target.task))
+			)
+				throw new Error("决定并非本次委托独有，暂停核对");
+			await action(target);
+		});
+	}
+	/** 原消息、展示内容由对话服务按选择号取回，本人会话由运行时提供。 */
+	async confirmChange(
+		id: string,
+		text: string,
+		expected: string,
+		proposal: string,
+		selectionId: string,
+		browserSessionId: string,
+		accept: boolean,
+	): Promise<void> {
+		await this.edit(async (state) => {
+			const item = need(
+				state.inputs.find((i) => i.id === id),
+				"找不到原输入",
+			);
+			if (
+				!this.trialRoot ||
+				item.result !== "clarify" ||
+				item.expected !== expected ||
+				item.digest !== sha256Hex(text) ||
+				this.authority.reject(text) ||
+				!proposal ||
+				proposal.trim() !== proposal ||
+				proposal === keepOption ||
+				this.authority.reject(proposal) ||
+				!uuid.safeParse(selectionId).success ||
+				!browserSessionId.trim() ||
+				(item.selectionId && item.selectionId !== selectionId) ||
+				state.inputs.some((i) => i.id === selectionId || (i !== item && i.selectionId === selectionId))
+			)
+				throw new Error("请核对当前试用和原消息");
+			const instanceId = state.instanceId;
+			await this.withTrialTask(state, expected, async (target) => {
+				const index = await loadUtteranceIndex(this.storage);
+				const original = browserSource(index.utterances, instanceId, id);
+				if (
+					index.unreadableLineCount ||
+					original?.kind !== "typed" ||
+					original.question ||
+					original.text !== text ||
+					isUtteranceWithheldFromOutput(original)
+				)
+					throw new Error("本人输入证据缺失");
+				const ledger = await loadDecisionLedger(this.storage, localTrialSources(index.utterances, instanceId));
+				const standing = answerDecisionReferenceStanding(ledger, expected);
+				if (ledger.skippedChangeRecordCount || standing.answer !== "仍是当前版本" || standing.status !== "有效")
+					throw new Error("决定已变");
+				const prior = browserSource(index.utterances, instanceId, selectionId);
+				const choice = accept ? "confirmChange" : "keepChange";
+				await collectBrowserRecord(
+					this.storage,
+					{
+						v: BROWSER_UTTERANCE_SCHEMA_VERSION,
+						instanceId,
+						recordId: selectionId,
+						browserSessionId,
+						recordedAt: prior?.utteredAt ? Date.parse(prior.utteredAt) : Date.now(),
+						channel: "conversation",
+						kind: "answer",
+						entries: [
+							{
+								text: "",
+								composed: false,
+								question: {
+									itemId: id,
+									occurrenceId: selectionId,
+									revision: expected,
+									questionId: selectionId,
+									decisionQuestionId: selectionId,
+									text: changeQuestion,
+									options: [proposal, keepOption],
+									selected: [accept ? proposal : keepOption],
+									optionIds: ["confirmChange", "keepChange"],
+									selectedOptionIds: [choice],
+								},
+							},
+						],
+					},
+					{
+						actor: "verified_browser",
+						sessionId: browserSessionId,
+						rejectText: (value) => this.authority.reject(value),
+					},
+				);
+				const after = await loadUtteranceIndex(this.storage);
+				const sources = localTrialSources(after.utterances, instanceId);
+				const answer = browserSource(sources, instanceId, selectionId);
+				if (
+					after.unreadableLineCount ||
+					browserSource(sources, instanceId, id)?.utteranceId !== original.utteranceId ||
+					answer?.kind !== "option_answer" ||
+					answer.text !== (accept ? proposal : keepOption) ||
+					isUtteranceWithheldFromOutput(answer) ||
+					!(await this.authority.verifyTask(target.id, target.task))
+				)
+					throw new Error("未核实本人选择");
+				item.selectionId = selectionId;
+				item.verified = Date.now();
+				if (!accept) {
+					const current = await loadDecisionLedger(this.storage, sources);
+					const status = answerDecisionReferenceStanding(current, expected);
+					if (current.skippedChangeRecordCount || status.answer !== "仍是当前版本" || status.status !== "有效")
+						throw new Error("决定已变");
+					item.result = "resolved";
+					item.resolvedBy = selectionId;
+					return;
+				}
+				// 先留选择号，随后决定写入与委托回执之间断电时，可核对这次亲选的完整证据。
+				await writeJsonFileAtomic(this.path, journal.parse(state));
+				const { decisionId } = need(parseDecisionReference(expected), "缺少决定版本");
+				item.reference = formatDecisionReference(
+					await reviseDecision(this.storage, sources, {
+						decisionId,
+						change: { operationId: id, sourceId: original.utteranceId, expected },
+						content: proposal,
+						strength: "chosen_by_user",
+						quotes: [original, answer].map((u) => ({
+							source: "utterance_index" as const,
+							utteranceId: u.utteranceId,
+							quoteText: u.text,
+						})),
+						recordedBy: null,
+						reason: "user_changed_decision",
+					}),
+				);
+				item.result = "revised";
+				item.recorded = Date.now();
+				this.awaitInitial(state, item, target);
+			});
+		});
+		if (accept) {
+			if (this.authority.initialReceived) await this.onInitialReceipt(true);
+			else await this.patrol(id);
+		}
 	}
 	async apply(id: string, text: string, reading: Reading, device: string, replyTo?: string) {
 		if (this.trialRoot && this.authority.instanceId !== device) throw new Error("本人输入所属实例不符");
@@ -426,34 +664,10 @@ export class LocalControl implements LocalPort {
 					}
 				};
 				if (this.trialRoot) {
-					// 与答复操作同序。保持依赖锁直到决定 API 在自己的锁内核验版本并提交。
-					await this.storage.withFileLock(
-						recordsPaths.taskDecisionDependencies(this.storage.rootDirectory),
-						async () => {
-							const deps = await loadTaskDecisionDependencies(this.storage);
-							const matching = deps.dependencies.filter((d) => d.decisionId === decisionId);
-							const target = state.work.find(
-								(w) => parseDecisionReference(w.decision)?.decisionId === decisionId,
-							);
-							if (
-								deps.skippedRecordCount ||
-								!target ||
-								matching.length !== 1 ||
-								target.task.workspaceId !== matching[0].task.workspaceId ||
-								!isSameDependentTask(target.task, matching[0].task) ||
-								!(await this.authority.verifyTask(target.id, target.task))
-							)
-								throw new Error("决定并非本次委托独有，暂停核对");
-							await revise();
-							if (this.authority.initialReceived) {
-								// 只记录本次新登记且没有派送过的改口。新版本取代旧等待，永不借重签重发。
-								for (const previous of state.inputs)
-									if (previous.awaitingInitialFor === target.id) delete previous.awaitingInitialFor;
-								item.awaitingInitialFor = target.id;
-								target.notification = "已登记变更，正在核实首条要求和通知状态";
-							}
-						},
-					);
+					await this.withTrialTask(state, expected, async (target) => {
+						await revise();
+						this.awaitInitial(state, item, target);
+					});
 					settlePrior(state, item, false, replyTo);
 				} else await revise();
 			}
@@ -507,14 +721,11 @@ export class LocalControl implements LocalPort {
 			return;
 		const index = await loadUtteranceIndex(this.storage);
 		const sources = localTrialSources(index.utterances, this.authority.instanceId);
-		const original = sources.find(
-			(u) =>
-				u.agent === "browser" &&
-				u.messageId === `${sha256Hex(JSON.stringify([this.authority.instanceId, waiting.id]))}/1`,
-		);
+		const original = browserSource(sources, state.instanceId, waiting.id);
+		const answer = waiting.selectionId ? browserSource(sources, state.instanceId, waiting.selectionId) : undefined;
 		if (
 			!original ||
-			original.spans.length ||
+			(!waiting.selectionId && original.spans.length) ||
 			original.kind !== "typed" ||
 			sha256Hex(original.text) !== waiting.digest
 		)
@@ -533,6 +744,7 @@ export class LocalControl implements LocalPort {
 				entry.command.operationId === waiting.id &&
 				entry.command.expected === waiting.expected &&
 				entry.command.sourceId === original.utteranceId &&
+				(!waiting.selectionId || matchesSelection(entry, original, answer)) &&
 				(entry.recordType === "decision_withdrawal" ? withdrawn : !withdrawn && entry.version === ref.version)
 			);
 		});
