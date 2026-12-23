@@ -1,0 +1,363 @@
+import type {
+	ReflectionApproval,
+	ReflectionConfig,
+	ReflectionPage,
+	ReflectionStatus,
+	ReflectionTrigger,
+} from "@runtime-contract";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
+import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import { useInterval } from "@/utils/react-use";
+
+const modes = { off: "关闭", observe: "仅观察", pilot: "有限试点" } as const;
+const labels: Record<ReflectionTrigger, string> = { pre_compact: "压缩前", handback: "交回后", before_cold: "临冷前" };
+const reasons: Record<string, string> = {
+	observe_only: "仅观察",
+	provider_unavailable: "未接入热分身",
+	unverified_configuration: "配置尚未验证",
+	capture_unavailable: "尚未取得可验证分身",
+	no_native_boundary: "缺少原生截止点",
+	cache_anchor_unavailable: "无缓存锚点",
+	cache_already_cold: "缓存已冷",
+	cache_expired: "缓存已过期",
+	budget_or_path_unavailable: "预算不足或路径停用",
+	missing_binding: "缺少会话身份",
+	pair_unavailable: "缺同源证据",
+	child_compacted: "分身发生压缩",
+	source_changed: "来源已变化",
+	snapshot_expired: "获取快照超时",
+	boundary_unavailable: "缺少历史边界",
+	handback_boundary_missing: "已有交回记录，缺少完整会话边界",
+	handback_not_visible: "已有交回记录，未核实父历史中的结果",
+	path_paused: "路径已暂停",
+	replayed: "延迟重放",
+	ineligible: "当前不符合条件",
+	unverified_cache: "缓存未达标",
+	source_unavailable: "配置未校准或无法核实来源",
+	native_result_unknown: "原生结果未确认",
+	parent_not_ready: "原生父回合尚未闭合",
+	version_not_measured: "当前原生版本未经校准",
+	history_too_large: "历史超过核验范围",
+	guidance_not_measured: "系统指导不在校准范围",
+	tools_not_measured: "工具或插件配置不在校准范围",
+	route_not_measured: "模型服务或路由未核实",
+	parent_usage_unavailable: "父轮自然用量未核实",
+	parent_cache_unverified: "父输入量或缓存读取未达门槛",
+	window_too_small: "上下文余量不足",
+	boundary_not_measured: "此类边界尚未校准",
+	not_submitted: "原生请求未提交",
+	tool_profile_changed: "分身与父会话的工具不一致",
+	native_observation_timeout: "原生观测超时",
+	interrupt_unconfirmed: "子回合中断未确认",
+	cleanup_unconfirmed: "子终端回收未确认",
+	busy: "已有反思进行中",
+	lease_expired: "作业已过期",
+	missing_usage: "计量缺失",
+	empty_response: "未收到报告",
+	limit_exceeded: "工具续轮超出预留",
+	fork_mismatch: "分身身份不符",
+	config_changed: "设置已变更",
+	cache_lost_across_process_restart: "进程已更换",
+	already_compacted_without_follow_up_turn: "压缩后尚无新请求",
+	cancelled: "已取消",
+	complete: "已完成",
+	active: "运行中",
+	incomplete: "未完成",
+	unknown: "结果未确认",
+	fork_alias: "分身身份重复",
+	reply_mismatch: "回复归属异常",
+	unexpected_fork: "意外的分身",
+	cache_ttl_unmeasured: "尚无缓存时长证据",
+	antigravity_model_unmeasured: "当前模型缺少缓存证据",
+};
+
+function ChildApprovals({ workspaceId }: { workspaceId: string }) {
+	const [pending, setPending] = useState<ReflectionApproval[]>([]);
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState("");
+	const revision = useRef(0);
+	const reload = useCallback(async () => {
+		const request = ++revision.current;
+		try {
+			const items = await getRuntimeTrpcClient(workspaceId).reflection.listApprovals.query();
+			if (revision.current === request) setPending(items);
+		} catch {
+			if (revision.current === request) setPending([]);
+		}
+	}, [workspaceId]);
+	useEffect(() => {
+		void reload();
+		return () => {
+			revision.current++;
+		};
+	}, [reload]);
+	useInterval(
+		() => {
+			if (!document.hidden) void reload();
+		},
+		busy ? null : 5000,
+	);
+	const decide = async (id: string, accepted: boolean) => {
+		setBusy(true);
+		setError("");
+		try {
+			const ok = await getRuntimeTrpcClient(workspaceId).reflection.decide.mutate({ id, accepted });
+			if (!ok) setError("请求已结束，请核对最新状态。");
+		} catch {
+			setError("未确认送达，请核对最新状态。");
+		} finally {
+			await reload();
+			setBusy(false);
+		}
+	};
+	return (
+		<div className="mt-2">
+			<p className="text-text-secondary text-xs">分身的额外命令审批仅在此处处理，90 秒内未处理自动拒绝。</p>
+			{pending.map((item) => (
+				<div role="alert" key={item.id} className="my-2 rounded border border-border p-3">
+					<strong>{item.taskId} · 分身申请执行命令</strong>
+					<p className="break-all text-xs text-text-secondary">
+						{item.childId} · {item.cwd} {item.environment}
+					</p>
+					{item.reason && <p className="break-words">{item.reason}</p>}
+					<pre className="whitespace-pre-wrap break-all my-2" dir="ltr">
+						{item.command}
+					</pre>
+					<div className="flex gap-2">
+						<Button size="sm" disabled={busy} onClick={() => void decide(item.id, false)}>
+							拒绝
+						</Button>
+						<Button size="sm" disabled={busy} onClick={() => void decide(item.id, true)}>
+							仅允许这一次
+						</Button>
+					</div>
+				</div>
+			))}
+			{error && <p role="status">{error}</p>}
+		</div>
+	);
+}
+
+function ReflectionPanel({ workspaceId }: { workspaceId: string }) {
+	const [expanded, setExpanded] = useState(false);
+	const modeId = useId();
+	const [status, setStatus] = useState<ReflectionStatus>();
+	const [draft, setDraft] = useState<ReflectionConfig>();
+	const [page, setPage] = useState<ReflectionPage>();
+	const [busy, setBusy] = useState(false);
+	const [message, setMessage] = useState("");
+	const action = async (
+		kind: "load" | "apply" | "reports" | "next" | "resume",
+		paused?: ReflectionStatus["paused"][number],
+	) => {
+		if (busy) return;
+		setBusy(true);
+		setMessage("");
+		try {
+			const api = getRuntimeTrpcClient(workspaceId).reflection;
+			if (kind === "resume" && paused) {
+				const changed = await api.resumeProfile.mutate({ profile: paused.profile, at: paused.at });
+				if (changed)
+					setStatus(
+						(previous) =>
+							previous && {
+								...previous,
+								paused: previous.paused.filter((p) => p.profile !== paused.profile || p.at !== paused.at),
+							},
+					);
+				setMessage(changed ? "已解除暂停，后续新边界将重新核验。" : "该记录已变化，请先刷新。");
+				return;
+			}
+			if (kind === "reports" || kind === "next") {
+				setPage(
+					await api.read.query({ after: kind === "next" ? (page?.cursor ?? undefined) : undefined, limit: 5 }),
+				);
+				return;
+			}
+			const updated =
+				kind === "apply" && status && draft
+					? await api.configure.mutate({
+							revision: status.revision,
+							config: draft.mode === "pilot" ? draft : { ...status.config, mode: draft.mode },
+						})
+					: await api.status.query();
+			setStatus(updated);
+			setDraft(updated.config);
+			if (kind === "apply") setMessage("已保存本项目的反思设置。");
+		} catch {
+			setMessage("无法完成操作，请在本机项目中刷新设置后重试。");
+		} finally {
+			setBusy(false);
+		}
+	};
+	const invalid =
+		draft?.mode === "pilot" &&
+		(!Number.isSafeInteger(draft.maxCalls) ||
+			draft.maxCalls < 1 ||
+			!Number.isSafeInteger(draft.maxColdInputTokens) ||
+			draft.maxColdInputTokens < 1);
+	return (
+		<details
+			data-verification-anchor="project-reflection"
+			className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4 text-[13px]"
+			onToggle={(event) => {
+				setExpanded(event.currentTarget.open);
+				if (event.currentTarget.open && !status) void action("load");
+			}}
+		>
+			<summary className="cursor-pointer font-semibold">
+				热分身自反思
+				{status && <span className="ml-2 text-text-secondary font-normal">{modes[status.config.mode]}</span>}
+			</summary>
+			{expanded && status?.config.mode === "pilot" && <ChildApprovals workspaceId={workspaceId} />}
+			{status && draft && (
+				<>
+					<p className="my-2 text-text-secondary">
+						观察模式只记录触发与跳过原因。试点按已验证的配置继承主会话权限，额外抽取 10%
+						具备同源配对证据的事件做开放对照。报告仅存本机。新开启的压缩前 Hook 在后续启动的会话生效。
+					</p>
+					<label htmlFor={modeId} className="flex items-center justify-between gap-2">
+						运行方式
+						<NativeSelect
+							id={modeId}
+							aria-label="反思运行方式"
+							value={draft.mode}
+							disabled={busy}
+							onChange={(event) => setDraft({ ...draft, mode: event.target.value as ReflectionConfig["mode"] })}
+						>
+							{Object.entries(modes).map(([id, label]) => (
+								<option key={id} value={id}>
+									{label}
+								</option>
+							))}
+						</NativeSelect>
+					</label>
+					{draft.mode === "pilot" && (
+						<>
+							<div className="my-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+								{(["maxCalls", "maxColdInputTokens"] as const).map((field) => (
+									<label key={field} className="flex flex-col gap-1">
+										{field === "maxCalls" ? "累计调用上限" : "累计冷读上限（tokens）"}
+										<input
+											type="number"
+											min={1}
+											step={1}
+											value={draft[field] || ""}
+											disabled={busy}
+											onChange={(e) => setDraft({ ...draft, [field]: Number(e.target.value) })}
+											className="w-full h-8 rounded border border-border bg-surface-1 px-2 text-text-primary"
+										/>
+									</label>
+								))}
+							</div>
+							<label className="flex items-center gap-2">
+								<input
+									type="checkbox"
+									checked={draft.allowSupplement}
+									disabled={busy}
+									onChange={(e) => setDraft({ ...draft, allowSupplement: e.target.checked })}
+								/>
+								允许解盲前随机追加一次中性补证
+							</label>
+							<p className="mt-2 text-text-secondary">
+								目前仅支持 Codex 0.172.0
+								的部分完整回合，须匹配模型、工具、权限和输入规模。其他版本、长时间闲置后的临冷、压缩前和同源配对只观察。每个分身回合预留
+								4 次请求，每次按完整窗口计算。例如窗口为 258,400 时，单轮至少要留 1,033,600 个冷读
+								token。工具续轮可能超出预留，发生后保留已返回的报告并暂停该配置。累计计入预算{" "}
+								{status.chargedCalls} 次、{status.chargedColdInputTokens.toLocaleString()} 个输入
+								token。已确认用量按实结算，未知保留预扣，关闭后不重置。已取得计量 {status.measuredCalls}{" "}
+								次，实际冷读 {status.measuredColdInputTokens.toLocaleString()} 个 token。
+							</p>
+						</>
+					)}
+					<div className="my-2 flex items-center gap-2 flex-wrap">
+						<Button
+							size="sm"
+							disabled={busy || invalid || JSON.stringify(status.config) === JSON.stringify(draft)}
+							onClick={() => void action("apply")}
+						>
+							单独保存反思设置
+						</Button>
+						<Button size="sm" variant="ghost" disabled={busy} onClick={() => void action("load")}>
+							刷新
+						</Button>
+					</div>
+					<p>
+						记录 {status.observations} 次观察及缺口 · 冻结 {status.reports} 份首报 · 可配对 {status.eligiblePairs}
+						，抽中 {status.sampledPairs}，两组均有计量 {status.measuredPairs}，两份首报均冻结 {status.frozenPairs}
+						，完成解盲 {status.completePairs}
+					</p>
+					{status.paused.map((item) => (
+						<div key={item.profile} className="my-2 rounded border border-border p-2">
+							<p>
+								已暂停 {item.profile.slice(0, 8)} · {reasons[item.reason] ?? item.reason} ·{" "}
+								{new Date(item.at).toLocaleString()}
+							</p>
+							<Button size="sm" disabled={busy} onClick={() => void action("resume", item)}>
+								已核查，恢复此配置
+							</Button>
+						</div>
+					))}
+					<ul className="my-2 text-text-secondary">
+						{status.recent.slice(0, 5).map((r) => (
+							<li key={r.id} className="break-words">
+								{r.taskId} · {r.triggers.map((t) => labels[t]).join(" / ")} ·{" "}
+								{reasons[r.reason ?? r.status] ?? r.reason ?? r.status}
+								{r.minimumCalls !== null && r.minimumColdInputTokens !== null && (
+									<span>
+										{" "}
+										· 单轮需剩余 {r.minimumCalls} 次调用和 {r.minimumColdInputTokens.toLocaleString()} 个冷读
+										token
+									</span>
+								)}
+							</li>
+						))}
+					</ul>
+					{status.reports > 0 && (
+						<Button variant="ghost" size="sm" disabled={busy} onClick={() => void action("reports")}>
+							查看本机首报
+						</Button>
+					)}
+					{page?.items.map((item) => (
+						<details key={item.reportId} className="mt-2">
+							<summary className="cursor-pointer">
+								{item.source.taskId} · {item.triggers.map((t) => labels[t]).join(" / ")} ·{" "}
+								{new Date(item.frozenAt).toLocaleString()}
+							</summary>
+							<p className="text-xs text-text-secondary break-all">
+								{item.model} · {item.source.coverage === "previous_complete" ? "截至上一完整轮" : "当前边界"} ·{" "}
+								{item.source.turnId}
+								{item.warnings.length > 0 && <> · {item.warnings.map((k) => reasons[k]).join(" / ")}</>}
+							</p>
+							<pre className="whitespace-pre-wrap break-words max-h-64 overflow-auto font-sans">{item.text}</pre>
+						</details>
+					))}
+					{page?.more && (
+						<Button variant="ghost" size="sm" disabled={busy} onClick={() => void action("next")}>
+							下一页
+						</Button>
+					)}
+				</>
+			)}
+			{!status && !busy && message && (
+				<Button size="sm" variant="ghost" onClick={() => void action("load")}>
+					重试
+				</Button>
+			)}
+			{(message || busy) && (
+				<p role="status" className="my-2 text-text-secondary">
+					{busy ? "处理中…" : message}
+				</p>
+			)}
+		</details>
+	);
+}
+
+export function ProjectReflection({ workspaceId }: { workspaceId: string | null }) {
+	return workspaceId && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId) ? (
+		<ReflectionPanel key={workspaceId} workspaceId={workspaceId} />
+	) : null;
+}

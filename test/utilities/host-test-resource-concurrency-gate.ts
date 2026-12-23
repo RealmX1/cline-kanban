@@ -670,7 +670,9 @@ export function evaluateFullTestSuiteExecutionGuard(options: {
 	}
 
 	// 3. 看板任务 Agent 会话：默认拦住无文件过滤的全量重型套件及 watch 模式（watch 可清除过滤且不占宿主并发槽位）。
-	const isKanbanTaskAgentSession = Boolean(env.KANBAN_TASK_ID?.trim() || env.CLINE_KANBAN_TASK_ID?.trim());
+	const isKanbanTaskAgentSession = Boolean(
+		env.KANBAN_TASK_ID?.trim() || env.CLINE_KANBAN_TASK_ID?.trim() || env.KANBAN_HOT_FORK_SESSION === "1",
+	);
 	if (!isKanbanTaskAgentSession) {
 		return { allowed: true, reason: "allowed", message: null };
 	}
