@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin, type ResolvedConfig, transformWithEsbuild } from "vite";
+import { assertBuildDirectory } from "../scripts/worktree-write-paths.mjs";
 
 const rootPkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf-8")) as { version: string };
 const XTERM_CHUNK_NAME = "xterm-vendor";
@@ -55,7 +56,18 @@ export default defineConfig({
 	// 770 KB raw and 108.5 KB gzipped across emitted frontend assets.
 	// Compared with fully minifying everything, this costs about 545 KB raw and
 	// 58.5 KB gzipped, which is the current tradeoff for keeping OpenCode stable.
-	plugins: [tailwindcss(), react(), selectiveBuildMinifyPlugin()],
+	plugins: [
+		{
+			name: "kanban-check-build-output",
+			apply: "build",
+			configResolved(config) {
+				assertBuildDirectory(resolve(__dirname, ".."), resolve(config.root, config.build.outDir));
+			},
+		},
+		tailwindcss(),
+		react(),
+		selectiveBuildMinifyPlugin(),
+	],
 	worker: { format: "es" },
 	envPrefix: ["VITE_", "POSTHOG_"],
 	define: {

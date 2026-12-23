@@ -46,8 +46,8 @@
   },
   "scripts": {
     "clean": "shx rm -rf dist coverage",
-    "install:all": "npm install && npm --prefix web-ui install && npm --prefix packages/desktop install",
-    "prebuild": "node scripts/verify-notification-archive-native-runtime.mjs",
+    "install:all": "node scripts/check-worktree-write-paths.mjs install . web-ui packages/desktop && npm install && npm --prefix web-ui install && npm --prefix packages/desktop install",
+    "prebuild": "node scripts/check-worktree-write-paths.mjs build && node scripts/verify-notification-archive-native-runtime.mjs",
     "build": "npm run web:build && node scripts/build.mjs",
     "build:train": "npm run prebuild && npm --prefix web-ui run build:assets && node scripts/build.mjs",
     "dogfood": "node scripts/dogfood.mjs",
@@ -93,7 +93,7 @@
     "train:trigger": "node scripts/launch-mainline-test-train.mjs trigger",
     "train:launchd": "node --import tsx scripts/install-mainline-test-train-launchd.ts",
     "verify:packaged-browser": "node --import tsx scripts/run-packaged-browser-acceptance.ts",
-    "prepare": "husky",
+    "prepare": "node scripts/prepare-husky.mjs",
     "prepublishOnly": "npm run build && npm run check"
   },
   "license": "Apache-2.0",

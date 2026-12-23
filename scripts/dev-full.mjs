@@ -8,6 +8,7 @@ import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { assertInstallDirectories } from "./worktree-write-paths.mjs";
 
 const isWindows = process.platform === "win32";
 
@@ -19,6 +20,7 @@ async function ensureDependenciesInstalled() {
 	} catch {
 		// node_modules is missing; fall through to install below.
 	}
+	assertInstallDirectories(process.cwd(), [".", "web-ui"]);
 	console.warn("node_modules not installed in this worktree. Running npm ci...");
 	for (const args of [["ci"], ["--prefix", "web-ui", "ci"]]) {
 		const result = spawnSync("npm", args, { stdio: "inherit", shell: isWindows });

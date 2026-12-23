@@ -9,6 +9,7 @@ import {
 	promoteStagedKanbanBuildOutputIntoDistributionDirectory,
 	removeAbandonedKanbanBuildStagingDirectories,
 } from "./promote-staged-kanban-build-output-into-distribution-directory.mjs";
+import { assertBuildDirectory } from "./worktree-write-paths.mjs";
 
 /**
  * 产物目录默认是 `dist`。可用 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 改到别处，
@@ -83,6 +84,7 @@ if (process.argv[2] === "--check-agent-hook") {
 	process.exit(0);
 }
 
+assertBuildDirectory(process.cwd(), distributionDirectoryPath);
 // 全部产物先写进 dist 内的暂存目录（同一文件系统，换入时 rename 才是原子的），再逐文件换入。
 // 构建或上传失败时 dist 保持原样。
 if (!existsSync(join(builtWebUiDirectoryPath, "index.html"))) {

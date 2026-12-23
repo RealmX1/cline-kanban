@@ -455,7 +455,9 @@ export function supportsTrainBuild(root: string) {
 	const scripts = candidateScripts(root);
 	const web = candidateScripts(join(root, "web-ui"));
 	return (
-		scripts.prebuild === "node scripts/verify-notification-archive-native-runtime.mjs" &&
+		(scripts.prebuild === "node scripts/verify-notification-archive-native-runtime.mjs" ||
+			scripts.prebuild ===
+				"node scripts/check-worktree-write-paths.mjs build && node scripts/verify-notification-archive-native-runtime.mjs") &&
 		scripts.build === "npm run web:build && node scripts/build.mjs" &&
 		scripts["web:build"] === "npm --prefix web-ui run build" &&
 		scripts["web:typecheck"] === "node --import tsx scripts/run-resource-gated-command.ts web:typecheck --" &&

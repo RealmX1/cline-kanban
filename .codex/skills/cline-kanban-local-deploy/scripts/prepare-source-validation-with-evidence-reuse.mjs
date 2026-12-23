@@ -766,6 +766,8 @@ const SHARED_RECEIPT_WEB_UI_SOURCE_FILES = [
 ];
 
 const SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES = [
+	"scripts/worktree-write-paths.mjs",
+	"scripts/worktree-write-paths.d.mts",
 	"package.json",
 	"package-lock.json",
 	"tsconfig.base.json",

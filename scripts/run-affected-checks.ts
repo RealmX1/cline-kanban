@@ -103,6 +103,8 @@ export interface AffectedChecksPlan {
 const SERIAL_INTEGRATION_FILE_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
 
 const WEB_UI_FULL_TEST_TRIGGER_PATHS = new Set([
+	"scripts/worktree-write-paths.mjs",
+	"scripts/worktree-write-paths.d.mts",
 	"package.json",
 	"web-ui/package.json",
 	"web-ui/package-lock.json",
