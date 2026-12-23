@@ -249,9 +249,11 @@ import { collectTaskIndexingMaterials } from "../task-indexing-support/collect-t
 import { createHotTaskLookup } from "../task-indexing-support/hot-task-lookup";
 import { readTaskSessionIntentMaterial } from "../task-indexing-support/read-task-session-intent-material";
 import { executeTaskAnalysisApi } from "../task-indexing-support/task-analysis-api-executor";
+import { searchTaskEvidence } from "../task-indexing-support/task-evidence-search";
 import { createTaskIndexingSupportRuntimeService } from "../task-indexing-support/task-indexing-support-runtime-service";
 import { createTaskLookupConversationService } from "../task-indexing-support/task-lookup-conversation-service";
 import { buildTaskLookupCurrentContextMetadata } from "../task-indexing-support/task-lookup-progressive-context";
+import { createWorkspaceEvidenceSearch } from "../task-indexing-support/workspace-evidence-search";
 import { purgePeer as purgeTopicPeer } from "../task-topics/peers";
 import { startTopicUpdates } from "../task-topics/runtime";
 import { PeerVisualizationContent } from "../task-visualization-artifacts/peer-visualization-content";
@@ -2702,6 +2704,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		broadcastState: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
 		referenceAssertionWritePort: workUnitRelationAssertionWriteApi,
 	});
+	const searchWorkspaceEvidence = createWorkspaceEvidenceSearch(listProjectRuntimeSessionSummaries);
 	const taskLookupConversationApi = createTaskLookupConversationService({
 		hotLookup:
 			persistentLocalInstanceIdentity &&
@@ -3101,6 +3104,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			},
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
+			searchWorkspaceEvidence,
+			searchTaskEvidence: async (input, signal) =>
+				searchTaskEvidence(
+					input,
+					(await deps.workspaceRegistry.buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability(null))
+						.projects,
+					searchWorkspaceEvidence,
+					signal,
+				),
 			workspaceScope: scope.workspaceScope,
 			peerKanbanInstanceAccessorPrincipal,
 			emptyHttpPost:
@@ -3940,6 +3952,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskVisualizationArtifactApi.stop(),
 			Promise.resolve().then(() => fileExchangeApi.stop()),
 			taskLookupConversationApi.close(),
+			searchWorkspaceEvidence.close(),
 			dailyWorkProgressStatisticsService.close(),
 			crossDevicePeriodicRefreshService.close(),
 			dispatchedWorkMonitoringService.stop(),

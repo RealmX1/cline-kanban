@@ -39,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "34bf27d6bf68c5362b3e4daa13e8de480d69a018c92d8eb8dc3d38a43945a097",
-		"compatibleChangeReason": "话题握手能力 supportsTaskTopics 是可选字段。旧端忽略新增字段，新端仅在对端明确声明能力且已有双向参与授权时调用独立话题接口。既有读写协议保持兼容。"
+		"shapeSha256": "0779a87cf0e3bcc4e286ea21944d40eaf807d6e9e8314b42e37d77ef5f35ee0f",
+		"compatibleChangeReason": "握手中 supportsTaskTopics 与 supportsTaskEvidenceSearch 均为可选字段。旧端忽略新增字段，新端只对明确声明对应能力且获授权的兼容设备发起请求，缺少会话检索能力时报告未覆盖。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

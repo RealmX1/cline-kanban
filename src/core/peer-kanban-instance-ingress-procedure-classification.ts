@@ -86,6 +86,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.getAvailableAgentSessions": read(),
 	"runtime.getTerminalAgentModelSelectionOptions": read(),
 	"runtime.getTaskChatMessages": read(),
+	"runtime.searchWorkspaceEvidence": read(),
 	"runtime.getTaskConversationHistoryPage": read(),
 	"runtime.getTaskConversationHistoryMessageBodies": read(),
 	"runtime.listTaskConversationSessions": read(),

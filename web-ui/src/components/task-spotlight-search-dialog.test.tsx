@@ -89,7 +89,10 @@ function queryDialogContent(): HTMLElement | null {
  * 所以断言一律从 document.body 查询，而不是从 render 用的 container。
  */
 function registerDialogTestHarness(): {
-	renderDialog: (overrides?: Partial<TaskSpotlightSearchController>) => Promise<void>;
+	renderDialog: (
+		overrides?: Partial<TaskSpotlightSearchController>,
+		onSearchEvidence?: (query: string) => void,
+	) => Promise<void>;
 } {
 	let container: HTMLDivElement;
 	let root: Root;
@@ -119,9 +122,17 @@ function registerDialogTestHarness(): {
 	});
 
 	return {
-		renderDialog: async (overrides: Partial<TaskSpotlightSearchController> = {}): Promise<void> => {
+		renderDialog: async (
+			overrides: Partial<TaskSpotlightSearchController> = {},
+			onSearchEvidence?: (query: string) => void,
+		): Promise<void> => {
 			await act(async () => {
-				root.render(<TaskSpotlightSearchDialog controller={createControllerStub(overrides)} />);
+				root.render(
+					<TaskSpotlightSearchDialog
+						controller={createControllerStub(overrides)}
+						onSearchEvidence={onSearchEvidence}
+					/>,
+				);
 			});
 		},
 	};
@@ -129,6 +140,15 @@ function registerDialogTestHarness(): {
 
 describe("TaskSpotlightSearchDialog viewport adaptation", () => {
 	const { renderDialog } = registerDialogTestHarness();
+	it("AI 查卡不可用时仍可带关键词跨设备搜会话", async () => {
+		mockUseIsMobile.mockReturnValue(true);
+		const search = vi.fn();
+		await renderDialog({ query: "发布前的讨论", isTaskLookupUnavailable: true }, search);
+		const button = [...document.querySelectorAll("button")].find((node) => node.textContent === "搜会话");
+		expect(button?.disabled).toBe(false);
+		await act(async () => button?.click());
+		expect(search).toHaveBeenCalledWith("发布前的讨论");
+	});
 	it("补查期间空列表不提前宣告无命中", async () => {
 		await renderDialog({ query: "049a5", isSearchActive: true, isLookingUpTaskId: true, hasOtherDevices: true });
 		expect(queryDialogContent()?.textContent).toContain("Searching…");
