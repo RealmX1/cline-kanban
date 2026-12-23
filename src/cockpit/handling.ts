@@ -256,7 +256,11 @@ export function createHandling(
 		if (!decision) return record.committed ? receipt : null;
 		return displayReceipt(nativeReceipt(decision), record.evidence.actor.instanceId);
 	}
-	async function handleItem(action: CockpitAction, sessionId: string): Promise<CockpitReceipt> {
+	async function handleItem(
+		action: CockpitAction,
+		sessionId: string,
+		openedFromInstanceId?: string,
+	): Promise<CockpitReceipt> {
 		// 本进程调用可带显式 undefined，持久化与线上 JSON 均省略它，按同一种表示核对原号。
 		const serializedAction: CockpitAction = JSON.parse(JSON.stringify(action));
 		// 先按本人请求号查询，不依赖该事项仍出现在清单。锁只覆盖本机检查和提交，绝不覆盖恢复或投递。
@@ -349,7 +353,7 @@ export function createHandling(
 			const evidence: CockpitEvidence = {
 				receipt,
 				action,
-				actor: { sessionId, instanceId, kind: "browser" },
+				actor: { sessionId, instanceId, openedFromInstanceId, kind: "browser" },
 				question: item.question,
 				answers:
 					action.kind === "answer"

@@ -13,7 +13,7 @@ import { cockpitClient } from "./entry";
 import { QuestionNote, QuestionOptions } from "./question";
 import { accessLost, confirmAccess, hasPendingSubmission, type OnChange, requestKey, useRequest } from "./request";
 
-type ItemProps = { item: CockpitItem; onChange: OnChange };
+type ItemProps = { item: CockpitItem & { owner?: string }; onChange: OnChange };
 function answerTarget(item: CockpitItem) {
 	return {
 		itemId: item.itemId,
@@ -159,7 +159,7 @@ function Answers({
 			group.saving = current;
 			const valid = () => drafts.get(draftKey) === group && group.latest === current;
 			try {
-				const client = await cockpitClient();
+				const client = await cockpitClient(false, item.owner);
 				if (!valid() || !writable.current || hasPendingSubmission(draftKey)) return;
 				const saved = await client.saveDraft.mutate({
 					...answerTarget(latest.current),
@@ -185,7 +185,7 @@ function Answers({
 			window.removeEventListener("pagehide", flush);
 			flush();
 		};
-	}, [version, disabled, refreshing, draftKey, onChange]);
+	}, [version, disabled, refreshing, draftKey, onChange, item.owner]);
 
 	function change(id: string, update: (answer: Answer) => Answer) {
 		const group = drafts.get(draftKey);
@@ -237,8 +237,9 @@ function Answers({
 	);
 }
 
-function commentLink(item: CockpitItem, comment: CockpitItem["comments"][number]) {
+function commentLink(item: CockpitItem & { owner?: string }, comment: CockpitItem["comments"][number]) {
 	const params = new URLSearchParams({ view: "cockpit", rev: comment.revision });
+	if (item.owner) params.set("owner", item.owner);
 	if (item.conflictId) params.set("conflict", item.conflictId);
 	else {
 		params.set("item", item.itemId);
@@ -526,7 +527,7 @@ export function CockpitActions({
 							: c.partId
 								? (item.evidence.find((e) => e.partId === c.partId)?.label ?? "原位置不可用")
 								: "整件事"}{" "}
-						· 仅本机
+						· {item.owner ? "仅所属设备" : "仅本机"}
 					</p>
 					{c.parentId && (
 						<blockquote className="mb-1 line-clamp-2 border-l border-border-bright pl-2 text-xs text-text-secondary">
@@ -627,7 +628,7 @@ export function CockpitActions({
 									})
 								}
 							>
-								保存评论 · 仅本机
+								保存评论 · {item.owner ? "仅所属设备" : "仅本机"}
 							</Button>
 						</>
 					)}

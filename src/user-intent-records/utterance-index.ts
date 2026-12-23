@@ -51,6 +51,7 @@ export const utteranceRecordSchema = z.object({
 	/** `<agent>:<原生会话 ID>#<消息 ID>`，与长期授权登记的出处写法一致。 */
 	utteranceId: z.string().min(1),
 	device: z.string().min(1),
+	openedFromInstanceId: z.string().min(1).optional(),
 	agent: z.string().min(1),
 	nativeSessionId: z.string().min(1),
 	messageId: z.string().min(1),
@@ -131,11 +132,12 @@ export function buildUtteranceDedupKey(input: {
 
 /** 出处的写法：`<设备> <UTC 时间> <agent>:<会话 ID>#<消息 ID> 「原话」`。 */
 export function formatUtteranceSourceQuote(
-	utterance: Pick<UtteranceRecord, "device" | "utteredAt" | "utteranceId">,
+	utterance: Pick<UtteranceRecord, "device" | "utteredAt" | "utteranceId" | "openedFromInstanceId">,
 	quoteText: string,
 ): string {
 	const time = utterance.utteredAt ? utterance.utteredAt.replace(/\.\d+Z$/u, "Z") : "时间未知";
-	return `${utterance.device} ${time} ${utterance.utteranceId} 「${quoteText}」`;
+	const via = utterance.openedFromInstanceId ? `（从 ${utterance.openedFromInstanceId} 打开）` : "";
+	return `${utterance.device}${via} ${time} ${utterance.utteranceId} 「${quoteText}」`;
 }
 
 export interface UtteranceIndexSnapshot {
