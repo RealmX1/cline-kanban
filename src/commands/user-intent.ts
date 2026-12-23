@@ -26,7 +26,11 @@ import {
 	withdrawDecision,
 } from "../user-intent-records/decision-ledger";
 import type { HostTaskCard, HostWorkspace, UserIntentHostAccess } from "../user-intent-records/host-access";
-import { createKanbanHostAccess } from "../user-intent-records/kanban-host-access";
+import {
+	AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES,
+	createKanbanHostAccess,
+	utteranceDeviceScope,
+} from "../user-intent-records/kanban-host-access";
 import {
 	closePendingItem,
 	loadPendingItems,
@@ -262,6 +266,37 @@ function describeCockpitProgress(progress: Awaited<ReturnType<typeof readCockpit
 	return `驾驶舱上次核对时间为 ${progress.checkedAt}，${state}。`;
 }
 
+async function readQueryScope(storage: RecordsStorage, coverage?: Awaited<ReturnType<typeof readUtteranceCoverage>>) {
+	const file = coverage ?? (await readUtteranceCoverage(storage));
+	const { localDevice, otherDevices } = await utteranceDeviceScope();
+	const gaps = new Map<string, number>();
+	let unknown = 0;
+	for (const session of Object.values(file.sessions)) {
+		if (session.status !== "collected" || session.needsRecheck)
+			gaps.set(session.agent, (gaps.get(session.agent) ?? 0) + 1);
+		unknown +=
+			(session.excludedCounts?.origin_unknown ?? 0) +
+			(session.excludedCounts?.origin_unknown_before_delivery_registry ?? 0);
+	}
+	const agents = AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES;
+	const message = [
+		`范围仅本机（${localDevice}），其他设备均未收录${otherDevices.length ? `（包括 ${otherDevices.join("、")}）` : ""}。`,
+		`仅收看板登记或手动指定的 ${agents.join("、")} 会话。其他类型和未指定的看板外会话未收录。`,
+		!file.lastRun ? "尚无收录进度。" : "",
+		gaps.size ? `本机未读全的会话有 ${[...gaps].map(([agent, n]) => `${agent} ${n} 个`).join("、")}。` : "",
+		unknown ? `按会话统计有 ${unknown} 条输入来源不明，可能含分叉副本，未凭这些记录认定本人输入。` : "",
+	].join("");
+	return {
+		localDevice,
+		otherDevices,
+		otherDevicesIncluded: false,
+		supportedAgents: agents,
+		incompleteSessionsByAgent: Object.fromEntries(gaps),
+		unknownSourceCount: unknown,
+		message,
+	};
+}
+
 function describeCollection(report: CollectionReport): string[] {
 	const lines: string[] = [];
 	if (!report.caughtUp)
@@ -323,6 +358,8 @@ async function readDecisionQueryContext(storage: RecordsStorage, options: Decisi
 	if (collection === null && options.collect !== false)
 		lines.push("【注意】这次没能先收录最新的原话，下面的结果可能不含刚说的话。");
 	else if (collection) lines.push(...describeCollection(collection));
+	const scope = await readQueryScope(storage);
+	lines.push(scope.message);
 	const tail: string[] = [];
 	if (undistilled.total > 0 && limit > 0)
 		tail.push(
@@ -338,6 +375,7 @@ async function readDecisionQueryContext(storage: RecordsStorage, options: Decisi
 		undistilledJson: { total: undistilled.total, latest: undistilled.latest },
 		// 程序调用方靠它分清「没有新原话」和「没收录成、没追平」：后两种情况下结果可能不含刚说的话。
 		collectionJson: {
+			scope,
 			attempted: options.collect !== false,
 			caughtUp: collection ? collection.caughtUp : false,
 			sessionsNotCaughtUp: collection ? collection.sessionsNotCaughtUp : null,
@@ -350,11 +388,16 @@ async function readDecisionQueryContext(storage: RecordsStorage, options: Decisi
 
 function describeUtterance(utterance: UtteranceRecord): string {
 	const flags: string[] = [utterance.channel];
-	if (utterance.kind === "option_answer") flags.push("选项作答");
+	if (utterance.selection) flags.push("选择执行计划，文字由界面生成");
+	else if (utterance.kind === "option_answer") flags.push("选项作答");
+	if (utterance.supersededBy) flags.push(`旧稿，已被 ${utterance.supersededBy} 替换`);
 	if (utterance.kind === "plan_rejection_followup") flags.push("驳回计划时的附言");
 	if (utterance.spans.some((span) => span.kind === "pasted_or_composed")) flags.push("含粘贴或拼成的片段");
 	if (utterance.spans.some((span) => span.kind === "program_delivered")) flags.push("含程序投递的片段（不能引用）");
-	const lines = [`${formatUtteranceSourceQuote(utterance, utterance.text)}`, `  （${flags.join("；")}）`];
+	const lines = [
+		`${formatUtteranceSourceQuote(utterance, userWrittenWholeText(utterance))}`,
+		`  （${flags.join("；")}）`,
+	];
 	if (utterance.question)
 		lines.push(
 			`  题面：${utterance.question.text}`,
@@ -369,8 +412,10 @@ function describeVersion(version: DecisionVersionView): string[] {
 		`${version.reference}　状态：${version.status}（${version.statusBasis}）　分量：${DECISION_STRENGTH_LABELS[version.strength]}`,
 		`  内容：${version.content}`,
 	];
-	for (const quote of version.quotes)
-		lines.push(`  引文${quote.verified ? "" : `（未核验：${quote.unverifiedReason}）`}：${quote.sourceQuote}`);
+	for (const quote of version.quotes) {
+		const kind = quote.grade === "plan_approval" ? "（执行计划按钮）" : quote.supersededBy ? "（已替换的旧稿）" : "";
+		lines.push(`  引文${quote.verified ? kind : `（未核验：${quote.unverifiedReason}）`}：${quote.sourceQuote}`);
+	}
 	for (const confirmation of version.confirmations)
 		lines.push(
 			`  用户确认${confirmation.quote.verified ? "" : "（未核验）"}：${confirmation.quote.sourceQuote}${
@@ -522,7 +567,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--time-budget-ms <ms>", `Time budget (max ${MAXIMUM_COLLECTION_TIME_BUDGET_MS}).`)
 		.option("--transcript <path>", "Also collect this transcript file, even if Kanban never registered it.")
 		// 不叫 --agent：顶层命令有一个同名的旧兼容选项，会把它吃掉，子命令永远拿不到值。
-		.option("--transcript-agent <agent>", "Agent of --transcript: claude or codex.")
+		.option("--transcript-agent <agent>", "Agent of --transcript: claude, codex or antigravity.")
 		.option("--json", "Print structured output.")
 		.action(
 			async (rawOptions: {
@@ -536,7 +581,7 @@ export function registerUserIntentCommand(program: Command): void {
 					const storage = await openStorage();
 					const host = createHost();
 					if (options.transcript && !options.agent)
-						throw new Error("--transcript 要同时给 --transcript-agent（claude 或 codex）。");
+						throw new Error("--transcript 要同时给 --transcript-agent（claude、codex 或 antigravity）。");
 					let additionalSessions: Parameters<typeof collectUtterances>[0]["additionalSessions"];
 					if (options.transcript && options.agent) {
 						// 经宿主的读取器读：Codex 的转录可能已经压缩成 .jsonl.zst。
@@ -550,7 +595,8 @@ export function registerUserIntentCommand(program: Command): void {
 						});
 						if (read.status !== "read")
 							throw new UserIntentRecordsError("transcript_unreadable", `读不到这份转录：${read.reason}`);
-						const parsed = host.parseTranscript(options.agent, read.jsonlText, options.transcript);
+						const path = read.sourcePath ?? options.transcript;
+						const parsed = host.parseTranscript(options.agent, read.jsonlText, path);
 						if (!parsed?.nativeSessionId)
 							throw new UserIntentRecordsError(
 								"transcript_not_recognized",
@@ -563,7 +609,7 @@ export function registerUserIntentCommand(program: Command): void {
 								task: null,
 								agent: options.agent,
 								nativeSessionId: parsed.nativeSessionId,
-								transcriptPath: options.transcript,
+								transcriptPath: path,
 							},
 						];
 					}
@@ -597,19 +643,21 @@ export function registerUserIntentCommand(program: Command): void {
 				const storage = await openStorage("read_only");
 				const coverage = await readUtteranceCoverage(storage);
 				const cockpit = await readCockpitProgress(storage);
+				const scope = await readQueryScope(storage, coverage);
 				const sessions = Object.values(coverage.sessions);
 				const counts = new Map<string, number>();
 				for (const session of sessions) counts.set(session.status, (counts.get(session.status) ?? 0) + 1);
 				const notRead = sessions.filter((session) => session.status !== "collected" || session.needsRecheck);
 				const shown = options.all ? notRead : notRead.slice(0, 40);
 				return {
-					json: { lastRun: coverage.lastRun, cockpit, countsByStatus: Object.fromEntries(counts), notRead },
+					json: { scope, lastRun: coverage.lastRun, cockpit, countsByStatus: Object.fromEntries(counts), notRead },
 					text: [
+						scope.message,
 						describeCockpitProgress(cockpit),
 						coverage.lastRun
 							? `上次收录会话转录的时间为 ${coverage.lastRun.finishedAt}，${coverage.lastRun.caughtUp ? "已追平" : `没追平（还差 ${coverage.lastRun.sessionsNotCaughtUp} 个会话）`}`
 							: "还没有收录过。",
-						`会话 ${sessions.length} 个：读到 ${counts.get("collected") ?? 0}，没读到 ${notRead.length}。`,
+						`会话 ${sessions.length} 个：读到 ${sessions.length - notRead.length}，没读到 ${notRead.length}。`,
 						...shown.map(
 							(session) =>
 								`- ${session.agent}:${session.nativeSessionId}${session.taskId ? `（卡 ${session.taskId}）` : ""}：${session.reason ?? session.status}`,
@@ -635,6 +683,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--until <iso>", "Only utterances at or before this UTC time.")
 		.option("--task-id <id>", "Only utterances said in this task's sessions.")
 		.option("--native-session-id <id>", "Only utterances from this native session.")
+		.option("--include-superseded", "Include replaced drafts and their replacement IDs.")
 		.option("--limit <n>", "Maximum results, newest first.", "20")
 		.option("--no-collect", "Skip the collection pass.")
 		.option("--time-budget-ms <ms>", "Collection time budget.")
@@ -642,6 +691,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.action(
 			async (options: {
 				keyword: string[];
+				includeSuperseded?: boolean;
 				since?: string;
 				until?: string;
 				taskId?: string;
@@ -657,6 +707,7 @@ export function registerUserIntentCommand(program: Command): void {
 					const index = await loadUtteranceIndex(storage);
 					const results = searchUtterances(index.utterances, {
 						keywords: options.keyword,
+						includeSuperseded: options.includeSuperseded,
 						sinceIso: options.since,
 						untilIso: options.until,
 						taskId: options.taskId,
@@ -664,12 +715,18 @@ export function registerUserIntentCommand(program: Command): void {
 						limit: Number(options.limit) || 20,
 					});
 					const withheldCount = countUtterancesWithheldFromOutput(index.utterances);
+					const scope = await readQueryScope(storage);
 					return {
-						json: { caughtUp: collection?.caughtUp ?? null, results, withheldFromOutputCount: withheldCount },
+						json: {
+							scope,
+							caughtUp: collection?.caughtUp ?? null,
+							results,
+							withheldFromOutputCount: withheldCount,
+						},
 						text: [
 							...(collection ? describeCollection(collection) : []),
 							results.length === 0
-								? "查不到：原话索引里没有符合条件的话。（只做逐字比对；换个说法的查不到。）"
+								? `查不到符合条件的原话。只做逐字比对，默认隐藏已替换的旧稿。\n${scope.message}`
 								: results.map(describeUtterance).join("\n\n"),
 							...(withheldCount > 0
 								? [`另有 ${withheldCount} 条谈到额度或用量状况的原话留在索引里，不输出。`]
@@ -708,25 +765,32 @@ export function registerUserIntentCommand(program: Command): void {
 					// 谈额度状况的原话不输出：核验结果照给，出处里不带引文的文字。
 					const shownQuote =
 						utterance && isUtteranceWithheldFromOutput(utterance) ? HIDDEN_QUOTE_PLACEHOLDER : quoteText;
-					if (!verification.verified)
+					if (!verification.verified) {
+						const scope = await readQueryScope(storage);
 						return {
-							json: { verified: false, failure: verification.failure },
+							json: { scope, verified: false, failure: verification.failure },
 							text: [
 								...(collection ? describeCollection(collection) : []),
 								`核验不通过：${verification.failure}`,
+								scope.message,
 							].join("\n"),
 							exitCode: 2,
 						};
+					}
 					return {
 						json: {
 							verified: true,
+							supersededBy: verification.utterance.supersededBy,
 							grade: verification.grade,
 							isWholeUtterance: verification.isWholeUtterance,
 							sourceQuote: formatUtteranceSourceQuote(verification.utterance, shownQuote),
 						},
 						text: [
-							`核验通过（${verification.grade === "typed" ? "键入" : "粘贴或拼成"}；${verification.isWholeUtterance ? "整条原话" : "原话里的一段"}）`,
+							`核验通过（${{ typed: "键入", pasted_or_composed: "粘贴或拼成", plan_approval: "选择执行计划，文字由界面生成", superseded: "已替换的旧稿" }[verification.grade]}；${verification.isWholeUtterance ? "整条原话" : "原话里的一段"}）`,
 							formatUtteranceSourceQuote(verification.utterance, shownQuote),
+							...(verification.utterance.supersededBy
+								? [`已被 ${verification.utterance.supersededBy} 替换`]
+								: []),
 						].join("\n"),
 					};
 				});
@@ -907,14 +971,17 @@ export function registerUserIntentCommand(program: Command): void {
 								"浏览器输入没有原生对话中的上一条提问，不能用作该项确认。",
 							);
 						// 经宿主的读取器读（Codex 的转录可能已压缩或搬走）。读不到要明说，不能报成「那条消息里没有这个引用」。
-						const read = await host.readTranscript({
-							workspaceId: utterance.kanbanTask?.workspaceId ?? null,
-							kanbanSessionId: utterance.kanbanTask?.conversationSessionId ?? null,
-							task: null,
-							agent: utterance.agent,
-							nativeSessionId: utterance.nativeSessionId,
-							transcriptPath: utterance.transcript.path,
-						});
+						const read = await host.readTranscript(
+							{
+								workspaceId: utterance.kanbanTask?.workspaceId ?? null,
+								kanbanSessionId: utterance.kanbanTask?.conversationSessionId ?? null,
+								task: null,
+								agent: utterance.agent,
+								nativeSessionId: utterance.nativeSessionId,
+								transcriptPath: utterance.transcript.path,
+							},
+							true,
+						);
 						if (read.status !== "read")
 							throw new UserIntentRecordsError(
 								"transcript_unreadable",

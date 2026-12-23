@@ -32,10 +32,19 @@ export interface HostSession {
 	agent: string;
 	nativeSessionId: string;
 	transcriptPath: string | null;
+	/** 同一原生身份在多处登记过的其他分片。 */
+	otherTranscriptPaths?: string[];
 }
 
 export type HostTranscriptRead =
-	| { status: "read"; jsonlText: string; sizeBytes: number; modifiedAtMs: number }
+	| {
+			status: "read";
+			jsonlText: string;
+			sourcePath?: string;
+			incompleteReason?: string;
+			sizeBytes: number;
+			modifiedAtMs: number;
+	  }
 	| { status: "unreadable"; reason: string };
 
 export interface HostTranscriptStat {
@@ -97,12 +106,18 @@ export interface UserIntentHostAccess {
 	listSessions(workspaceId: string): Promise<HostSession[]>;
 	/** 主会话活进程的启动时间。刚启动时可能还没有原生会话身份或转录。 */
 	liveSessionStartedAt(workspaceId: string, sessionId: string): Promise<number | null>;
-	statTranscript(session: HostSession): Promise<HostTranscriptStat | null>;
-	readTranscript(session: HostSession): Promise<HostTranscriptRead>;
+	codexTranscripts?: {
+		listFiles(root: string): Promise<string[]>;
+		nativeStorageRoot(path: string): string | null;
+		jsonlPath(path: string): string;
+		matchesIdentity(id: string, record: Record<string, unknown>): boolean;
+	};
+	statTranscript(session: HostSession, exactPath?: boolean): Promise<HostTranscriptStat | null>;
+	readTranscript(session: HostSession, exactPath?: boolean): Promise<HostTranscriptRead>;
 	/** 对话被搬到另一份转录里接着进行时，返回接续的那一份；没有时为 null。 */
 	followContinuation(session: HostSession): Promise<{ nativeSessionId: string; transcriptPath: string } | null>;
 	parsingVersions(): HostParsingVersions;
-	/** 第一版收不收这种 agent 的会话。 */
+	/** 收不收这种 agent 的会话。 */
 	supportsAgent(agent: string): boolean;
 	/** 解析一份转录里的用户输入。不支持的 agent 返回 null。 */
 	parseTranscript(agent: string, jsonlText: string, transcriptPath: string): HostParsedTranscript | null;

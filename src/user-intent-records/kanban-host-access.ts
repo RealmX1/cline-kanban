@@ -1,14 +1,21 @@
 // 接口 host-access.ts 的真实实现。这个模块里只有本文件直接读看板的状态和复用看板的转录读取；
 // 发消息与查建卡人由命令层传入。驾驶舱确认索引的首次升级由运行时补读时在处理锁内完成。
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { DSCC_PARSER_VERSION, REDACTION_POLICY_VERSION, redactSecrets } from "deterministic-session-context-core/core";
+import { resolveVerifiedAntigravityNativeTranscriptPath } from "../agent-session-history/antigravity-native-transcript";
+import { parseTranscriptJsonRecord } from "../agent-session-history/bounded-agent-transcript-reader";
 import { followClaudeCodeConversationContinuedInChainFromTranscript } from "../agent-session-history/claude-code-transcript-continued-in-chain";
+import { listCodexTranscriptFiles } from "../agent-session-history/codex-native-conversation-transcript-location-for-resume";
 import {
-	readCodexTranscriptCompleteLines,
+	codexTranscriptJsonlPath,
+	codexTranscriptMetadataMatchesPersistentMainConversation,
+	codexTranscriptNativeStorageRoot,
+	openCodexTranscriptReadSource,
 	statCodexTranscriptReadSource,
 } from "../agent-session-history/codex-transcript-read-source";
+import { isClaudeCodeUserInterruptionMarkerRecord } from "../agent-session-history/native-agent-conversation-transcript-activity";
 import { parseTranscriptToSessionExtractionTrace } from "../agent-session-history/session-context-core-transcript-bridge";
 import {
 	handlingDirectory,
@@ -32,6 +39,7 @@ import {
 } from "../core/task-message-injection-ledger";
 import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
 import { readDailyWorkProgressStatisticsStore } from "../daily-work-progress-statistics/daily-work-progress-statistics-store";
+import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus } from "../state/queued-task-prompt-delivery-store";
@@ -75,9 +83,83 @@ import {
 	type ParsedUserInput,
 } from "./utterance-collection";
 import { sha256Hex } from "./utterance-index";
+import {
+	hasCodexPlanApprovalEvidence,
+	markClaudeDraftReplacements,
+	verifiedAntigravityInput,
+} from "./utterance-source-evidence";
 
-/** 第一版只收这两种 agent 的会话：只有它们的转录形状对着真实会话核对过。 */
-export const AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES: readonly string[] = ["claude", "codex"];
+/** 已核对原生转录和消息来源的会话类型。 */
+export const AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES: readonly string[] = ["claude", "codex", "antigravity"];
+
+export async function utteranceDeviceScope() {
+	const { localKanbanInstance, displayNameByPersistentKanbanInstanceId } =
+		await readKanbanInstanceIdentitiesForRelationPresentation();
+	const otherDevices = [...displayNameByPersistentKanbanInstanceId].flatMap(([id, name]) =>
+		id === localKanbanInstance?.persistentKanbanInstanceId ? [] : [name],
+	);
+	return { localDevice: localKanbanInstance?.displayName || hostname() || "this-device", otherDevices };
+}
+
+async function verifiedAntigravityPath(session: HostSession) {
+	const path = session.transcriptPath;
+	const resolved = path ? await realpath(path).catch(() => null) : null;
+	const conversationId = session.nativeSessionId || (resolved ? basename(dirname(dirname(dirname(resolved)))) : "");
+	return resolveVerifiedAntigravityNativeTranscriptPath({ conversationId, recordedTranscriptPath: resolved ?? path });
+}
+
+// 保持原始换行与空行。父段边界按原生字节计，写入中的末行留待下一次，不影响已完成行。
+async function readCodexFile(path: string, nativeSessionId?: string): Promise<HostTranscriptRead> {
+	const source = await openCodexTranscriptReadSource(path, nativeSessionId);
+	try {
+		const stats = await source.stat();
+		if (stats.size > MAXIMUM_TRANSCRIPT_BYTES) return { status: "unreadable", reason: "转录超过一次能读的大小上限" };
+		const buffer = Buffer.allocUnsafe(stats.size);
+		let offset = 0;
+		while (offset < buffer.length) {
+			const { bytesRead } = await source.read(buffer, offset, buffer.length - offset, offset);
+			if (!bytesRead) return { status: "unreadable", reason: "Codex 分片在读取时被截断" };
+			offset += bytesRead;
+		}
+		const end = buffer.lastIndexOf(10) + 1;
+		const jsonlText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, end));
+		return {
+			status: "read",
+			jsonlText,
+			sizeBytes: stats.size,
+			modifiedAtMs: stats.mtimeMs,
+			...(end !== stats.size ? { incompleteReason: "Codex 转录末行不完整" } : {}),
+		};
+	} finally {
+		await source.close();
+	}
+}
+
+/** 归档可能搬走旧分片。只认同一存储内唯一的同名文件，不用最新文件的同行号替代。 */
+async function readExactCodexFile(path: string, sessionId: string): Promise<HostTranscriptRead> {
+	try {
+		return await readCodexFile(path);
+	} catch (error) {
+		const root = codexTranscriptNativeStorageRoot(path);
+		if (!root || !sessionId || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		const sibling = join(dirname(root), basename(root) === "sessions" ? "archived_sessions" : "sessions");
+		const name = basename(codexTranscriptJsonlPath(path));
+		const matches = (await listCodexTranscriptFiles(sibling)).filter(
+			(candidate) => basename(codexTranscriptJsonlPath(candidate)) === name,
+		);
+		if (matches.length !== 1 || !matches[0]) throw error;
+		const read = await readCodexFile(matches[0]);
+		if (read.status !== "read") return read;
+		const header = parseTranscriptJsonRecord(read.jsonlText.split("\n", 1)[0] ?? "");
+		if (!header || !codexTranscriptMetadataMatchesPersistentMainConversation(sessionId, header))
+			return { status: "unreadable", reason: "归档分片的会话身份不匹配" };
+		return { ...read, sourcePath: matches[0] };
+	}
+}
+
+function promptLocator(agent: string, locator: string, line: number) {
+	return agent === "antigravity" ? `${locator}@line-${line}` : locator;
+}
 
 const MAXIMUM_TRANSCRIPT_BYTES = 256 * 1024 * 1024;
 const DELIVERY_HISTORY_PAGE_SIZE = 200;
@@ -127,8 +209,18 @@ export function parseUserInputsWithSessionContextCore(
 	});
 	if (!trace) return null;
 	const inputs: ParsedUserInput[] = [];
+	const lines = jsonlText.split("\n");
+	const recordAt = (n: number) => parseTranscriptJsonRecord(lines[n - 1] ?? "");
+	if (agent === "antigravity" && trace.rawLines.some((line) => line.parseError))
+		throw new Error("Antigravity 转录含无法解析的记录");
 	for (const item of trace.canonicalItems) {
 		if (item.kind === "user_prompt") {
+			const { startLine, endLine } = item.sourceSpan;
+			const systemInput = agent === "antigravity" && recordAt(startLine)?.source === "SYSTEM_SDK";
+			const sourceUnknown =
+				agent === "antigravity" &&
+				!systemInput &&
+				!verifiedAntigravityInput(recordAt, startLine, endLine, "prompt");
 			// Codex 的异步提问：作答是一条用户消息，正文是程序包的；拆成逐题的回答，与同步提问一个样子。
 			if (item.asyncQuestionReplies) {
 				item.asyncQuestionReplies.forEach((reply, index) => {
@@ -162,12 +254,17 @@ export function parseUserInputsWithSessionContextCore(
 			inputs.push({
 				kind: "prompt",
 				variant: "typed",
-				messageId: item.nativeMessageId ?? item.sourceSpan.sourceLocator,
+				messageId: promptLocator(agent, item.nativeMessageId ?? item.sourceSpan.sourceLocator, startLine),
+				...(sourceUnknown ? { sourceUnknown: true } : {}),
+				...(agent === "codex" && item.text === "Implement the plan."
+					? { planApproval: hasCodexPlanApprovalEvidence(recordAt, startLine, inputs.at(-1)?.startLine ?? 0) }
+					: {}),
 				utteredAt: item.timestampIso,
 				text: item.text,
 				segments: item.inputSegments ?? null,
 				midTurn: item.promptSource === "mid_turn_queued_command",
-				declaredProgrammatic: item.authorship !== "human_typed" || item.programmaticDeclarationSource !== null,
+				declaredProgrammatic:
+					systemInput || item.authorship !== "human_typed" || item.programmaticDeclarationSource !== null,
 				harnessExpanded: item.promptSource === "codex_skill_expansion",
 				startLine: item.sourceSpan.startLine,
 			});
@@ -179,7 +276,11 @@ export function parseUserInputsWithSessionContextCore(
 				if (question.selectedOptionLabels.length === 0 && !question.freeTextNote?.trim()) return;
 				inputs.push({
 					kind: "option_answer",
-					messageId: `${item.toolCallId ?? item.sourceSpan.sourceLocator}/q${index + 1}`,
+					messageId: `${promptLocator(agent, item.toolCallId ?? item.sourceSpan.sourceLocator, item.sourceSpan.endLine)}/q${index + 1}`,
+					...(agent === "antigravity" &&
+					!verifiedAntigravityInput(recordAt, item.sourceSpan.startLine, item.sourceSpan.endLine, "answer")
+						? { sourceUnknown: true }
+						: {}),
 					utteredAt: item.timestampIso,
 					question: {
 						text: question.questionText,
@@ -208,6 +309,8 @@ export function parseUserInputsWithSessionContextCore(
 			});
 		}
 	}
+	if (agent === "claude" && trace.metadata.sessionId)
+		markClaudeDraftReplacements(inputs, trace.metadata.sessionId, recordAt, isClaudeCodeUserInterruptionMarkerRecord);
 	return { inputs, nativeSessionId: trace.metadata.sessionId || null };
 }
 
@@ -242,7 +345,12 @@ export function findAssistantTextBeforeUserMessageWithSessionContextCore(
 			continue;
 		}
 		if (item.kind !== "user_prompt") continue;
-		if ((item.nativeMessageId ?? item.sourceSpan.sourceLocator) === messageId) return lastAssistant;
+		const locator = agent === "codex" ? messageId.replace(/^(line-\d+)@[0-9a-f]{16}$/u, "$1") : messageId;
+		if (
+			promptLocator(agent, item.nativeMessageId ?? item.sourceSpan.sourceLocator, item.sourceSpan.startLine) ===
+			locator
+		)
+			return lastAssistant;
 		lastAssistant = null;
 	}
 	return null;
@@ -329,6 +437,14 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 				const existing = sessions.get(key);
 				// 同一个原生会话在两处都登记过时，留信息更全的那条。
 				if (!existing || (!existing.transcriptPath && session.transcriptPath)) sessions.set(key, session);
+				else if (
+					session.agent === "codex" &&
+					session.transcriptPath &&
+					existing.transcriptPath !== session.transcriptPath
+				) {
+					existing.otherTranscriptPaths ??= [];
+					existing.otherTranscriptPaths.push(session.transcriptPath);
+				}
 			};
 			const persisted = await loadPersistedWorkspaceSessionsById(workspaceId);
 			for (const [kanbanSessionId, summary] of Object.entries(persisted)) {
@@ -367,44 +483,52 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 			return summary && resolveSessionFacets(summary).liveness === "live" ? (summary.startedAt ?? null) : null;
 		},
 
-		async statTranscript(session) {
-			if (!session.transcriptPath) return null;
+		codexTranscripts: {
+			listFiles: listCodexTranscriptFiles,
+			jsonlPath: codexTranscriptJsonlPath,
+			nativeStorageRoot: codexTranscriptNativeStorageRoot,
+			matchesIdentity: codexTranscriptMetadataMatchesPersistentMainConversation,
+		},
+
+		async statTranscript(session, exactPath) {
+			if (!session.transcriptPath && session.agent !== "antigravity") return null;
 			try {
+				const path =
+					session.agent === "antigravity" ? await verifiedAntigravityPath(session) : session.transcriptPath;
+				if (!path) return null;
 				const stats =
 					session.agent === "codex"
-						? await statCodexTranscriptReadSource(session.transcriptPath, session.nativeSessionId)
-						: await stat(session.transcriptPath);
+						? await statCodexTranscriptReadSource(path, exactPath ? undefined : session.nativeSessionId)
+						: await stat(path);
 				return { sizeBytes: stats.size, modifiedAtMs: stats.mtimeMs };
 			} catch {
 				return null;
 			}
 		},
 
-		async readTranscript(session): Promise<HostTranscriptRead> {
-			if (!session.transcriptPath) return { status: "unreadable", reason: "看板没有记下这个会话的转录位置" };
+		async readTranscript(session, exactPath): Promise<HostTranscriptRead> {
+			if (!session.transcriptPath && session.agent !== "antigravity")
+				return { status: "unreadable", reason: "看板没有记下这个会话的转录位置" };
 			try {
-				if (session.agent === "codex") {
-					const read = await readCodexTranscriptCompleteLines(
-						session.transcriptPath,
-						0,
-						MAXIMUM_TRANSCRIPT_BYTES,
-						session.nativeSessionId,
-					);
-					if (read.appendedBytesRemainBeyondIncrementalReadBudget)
-						return { status: "unreadable", reason: "转录超过一次能读的大小上限" };
-					return {
-						status: "read",
-						jsonlText: `${read.completeLines.join("\n")}\n`,
-						sizeBytes: read.fileSizeBytes,
-						modifiedAtMs: read.fileModifiedAtMilliseconds,
-					};
-				}
-				const stats = await stat(session.transcriptPath);
+				if (session.agent === "codex" && session.transcriptPath)
+					return exactPath
+						? await readExactCodexFile(session.transcriptPath, session.nativeSessionId)
+						: await readCodexFile(session.transcriptPath, session.nativeSessionId);
+				const path =
+					session.agent === "antigravity" ? await verifiedAntigravityPath(session) : session.transcriptPath;
+				if (!path) return { status: "unreadable", reason: "Antigravity 原生转录路径或会话身份无法核验" };
+				const stats = await stat(path);
 				if (stats.size > MAXIMUM_TRANSCRIPT_BYTES)
 					return { status: "unreadable", reason: "转录超过一次能读的大小上限" };
+				let jsonlText = await readFile(path, "utf8");
+				const tail = jsonlText.slice(jsonlText.lastIndexOf("\n") + 1);
+				const incomplete = session.agent === "antigravity" && tail.trim() && !parseTranscriptJsonRecord(tail);
+				if (incomplete) jsonlText = jsonlText.slice(0, -tail.length);
 				return {
 					status: "read",
-					jsonlText: await readFile(session.transcriptPath, "utf8"),
+					jsonlText,
+					sourcePath: path,
+					...(incomplete ? { incompleteReason: "Antigravity 转录末行不完整" } : {}),
 					sizeBytes: stats.size,
 					modifiedAtMs: stats.mtimeMs,
 				};

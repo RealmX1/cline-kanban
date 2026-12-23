@@ -1,5 +1,7 @@
 // 把一个会话里解析出的用户输入分类成原话记录。纯函数：解析由核心包做，看板的投递登记由宿主读好传进来。
 // 原则是有正面证据才收：程序投递的、来历不明的不收，只计数。
+import { splitKanbanWorkspacePreamble } from "deterministic-session-context-core/adapters";
+import { legacyProgrammaticInjectionMarkerIn } from "deterministic-session-context-core/core";
 import {
 	buildUtteranceDedupKey,
 	buildUtteranceId,
@@ -10,7 +12,7 @@ import {
 } from "./utterance-index";
 
 /** 分类规则的版本。规则变了就加一，收录器会把所有会话重看一遍。 */
-export const UTTERANCE_CLASSIFIER_VERSION = 6;
+export const UTTERANCE_CLASSIFIER_VERSION = 9;
 
 export interface ParsedInputSegment {
 	origin: "typed" | "pasted_content_block" | "unresolved_after_redaction";
@@ -22,6 +24,10 @@ export type ParsedUserInput =
 	| {
 			kind: "prompt";
 			variant: "typed" | "plan_rejection_followup";
+			sourceUnknown?: boolean;
+			/** 固定计划文案，是否还有切换计划模式的原生证据。 */
+			planApproval?: boolean | "check_parent";
+			replacedByMessageId?: string;
 			messageId: string;
 			utteredAt: string | null;
 			text: string;
@@ -37,6 +43,7 @@ export type ParsedUserInput =
 	  }
 	| {
 			kind: "option_answer";
+			sourceUnknown?: boolean;
 			messageId: string;
 			utteredAt: string | null;
 			question: { text: string; header: string | null; options: string[]; selected: string[]; note: string | null };
@@ -116,6 +123,7 @@ export const UTTERANCE_EXCLUSION_REASONS = [
 	"task_created_by_agent",
 	"option_answer_without_question",
 	"origin_unknown_before_delivery_registry",
+	"origin_unknown",
 	"contains_quota_information",
 	"empty",
 ] as const;
@@ -141,6 +149,33 @@ const trialSuffix =
 	/\r?\n\r?\n## (?:全局 Agent 试用|助理试用)的现行要求\r?\n依据 D-[0-9a-z]{4}@[1-9]\d*\r?\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\r?\n\r?\n(?=\S|\s+\S)/u;
 // 参数启动只登记题面，延迟投递还可能登记 /plan 和 task-image-prompt.ts 生成的路径表。
 const IMAGE_PROMPT_HEADER = /^\s*(?:\/plan\s+)?Attached reference images:\r?\n(?:\d+\. [^\r\n]+\r?\n)+\r?\nTask:\r?\n/u;
+
+// 启动时 Antigravity 会在指导前提升用户的 /skill，计划模式还会自动加 /plan。
+// 沿用共享包的拆分。null 表示普通输入，空串表示看见了工作区头但找不到题面。
+function workspaceTaskBody(text: string): string | null {
+	const start = text.trimStart().replace(/^(?:\/[a-z][\w:-]*\s+)+/u, "");
+	if (!/^# Kanban Task Workspace(?:\s|$)/u.test(start)) return null;
+	const split = splitKanbanWorkspacePreamble(start);
+	return split.preamble ? split.taskBody : "";
+}
+
+// 旧转录可能早于投递登记。只认发送方生成的固定开头，不用正文里的“跟进”“继续”等词推断。
+// 后台事件第二行允许自定义；交接、旧 RVF 跟进等已有共享标记，只检查消息开头。
+function isKanbanProgramMessage(body: string): boolean {
+	const firstLine = body.split("\n", 1)[0] ?? "";
+	return (
+		SESSION_REPORT_HEADER.test(body) ||
+		legacyProgrammaticInjectionMarkerIn(firstLine) !== null ||
+		/^【所属执行后台事件：[^\n]+】\n/u.test(body) ||
+		body.startsWith("【Kanban 工作监控】以下是生成摘要时的情况") ||
+		/^【改口通知 N-[a-f0-9]{10}】\n这是程序发的通知，不是用户亲手输入。/u.test(body) ||
+		/^【跨实例消息｜来自 [^\n]+ 的 agent】\n/u.test(body) ||
+		/^<kanban-(?:user-released-harness|restoration-deferred-harness)-notifications>\n/u.test(body) ||
+		body.startsWith("请先核对这张卡已有的进展，按当前已确认的要求继续。不要重复已完成的工作。\n") ||
+		body.startsWith("请先按上述路径读取冻结的提取上下文包（00-condensed-context.md）了解上游背景，") ||
+		/^刚才(?:模型容量暂时不足|服务连接暂时中断)。请先核对上一步的真实执行结果，避免重复已完成的操作；/u.test(body)
+	);
+}
 
 type RangeKind = UtteranceSpan["kind"] | "typed_via_kanban";
 interface ClassifiedRange {
@@ -234,7 +269,8 @@ export function matchesTaskPrompt(input: ParsedUserInput, normalizedPrompt: stri
 	if (input.utteredAt && Date.parse(input.utteredAt) + DELIVERY_MAY_FOLLOW_MESSAGE_BY_MS < createdAt) return false;
 	const text = input.kind === "prompt" ? input.text : input.wrapperText;
 	if (!text) return false;
-	const body = wholeBodyForComparison(text);
+	const body = wholeBodyForComparison(workspaceTaskBody(text) ?? text);
+	if (!body) return false;
 	const suffix = body.search(trialSuffix);
 	const variants = deliveryBodyVariants(normalizedPrompt);
 	return variants.includes(body) || (suffix > 0 && variants.includes(body.slice(0, suffix)));
@@ -382,6 +418,10 @@ export function classifySessionUserInputs(
 
 	for (const input of inputs) {
 		// 一条异步作答可能拆出多道题，它们来自转录的同一行。
+		if (input.sourceUnknown) {
+			exclude("origin_unknown");
+			continue;
+		}
 		const matchesCard = context.firstInputMatchesTaskPrompt && input.startLine === inputs[0]?.startLine;
 		if (input.kind === "option_answer" && matchesCard && !context.taskCreatedByHumanUser) {
 			excludedStartupMessageIds.add(input.messageId);
@@ -439,9 +479,10 @@ export function classifySessionUserInputs(
 			exclude("empty");
 			continue;
 		}
-		// 早于投递归档的 Claude 回报也会标成 typed。只认会话服务在消息开头写的完整声明，
-		// 不按正文里的「回报」等字眼猜测，也不把用户在句中引用的声明当作回报。
-		if (input.declaredProgrammatic || SESSION_REPORT_HEADER.test(text)) {
+		const taskBody = workspaceTaskBody(text);
+		const wholeBody = wholeBodyForComparison(text);
+		const promptBody = taskBody === null ? wholeBody : wholeBodyForComparison(taskBody);
+		if (input.declaredProgrammatic || isKanbanProgramMessage(promptBody)) {
 			exclude("declared_programmatic");
 			continue;
 		}
@@ -451,7 +492,23 @@ export function classifySessionUserInputs(
 		}
 
 		const ranges: ClassifiedRange[] = [];
-		const wholeBody = wholeBodyForComparison(text);
+		let taskStart = 0;
+		if (taskBody !== null) {
+			// 延迟投递会把整段指导登记为 session_startup，单凭这一点不能认定指导由建卡人键入。
+			// 题面须与同代卡开场或独立登记的裸题面逐字相符。证据不足时连同前言一起排除。
+			const registeredTask = context.deliveries.some(
+				(delivery) =>
+					delivery.messageType === "session_startup" &&
+					isWithinDeliveryWindow(input.utteredAt, delivery.registeredAt) &&
+					deliveryBodyVariants(delivery.normalizedBody).includes(promptBody),
+			);
+			if (!taskBody || (!matchesCard && !registeredTask)) {
+				exclude("origin_unknown");
+				continue;
+			}
+			taskStart = text.lastIndexOf(taskBody);
+			ranges.push({ start: 0, end: taskStart, kind: "program_delivered" });
+		}
 		if (matchesCard)
 			ranges.push({
 				start: 0,
@@ -462,7 +519,11 @@ export function classifySessionUserInputs(
 		let isStartup = !!matchesCard;
 		for (const delivery of context.deliveries) {
 			if (!isWithinDeliveryWindow(input.utteredAt, delivery.registeredAt)) continue;
-			const found = findDeliveryBodyInText(text, wholeBody, delivery.normalizedBody);
+			// 看板既可能登记完整启动消息，也可能只登记题面。题面里的命中必须按原文位置标记。
+			const inTask = taskBody && findDeliveryBodyInText(taskBody, promptBody, delivery.normalizedBody);
+			const found = inTask
+				? { start: taskStart + inTask.start, end: taskStart + inTask.end }
+				: findDeliveryBodyInText(text, wholeBody, delivery.normalizedBody);
 			if (!found) continue;
 			const kind = rangeKindOfDelivery(delivery, context.taskCreatedByHumanUser);
 			ranges.push({ ...found, kind });
@@ -470,24 +531,28 @@ export function classifySessionUserInputs(
 			if (delivery.messageType === "session_startup") isStartup = true;
 		}
 		if (isStartup) {
-			const trial = text.search(trialSuffix);
-			if (trial >= 0) ranges.push({ start: trial, end: text.length, kind: "program_delivered" });
-			if (isGeneratedTaskForm(wholeBody)) {
+			const trial = (taskBody ?? text).search(trialSuffix);
+			if (trial >= 0) ranges.push({ start: taskStart + trial, end: text.length, kind: "program_delivered" });
+			if (isGeneratedTaskForm(promptBody)) {
 				exclude("declared_programmatic");
 				continue;
 			}
-			const revision = text.search(/\r?\n\r?\n## 启动前复核修订\r?\n来源：开启复核 /u);
-			if (revision >= 0) ranges.push({ start: revision, end: text.length, kind: "program_delivered" });
+			const revision = (taskBody ?? text).search(/\r?\n\r?\n## 启动前复核修订\r?\n来源：开启复核 /u);
+			if (revision >= 0) ranges.push({ start: taskStart + revision, end: text.length, kind: "program_delivered" });
 		}
-		const matchedOwnProgramDelivery = ranges.some((range) => range.kind === "program_delivered");
+		// 跨会话只认整条消息副本。另一会话用了相同题面，不能据此否定本次独立登记的开场。
+		const matchedOwnProgramDelivery = ranges.some(
+			(range) => range.kind === "program_delivered" && range.end > taskStart,
+		);
 		for (const delivery of context.otherSessionDeliveriesByBody?.get(wholeBody) ?? []) {
 			if (!mayBeCarriedOverCopy(input.utteredAt, context.sessionStartedAt ?? null, delivery)) continue;
 			const kind = rangeKindOfOtherSessionDelivery(delivery);
 			ranges.push({ start: 0, end: text.length, kind });
 			if (kind !== "program_delivered") matchedDelivery ??= delivery;
 		}
-		const imageHeader = IMAGE_PROMPT_HEADER.exec(text)?.[0];
-		if (imageHeader && ranges.length) ranges.push({ start: 0, end: imageHeader.length, kind: "program_delivered" });
+		const imageHeader = IMAGE_PROMPT_HEADER.exec(taskBody ?? text)?.[0];
+		if (imageHeader && ranges.length)
+			ranges.push({ start: 0, end: taskStart + imageHeader.length, kind: "program_delivered" });
 		let offset = 0;
 		for (const segment of input.segments ?? []) {
 			if (segment.origin !== "typed")
@@ -531,6 +596,21 @@ export function classifySessionUserInputs(
 			exclude("contains_quota_information");
 			continue;
 		}
+		if (input.planApproval !== undefined && !matchedDelivery && !isStartup) {
+			if (input.planApproval !== true || spans.length) {
+				exclude("origin_unknown");
+				continue;
+			}
+			utterances.push({
+				...baseRecord(input, text),
+				kind: "option_answer",
+				selection: "plan_approval",
+				channel: "terminal",
+				spans: [],
+				question: null,
+			});
+			continue;
+		}
 		const channel: UtteranceRecord["channel"] = isStartup
 			? "kanban_task_creation"
 			: matchedDelivery
@@ -549,6 +629,24 @@ export function classifySessionUserInputs(
 			spans,
 			question: null,
 		});
+	}
+	if (context.agent === "claude") {
+		const drafts = new Map(
+			utterances
+				.filter(
+					(row) =>
+						row.kind === "typed" &&
+						(row.channel === "terminal" || row.channel === "kanban_page_message") &&
+						!row.spans.some((span) => span.kind === "program_delivered"),
+				)
+				.map((row) => [row.messageId, row]),
+		);
+		for (const input of inputs) {
+			if (input.kind !== "prompt" || !input.replacedByMessageId) continue;
+			const previous = drafts.get(input.messageId);
+			const replacement = drafts.get(input.replacedByMessageId);
+			if (previous && replacement) previous.supersededBy = replacement.utteranceId;
+		}
 	}
 	return { utterances, excludedCounts, excludedStartupMessageIds };
 }
