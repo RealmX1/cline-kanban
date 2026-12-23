@@ -8,6 +8,10 @@ import {
 	updateRuntimeSystemStatusStreamConnectionState,
 } from "@/stores/runtime-system-load-and-runtime-status-store";
 
+const getBackupStatus = vi.hoisted(() => vi.fn());
+vi.mock("@/runtime/trpc-client", () => ({
+	getRuntimeTrpcClient: () => ({ runtime: { getBackupStatus: { query: getBackupStatus } } }),
+}));
 const snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot = {
 	sampledAtEpochMs: 1,
 	cpuUsagePercent: 24,
@@ -22,6 +26,7 @@ describe("全局系统概况入口", () => {
 	let container: HTMLDivElement;
 	beforeEach(() => {
 		vi.useFakeTimers();
+		getBackupStatus.mockReset().mockResolvedValue({ summary: "自动备份未启用", warning: false });
 		snapshot.sampledAtEpochMs = Date.now();
 		(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 		container = document.createElement("div");
@@ -34,6 +39,24 @@ describe("全局系统概况入口", () => {
 		vi.useRealTimers();
 	});
 
+	it("只在打开时读取双端状态，重开时刷新且不展示异常原文", async () => {
+		act(() => root.render(<RuntimeSystemLoadAndRuntimeStatus isMobile />));
+		expect(getBackupStatus).not.toHaveBeenCalled();
+		const open = () =>
+			act(async () => {
+				container.querySelector("button")?.click();
+			});
+		getBackupStatus.mockResolvedValueOnce({ summary: "私有仓 12:00  ZoroCloud 待上传", warning: true });
+		await open();
+		expect(document.body.textContent).toContain("本机台账备份");
+		expect(document.body.textContent).toContain("ZoroCloud 待上传");
+		await open();
+		getBackupStatus.mockRejectedValueOnce(new Error("dummy-private"));
+		await open();
+		expect(getBackupStatus).toHaveBeenCalledTimes(2);
+		expect(document.body.textContent).not.toContain("dummy-private");
+		expect(document.body.textContent).toContain("暂不可用");
+	});
 	it("桌面概况独立订阅，无需重绘父工作台，15 秒后过期且收样后恢复", () => {
 		let parentRenderCount = 0;
 		function Workbench() {
@@ -61,7 +84,7 @@ describe("全局系统概况入口", () => {
 		expect(container.querySelector("button")?.getAttribute("title")).not.toContain("数据已过期");
 	});
 
-	it("手机保持有可访问名称的图标入口，展开后展示完整指标与连接状态", () => {
+	it("手机保持有可访问名称的图标入口，展开后展示完整指标与连接状态", async () => {
 		act(() => {
 			observeRuntimeSystemLoadAndRuntimeStatusSnapshot(snapshot);
 			updateRuntimeSystemStatusStreamConnectionState("reconnecting");
@@ -70,7 +93,8 @@ describe("全局系统概况入口", () => {
 		const button = container.querySelector("button");
 		expect(button?.getAttribute("aria-label")).toBe("查看系统负载与运行状态");
 		expect(button?.textContent).toBe("");
-		act(() => button?.click());
+		await act(async () => button?.click());
+		expect(document.body.textContent).toContain("自动备份未启用");
 		expect(document.body.textContent).toContain("重连中");
 		expect(document.body.textContent).toContain("含缓存");
 		expect(document.body.textContent).toContain("100 GB");
@@ -80,7 +104,7 @@ describe("全局系统概况入口", () => {
 		expect(document.body.textContent).toContain("已连接");
 	});
 
-	it("失败指标显示暂不可用，合法的零 CPU 仍显示 0%", () => {
+	it("失败指标显示暂不可用，合法的零 CPU 仍显示 0%", async () => {
 		act(() => {
 			observeRuntimeSystemLoadAndRuntimeStatusSnapshot({
 				...snapshot,
@@ -93,7 +117,7 @@ describe("全局系统概况入口", () => {
 		});
 		expect(container.textContent).toContain("0%");
 		expect(container.querySelector("button")?.getAttribute("title")).toContain("CPU 0%");
-		act(() => container.querySelector("button")?.click());
+		await act(async () => container.querySelector("button")?.click());
 		expect(document.body.textContent).toContain("暂不可用");
 	});
 });

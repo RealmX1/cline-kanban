@@ -300,6 +300,7 @@ import {
 	readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
 } from "../trpc/work-unit-relation-read-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
+import { createBackupScheduler } from "../user-intent-backup/service";
 import { createCockpitBackfill } from "../user-intent-records/cockpit-backfill";
 import {
 	type ActiveRuntimeSessionShutdownResult,
@@ -864,6 +865,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	let trial: Trial | undefined;
 	let trialClose: Promise<void> | undefined;
 	const cockpitBackfill = createCockpitBackfill(deps.warn);
+	const backupScheduler = createBackupScheduler(deps.warn);
 	const managedQuestion = async (workspaceId: string, taskId: string) =>
 		(await authenticateChair?.isManaged(workspaceId, taskId)) ?? false;
 	// 只解析已登记的项目。未打开的项目先恢复本机摘要，真正唤醒仍由原队列负责。
@@ -4044,6 +4046,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			crossDevicePeriodicRefreshService.close(),
 			dispatchedWorkMonitoringService.stop(),
 			cockpitBackfill.stop(),
+			backupScheduler.stop(),
 			deps.chiefConversation?.close(),
 			trialClose ?? trial?.close(),
 			recoveredCockpitAnswers,
@@ -4216,6 +4219,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
 		: getKanbanRuntimeOrigin();
 
+	backupScheduler.start();
 	recoveredCockpitAnswers = recoverHandlingRecords()
 		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
 		.finally(cockpitBackfill.request);

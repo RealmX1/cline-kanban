@@ -246,7 +246,7 @@ function stripNodeModulesBinFromPath(pathValue) {
 }
 
 function buildDogfoodRuntimeEnv(baseEnv) {
-	const runtimeEnv = { ...baseEnv };
+	const runtimeEnv = { ...baseEnv, KANBAN_DISABLE_USER_INTENT_BACKUP: "1" };
 	for (const key of Object.keys(runtimeEnv)) {
 		if (key.toUpperCase() !== "PATH") {
 			continue;

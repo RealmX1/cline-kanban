@@ -4989,6 +4989,8 @@ export const runtimeDebugResetAllStateResponseSchema = z.object({
 });
 export type RuntimeDebugResetAllStateResponse = z.infer<typeof runtimeDebugResetAllStateResponseSchema>;
 
+export const runtimeBackupStatusSchema = z.object({ summary: z.string().max(400), warning: z.boolean() });
+
 export const runtimeUpdateStatusResponseSchema = z.object({
 	currentVersion: z.string(),
 	latestVersion: z.string().nullable(),
