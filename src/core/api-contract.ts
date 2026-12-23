@@ -3029,6 +3029,8 @@ export const runtimeProjectSummarySchema = z.object({
 			acceptsNewTasksFromPeerInstances: z.boolean().nullable().optional(),
 			// 是否允许本实例把它的任务认领过来（跨实例认领），与档位独立。
 			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
+			// 是否允许本实例向该对端推送文件（Task Inbox / Workspace Inbox），与档位独立。
+			acceptsPeerFileTransfers: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
 			supportsTaskVisualizationRead: z.boolean().optional(),
 			supportsTaskEvidenceSearch: z.boolean().optional(),

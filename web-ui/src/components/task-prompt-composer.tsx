@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { usePersistentAgentPromptImageAttachments } from "@/hooks/use-persistent-agent-prompt-image-attachments";
 import { useTaskPromptAttachmentUploads } from "@/hooks/use-task-prompt-attachment-uploads";
+import type { FileExchangeUploadTarget } from "@/runtime/file-exchange-query";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeAgentId } from "@/runtime/types";
 import type { TaskImage } from "@/types";
@@ -51,6 +52,8 @@ interface TaskPromptComposerProps {
 	workspaceId?: string | null;
 	showAttachImageButton?: boolean;
 	allowFileAttachments?: boolean;
+	remoteFileExchangeUploadTarget?: FileExchangeUploadTarget | null;
+	remoteFileExchangeUnavailableReason?: string | null;
 	onAttachmentPreparationPendingChange?: (pending: boolean) => void;
 	showPseudoHtmlBlockInsertButton?: boolean;
 	"aria-label"?: string;
@@ -81,6 +84,8 @@ export function TaskPromptComposer({
 	workspaceId = null,
 	showAttachImageButton: requestedShowAttachImageButton = true,
 	allowFileAttachments: requestedAllowFileAttachments = false,
+	remoteFileExchangeUploadTarget = null,
+	remoteFileExchangeUnavailableReason = null,
 	onAttachmentPreparationPendingChange,
 	showPseudoHtmlBlockInsertButton = true,
 	"aria-label": ariaLabel,
@@ -92,14 +97,19 @@ export function TaskPromptComposer({
 	onImagePreparationPendingChange,
 	targetAgentId = null,
 }: TaskPromptComposerProps): ReactElement {
-	// 其他设备上的项目：文件附件与持久图片都只存在本机，所属设备上的 agent 读不到它们的路径。
+	// 其他设备上的项目：文件附件优先经受管跨实例流式通道上传到对端只读 Inbox（返回对端可读路径）；
+	// 对端未开启文件传输开关/离线/权限不足时才拒绝并显示明确原因。
 	// 卡片自带的内联图片（调用方接了 onImagesChange）随卡片一起由所属实例保存，不受影响。
 	const projectIsOnAnotherKanbanInstance = doesProjectBelongToAnotherKanbanInstance(workspaceId);
 	const persistentImagesWouldStayOnThisMachine = projectIsOnAnotherKanbanInstance && !onProvidedImagesChange;
-	const allowFileAttachments = requestedAllowFileAttachments && !projectIsOnAnotherKanbanInstance;
+	const remoteFileAttachmentsReady = Boolean(
+		projectIsOnAnotherKanbanInstance && workspaceId && remoteFileExchangeUploadTarget,
+	);
+	const allowFileAttachments =
+		requestedAllowFileAttachments && (!projectIsOnAnotherKanbanInstance || remoteFileAttachmentsReady);
 	const showAttachImageButton = requestedShowAttachImageButton && !persistentImagesWouldStayOnThisMachine;
 	const attachmentsRefusedForProjectOnAnotherInstance =
-		(requestedAllowFileAttachments && projectIsOnAnotherKanbanInstance) ||
+		(requestedAllowFileAttachments && projectIsOnAnotherKanbanInstance && !remoteFileAttachmentsReady) ||
 		(requestedShowAttachImageButton && persistentImagesWouldStayOnThisMachine);
 	const persistentAttachments = usePersistentAgentPromptImageAttachments({
 		value: storedPromptValue,
@@ -128,6 +138,10 @@ export function TaskPromptComposer({
 		onImagesPrepared: appendImages,
 		onPreparationPendingChange: onAttachmentPreparationPendingChange,
 		enabled: allowFileAttachments && enabled,
+		remoteFileExchangeUpload:
+			remoteFileAttachmentsReady && workspaceId && remoteFileExchangeUploadTarget
+				? { ...remoteFileExchangeUploadTarget, workspaceId }
+				: null,
 	});
 	const isPreparingAttachments = attachmentUploads.isPreparingAttachments || persistentAttachments.isPreparingImages;
 	const [isExpanded, setIsExpanded] = useState(false);
@@ -650,9 +664,11 @@ export function TaskPromptComposer({
 			) : null}
 			{attachmentsRefusedForProjectOnAnotherInstance ? (
 				<p className="mt-1 text-xs text-text-tertiary">
-					{onProvidedImagesChange
-						? "这个项目在另一台设备上：可以附图片，但暂不支持文件附件（文件会存在本机，所属设备上的 agent 读不到）。"
-						: "这个项目在另一台设备上，暂不支持附件：文件和图片会存在本机，所属设备上的 agent 读不到。"}
+					{remoteFileExchangeUnavailableReason
+						? remoteFileExchangeUnavailableReason
+						: onProvidedImagesChange
+							? "这个项目在另一台设备上：可以附图片，但暂不支持文件附件（文件会存在本机，所属设备上的 agent 读不到）。"
+							: "这个项目在另一台设备上，暂不支持附件：文件和图片会存在本机，所属设备上的 agent 读不到。"}
 				</p>
 			) : null}
 			{(attachmentUploads.errorMessage ?? persistentAttachments.errorMessage) ? (

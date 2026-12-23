@@ -745,6 +745,30 @@ export function TaskEditorDialogForm({
 		],
 	);
 	const effectiveAgentsForStartupSettings = targetIsProjectOfAnotherKanbanInstance ? undefined : agents;
+	const owningPeerInstanceFileTransferAccess =
+		targetIsProjectOfAnotherKanbanInstance && targetWorkspaceId
+			? (liveTaskCreationTargetAvailability?.get(targetWorkspaceId)?.owningPeerKanbanInstanceFileTransferAccess ??
+				null)
+			: null;
+	// 严格保持任务级隔离：仅编辑已有远端任务时直传该任务专属 task_inbox，绝不把未建卡草稿的附件提前落入项目共享 Workspace Inbox。
+	const remoteFileExchangeUploadTargetForComposer =
+		targetIsProjectOfAnotherKanbanInstance &&
+		owningPeerInstanceFileTransferAccess?.canUpload &&
+		editingTaskId &&
+		editingTaskSnapshot?.id === editingTaskId
+			? ({
+					targetKind: "task_inbox",
+					taskId: editingTaskId,
+					expectedTargetTaskIncarnationCreatedAtEpochMs: editingTaskSnapshot.createdAt,
+				} as const)
+			: null;
+	const remoteFileExchangeUnavailableReasonForComposer =
+		targetIsProjectOfAnotherKanbanInstance && !remoteFileExchangeUploadTargetForComposer
+			? (owningPeerInstanceFileTransferAccess?.unavailableReason ??
+				(!editingTaskId
+					? "跨实例新建任务尚未生成任务 ID；创建任务后可在任务编辑或工作台「文件交换」面板向该任务专属只读 Inbox 直传附件。"
+					: "暂时无法确认目标任务，请重新打开任务后再上传附件。"))
+			: null;
 	const peerInstanceDefaultAgentOwnerDisplayName = targetIsProjectOfAnotherKanbanInstance
 		? (owningPeerInstanceAgentSettings?.owningDisplayName ?? "所属设备")
 		: null;
@@ -2847,6 +2871,10 @@ export function TaskEditorDialogForm({
 													images={images}
 													onImagesChange={onImagesChange}
 													allowFileAttachments
+													remoteFileExchangeUploadTarget={remoteFileExchangeUploadTargetForComposer}
+													remoteFileExchangeUnavailableReason={
+														remoteFileExchangeUnavailableReasonForComposer
+													}
 													onAttachmentPreparationPendingChange={handleAttachmentPreparationPendingChange}
 													enabled={open}
 													disabled={isTaskEditorPersisting}
@@ -2869,7 +2897,10 @@ export function TaskEditorDialogForm({
 														<code className="rounded bg-surface-3 px-1 py-px font-mono text-[11px]">
 															{pasteShortcutLabel}
 														</code>{" "}
-														粘贴图片。单文件最大 20MB。
+														粘贴图片。
+														{remoteFileExchangeUploadTargetForComposer
+															? "内联图片最大 20MB，其他附件单文件最大 256MB。"
+															: "单文件最大 20MB。"}
 													</p>
 													{taskEditorMode === "create" && detectedItems.length >= 2 ? (
 														<button

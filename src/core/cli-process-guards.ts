@@ -87,6 +87,7 @@ function readSyncTaskOperands(argv: readonly string[]): string[] {
 export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv): number {
 	const runtimeCommandIndex = argv.indexOf("runtime");
 	let fallback = isTaskIndexingSupportTriageInvocation(argv) ? 240_000 : DEFAULT_CLI_HARD_TIMEOUT_MS;
+	if (isTaskFileExchangeTransferInvocation(argv)) fallback = 615_000;
 	// 会话搜索允许冷建索引。覆盖 120 秒独立请求，并留出项目解析与输出时间。
 	const [group, action] = readSyncTaskOperands(argv);
 	if ((group === "task" || group === "tasks") && action === "search") fallback = 135_000;
@@ -130,8 +131,18 @@ export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv):
 export function resolveCliTrpcTimeoutMs(argv: readonly string[] = process.argv): number {
 	return parsePositiveIntEnv(
 		"KANBAN_CLI_TRPC_TIMEOUT_MS",
-		isTaskIndexingSupportTriageInvocation(argv) ? 210_000 : DEFAULT_CLI_TRPC_TIMEOUT_MS,
+		isTaskFileExchangeTransferInvocation(argv)
+			? 600_000
+			: isTaskIndexingSupportTriageInvocation(argv)
+				? 210_000
+				: DEFAULT_CLI_TRPC_TIMEOUT_MS,
 	);
+}
+
+function isTaskFileExchangeTransferInvocation(argv: readonly string[]): boolean {
+	const [group, command, action] = readSyncTaskOperands(argv);
+	if ((group !== "task" && group !== "tasks") || command !== "file") return false;
+	return action === "send" || action === "pull" || action === "publish";
 }
 
 function isTaskIndexingSupportTriageInvocation(argv: readonly string[]): boolean {
