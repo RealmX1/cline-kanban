@@ -2390,7 +2390,7 @@ function assertOutboundWorkingAgentPromptQuotaBlind(
 	}
 }
 
-const trialBlockedMessage = "这张卡现在由助理管，要直接跟它说话，先结束试用。";
+const trialBlockedMessage = "这张卡由全局 Agent 管理。要直接给执行卡发消息，请先结束试用。";
 const managedSessionWrites = new Set([
 	"runtime.createTaskConversationSession",
 	"runtime.resumeTaskConversationSession",

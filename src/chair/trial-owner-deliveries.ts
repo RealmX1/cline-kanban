@@ -21,6 +21,7 @@ type Journal = ReturnType<typeof openDatabase>;
 type DeliveryRow = { id: string; digest: string; summary: string; grant_id: string; rejected: number };
 export type TrialDelivery = {
 	deliveryId: string;
+	revisionDigest?: string;
 	summary?: string;
 	status: "unknown" | "cancelled" | "queued" | "delivered";
 };
@@ -117,6 +118,15 @@ export class TrialDeliveries {
 				deliveryId: row.id,
 				status: !record && row.rejected ? "cancelled" : deliveryStatus(row, record),
 			};
+			// 终端通道没有 Codex API 接受回执。仅供受管转录按原操作与完整正文补证，不凭终态解冻。
+			if (
+				row.id.startsWith("user-intent-") &&
+				record?.source === "chief_of_staff" &&
+				record.prompt_sha256 === row.digest &&
+				record.terminal_delivery_status === "delivered_and_submit_confirmed" &&
+				result.status === "unknown"
+			)
+				result.revisionDigest = row.digest;
 			try {
 				this.assertPrompt(row.summary);
 				result.summary = row.summary;
