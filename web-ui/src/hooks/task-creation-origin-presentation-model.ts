@@ -40,6 +40,7 @@ export type TaskCreationOriginPresentation =
 			taskCreationOriginPresentationState: "recorded";
 			// 认领导入时给出说明：四个维度取自来源设备的记载。
 			creationOriginSourceNote: string | null;
+			creatorCategory: TaskCreator["creatorCategory"];
 			creatorText: string;
 			isCreatorDeclaredByOtherKanbanInstanceUnverified: boolean;
 			creationKanbanInstanceText: string;
@@ -52,7 +53,11 @@ export type TaskCreationOriginPresentation =
 			} | null;
 			// derivedFrom 为 null 时的说明（见 TASK_DERIVATION_SOURCE_ABSENCE_TEXT_BY_ABSENCE）。
 			derivedFromAbsenceText: string | null;
-			sourceConversationSession: { sourceConversationSessionText: string; isUnverified: boolean } | null;
+			sourceConversationSession: {
+				sourceConversationSessionText: string;
+				hostKanbanAgentId?: string | null;
+				isUnverified: boolean;
+			} | null;
 			createdAt: number | null;
 			migrationHistoryRows: TaskCreationOriginMigrationHistoryRow[];
 	  };
@@ -219,7 +224,7 @@ function describeCreationKanbanInstance(response: GetTaskCreationOriginResponse)
 
 function describeSourceConversationSession(
 	origin: TaskCreationOrigin,
-): { sourceConversationSessionText: string; isUnverified: boolean } | null {
+): { sourceConversationSessionText: string; hostKanbanAgentId?: string | null; isUnverified: boolean } | null {
 	const session = origin.derivationSourceConversationSession;
 	if (!session) return null;
 	const roleText =
@@ -235,6 +240,7 @@ function describeSourceConversationSession(
 			: null);
 	return {
 		sourceConversationSessionText: sessionId ? `${roleText} ${sessionId}` : roleText,
+		hostKanbanAgentId: session.nativeConversationSessionIdentity?.conversationSessionHostKanbanAgentId ?? null,
 		isUnverified: UNVERIFIED_SOURCE_CONVERSATION_SESSION_VERIFICATIONS.has(session.verification),
 	};
 }
@@ -282,6 +288,7 @@ function buildTaskCreationOriginPresentationFromResponse(
 			origin.creationOriginSource === "imported_from_source_kanban_instance_at_claim"
 				? "认领时从来源设备导入：以下来源取自来源设备的记载。"
 				: null,
+		creatorCategory: origin.creator.creatorCategory,
 		creatorText: describeTaskCreator(origin.creator),
 		isCreatorDeclaredByOtherKanbanInstanceUnverified: origin.creator.declaredByOtherKanbanInstanceUnverified,
 		creationKanbanInstanceText: creationKanbanInstance?.text ?? "未知",

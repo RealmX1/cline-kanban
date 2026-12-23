@@ -73,6 +73,7 @@ export type WorkUnitRelationNeighborPresentation =
 			neighborWorkUnitType: "kanban_unmanaged_standalone_agent_conversation_session";
 			neighborWorkUnitKey: string;
 			neighborWorkUnitDisplayLabel: string;
+			conversationSessionHostKanbanAgentId?: string;
 	  }
 	| {
 			// 10d58：另一台设备上的工作单元。本机没有它的卡片内容：不做原地预览，能寻址时经统一看板打开。
@@ -248,6 +249,7 @@ export function buildWorkUnitRelationNeighborPresentation(input: {
 				neighborWorkUnitDisplayLabel:
 					neighborDisplayEntry?.workUnitDisplayLabel ??
 					`standalone ${neighborWorkUnit.conversationSessionHostKanbanAgentId} session ${neighborWorkUnit.nativeConversationSessionId}`,
+				conversationSessionHostKanbanAgentId: neighborWorkUnit.conversationSessionHostKanbanAgentId,
 			};
 		case "kanban_work_unit_on_other_kanban_instance": {
 			const owningKanbanInstanceDisplayName = neighborDisplayEntry?.owningKanbanInstanceDisplayName ?? null;

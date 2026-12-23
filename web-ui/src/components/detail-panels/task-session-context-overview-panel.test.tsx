@@ -304,8 +304,12 @@ describe("TaskSessionContextOverviewPanel", () => {
 		expect(container.textContent).toContain("侧会话 · 方案复核");
 		expect(container.textContent).toContain("正在实现终端三态对开面板与 11 通道意图视图");
 		// 默认隐藏程序化注入与纯确认，同时展示可点击过滤提示
-		expect(container.textContent).toContain("已过滤 1 条注入噪声");
-		expect(container.textContent).toContain("隐藏 1 条纯确认");
+		expect(container.querySelector("[data-condensed-toggle-noise]")?.getAttribute("aria-label")).toBe(
+			"已过滤 1 条注入噪声",
+		);
+		expect(container.querySelector("[data-condensed-toggle-pure-ack]")?.getAttribute("aria-label")).toBe(
+			"隐藏 1 条纯确认",
+		);
 		expect(container.querySelector("[data-context-condensed-scroll-container]")?.textContent).not.toContain(
 			"内部程序化注入上下文",
 		);

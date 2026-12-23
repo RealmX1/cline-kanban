@@ -3,7 +3,7 @@ import {
 	doesResolvedTaskAgentPermissionModeWidenPermissionsBeyondRequest,
 	resolveTaskAgentPermissionModeForAgent,
 } from "@runtime-task-agent-permission-mode";
-import { FilePen, ShieldCheck, ShieldOff } from "lucide-react";
+import { AlertTriangle, FilePen, ShieldCheck, ShieldOff } from "lucide-react";
 import type { ReactElement } from "react";
 import { cn } from "@/components/ui/cn";
 import { Tooltip, TooltipProvider } from "@/components/ui/tooltip";
@@ -159,13 +159,15 @@ export function TaskAgentPermissionModeControl({
 								{option.icon}
 								<span className="truncate">{option.label}</span>
 								{degradation === null ? null : (
-									<span
-										className={
-											degradation.widensPermissionsBeyondRequest ? "text-status-red" : "text-status-orange"
-										}
-									>
-										*
-									</span>
+									<AlertTriangle
+										size={11}
+										aria-hidden="true"
+										data-permission-degradation-warning=""
+										className={cn(
+											"shrink-0",
+											degradation.widensPermissionsBeyondRequest ? "text-status-red" : "text-status-orange",
+										)}
+									/>
 								)}
 							</button>
 						</Tooltip>

@@ -3,6 +3,7 @@
 
 import { ArrowUpRight } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
 import { buildRelationTaskCardPreviewTargetFromNeighbor } from "@/hooks/relation-task-card-preview-target";
@@ -54,7 +55,18 @@ export function RelationNeighborWorkUnitReference({
 		</button>
 	) : null;
 	if (neighbor.neighborWorkUnitType === "kanban_unmanaged_standalone_agent_conversation_session") {
-		return previewButton ?? <span className="text-text-primary">{neighbor.neighborWorkUnitDisplayLabel}</span>;
+		const content = previewButton ?? (
+			<span className="text-text-primary">{neighbor.neighborWorkUnitDisplayLabel}</span>
+		);
+		if (!neighbor.conversationSessionHostKanbanAgentId) {
+			return content;
+		}
+		return (
+			<span className="inline-flex max-w-full items-center gap-1.5 align-middle">
+				<AgentBrandIcon agentId={neighbor.conversationSessionHostKanbanAgentId} size={12} />
+				{content}
+			</span>
+		);
 	}
 	if (neighbor.neighborWorkUnitType === "kanban_work_unit_on_other_kanban_instance") {
 		// 10d58：另一台设备上的工作单元。不做原地预览（本机没有它的卡片内容）；统一看板里能寻址时才给「打开」。

@@ -8,9 +8,10 @@
 //      草稿）都会丢，已记录的对话保留。
 // 为什么不在这里替人判断：「能不能丢」只有人知道，服务端只负责在安全时自动接回。
 
-import { AlertTriangle, Copy, Hand } from "lucide-react";
+import { Check, Copy, Hand } from "lucide-react";
 import { type ReactElement, useState } from "react";
 
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import {
 	AlertDialog,
@@ -67,7 +68,7 @@ export function AgentConversationHeldByHarnessBackgroundSessionNotice({
 	return (
 		<div className="flex flex-col gap-2 border-t border-status-orange/30 bg-status-orange/10 px-3 py-2 text-[12px]">
 			<div className="flex items-start gap-2 text-status-orange">
-				<AlertTriangle size={14} className="mt-0.5 shrink-0" />
+				<AgentBrandIcon agentId="claude" size={14} className="mt-0.5" colorClassName="text-status-orange" />
 				<span>
 					这段对话在 Claude Code 后台会话 {observation.harnessBackgroundSessionShortId} 里（例如终端里执行过
 					/background，或在空输入框按了 ←），
@@ -91,7 +92,7 @@ export function AgentConversationHeldByHarnessBackgroundSessionNotice({
 					<span className="ml-1.5">停止后台会话并在这里续跑</span>
 				</Button>
 				<Button size="sm" variant="ghost" onClick={() => void copyAttachCommand()}>
-					<Copy size={12} />
+					{hasCopiedAttachCommand ? <Check size={12} className="text-status-green" /> : <Copy size={12} />}
 					<span className="ml-1.5 font-mono">{hasCopiedAttachCommand ? "已复制" : attachCommand}</span>
 				</Button>
 			</div>

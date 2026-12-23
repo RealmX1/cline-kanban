@@ -4,7 +4,23 @@ import {
 	resolveLastEffectiveAgentConversationActivityObservation,
 } from "@runtime-agent-conversation-activity-observation";
 import { resolveSessionFacets } from "@runtime-session-activity";
-import { FileText, History, MessageCircleQuestion, MessagesSquare, Plus, Users } from "lucide-react";
+import {
+	AlertCircle,
+	CheckCircle2,
+	Circle,
+	Crown,
+	FileText,
+	History,
+	LoaderCircle,
+	MessageCircleQuestion,
+	MessagesSquare,
+	Plus,
+	RefreshCw,
+	ShieldAlert,
+	ShieldCheck,
+	ShieldQuestion,
+	Users,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getAgentVisual } from "@/components/agent-visual";
@@ -13,6 +29,7 @@ import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobi
 import { TruncatedIdentifierChipWithCopyOnClick } from "@/components/shared/truncated-identifier-chip-with-copy-on-click";
 import { describeSingleTaskConversationSessionTimeMetadata } from "@/components/task-conversation-session-activity-description";
 import { TaskOriginalPromptDialog } from "@/components/task-original-prompt-dialog";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -100,20 +117,38 @@ function TaskConversationSessionIdentifierChips({
 			/>
 			{agentNativeConversationSessionIdentity ? (
 				<TruncatedIdentifierChipWithCopyOnClick
+					leadingIcon={<AgentBrandIcon agentId={agentNativeConversationSessionIdentity.sourceAgentId} size={11} />}
 					identifierLabel={agentNativeConversationSessionIdentity.sourceAgentId}
 					identifierValue={agentNativeConversationSessionIdentity.nativeSessionId}
 				/>
 			) : null}
 			{summary.codexEffectivePermissionMode && (
-				<span className="text-[10px] text-text-secondary">
-					当前权限：
-					{summary.codexEffectivePermissionMode === "bypass_all_permission_prompts"
-						? "全部允许"
-						: "受审批或沙箱限制"}
+				<span
+					className={cn(
+						"inline-flex items-center gap-0.5 text-[10px]",
+						summary.codexEffectivePermissionMode === "bypass_all_permission_prompts"
+							? "text-status-orange"
+							: "text-text-secondary",
+					)}
+				>
+					{summary.codexEffectivePermissionMode === "bypass_all_permission_prompts" ? (
+						<ShieldAlert size={10} className="shrink-0" aria-hidden="true" />
+					) : (
+						<ShieldCheck size={10} className="shrink-0" aria-hidden="true" />
+					)}
+					<span>
+						当前权限：
+						{summary.codexEffectivePermissionMode === "bypass_all_permission_prompts"
+							? "全部允许"
+							: "受审批或沙箱限制"}
+					</span>
 				</span>
 			)}
 			{summary.codexConfigurationWriterBinding && summary.codexEffectivePermissionMode === null && (
-				<span className="text-[10px] text-text-secondary">当前权限：待原生核验</span>
+				<span className="inline-flex items-center gap-0.5 text-[10px] text-text-secondary">
+					<ShieldQuestion size={10} className="shrink-0" aria-hidden="true" />
+					<span>当前权限：待原生核验</span>
+				</span>
 			)}
 			{summary.codexConfigurationProfileRetainedInputRecovery && (
 				<span role="status" className="text-[10px] text-status-gold">
@@ -169,6 +204,36 @@ function getSessionStatusLabel(summary: RuntimeTaskSessionSummary): string {
 		return facets.liveness === "failed" ? "Failed" : "Ready";
 	}
 	return "Idle";
+}
+
+function SessionStatusBadge({ summary }: { summary: RuntimeTaskSessionSummary }): React.ReactElement {
+	const label = getSessionStatusLabel(summary);
+	const icon =
+		label === "Answering" ? (
+			<LoaderCircle
+				size={10}
+				className="shrink-0 animate-spin text-status-blue motion-reduce:animate-none"
+				aria-hidden="true"
+			/>
+		) : label === "Retrying" ? (
+			<RefreshCw
+				size={10}
+				className="shrink-0 animate-spin text-status-orange motion-reduce:animate-none"
+				aria-hidden="true"
+			/>
+		) : label === "Failed" ? (
+			<AlertCircle size={10} className="shrink-0 text-status-red" aria-hidden="true" />
+		) : label === "Ready" ? (
+			<CheckCircle2 size={10} className="shrink-0 text-status-green" aria-hidden="true" />
+		) : (
+			<Circle size={9} className="shrink-0 text-text-tertiary" aria-hidden="true" />
+		);
+	return (
+		<span className="inline-flex items-center gap-1">
+			{icon}
+			<span>{label}</span>
+		</span>
+	);
 }
 
 function readTaskConversationSessionReadReceipts(): Record<string, number> {
@@ -393,9 +458,12 @@ export function TaskConversationSessionsPanel({
 								onClick={() => selectSession(mainSessionSummary)}
 							>
 								<div className="flex flex-wrap items-center gap-2">
-									<span className="text-xs font-medium text-text-primary">
-										{mainSessionSummary.taskConversationSessionMetadata?.conversationSessionName ||
-											"Main session"}
+									<span className="inline-flex items-center gap-1 text-xs font-medium text-text-primary">
+										<Crown size={12} className="shrink-0 text-status-gold" aria-hidden="true" />
+										<span>
+											{mainSessionSummary.taskConversationSessionMetadata?.conversationSessionName ||
+												"Main session"}
+										</span>
 									</span>
 									{mainAgentLabel ? (
 										<span className="inline-flex items-center gap-1 text-[11px] text-text-tertiary">
@@ -408,7 +476,7 @@ export function TaskConversationSessionsPanel({
 											summary={mainSessionSummary}
 											nowMs={elapsedNowMs}
 										/>
-										<span>{getSessionStatusLabel(mainSessionSummary)}</span>
+										<SessionStatusBadge summary={mainSessionSummary} />
 									</span>
 								</div>
 								<p className="mt-1 line-clamp-2 pr-9 text-xs text-text-secondary">
@@ -489,7 +557,7 @@ export function TaskConversationSessionsPanel({
 									) : null}
 									<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 text-[11px] text-text-tertiary">
 										<TaskConversationSessionActivityTimeBadge summary={summary} nowMs={elapsedNowMs} />
-										<span>{getSessionStatusLabel(summary)}</span>
+										<SessionStatusBadge summary={summary} />
 									</span>
 								</div>
 								<p className="mt-1 line-clamp-2 text-xs text-text-secondary">

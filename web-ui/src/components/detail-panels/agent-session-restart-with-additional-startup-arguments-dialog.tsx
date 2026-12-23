@@ -1,7 +1,9 @@
 import { parseAdditionalAgentStartupArguments } from "@runtime-parse-additional-agent-startup-arguments";
+import { RotateCcw } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogDescription, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NonModalFormDialog as Dialog } from "@/components/ui/non-modal-form-dialog";
@@ -100,7 +102,7 @@ function AgentSessionRestartWithAdditionalStartupArgumentsDialogForm({
 			}}
 			contentAriaDescribedBy={descriptionId}
 		>
-			<DialogHeader title={dialogTitle} />
+			<DialogHeader title={dialogTitle} icon={<AgentBrandIcon agentId={agentId ?? "codex"} size={16} />} />
 			<form
 				className="flex min-h-0 flex-1 flex-col"
 				onKeyDown={handleRestartWithArgumentsPrimaryActionKeyDown}
@@ -151,7 +153,7 @@ function AgentSessionRestartWithAdditionalStartupArgumentsDialogForm({
 						type="submit"
 						variant={isAgentSessionInActiveTurn ? "danger" : "primary"}
 						disabled={isSubmitting || disabled}
-						icon={isSubmitting ? <Spinner size={14} /> : undefined}
+						icon={isSubmitting ? <Spinner size={14} /> : <RotateCcw size={14} />}
 					>
 						{isSubmitting ? "正在重启…" : "重启会话"}
 					</Button>

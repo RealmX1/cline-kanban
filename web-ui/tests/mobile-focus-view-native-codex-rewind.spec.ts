@@ -155,7 +155,14 @@ test("真实 Codex：手机双 ESC 点一次进入历史预览，不请求模型
 		expect(before).not.toContain("Browsing");
 		inputSequences.length = 0;
 		inputTimes.length = 0;
-		await page.getByRole("button", { name: "Open the rewind history view (double escape)", exact: true }).tap();
+		const escButton = page.getByRole("button", {
+			name: "Send Escape; hold for double Escape (open rewind history)",
+			exact: true,
+		});
+		await escButton.hover();
+		await page.mouse.down();
+		await page.waitForTimeout(450);
+		await page.mouse.up();
 		await expect.poll(() => inputSequences.filter((input) => input === "\x1b")).toHaveLength(2);
 		await expect.poll(readScreen).toContain("Browsing");
 		const after = await readScreen();

@@ -36,8 +36,8 @@ interface TerminalVirtualKeyInputBarProps {
 /**
  * 触屏软键盘上不存在的终端控制键的代理面板。
  *
- * 移动端读 agent TUI 时最缺的三件事各对应这里的一组键：中断/清行（Ctrl+C）、进入 rewind
- * （连续两次 ESC）、以及在 AskUserQuestion / rewind 列表里移动光标并确认（方向键 + Enter）。
+ * 移动端读 agent TUI 时最缺的三件事各对应这里的一组键：中断/清行（Ctrl+C）、短按单次 ESC / 长按 400ms
+ * 双次 ESC 进入 rewind、以及在 AskUserQuestion / rewind 列表里移动光标并确认（方向键 + Enter）。
  * 对跨 harness 差异化的单一高频动作（如 Antigravity CLI 的 Alt+M 立刻发送），按用途映射并
  * 与 Enter 成对放在提交列中，不额外增加高度与宽度。
  *
@@ -69,6 +69,7 @@ export function TerminalVirtualKeyInputBar({
 		terminalInputTargetIdentity,
 		isInteractive: !disabled && isTerminalKeyInputInteractive,
 	});
+	const pressResetKey = `${taskId}:${terminalInputTargetIdentity}:${disabled ? "1" : "0"}:${isTerminalKeyInputInteractive ? "1" : "0"}`;
 	const steerImmediatelyKeyDefinition = resolveHarnessSpecificControlKeyDefinition(agentId, "steer_immediately");
 
 	return (
@@ -85,6 +86,7 @@ export function TerminalVirtualKeyInputBar({
 							keyDefinition={TERMINAL_CONTROL_KEY_DEFINITIONS_BY_ID[keyId]}
 							onPressKey={handlePressKey}
 							disabled={disabled}
+							pressResetKey={pressResetKey}
 							className={`${KEY_CAP_HEIGHT_CLASS_NAME} min-w-[38px] min-[360px]:min-w-[42px] min-[480px]:min-w-[58px] whitespace-nowrap px-0.5 min-[360px]:px-1 text-[10px] min-[360px]:text-[11px]`}
 						/>
 					))}
@@ -102,6 +104,7 @@ export function TerminalVirtualKeyInputBar({
 										keyDefinition={TERMINAL_CONTROL_KEY_DEFINITIONS_BY_ID[keyId]}
 										onPressKey={handlePressKey}
 										disabled={disabled}
+										pressResetKey={pressResetKey}
 										className={`${KEY_CAP_HEIGHT_CLASS_NAME} w-7 min-[360px]:w-8 min-[480px]:w-10 text-sm`}
 									/>
 								),
@@ -115,6 +118,7 @@ export function TerminalVirtualKeyInputBar({
 									keyDefinition={steerImmediatelyKeyDefinition}
 									onPressKey={handlePressKey}
 									disabled={disabled}
+									pressResetKey={pressResetKey}
 									className={`${KEY_CAP_HEIGHT_CLASS_NAME} w-9 min-[360px]:w-10 min-[480px]:w-12 px-0.5 text-[11px]`}
 								/>
 								<TerminalVirtualKeyCapButton
@@ -123,6 +127,7 @@ export function TerminalVirtualKeyInputBar({
 									}
 									onPressKey={handlePressKey}
 									disabled={disabled}
+									pressResetKey={pressResetKey}
 									className={`${KEY_CAP_HEIGHT_CLASS_NAME} w-9 min-[360px]:w-10 min-[480px]:w-12 px-0.5 text-[11px]`}
 								/>
 							</>
@@ -131,6 +136,7 @@ export function TerminalVirtualKeyInputBar({
 								keyDefinition={TERMINAL_CONTROL_KEY_DEFINITIONS_BY_ID[TERMINAL_VIRTUAL_KEY_BAR_SUBMIT_KEY_ID]}
 								onPressKey={handlePressKey}
 								disabled={disabled}
+								pressResetKey={pressResetKey}
 								className={`${FULL_BAR_HEIGHT_CLASS_NAME} w-9 min-[360px]:w-10 min-[480px]:w-12 px-0.5 text-[11px]`}
 							/>
 						)}

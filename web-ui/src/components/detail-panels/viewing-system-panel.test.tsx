@@ -3,7 +3,10 @@ import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DesktopSidebarVisibilityButton } from "@/components/desktop-sidebar-visibility-button";
-import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import {
+	CrossProjectRecentlyActiveTaskSwitcherHostContextProvider,
+	type CrossProjectRecentlyActiveTaskSwitcherHostContextValue,
+} from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import type { CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-prompt-cache-warmth-pill";
 import { ViewingSystemPanel as ProductionViewingSystemPanel } from "@/components/detail-panels/viewing-system-panel";
@@ -481,7 +484,7 @@ describe("ViewingSystemPanel", () => {
 			};
 			renderEntries("starting_agent");
 			const running = section("running");
-			expect(running?.textContent).toContain("2 · 启动 1");
+			expect(running?.querySelector('[title*="1 正在启动"]')).not.toBeNull();
 			expect(
 				running?.querySelector('[data-verification-anchor="task-editor-creation-agent-startup:start"]')
 					?.textContent,
@@ -1535,7 +1538,12 @@ describe("ViewingSystemPanel", () => {
 			const compactGitMetadata = queryCurrentProjectTaskRow()?.querySelector("[data-task-directory]");
 			expect(compactGitMetadata?.textContent).toContain("+15");
 			expect(compactGitMetadata?.textContent).toContain("-4");
-			expect(compactGitMetadata?.textContent).toContain("部署 1/2");
+			expect(compactGitMetadata?.textContent).toContain("1/2");
+			expect(
+				compactGitMetadata
+					?.querySelector("[data-task-commit-coverage-in-current-deployment] button")
+					?.getAttribute("aria-label"),
+			).toBe("部署覆盖：1/2 个已知提交");
 			const compactGitDescription = compactGitMetadata
 				?.querySelector("[data-cross-project-task-switcher-row-worktree-git-metadata]")
 				?.getAttribute("title");
@@ -1744,13 +1752,51 @@ describe("ViewingSystemPanel", () => {
 				?.click(),
 		);
 
-		expect(section("remaining").textContent).toContain("固定 · Codex");
+		expect(section("remaining").querySelector('[data-agent-brand-icon="codex"]')?.getAttribute("aria-label")).toBe(
+			"固定 · Codex",
+		);
+		expect(section("remaining").querySelector('[data-agent-brand-icon="codex"] svg.lucide-lock')).not.toBeNull();
 		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
 			"project-b",
 			"backlog-task",
 			NOW_MS - 60 * 60_000,
 		);
 		expect(host.onOpenTaskInProject).not.toHaveBeenCalled();
+	});
+
+	it("backlog 行缺少 backlogTaskAgentId（undefined）时回退默认 Agent 且不显示锁定徽章", () => {
+		const host = makeHost({
+			defaultAgentId: "claude",
+			projects: [
+				makeProject("project-a", []),
+				makeProject("project-b", [
+					makeEntry("backlog-default-undefined", {
+						columnId: "backlog",
+						agentId: null,
+						backlogTaskAgentId: undefined as unknown as null,
+					}),
+				]),
+			],
+		});
+		act(() =>
+			root.render(
+				<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider value={host}>
+					<ViewingSystemPanel host={host} />
+				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>,
+			),
+		);
+		const recentFilters = recentFilterPanel();
+		act(() =>
+			[...recentFilters.querySelectorAll<HTMLButtonElement>('[aria-label="Filter recent tasks by stage"] button')]
+				.find((button) => button.textContent === "All")
+				?.click(),
+		);
+		const icon = section("remaining").querySelector(
+			'[data-cross-project-task-switcher-task-id="backlog-default-undefined"] [data-agent-brand-icon="claude"]',
+		);
+		expect(icon).not.toBeNull();
+		expect(icon?.getAttribute("aria-label")).toBe("默认 · Claude");
+		expect(icon?.querySelector("svg.lucide-lock")).toBeNull();
 	});
 
 	it("已迁出的 Backlog 卡只读：点行打开详情，不开编辑器", () => {
@@ -3222,26 +3268,31 @@ describe("ViewingSystemPanel", () => {
 			'[data-testid="cross-project-task-switcher-section-running"]',
 		);
 		expect(runningSections.length).toBeGreaterThan(0);
-		expect(runningSections[0]?.textContent).toContain("3 · 2 活跃 · 1 静默");
+		expect(runningSections[0]?.querySelector('[title*="2 活跃运行，1 静默"]')).not.toBeNull();
 		const bgRow = container.querySelector('[data-cross-project-task-switcher-task-id="bg-waiting"]');
 		const notice = bgRow?.querySelector("[data-task-card-legal-background-work-notice]");
-		expect(notice?.textContent).toBe("后台 ×1");
+		expect(notice?.textContent).toBe("×1");
+		expect(notice?.getAttribute("aria-label")).toBe("后台任务运行中 (1)");
 		expect(notice?.getAttribute("title")).toContain("后台任务运行中 (1)");
 		expect(
 			bgRow
 				?.querySelector("[data-cross-project-task-switcher-compact-row-open-task]")
 				?.getAttribute("aria-description"),
 		).toBe("后台任务运行中 (1)");
-		expect(bgRow?.textContent).not.toContain("静默");
+		expect(bgRow?.querySelector("[data-task-card-running-quiet-notice]")).toBeNull();
 		const quietRow = container.querySelector('[data-cross-project-task-switcher-task-id="quiet-run"]');
-		expect(quietRow?.textContent).toMatch(/静默 25\.\dm/);
+		expect(quietRow?.querySelector("[data-task-card-running-quiet-notice]")?.getAttribute("aria-label")).toMatch(
+			/静默 25\.\dm/,
+		);
 
 		// 中途打断独立落入 Interrupted 分区，绝不进缓存仍热分区。
 		const interruptedSection = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-interrupted"]',
 		);
 		expect(interruptedSection).not.toBeNull();
-		expect(interruptedSection?.textContent).toContain("工作中途被打断");
+		expect(interruptedSection?.querySelector("[data-task-card-interrupted-notice]")?.getAttribute("aria-label")).toBe(
+			"工作中途被打断",
+		);
 		expect(rowTaskIds(section("prompt-cache-warm"))).toEqual([]);
 	});
 
@@ -3275,8 +3326,8 @@ describe("ViewingSystemPanel", () => {
 		const inProgressHeader = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-in-progress"]',
 		);
-		expect(inProgressHeader?.textContent).toContain("· 1 live");
-		expect(inProgressHeader?.textContent).toContain("· 1 中断");
+		expect(inProgressHeader?.querySelector('[data-stage-section-running-count="1"]')).not.toBeNull();
+		expect(inProgressHeader?.querySelector('[data-stage-section-interrupted-count="1"]')).not.toBeNull();
 	});
 });
 

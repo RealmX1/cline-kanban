@@ -1,4 +1,4 @@
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, Check } from "lucide-react";
 import { KanbanInstanceDeviceChip, useKanbanInstanceDeviceLabels } from "@/components/kanban-instance-device-label";
 import { ProjectIcon } from "@/components/project-visual-identity";
 import { SameRepositoryProjectMemberUnavailableMark } from "@/components/same-repository-project-member-unavailable-mark";
@@ -15,6 +15,7 @@ import {
 } from "@/components/top-bar-project-switcher/project-switcher-session-activity-counts";
 import type { ProjectSwitcherTableColumnVisibility } from "@/components/top-bar-project-switcher/project-switcher-table-column-definitions";
 import { cn } from "@/components/ui/cn";
+import { Tooltip } from "@/components/ui/tooltip";
 import type { ProjectNumericSlotGroupNumber } from "@/hooks/use-project-numeric-slot-group-assignments";
 import type { RuntimeProjectSummary } from "@/runtime/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
@@ -153,12 +154,16 @@ export function ProjectSwitcherTableRow({
 						)}
 					</span>
 					{isCurrentProject ? (
-						<span
-							data-testid="project-switcher-current-project-marker"
-							className="inline-flex shrink-0 items-center rounded-full bg-accent/20 px-1.5 py-px text-[10px] font-medium text-accent"
-						>
-							Current
-						</span>
+						<Tooltip content="Current project" side="top">
+							<span
+								data-testid="project-switcher-current-project-marker"
+								role="img"
+								aria-label="Current"
+								className="inline-flex shrink-0 items-center text-status-green"
+							>
+								<Check size={13} aria-hidden="true" />
+							</span>
+						</Tooltip>
 					) : null}
 					{/* 合成一行时不可用逐台标在设备标识后面，行头不再标一个说不清是哪台的 Unavailable。 */}
 					{isProjectUnavailable && !row.sameRepositoryProjectGroupMembers ? (

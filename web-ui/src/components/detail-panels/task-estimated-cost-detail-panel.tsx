@@ -1,8 +1,9 @@
 import * as Popover from "@radix-ui/react-popover";
-import { Coins } from "lucide-react";
+import { Coins, Cpu } from "lucide-react";
 import { type ReactElement, useEffect, useState } from "react";
 
 import { formatEstimatedCostUsdCompact } from "@/components/task-card-estimated-cost-pill";
+import { AgentBrandIcon, resolveAgentDisplayName } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import { readTaskEstimatedCostDetail } from "@/runtime/daily-work-progress-statistics-query";
 import type { RuntimeTaskEstimatedCostSessionRole, RuntimeTaskEstimatedCostSummary } from "@/runtime/types";
@@ -260,7 +261,12 @@ export function TaskEstimatedCostDetailPanel({
 																({session.totalRequestCount})
 															</span>
 														</td>
-														<td className="py-1 pr-2 text-text-secondary">{session.agentId}</td>
+														<td className="py-1 pr-2 text-text-secondary">
+															<span className="inline-flex items-center gap-1.5">
+																<AgentBrandIcon agentId={session.agentId} size={12} />
+																<span>{resolveAgentDisplayName(session.agentId)}</span>
+															</span>
+														</td>
 														<td
 															className={cn(
 																"py-1 text-right text-text-primary",
@@ -303,12 +309,24 @@ export function TaskEstimatedCostDetailPanel({
 										自发子代理）。
 									</p>
 									{activeSummary.coverage.unpricedModelIds.length > 0 ? (
-										<p className="text-status-gold">
-											未定价模型（显示费用为下界）：{activeSummary.coverage.unpricedModelIds.join("、")}
+										<p className="flex items-start gap-1 text-status-gold">
+											<Cpu size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+											<span>
+												未定价模型（显示费用为下界）：{activeSummary.coverage.unpricedModelIds.join("、")}
+											</span>
 										</p>
 									) : null}
 									{activeSummary.coverage.unsupportedAgentIds.length > 0 ? (
-										<p>暂不支持逐请求计费：{activeSummary.coverage.unsupportedAgentIds.join("、")}</p>
+										<p className="flex flex-wrap items-center gap-1">
+											<span>暂不支持逐请求计费：</span>
+											{activeSummary.coverage.unsupportedAgentIds.map((agentId, index) => (
+												<span key={agentId} className="inline-flex items-center gap-1">
+													{index > 0 ? <span>、</span> : null}
+													<AgentBrandIcon agentId={agentId} size={12} muted />
+													<span>{resolveAgentDisplayName(agentId)}</span>
+												</span>
+											))}
+										</p>
 									) : null}
 									{activeSummary.coverage.missingTranscriptSessionCount > 0 ? (
 										<p className="text-status-orange">

@@ -31,6 +31,7 @@ import {
 	FileText,
 	Hourglass,
 	ListOrdered,
+	Lock,
 	MessagesSquare,
 	Pencil,
 	Pin,
@@ -83,8 +84,10 @@ import { TaskMessageDraftBadge } from "@/components/task-message-draft/task-mess
 import { TaskOriginalPromptDialog } from "@/components/task-original-prompt-dialog";
 import { TaskPromptSubmissionAcceptanceNotice } from "@/components/task-prompt-submission-acceptance-notice";
 import { TaskRelatedTasksPreviewButton } from "@/components/task-related-tasks-preview-button";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
+import { ColumnIndicator } from "@/components/ui/column-indicator";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip } from "@/components/ui/tooltip";
 import { resolveBoardColumnTitle } from "@/data/board-data";
@@ -117,7 +120,6 @@ import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/ut
 import { resolveTaskAgentSessionLaunchHistoryEvidence } from "@/utils/task-agent-session-launch-history-evidence";
 import { normalizePromptForDisplay, truncateTaskPromptLabel } from "@/utils/task-prompt";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
-import { getAgentVisual } from "./agent-visual";
 import {
 	type CardSessionActivity,
 	deriveCardSessionActivity,
@@ -661,9 +663,10 @@ export const TaskCardBody = memo(function TaskCardBody(
 	// 始终显示任务的 effective agent，按运行期同一套优先级解析：
 	const backlogAgentLabel =
 		columnId === "backlog" ? formatBacklogStartupAgent(card.agentId ?? null, defaultAgentId) : null;
+	const isPinnedBacklogAgent = columnId === "backlog" && Boolean(card.agentId);
+	const isDefaultBacklogAgent = columnId === "backlog" && !card.agentId;
 	const effectiveAgentId =
 		(columnId === "backlog" ? undefined : sessionSummary?.agentId) ?? card.agentId ?? defaultAgentId;
-	const agentVisual = getAgentVisual(effectiveAgentId);
 	const agentLabel = useMemo(() => {
 		if (!effectiveAgentId) {
 			return null;
@@ -760,17 +763,33 @@ export const TaskCardBody = memo(function TaskCardBody(
 	};
 
 	// ── 两种视觉密度共用的信息项（见 TaskCardBodyVisualDensity）：内容只此一份，密度只决定摆在哪里 ──
-	const agentBadge = taskAgentSettingsLabel ? (
-		<Tooltip content={taskAgentSettingsLabel}>
+	const agentBadgeTooltip = taskAgentSettingsLabel
+		? columnId === "backlog"
+			? `${card.agentId ? "固定" : "默认"} · ${taskAgentSettingsLabel}`
+			: taskAgentSettingsLabel
+		: null;
+	const agentBadge = agentBadgeTooltip ? (
+		<Tooltip content={agentBadgeTooltip}>
 			<span
 				data-agent-badge=""
 				role="img"
-				aria-label={taskAgentSettingsLabel}
+				aria-label={agentBadgeTooltip}
 				className="inline-flex shrink-0 items-center"
 			>
-				<agentVisual.Icon
+				<AgentBrandIcon
+					agentId={effectiveAgentId}
 					size={isCompactRowInFocusViewLeftColumn ? 13 : 12}
-					className={cn("shrink-0", isTrashCard ? "text-text-tertiary" : agentVisual.className)}
+					muted={!isTrashCard && isDefaultBacklogAgent}
+					colorClassName={isTrashCard ? "text-text-tertiary" : undefined}
+					badge={
+						isPinnedBacklogAgent ? (
+							<Lock
+								size={8}
+								className="absolute -bottom-0.5 -right-1 rounded-full bg-surface-1 text-text-primary"
+								aria-hidden="true"
+							/>
+						) : undefined
+					}
 				/>
 			</span>
 		</Tooltip>
@@ -841,9 +860,15 @@ export const TaskCardBody = memo(function TaskCardBody(
 				showLeadingSeparator={!crossProjectTaskSwitcherRowElements?.summaryMetadata}
 			/>
 		);
-	const shelvedStageLabel = card.taskShelvingState?.isShelved ? (
-		<span className="text-xs text-text-secondary">{columnId ? resolveBoardColumnTitle(columnId) : ""}</span>
-	) : null;
+	const shelvedStageTitle = columnId ? resolveBoardColumnTitle(columnId) : "";
+	const shelvedStageLabel =
+		card.taskShelvingState?.isShelved && columnId ? (
+			<Tooltip content={`原阶段：${shelvedStageTitle}`}>
+				<span role="img" aria-label={`原阶段：${shelvedStageTitle}`} className="inline-flex shrink-0 items-center">
+					<ColumnIndicator columnId={columnId} size={11} />
+				</span>
+			</Tooltip>
+		) : null;
 
 	// 「机器在等」的三种徽标（parked / 程序化投递等输入框 / 排队 prompt）。内容与判据两种密度一致，
 	// 紧凑密度只是缩成行内小标签。
@@ -1210,14 +1235,11 @@ export const TaskCardBody = memo(function TaskCardBody(
 								{statusMarker}
 							</div>
 						) : null}
-						{agentBadge || backlogAgentLabel ? (
-							<span className="mt-[3px] inline-flex shrink-0 items-center gap-1">
-								{agentBadge}
-								{backlogAgentLabel && (
-									<span className="text-[11px] font-medium leading-none text-text-secondary">
-										{backlogAgentLabel}
-									</span>
-								)}
+						{agentBadge ? (
+							<span className="mt-[3px] inline-flex shrink-0 items-center">{agentBadge}</span>
+						) : backlogAgentLabel ? (
+							<span className="mt-[3px] inline-flex shrink-0 items-center text-[11px] font-medium leading-none text-text-tertiary">
+								{backlogAgentLabel}
 							</span>
 						) : null}
 						<div className={cn("relative min-w-0 flex-1", showTitleEditButton && "group/title")}>

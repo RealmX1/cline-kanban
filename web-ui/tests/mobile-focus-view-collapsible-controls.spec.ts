@@ -362,12 +362,25 @@ test("软键盘缩小可视窗口后，常驻滚动与展开按钮仍可见", as
 	await expect(page.getByRole("button", { name: upLabel })).toBeVisible();
 });
 
-test("手机虚拟双 ESC 一次点按经真实 xterm 形成两次独立投递", async ({ page }) => {
+const escLabel = "Send Escape; hold for double Escape (open rewind history)";
+
+test("手机虚拟 ESC 短按发单次 ESC、长按 400ms 经真实 xterm 形成两次独立投递", async ({ page }) => {
 	const fixture = await openIsolatedMobileFocusView(page, 390);
 	await page.getByRole("button", { name: "展开下方按键栏", exact: true }).tap();
+	const escButton = page.getByRole("button", { name: escLabel, exact: true });
 	fixture.receivedInputs.length = 0;
 	fixture.receivedInputTimes.length = 0;
-	await page.getByRole("button", { name: "Open the rewind history view (double escape)", exact: true }).tap();
+	await escButton.tap();
+	await expect.poll(() => fixture.receivedInputs).toEqual(["\u001b"]);
+	await page.waitForTimeout(200);
+	expect(fixture.receivedInputs).toHaveLength(1);
+
+	fixture.receivedInputs.length = 0;
+	fixture.receivedInputTimes.length = 0;
+	await escButton.hover();
+	await page.mouse.down();
+	await page.waitForTimeout(450);
+	await page.mouse.up();
 	await expect.poll(() => fixture.receivedInputs).toEqual(["\u001b", "\u001b"]);
 	expect(fixture.receivedInputTimes[1]! - fixture.receivedInputTimes[0]!).toBeGreaterThanOrEqual(75);
 	await page.waitForTimeout(200);
@@ -387,7 +400,11 @@ for (const wheelInput of ["物理滚轮", "虚拟滚轮触屏", "虚拟滚轮读
 		await page.clock.install({ time: start });
 		await page.clock.pauseAt(new Date(start.getTime() + 1000));
 		fixture.receivedInputs.length = 0;
-		await page.getByRole("button", { name: "Open the rewind history view (double escape)", exact: true }).tap();
+		const escButton = page.getByRole("button", { name: escLabel, exact: true });
+		await escButton.hover();
+		await page.mouse.down();
+		await page.clock.runFor(400);
+		await page.mouse.up();
 		await expect.poll(() => fixture.receivedInputs).toEqual(["\x1b"]);
 		await page.clock.runFor(50);
 		if (wheelInput === "物理滚轮") {

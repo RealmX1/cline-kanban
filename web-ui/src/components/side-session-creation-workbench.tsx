@@ -15,6 +15,7 @@ import {
 } from "@/components/task-editor-setting-groups";
 import { TaskNameInputWithAiSuggestions } from "@/components/task-name-input-with-ai-suggestions";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogFooter } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -717,9 +718,12 @@ function SideSessionCreationWorkbenchForm({
 						{agentId === "omp" && (
 							<label
 								htmlFor={`${sessionFieldIdPrefix}-side-session-creation-transport`}
-								className="block text-xs text-text-secondary"
+								className="block space-y-1 text-xs text-text-secondary"
 							>
-								会话通道
+								<span className="inline-flex items-center gap-1.5">
+									<AgentBrandIcon agentId="omp" size={12} />
+									<span>会话通道</span>
+								</span>
 								<NativeSelect
 									id={`${sessionFieldIdPrefix}-side-session-creation-transport`}
 									value={request.requestedAgentSessionTransport ?? ""}

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { AgentBrandIcon, resolveAgentDisplayName } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import type { TaskLookupConversation } from "@/runtime/task-lookup-conversation-query";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
@@ -122,10 +123,26 @@ export function TaskLookupTurnExecutionDetails({
 					{turn.maximumInputByteCount !== undefined ? (
 						<p>本轮最大模型输入：{turn.maximumInputByteCount.toLocaleString()} 字节</p>
 					) : null}
-					<p>
-						{turn.providerRoutingSettings
-							? `API 首选：${turn.providerRoutingSettings.preferredModelProviderId ?? "无"} · 备用：${turn.providerRoutingSettings.fallbackModelProviderId ?? "无"}`
-							: `历史执行 Agent：${turn.executorSettings?.agentId ?? "未记录"} · 请求模型：${turn.executorSettings?.modelId ?? "Agent 默认模型"}`}
+					<p className="flex flex-wrap items-center gap-1">
+						{turn.providerRoutingSettings ? (
+							<span>
+								API 首选：{turn.providerRoutingSettings.preferredModelProviderId ?? "无"} · 备用：
+								{turn.providerRoutingSettings.fallbackModelProviderId ?? "无"}
+							</span>
+						) : (
+							<>
+								<span>历史执行 Agent：</span>
+								{turn.executorSettings?.agentId ? (
+									<span className="inline-flex items-center gap-1 text-text-primary">
+										<AgentBrandIcon agentId={turn.executorSettings.agentId} size={12} />
+										<span>{resolveAgentDisplayName(turn.executorSettings.agentId)}</span>
+									</span>
+								) : (
+									<span>未记录</span>
+								)}
+								<span>· 请求模型：{turn.executorSettings?.modelId ?? "Agent 默认模型"}</span>
+							</>
+						)}
 					</p>
 					<p>
 						最近模型输入：

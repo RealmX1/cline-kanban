@@ -1,9 +1,9 @@
 import type { CrossProjectTaskSwitcherEntryInProject } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import { Lock } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { getAgentVisual } from "@/components/agent-visual";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { formatBacklogStartupAgent } from "@/components/task-agent-selection-summary-label";
-import { cn } from "@/components/ui/cn";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import type { RuntimeAgentId } from "@/runtime/types";
 import { parseRemoteProjectId } from "@/utils/peer-task-claim-card-presentation";
 
@@ -21,17 +21,29 @@ export function CrossProjectTaskSwitcherRowAgentAndTitle({
 	const { title, backlogTaskAgentId } = entry;
 	const defaultAgentId = useRowDefaultAgentId(workspaceId);
 	const backlog = entry.columnId === "backlog";
-	const visual = getAgentVisual(
-		backlog ? (backlogTaskAgentId === null ? defaultAgentId : backlogTaskAgentId) : entry.agentId,
-	);
+	const effectiveAgentId = backlog ? (backlogTaskAgentId ?? defaultAgentId) : entry.agentId;
+	const isPinnedBacklogAgent = backlog && backlogTaskAgentId != null;
+	const isDefaultBacklogAgent = backlog && backlogTaskAgentId == null;
+	const backlogAgentLabel = backlog ? formatBacklogStartupAgent(backlogTaskAgentId ?? null, defaultAgentId) : null;
 	return (
 		<span className="flex min-w-0 items-start gap-1.5">
-			<visual.Icon size={13} className={cn("mt-[3px] shrink-0", visual.className)} />
-			{backlog && (
-				<span className="shrink-0 text-[11px] leading-[18px] text-text-secondary">
-					{formatBacklogStartupAgent(backlogTaskAgentId, defaultAgentId)}
-				</span>
-			)}
+			<AgentBrandIcon
+				agentId={effectiveAgentId}
+				size={13}
+				muted={isDefaultBacklogAgent}
+				className={backlogAgentLabel ? "pointer-events-auto mt-[3px]" : "mt-[3px]"}
+				tooltip={backlogAgentLabel ?? undefined}
+				aria-label={backlogAgentLabel ?? undefined}
+				badge={
+					isPinnedBacklogAgent ? (
+						<Lock
+							size={8}
+							className="absolute -bottom-0.5 -right-1 rounded-full bg-surface-1 text-text-primary"
+							aria-hidden="true"
+						/>
+					) : undefined
+				}
+			/>
 			<span
 				data-cross-project-task-switcher-row-title=""
 				className="min-w-0 flex-1 truncate text-[13px] font-medium leading-snug text-text-primary"

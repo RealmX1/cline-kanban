@@ -3,6 +3,7 @@ import type { RecordedInterWorkUnitRelationEndpointWorkUnitReference } from "@ru
 import type { RelationModelingPreviewResponse } from "@runtime-work-unit-relation-modeling-api-contract";
 import { Background, Controls, type Edge, MarkerType, type Node, Position, ReactFlow } from "@xyflow/react";
 import { type MouseEvent, useMemo, useRef } from "react";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import {
 	assertNeverRecordedRelationEndpointWorkUnitType,
@@ -109,13 +110,23 @@ export function ReferenceRelationModelingGraph({
 							<div className="truncate text-xs font-medium" title={title}>
 								{title}
 							</div>
-							<div className="mt-1 truncate text-[11px]">
-								{isRoot
-									? "当前任务"
-									: describeRelationGraphNodeSubtitle(
-											currentWorkUnitReference,
-											entry?.owningKanbanInstanceDisplayName,
-										)}
+							<div className="mt-1 flex items-center gap-1 truncate text-[11px]">
+								{!isRoot &&
+								currentWorkUnitReference?.workUnitType ===
+									"kanban_unmanaged_standalone_agent_conversation_session" ? (
+									<AgentBrandIcon
+										agentId={currentWorkUnitReference.conversationSessionHostKanbanAgentId}
+										size={11}
+									/>
+								) : null}
+								<span className="truncate">
+									{isRoot
+										? "当前任务"
+										: describeRelationGraphNodeSubtitle(
+												currentWorkUnitReference,
+												entry?.owningKanbanInstanceDisplayName,
+											)}
+								</span>
 							</div>
 						</div>
 					),

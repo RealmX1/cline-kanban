@@ -197,7 +197,7 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 			]),
 		);
 		const row = container.querySelector('[data-queued-prompt-entry-id="metadata"]');
-		expect(row?.textContent).toContain("尝试次数：1");
+		expect(row?.querySelector('[aria-label="尝试次数：1"]')).not.toBeNull();
 		expect(row?.querySelector("dl")?.textContent).not.toContain("尝试次数");
 		expect(row?.textContent).toContain("最近投递：");
 		expect(row?.textContent).not.toContain("最近投递开始");
@@ -451,7 +451,7 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 		expect(container.textContent).toContain("自动注入");
 		expect(container.textContent).toContain("启动提示");
 		expect(container.textContent).toContain("未确认送达");
-		expect(container.textContent).toContain("1 个附件");
+		expect(container.querySelector('[aria-label="1 个附件"]')).not.toBeNull();
 		expect(buttonsWithLabel(container, "Move queued prompt up")).toHaveLength(0);
 		expect(buttonsWithLabel(container, "Link with next queued prompt")).toHaveLength(0);
 		expect(buttonsWithLabel(container, "重新排队")).toHaveLength(0);
@@ -472,7 +472,7 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 		render(createControllerDouble([projection("timed", { enqueuedAt, expiresAt })]));
 		const row = container.querySelector('[data-queued-prompt-entry-id="timed"]');
 		expect(row?.textContent).toContain("入队时间");
-		expect(row?.textContent).toContain("尝试次数：0");
+		expect(row?.querySelector('[aria-label="尝试次数：0"]')).not.toBeNull();
 		expect(row?.textContent).toContain("尚未尝试");
 		expect(row?.querySelector(`time[datetime="${new Date(enqueuedAt).toISOString()}"]`)).not.toBeNull();
 		expect(row?.querySelector(`time[datetime="${new Date(expiresAt).toISOString()}"]`)).not.toBeNull();
@@ -482,14 +482,14 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 				projection("timed", { enqueuedAt, expiresAt, deliveryAttemptCount: 1, ...{ lastAttemptedAt } }),
 			]),
 		);
-		expect(row?.textContent).toContain("尝试次数：1");
+		expect(row?.querySelector('[aria-label="尝试次数：1"]')).not.toBeNull();
 		expect(row?.textContent).toContain("最近投递：");
 		expect(row?.querySelector(`time[datetime="${new Date(lastAttemptedAt).toISOString()}"]`)).not.toBeNull();
 	});
 
 	it("旧投影有尝试次数但缺少时间时明确显示时间未知", () => {
 		render(createControllerDouble([projection("legacy", { deliveryAttemptCount: 2 })]));
-		expect(container.textContent).toContain("尝试次数：2");
+		expect(container.querySelector('[aria-label="尝试次数：2"]')).not.toBeNull();
 		expect(container.textContent).toContain("时间未知");
 		expect(container.textContent).not.toContain("尚未尝试");
 	});

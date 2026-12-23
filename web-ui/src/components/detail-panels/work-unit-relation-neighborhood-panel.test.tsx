@@ -174,7 +174,8 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 		await renderPanel();
 		expect(findPanelHeaderToggleButton().getAttribute("aria-expanded")).toBe("false");
 		// 可见 3 条 + 折叠 2 条；静音 1 条。
-		expect(findPanelHeaderToggleButton().textContent).toContain("5 · 已静音 1");
+		expect(findPanelHeaderToggleButton().textContent).toContain("5");
+		expect(findPanelHeaderToggleButton().querySelector('[aria-label="已静音 1 条"]')).not.toBeNull();
 
 		await expandPanel();
 		const sectionTitles = [...container.querySelectorAll('section[aria-label="Relations"] section')].map((section) =>

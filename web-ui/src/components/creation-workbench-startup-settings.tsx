@@ -12,6 +12,7 @@ import {
 } from "@/components/task-agent-selection-summary-label";
 import { TaskAgentSessionInitializationControl } from "@/components/task-agent-session-initialization-control";
 import { type TaskEditorSetting, TaskEditorSettingGroup } from "@/components/task-editor-setting-groups";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { NativeSelect } from "@/components/ui/native-select";
 import { resolveCodexTaskReasoningEffortSelection } from "@/hooks/codex-task-reasoning-effort-selection";
 import type { RuntimeTaskAgentPermissionMode } from "@/runtime/types";
@@ -147,7 +148,14 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 												{
 													key: "agent",
 													label: "Agent",
-													summary: agentSummaryLabel,
+													summary: agentId ? (
+														<>
+															<AgentBrandIcon agentId={agentId} size={12} />
+															<span>{agentSummaryLabel}</span>
+														</>
+													) : (
+														agentSummaryLabel
+													),
 													content: agentSelection,
 												},
 											]),

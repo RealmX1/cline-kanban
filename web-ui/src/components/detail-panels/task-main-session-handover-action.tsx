@@ -10,6 +10,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogDescription, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NonModalFormDialog } from "@/components/ui/non-modal-form-dialog";
@@ -810,6 +811,7 @@ export function TaskMainSessionHandoverAction({
 								size="sm"
 								variant="ghost"
 								disabled={busy}
+								icon={<AgentBrandIcon agentId={recordTargetAgentId} size={13} />}
 								onClick={() => {
 									recoveryRequestId.current ??= createRandomUuidV4WithInsecureContextFallback();
 									setError(null);
@@ -1035,7 +1037,10 @@ export function TaskMainSessionHandoverAction({
 								)}
 								{target === "new_codex_session" && preview.targetAgentCapabilities && (
 									<label className="block space-y-1 text-sm">
-										<span>目标 Agent</span>
+										<span className="inline-flex items-center gap-1.5">
+											<span>目标 Agent</span>
+											<AgentBrandIcon agentId={targetAgentId} size={13} />
+										</span>
 										<select
 											aria-label="目标 Agent"
 											className="w-full rounded-md border border-border bg-surface-2 px-3 py-2 text-text-primary"

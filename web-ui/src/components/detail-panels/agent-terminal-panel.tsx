@@ -1,6 +1,6 @@
 import * as Popover from "@radix-ui/react-popover";
 import { isRuntimeAgentSessionSummaryRenderedAsConversationPanel } from "@runtime-agent-catalog";
-import { Ellipsis, PanelBottomOpen, Square } from "lucide-react";
+import { Ellipsis, Eraser, FileText, PanelBottomOpen, Square } from "lucide-react";
 import { createPortal } from "react-dom";
 import { AgentConversationHeldByHarnessBackgroundSessionNotice } from "@/components/detail-panels/agent-conversation-held-by-harness-background-session-notice";
 import { AgentNativeConversationPersistenceRecoveryNotice } from "@/components/detail-panels/agent-native-conversation-persistence-recovery-notice";
@@ -24,7 +24,6 @@ import {
 	Command,
 	LogOut,
 	Maximize2,
-	MessageSquare,
 	Minimize2,
 	PanelLeft,
 	PanelTop,
@@ -40,6 +39,7 @@ import {
 import type { ChangeEvent, KeyboardEvent, MutableRefObject, ReactElement, ReactNode, Ref } from "react";
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { resolveAgentIdForProviderKey } from "@/components/agent-visual";
 import type { TaskSessionContextOverviewMetadata } from "@/components/detail-panels/task-session-context-anchor-header";
 import { TaskSessionContextOverviewPanel } from "@/components/detail-panels/task-session-context-overview-panel";
 import {
@@ -60,6 +60,7 @@ import {
 	TaskMessageComposer,
 	type TaskMessageComposerProps,
 } from "@/components/task-message-draft/task-message-composer";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import {
@@ -1529,7 +1530,12 @@ function AgentTerminalPanelLayout({
 			{agentLabel && onSendAgentCommand ? (
 				<Tooltip side="top" content={`Run ${agentLabel}`}>
 					<Button
-						icon={<MessageSquare size={12} />}
+						icon={
+							<AgentBrandIcon
+								agentId={resolveAgentIdForProviderKey(agentLabel) ?? summary?.agentId ?? agentLabel}
+								size={12}
+							/>
+						}
 						variant="ghost"
 						size="sm"
 						onClick={onSendAgentCommand}
@@ -1803,19 +1809,27 @@ function AgentTerminalPanelLayout({
 									iconSize={14}
 									variant="default"
 								/>
-								<Button variant="default" size="sm" onClick={clearTerminal}>
-									Clear
-								</Button>
-								<Button
-									variant="default"
-									size="sm"
-									onClick={() => {
-										void stopTerminal();
-									}}
-									disabled={!canStop || isStopping}
-								>
-									Stop
-								</Button>
+								<Tooltip side="top" content="Clear terminal">
+									<Button
+										variant="default"
+										size="sm"
+										icon={<Eraser size={14} />}
+										onClick={clearTerminal}
+										aria-label="Clear terminal"
+									/>
+								</Tooltip>
+								<Tooltip side="top" content="Stop session">
+									<Button
+										variant="default"
+										size="sm"
+										icon={isStopping ? <Spinner size={14} /> : <Square size={14} />}
+										onClick={() => {
+											void stopTerminal();
+										}}
+										disabled={!canStop || isStopping}
+										aria-label="Stop session"
+									/>
+								</Tooltip>
 							</div>
 						</div>
 						<div className="h-px bg-border" />
@@ -2201,12 +2215,21 @@ function AgentTerminalPanelLayout({
 											? "当前滚轮控制摘要区，点击切换为控制终端"
 											: "当前滚轮控制终端区，点击切换为控制摘要"
 									}
+									title={
+										effectiveMobileScrollTarget === "context"
+											? "当前滚轮控制摘要区，点击切换为控制终端"
+											: "当前滚轮控制终端区，点击切换为控制摘要"
+									}
 									onClick={() =>
 										setLastTouchedSplitPane((current) => (current === "context" ? "terminal" : "context"))
 									}
-									className="inline-flex h-8 w-14 items-center justify-center rounded-md border border-border-bright bg-surface-2/90 text-[11px] font-medium text-text-primary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent"
+									className="inline-flex h-8 w-9 items-center justify-center rounded-md border border-border-bright bg-surface-2/90 text-text-primary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent"
 								>
-									{effectiveMobileScrollTarget === "context" ? "滚摘要" : "滚终端"}
+									{effectiveMobileScrollTarget === "context" ? (
+										<FileText size={15} aria-hidden="true" />
+									) : (
+										<TerminalSquare size={15} aria-hidden="true" />
+									)}
 								</button>
 							) : null}
 							<TerminalMouseWheelScrollButtons

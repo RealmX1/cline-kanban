@@ -1,5 +1,22 @@
 import * as RadixCheckbox from "@radix-ui/react-checkbox";
-import { Check, ChevronDown, ChevronRight, Crosshair, Play, RotateCw, Trash2, X } from "lucide-react";
+import {
+	AlertTriangle,
+	Check,
+	CheckCircle2,
+	ChevronDown,
+	ChevronRight,
+	CircleDashed,
+	Clock,
+	Crosshair,
+	Eye,
+	Pencil,
+	Play,
+	RotateCw,
+	Terminal,
+	Trash2,
+	X,
+	XCircle,
+} from "lucide-react";
 import { type ReactElement, useState } from "react";
 
 import { VerificationGuidanceOverlay } from "@/components/post-deploy-verification/verification-guidance-overlay";
@@ -78,21 +95,45 @@ function CleanupHint({
 	);
 }
 
-// 自动脚本 run 状态 → 展示标签 + 配色（passed/failed/... 与运行中 spinner）。
-function runStatusBadge(status: RuntimePostDeployVerificationRunStatus): { label: string; className: string } {
+// 自动脚本 run 状态 → 展示标签 + 图标 + 配色（passed/failed/... 与运行中 spinner）。
+function runStatusBadge(status: RuntimePostDeployVerificationRunStatus): {
+	label: string;
+	className: string;
+	icon: ReactElement | null;
+} {
 	switch (status) {
 		case "running":
-			return { label: "运行中", className: "border-status-blue/30 bg-status-blue/10 text-status-blue" };
+			return { label: "运行中", className: "border-status-blue/30 bg-status-blue/10 text-status-blue", icon: null };
 		case "passed":
-			return { label: "通过", className: "border-status-green/30 bg-status-green/10 text-status-green" };
+			return {
+				label: "通过",
+				className: "border-status-green/30 bg-status-green/10 text-status-green",
+				icon: <CheckCircle2 size={10} className="shrink-0" aria-hidden="true" />,
+			};
 		case "failed":
-			return { label: "失败", className: "border-status-red/30 bg-status-red/10 text-status-red" };
+			return {
+				label: "失败",
+				className: "border-status-red/30 bg-status-red/10 text-status-red",
+				icon: <XCircle size={10} className="shrink-0" aria-hidden="true" />,
+			};
 		case "errored":
-			return { label: "错误", className: "border-status-red/30 bg-status-red/10 text-status-red" };
+			return {
+				label: "错误",
+				className: "border-status-red/30 bg-status-red/10 text-status-red",
+				icon: <AlertTriangle size={10} className="shrink-0" aria-hidden="true" />,
+			};
 		case "timed_out":
-			return { label: "超时", className: "border-status-orange/30 bg-status-orange/10 text-status-orange" };
+			return {
+				label: "超时",
+				className: "border-status-orange/30 bg-status-orange/10 text-status-orange",
+				icon: <Clock size={10} className="shrink-0" aria-hidden="true" />,
+			};
 		default:
-			return { label: "未运行", className: "border-border bg-surface-3 text-text-tertiary" };
+			return {
+				label: "未运行",
+				className: "border-border bg-surface-3 text-text-tertiary",
+				icon: <CircleDashed size={10} className="shrink-0" aria-hidden="true" />,
+			};
 	}
 }
 
@@ -130,6 +171,15 @@ function AutomatedScriptItem({
 				>
 					{item.checked ? <Check size={11} className="text-white" /> : null}
 				</span>
+				<Tooltip content="自动脚本验证">
+					<span
+						role="img"
+						aria-label="自动脚本验证"
+						className="mt-0.5 inline-flex shrink-0 items-center text-text-tertiary"
+					>
+						<Terminal size={11} aria-hidden="true" />
+					</span>
+				</Tooltip>
 				{/* min-w-0 + break-words：断言里常有不可断行的长标识符（如 agentConversationProgressObservedAt），
 				    flex 子项默认最小宽度 = 最长不可断片段，不放开就会把状态徽标挤出卡片、把运行按钮挤出面板裁剪区。 */}
 				<span
@@ -140,15 +190,14 @@ function AutomatedScriptItem({
 				>
 					{item.label}
 				</span>
-				<span className={cn("shrink-0 rounded-sm border px-1.5 py-0.5 text-[10px]", badge.className)}>
-					{isRunning ? (
-						<span className="inline-flex items-center gap-1">
-							<Spinner size={9} />
-							{badge.label}
-						</span>
-					) : (
-						badge.label
+				<span
+					className={cn(
+						"inline-flex shrink-0 items-center gap-1 rounded-sm border px-1.5 py-0.5 text-[10px]",
+						badge.className,
 					)}
+				>
+					{isRunning ? <Spinner size={9} /> : badge.icon}
+					<span>{badge.label}</span>
 				</span>
 				{interactive ? (
 					<Tooltip content={hasRun ? "重新运行脚本" : "运行验证脚本"}>
@@ -230,6 +279,19 @@ function GuidedManualItem({
 					<Check size={11} className="text-white" />
 				</RadixCheckbox.Indicator>
 			</RadixCheckbox.Root>
+			<Tooltip content={item.source === "custom" ? "自定义检查项" : "引导人工核对"}>
+				<span
+					role="img"
+					aria-label={item.source === "custom" ? "自定义检查项" : "引导人工核对"}
+					className="mt-0.5 inline-flex shrink-0 items-center text-text-tertiary"
+				>
+					{item.source === "custom" ? (
+						<Pencil size={11} aria-hidden="true" />
+					) : (
+						<Eye size={11} aria-hidden="true" />
+					)}
+				</span>
+			</Tooltip>
 			<span
 				className={cn(
 					"min-w-0 flex-1 break-words text-[12px]",

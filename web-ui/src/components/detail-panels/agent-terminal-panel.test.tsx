@@ -829,7 +829,9 @@ describe("AgentTerminalPanel", () => {
 		vi.useFakeTimers();
 		act(() => {
 			container
-				.querySelector<HTMLButtonElement>('[aria-label="Open the rewind history view (double escape)"]')
+				.querySelector<HTMLButtonElement>(
+					'[aria-label="Send Escape; hold for double Escape (open rewind history)"]',
+				)
 				?.click();
 		});
 		act(() => vi.advanceTimersByTime(100));
@@ -837,7 +839,7 @@ describe("AgentTerminalPanel", () => {
 			container.querySelector<HTMLButtonElement>('[aria-label="Arrow up"]')?.click();
 		});
 
-		expect(mockTerminalInput.mock.calls.map((call) => call[0])).toEqual(["\u0003", "\u001b", "\u001b", "\u001b[A"]);
+		expect(mockTerminalInput.mock.calls.map((call) => call[0])).toEqual(["\u0003", "\u001b", "\u001b[A"]);
 	});
 
 	it("keeps the virtual key bar off synthetic shell terminals, which are not agent TUIs", () => {

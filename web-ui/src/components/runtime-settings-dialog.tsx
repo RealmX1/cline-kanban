@@ -65,6 +65,7 @@ import {
 import { SubscriptionQuotaSettingsSection } from "@/components/subscription-quota-settings-section";
 import { TaskCardCornerLayoutSettings } from "@/components/task-card-corner-layout-settings";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -1572,7 +1573,10 @@ function RuntimeSettingsDialogForm({
 							>
 								<RadixSwitch.Thumb className="block h-4 w-4 rounded-full bg-white shadow-sm transition-transform translate-x-0.5 data-[state=checked]:translate-x-[18px]" />
 							</RadixSwitch.Root>
-							<span className="text-[13px] text-text-primary">Start new Oh My Pi tasks over ACP</span>
+							<span className="inline-flex items-center gap-1.5 text-[13px] text-text-primary">
+								<AgentBrandIcon agentId="omp" size={14} />
+								<span>Start new Oh My Pi tasks over ACP</span>
+							</span>
 						</div>
 						<p className="text-text-secondary text-[13px] ml-11 mt-0 mb-0">
 							Off (default) runs Oh My Pi as a terminal TUI, like Claude Code and Codex. ACP renders the session
@@ -1629,7 +1633,8 @@ function RuntimeSettingsDialogForm({
 							<div className="rounded-md border border-border/60 bg-surface-1/40 p-2.5">
 								<div className="flex flex-wrap items-center gap-2">
 									<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-										Antigravity auto-compact threshold
+										<AgentBrandIcon agentId="antigravity" size={14} />
+										<span>Antigravity auto-compact threshold</span>
 										<input
 											id="antigravity-auto-compact-override-input"
 											type="text"
@@ -1698,7 +1703,8 @@ function RuntimeSettingsDialogForm({
 								<div className="flex flex-wrap items-center gap-3">
 									<div className="flex flex-wrap items-center gap-2">
 										<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-											Codex context window
+											<AgentBrandIcon agentId="codex" size={14} />
+											<span>Codex context window</span>
 											<input
 												id="codex-model-context-window-input"
 												type="text"
@@ -1740,7 +1746,8 @@ function RuntimeSettingsDialogForm({
 									</div>
 									<div className="flex flex-wrap items-center gap-2">
 										<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-											Codex auto-compact threshold
+											<AgentBrandIcon agentId="codex" size={14} />
+											<span>Codex auto-compact threshold</span>
 											<input
 												id="codex-auto-compact-token-limit-input"
 												type="text"
@@ -1863,7 +1870,8 @@ function RuntimeSettingsDialogForm({
 							<div className="rounded-md border border-border/60 bg-surface-1/40 p-2.5">
 								<div className="flex flex-wrap items-center gap-2">
 									<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-										Claude auto-compact window
+										<AgentBrandIcon agentId="claude" size={14} />
+										<span>Claude auto-compact window</span>
 										<input
 											id="claude-auto-compact-window-input"
 											type="text"
@@ -2057,6 +2065,7 @@ function RuntimeSettingsDialogForm({
 												disabled={controlsDisabled || idleCompactionMode === "off"}
 												onChange={(event) => setIdleCompactionAntigravityEnabled(event.target.checked)}
 											/>
+											<AgentBrandIcon agentId="antigravity" size={13} />
 											<span>Antigravity CLI</span>
 										</label>
 										<span className="text-text-secondary">
@@ -2107,6 +2116,7 @@ function RuntimeSettingsDialogForm({
 												disabled={controlsDisabled || idleCompactionMode === "off"}
 												onChange={(event) => setIdleCompactionCodexEnabled(event.target.checked)}
 											/>
+											<AgentBrandIcon agentId="codex" size={13} />
 											<span>Codex CLI</span>
 										</label>
 										<span className="text-text-secondary">
@@ -2145,11 +2155,18 @@ function RuntimeSettingsDialogForm({
 									</div>
 								</div>
 								<div className="flex items-center justify-between gap-2 pt-1 border-t border-border/40 text-text-secondary">
-									<span>Claude Code</span>
+									<span className="inline-flex items-center gap-1.5">
+										<AgentBrandIcon agentId="claude" size={13} muted />
+										<span>Claude Code</span>
+									</span>
 									<span>Native Idle Compaction (skipped by Kanban)</span>
 								</div>
 								<div className="flex items-center justify-between gap-2 text-text-secondary">
-									<span>Kimi / OMP</span>
+									<span className="inline-flex items-center gap-1.5">
+										<AgentBrandIcon agentId="kimi" size={13} muted />
+										<AgentBrandIcon agentId="omp" size={13} muted />
+										<span>Kimi / OMP</span>
+									</span>
 									<span>Reserved (Tier 2)</span>
 								</div>
 							</div>
@@ -2473,7 +2490,10 @@ function RuntimeSettingsDialogForm({
 							>
 								<RadixSwitch.Thumb className="block h-4 w-4 rounded-full bg-white shadow-sm transition-transform translate-x-0.5 data-[state=checked]:translate-x-[18px]" />
 							</RadixSwitch.Root>
-							<span className="text-[13px] text-text-primary">Codex 容量不足时自动恢复</span>
+							<span className="inline-flex items-center gap-1.5 text-[13px] text-text-primary">
+								<AgentBrandIcon agentId="codex" size={14} />
+								<span>Codex 容量不足时自动恢复</span>
+							</span>
 						</div>
 						<p className="text-text-secondary text-[13px] mt-2 mb-0">
 							保持原模型、模式和权限等待并重试，单次故障最多 30 分钟。关闭立即停止；开启只处理后续新故障。

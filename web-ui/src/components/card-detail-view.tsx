@@ -82,6 +82,7 @@ import {
 } from "@/components/task-long-running-progress-preview-button";
 import { OtherSessionTaskMessageDraftNotice } from "@/components/task-message-draft/other-session-task-message-draft-notice";
 import { TaskMessageComposer } from "@/components/task-message-draft/task-message-composer";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
@@ -2039,8 +2040,9 @@ export function CardDetailView({
 			}
 		/>
 	) : effectiveTaskConversationSessionAgentId === "cline" ? (
-		<div role="status" className="p-4 text-sm text-text-secondary">
-			Cline agent 已退役。旧卡片和会话数据仍保留；请选择其他 Agent 开始新会话。
+		<div role="status" className="flex items-center gap-2 p-4 text-sm text-text-secondary">
+			<AgentBrandIcon agentId="cline" size={16} muted />
+			<span>Cline agent 已退役。旧卡片和会话数据仍保留；请选择其他 Agent 开始新会话。</span>
 		</div>
 	) : showAgentConversationChatPanel ? (
 		<AgentConversationChatPanel
@@ -2973,11 +2975,11 @@ export function CardDetailView({
 													queuedPromptCountIndicator.pendingCount > 0 ||
 													queuedPromptCountIndicator.hasFailedEntries ||
 													queuedPromptCountIndicator.hasUnconfirmedEntries ? (
-														<span>
+														<span className="inline-flex items-center gap-1">
+															<ListOrdered size={12} className="shrink-0" aria-hidden="true" />
 															<QueuedTaskPromptDeliveryCountBadge
 																indicator={queuedPromptCountIndicator}
-															/>{" "}
-															Queue
+															/>
 														</span>
 													) : undefined
 												}

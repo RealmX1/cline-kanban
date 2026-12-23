@@ -233,9 +233,11 @@ describe("任务页长消息输入栏", () => {
 			</>
 		);
 		await render(badges);
-		expect(container.textContent).toBe("");
+		expect(container.querySelector("[data-task-message-draft-indicator]")).toBeNull();
 		await act(async () => taskMessageDraftSession.setText(target, target.taskTitle, "没发的话"));
-		expect(container.textContent).toBe("草稿");
+		expect(
+			container.querySelector('[data-task-message-draft-indicator="unsent_text"]')?.getAttribute("aria-label"),
+		).toBe("草稿");
 	});
 
 	it("找回菜单列出没发的草稿和刚建的任务，点一行打开那张卡", async () => {

@@ -642,13 +642,17 @@ describe("ViewingSystemHomePage", () => {
 		const inProgressColumn = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-in-progress"]',
 		);
-		expect(inProgressColumn?.textContent).toContain("· 1 live");
-		expect(inProgressColumn?.textContent).toContain("· 1 中断");
-		expect(inProgressColumn?.textContent).toContain("工作中途被打断");
+		expect(inProgressColumn?.querySelector('[data-stage-section-running-count="1"]')).not.toBeNull();
+		expect(inProgressColumn?.querySelector('[data-stage-section-interrupted-count="1"]')).not.toBeNull();
+		expect(inProgressColumn?.querySelector("[data-task-card-interrupted-notice]")?.getAttribute("aria-label")).toBe(
+			"工作中途被打断",
+		);
 		const validationColumn = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-validation"]',
 		);
-		expect(validationColumn?.textContent).toContain("· 1 live");
-		expect(validationColumn?.textContent).toContain("静默 20.0m");
+		expect(validationColumn?.querySelector('[data-stage-section-running-count="1"]')).not.toBeNull();
+		expect(validationColumn?.querySelector("[data-task-card-running-quiet-notice]")?.getAttribute("aria-label")).toBe(
+			"静默 20.0m",
+		);
 	});
 });
