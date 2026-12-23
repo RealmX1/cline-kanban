@@ -325,3 +325,70 @@ it("核验旧稿中的粘贴块同时保留粘贴等级和替换关系", async (
 		answerCurrentDecision(await loadDecisionLedger(storage, utterances), ref.decisionId)?.current.quotes[0],
 	).toMatchObject({ grade: "pasted_or_composed", supersededBy: `claude:${id}#draft-2` });
 });
+
+it.each(["完整开场", "只登记题面", "无启动登记"])(
+	"计划模式按同代题面和建卡人核对，只允许引用题面（%s）",
+	async (registration) => {
+		const initialPrompt = "每次同步先显示变更清单，选中的项目才允许同步到共享目录。";
+		const guidance = "# Kanban Task Workspace\n\n任意版本的工作区说明。\n\n# Task\n";
+		const full = guidance + initialPrompt;
+		const task = { taskId: "main", taskCreatedAt: Date.parse(at) };
+		host.listTaskCards = async () => [
+			{
+				...task,
+				workspaceId: "workspace",
+				initialPrompt,
+				columnId: "in_progress",
+				isShelved: false,
+				executionOnOtherDevice: false,
+				mainSessionId: "main",
+			},
+		];
+		host.listSessions = async () => [{ ...session("antigravity"), task }];
+		let checked = 0;
+		host.queryTaskCreatorCategory = async () => {
+			checked++;
+			return "human_user";
+		};
+		deliveries = [program("其他登记")];
+		if (registration !== "无启动登记")
+			deliveries.push({
+				...program(registration === "完整开场" ? full : initialPrompt),
+				messageType: "session_startup",
+			});
+		// 另一会话只有相同题面的登记，不能据此把这次独立启动当成旧副本。
+		deliveries.push({ ...program(initialPrompt), kanbanSessionId: "other", messageType: "session_startup" });
+		await writeFile(
+			path,
+			lines([explicit(`/plan ${full}`), explicit("【所属执行后台事件：测试结果】\n结果：完成。", 1)]),
+		);
+		const request = { storage, host, timeBudgetMs: null };
+		expect(await collectUtterances(request)).toMatchObject({ utterancesAdded: 1, notRead: [] });
+		expect(checked).toBe(1);
+		const { utterances } = await loadUtteranceIndex(storage);
+		expect(utterances).toMatchObject([
+			{
+				channel: "kanban_task_creation",
+				kind: "typed",
+				spans: [{ kind: "program_delivered", start: 0, end: `/plan ${guidance}`.length }],
+			},
+		]);
+		const row = utterances[0] ?? null;
+		expect(verifyQuoteAgainstUtterance(row, initialPrompt)).toMatchObject({
+			verified: true,
+			grade: "typed",
+			isWholeUtterance: true,
+		});
+		expect(verifyQuoteAgainstUtterance(row, "工作区说明")).toMatchObject({
+			verified: false,
+			failure: "quote_overlaps_program_delivered_content",
+		});
+		expect(searchUtterances(utterances, { keywords: ["工作区说明"] })).toEqual([]);
+		expect(searchUtterances(utterances, { keywords: ["同步"] })).toHaveLength(1);
+		expect(await collectUtterances(request)).toMatchObject({
+			utterancesAdded: 0,
+			utterancesReclassified: 0,
+			utterancesRetracted: 0,
+		});
+	},
+);

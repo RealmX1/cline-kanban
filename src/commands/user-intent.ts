@@ -394,7 +394,10 @@ function describeUtterance(utterance: UtteranceRecord): string {
 	if (utterance.kind === "plan_rejection_followup") flags.push("驳回计划时的附言");
 	if (utterance.spans.some((span) => span.kind === "pasted_or_composed")) flags.push("含粘贴或拼成的片段");
 	if (utterance.spans.some((span) => span.kind === "program_delivered")) flags.push("含程序投递的片段（不能引用）");
-	const lines = [`${formatUtteranceSourceQuote(utterance, utterance.text)}`, `  （${flags.join("；")}）`];
+	const lines = [
+		`${formatUtteranceSourceQuote(utterance, userWrittenWholeText(utterance))}`,
+		`  （${flags.join("；")}）`,
+	];
 	if (utterance.question)
 		lines.push(
 			`  题面：${utterance.question.text}`,

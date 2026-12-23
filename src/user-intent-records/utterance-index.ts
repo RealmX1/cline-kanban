@@ -314,7 +314,7 @@ export function searchUtterances(
 			if (Number.isNaN(at) || at < since || at > until) return false;
 		}
 		if (keywords.length === 0) return true;
-		const haystack = `${utterance.text}\n${utterance.question?.text ?? ""}`.toLowerCase();
+		const haystack = `${userWrittenWholeText(utterance)}\n${utterance.question?.text ?? ""}`.toLowerCase();
 		return keywords.every((keyword) => haystack.includes(keyword));
 	});
 	const unique = withoutForkCopies(matched);
