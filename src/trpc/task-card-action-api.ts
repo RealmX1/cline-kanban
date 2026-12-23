@@ -2360,7 +2360,7 @@ export function createTaskCardActionApi(
 						),
 					};
 				}
-				// 跨项目时没有浏览器在跑列自动流转（Rule A），回合翻过来之后必须显式移列。
+				// 人工动作持有同一按卡队列，交还回合后由本命令显式移列，保留发起方。
 				const movement = await mutateWorkspaceState<{
 					foundAfterMovement: TaskCardFoundWithBoardColumn;
 					taskSessionSummaryPersistedInWorkspaceSessionsFile: RuntimeTaskSessionSummary | null;
@@ -2381,7 +2381,7 @@ export function createTaskCardActionApi(
 						);
 						const taskSessionSummaryPersistedInWorkspaceSessionsFile =
 							resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId);
-						// 已在 review（浏览器的列自动流转抢先一步）或已被挪到别处：尊重现状，不再移。
+						// 已在 review 或已被挪到别处时，尊重最新位置。
 						if (found.boardColumnId !== "in_progress") {
 							return {
 								board: state.board,

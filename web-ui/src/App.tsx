@@ -1721,7 +1721,6 @@ export default function App(): ReactElement {
 	} = useBoardInteractions({
 		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 		board,
-		setBoard,
 		sessions,
 		setSessions,
 		selectedCard,

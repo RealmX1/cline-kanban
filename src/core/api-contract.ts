@@ -2500,7 +2500,7 @@ export type RuntimeTaskCardActionResumeMainAgentSessionResponse = z.infer<
 
 // --- moveTaskCardIntoReviewByHandingTurnToUser ---
 // 只允许 in_progress 的卡。先把会话回合翻给用户（runtime.transitionTaskToReview），成功后**显式**移列到 review——
-// 跨项目时没有浏览器在跑列自动流转（Rule A），不能指望它把卡挪过去。翻回合失败则不移列。
+// 手动动作在按卡队列中完成，自动流转会等命令落定。翻回合失败则不移列。
 export const runtimeTaskCardActionMoveIntoReviewRequestSchema = z.object({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
@@ -2517,7 +2517,7 @@ export const runtimeTaskCardAgentTurnHandoffToUserOutcomeSchema = z.enum([
 export const runtimeTaskCardActionMoveIntoReviewResponseSchema = z.object({
 	agentTurnHandoffToUserOutcome: runtimeTaskCardAgentTurnHandoffToUserOutcomeSchema,
 	agentTurnHandoffToUserFailureMessage: z.string().nullable(),
-	// false = 翻回合失败没有移列，或卡片在翻回合期间已被别处（例如浏览器的列自动流转）挪进 review。
+	// false = 翻回合失败没有移列，或卡片在翻回合期间已被别处挪进 review。
 	taskCardWasMovedIntoReviewColumnByThisAction: z.boolean(),
 	taskCardSnapshotAfterAction: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
 });
@@ -2866,7 +2866,7 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 		.array(runtimeTaskConversationSessionActivityObservationSchema)
 		.optional(),
 	// 卡片当前所在的 board 列。面板的区归属**不读**它（只用来排除 Done 与显示 stage 标签）——
-	// 列自动流转只在打开着该项目的浏览器里跑，没人看的项目列会滞后。
+	// 自动移列由所属运行时异步完成，阶段展示与回合判定分开。
 	columnId: runtimeBoardColumnIdSchema,
 	// 第三个 facet。缓存倒计时区的判据 isNotifiableUserTurn 要用完整三元组。
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
