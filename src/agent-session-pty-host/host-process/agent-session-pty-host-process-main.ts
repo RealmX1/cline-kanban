@@ -17,6 +17,7 @@ import { dirname } from "node:path";
 import * as pty from "node-pty";
 import { AgentSessionPtyHostControllerSocketServer } from "./agent-session-pty-host-controller-socket-server";
 import type { HostedPtyProcess, SpawnHostedPtyProcess } from "./agent-session-pty-host-hosted-session-registry";
+import { assertHostedPtyLoginSession, readMacOSLoginSession } from "./macos-login-session";
 
 const DEFAULT_IDLE_EXIT_AFTER_MILLISECONDS = 60_000;
 // EXPERIMENT_NODE: runtime 不在、会话都已退出时，退出记录等新 runtime 来取的时长；太短会丢退出码，太长会让空 host 常驻。
@@ -140,10 +141,15 @@ export async function runAgentSessionPtyHostProcess(
 	process.on("unhandledRejection", (reason) => {
 		appendHostLogEntry({ event: "unhandled_rejection", message: String(reason) });
 	});
+	// 在最终 daemon 内取证。后台宿主仍能回答诊断和维护存量会话，但不再派生新 PTY。
+	await readMacOSLoginSession();
 	const server = new AgentSessionPtyHostControllerSocketServer({
 		socketPath: processArguments.socketPath,
 		hostBuildIdentity: processArguments.hostBuildIdentity,
-		spawnHostedPtyProcess: spawnHostedPtyProcessWithNodePty,
+		spawnHostedPtyProcess(request) {
+			assertHostedPtyLoginSession();
+			return spawnHostedPtyProcessWithNodePty(request);
+		},
 		idleExitAfterMilliseconds: processArguments.idleExitAfterMilliseconds,
 		unacknowledgedExitRecordRetentionMilliseconds: processArguments.unacknowledgedExitRecordRetentionMilliseconds,
 		appendHostLogEntry,

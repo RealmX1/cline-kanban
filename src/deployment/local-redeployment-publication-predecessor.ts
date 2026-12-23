@@ -146,7 +146,7 @@ async function hasNoPublicationEffects(
 	return (
 		(await realpath(commands)) === commands &&
 		!(await readdir(commands)).some((name) =>
-			/^(?:promote-bound-candidate|preserve-global-cli-link|published-runtime-abi|handover-restart|start-bound-service-in-new-tmux-window|record-deployment)-/u.test(
+			/^(?:promote-bound-candidate|preserve-global-cli-link|published-runtime-abi|handover-restart|start-bound-service-in-new-tmux-window|start-bound-service-in-aqua|record-deployment)-/u.test(
 				name,
 			),
 		)

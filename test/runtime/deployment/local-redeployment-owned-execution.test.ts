@@ -24,6 +24,10 @@ import {
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { createTempDir } from "../../utilities/temp-dir";
 
+vi.mock("../../../src/agent-session-pty-host/host-process/macos-login-session", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	readMacOSLoginSession: vi.fn(async () => ({ manager: "Aqua", loginKeychain: "settings_readable" })),
+}));
 vi.mock("../../../src/core/runtime-endpoint", () => ({ getRuntimeFetch: vi.fn() }));
 vi.mock("../../../src/deployment/local-redeployment-preparation", async (importOriginal) => ({
 	...(await importOriginal<Record<string, unknown>>()),

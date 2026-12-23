@@ -5,7 +5,8 @@
 	},
 	"src/agent-session-pty-host/wire-protocol/agent-session-pty-host-wire-protocol-messages.ts#AGENT_SESSION_PTY_HOST_WIRE_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "68f3d9b87c964ac8b570e7c09d57e8cd87e6f5d5d19dd613531a3fa4de9d822e"
+		"shapeSha256": "dd4ac6ff532240591403d389615c77ee46c57698e9531a135d9f3476dc8e02c2",
+		"compatibleChangeReason": "只读状态响应新增可选 macOSLoginSession。旧版 z.object 忽略额外字段，新版对缺少字段的旧宿主显示未知。握手、控制与接管协议不变。"
 	},
 	"src/chair/grant.ts#CHIEF_HOSTING_SCHEMA_VERSION": {
 		"version": 1,

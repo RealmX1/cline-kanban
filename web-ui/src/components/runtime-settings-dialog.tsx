@@ -6,6 +6,7 @@ import * as RadixPopover from "@radix-ui/react-popover";
 import * as RadixSelect from "@radix-ui/react-select";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
+import { macOSLoginSessionWarnings } from "@runtime-agent-session-pty-host-diagnostics-contract";
 import {
 	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
@@ -2371,7 +2372,11 @@ function RuntimeSettingsDialogForm({
 							保存后在下次 runtime 启动时生效。已托管的会话继续由原 host
 							保持；机器关机后恢复偏好，不能保留断电前的进程。
 						</p>
-						<div className="text-[13px] text-text-secondary mt-2" aria-live="polite">
+						<div
+							className="text-[13px] text-text-secondary mt-2"
+							aria-live="polite"
+							data-verification-anchor="runtime-settings-pty-host-diagnostics"
+						>
 							{agentSessionPtyHostDiagnostics.isError ? (
 								<p className="m-0 text-status-orange">实际托管状态暂时不可用，连接恢复后自动重查。</p>
 							) : !agentSessionPtyHostDiagnostics.data ? (
@@ -2399,6 +2404,19 @@ function RuntimeSettingsDialogForm({
 									return (
 										<>
 											<p className="m-0">当前实际模式：{modeLabels[status.newSessionHostingMode]}</p>
+											{status.macOSLoginSession?.manager === "Aqua" &&
+												status.macOSLoginSession.loginKeychain === "settings_readable" && (
+													<p className="m-0">运行时处于 Aqua 图形会话，登录钥匙串设置可读。</p>
+												)}
+											{(status.macOSLoginSession ||
+												status.generations.some(
+													(generation) => generation.hostStatus?.macOSLoginSession,
+												)) &&
+												macOSLoginSessionWarnings(status).map((warning, index) => (
+													<p key={index} className="mt-1 mb-0 text-status-orange">
+														{warning}
+													</p>
+												))}
 											<p className="m-0">
 												启动偏好来源：
 												{status.startupDecision?.enablementPreferenceSource === "environment_override"

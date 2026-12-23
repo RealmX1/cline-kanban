@@ -26,10 +26,13 @@ import {
 import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "../../../src/deployment/local-redeployment-runtime-restart-acceptance";
 import {
 	executeStandardLocalRedeploymentStage,
+	localRedeploymentStageCommandStatus,
+	observeLocalRedeploymentRuntimeBaseline,
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 	readCompletedCandidateBuildCommandOriginal,
 	runLocalRedeploymentStandardCommand,
 	verifyLocalRedeploymentCandidateBuildReceipt,
+	verifyMacOSRuntimeAndCurrentHost,
 } from "../../../src/deployment/local-redeployment-standard-execution";
 import {
 	backupLocalRedeploymentRuntimeState,
@@ -40,6 +43,10 @@ import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system
 import { readProcessIdentity } from "../../../src/task-command-execution/task-command-execution-supervisor";
 import { createTempDir } from "../../utilities/temp-dir";
 
+vi.mock("../../../src/agent-session-pty-host/host-process/macos-login-session", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	readMacOSLoginSession: vi.fn(async () => ({ manager: "Aqua", loginKeychain: "settings_readable" })),
+}));
 vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
 	const actual = await importOriginal<typeof LockedFileSystemModule>();
 	const guardedTestDirectory = process.env.TMPDIR;
@@ -116,6 +123,7 @@ async function createStandardStageFixture(
 	await writeFile(join(directory, "frozen-redeployment-request.json"), JSON.stringify(frozen));
 	const current = {
 		ok: true,
+		macOSLoginSession: { manager: "Aqua", loginKeychain: "settings_readable" },
 		runtimeIdentity: request.runtimeIdentity,
 		runtimeProcessId: 2002,
 		runtimeProcessStartTimeText: "Fri Nov 13 12:05:00 2026",
@@ -187,6 +195,69 @@ async function createStandardStageFixture(
 }
 
 describe("标准部署当前代际与恢复语义", () => {
+	it
+		.skipIf(process.platform !== "darwin")
+		.each([undefined, { manager: "Background", loginKeychain: "interaction_not_allowed" }])(
+		"缺少 Aqua 证据时保留实例并在派发和交接前提示人工处理 %j",
+		async (macOSLoginSession) => {
+			const { directory, reportPath, current, handoverInvocationsPath } = await createStandardStageFixture();
+			await writeFile(reportPath, JSON.stringify({ ...current, macOSLoginSession }));
+			const frozen = await readFrozenLocalRedeploymentRequest(directory);
+			expect((await observeLocalRedeploymentRuntimeBaseline(frozen)).state).toBe("verified_online");
+			await expect(observeLocalRedeploymentRuntimeBaseline(frozen, undefined, "before_launch")).rejects.toThrow(
+				/图形桌面/u,
+			);
+			const failure = await executeStandardLocalRedeploymentStage(directory, "runtime_restart").catch(
+				(error) => error,
+			);
+			expect(localRedeploymentStageCommandStatus(failure)).toBe("human_decision_required");
+			expect(String(failure)).toContain("交接目标");
+			await expect(readFile(handoverInvocationsPath)).rejects.toMatchObject({ code: "ENOENT" });
+		},
+	);
+
+	it.skipIf(process.platform !== "darwin")("图形会话探测超时或只读回退保持待证，允许重查", async () => {
+		const { directory, current } = await createStandardStageFixture();
+		const frozen = await readFrozenLocalRedeploymentRequest(directory);
+		for (const override of [
+			{ macOSLoginSession: { manager: "unknown", loginKeychain: "settings_readable" } },
+			{
+				newSessionHostingMode: "independent_host",
+				currentGenerationSocketPath: "current",
+				generations: [{ socketPath: "current", observationSource: "own_controller_connection", hostStatus: {} }],
+			},
+		]) {
+			vi.mocked(queryLocalRedeploymentRuntime).mockResolvedValueOnce({ ...current, ...override });
+			const error = await verifyMacOSRuntimeAndCurrentHost(frozen, current.runtimeProcessId).catch(
+				(failure) => failure,
+			);
+			expect(String(error)).toContain("暂不可用");
+			expect(localRedeploymentStageCommandStatus(error)).toBe("machine_evidence_pending");
+		}
+		await expect(verifyMacOSRuntimeAndCurrentHost(frozen, current.runtimeProcessId)).resolves.toBeUndefined();
+	});
+
+	it.skipIf(process.platform !== "darwin")("验收单独核对接收新会话的宿主，不用正常运行时替它放行", async () => {
+		const { directory, reportPath, current } = await createStandardStageFixture({ candidateAlreadyLoaded: true });
+		await writeFile(
+			reportPath,
+			JSON.stringify({
+				...current,
+				newSessionHostingMode: "independent_host",
+				currentGenerationSocketPath: "current",
+				generations: [
+					{
+						socketPath: "current",
+						hostStatus: { macOSLoginSession: { manager: "Background", loginKeychain: "settings_readable" } },
+					},
+				],
+			}),
+		);
+		await expect(executeStandardLocalRedeploymentStage(directory, "runtime_validation")).rejects.toThrow(
+			/PTY 宿主.*Background/u,
+		);
+	});
+
 	it("目标安装已采用新结案协议时，旧候选在发布和启动前被拒绝且原数据字节不变", async () => {
 		const { directory, request } = await createStandardStageFixture();
 		const runtimeHome = request.runtimeIdentity.runtimeHomeDirectoryPath;

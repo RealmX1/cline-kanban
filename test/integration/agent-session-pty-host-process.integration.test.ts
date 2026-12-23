@@ -285,6 +285,9 @@ describe.skipIf(process.platform === "win32")(
 					agentSessionPtyHostSocketPath: socketPath,
 				});
 				expect(diagnosticsBefore).toMatchObject({
+					...(process.platform === "darwin"
+						? { macOSLoginSession: { manager: expect.any(String), loginKeychain: expect.any(String) } }
+						: {}),
 					hostProcessId: hostProcess.pid,
 					controllerProcessId: process.pid,
 					hostedSessions: [{ hostedSessionKey: "session-a", processId: pid, exited: false }],

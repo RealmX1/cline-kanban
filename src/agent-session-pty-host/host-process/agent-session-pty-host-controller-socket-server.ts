@@ -26,6 +26,7 @@ import {
 	AgentSessionPtyHostHostedSessionRegistry,
 	type SpawnHostedPtyProcess,
 } from "./agent-session-pty-host-hosted-session-registry";
+import { readMacOSLoginSession } from "./macos-login-session";
 
 const CONTROLLER_HELLO_DEADLINE_MS = 5_000;
 // setTimeout 的上限约 24.8 天；更远的回收期限先睡到这个上限再重新判定。
@@ -599,26 +600,29 @@ export class AgentSessionPtyHostControllerSocketServer {
 				return;
 			}
 			case "query_agent_session_pty_host_readonly_status_request": {
-				respond({
-					type: "query_agent_session_pty_host_readonly_status_response",
-					requestId,
-					hostProcessId: process.pid,
-					hostStartedAtEpochMs: this.hostStartedAtEpochMs,
-					hostProcessInstanceId: this.hostProcessInstanceId,
-					hostBuildIdentity: this.options.hostBuildIdentity,
-					hostLifecycleState: this.hostLifecycleState,
-					controllerProcessId: this.currentControllerProcessId,
-					hostedSessions: this.hostedSessionRegistry.listHostedSessions().map((listing) => ({
-						hostedSessionKey: listing.hostedSessionKey,
-						workspaceId: listing.hostedSessionDescriptor.workspaceId,
-						conversationSessionId: listing.hostedSessionDescriptor.taskId,
-						hostedSessionKind: listing.hostedSessionDescriptor.hostedSessionKind,
-						processId: listing.pid,
-						processStartedAtEpochMs: listing.spawnedAtEpochMs,
-						exited: listing.exitRecord !== null,
-						adoptionRecordPresent: listing.adoptionRecord !== null,
-						outputEndByteOffset: listing.outputEndByteOffset,
-					})),
+				void readMacOSLoginSession().then((macOSLoginSession) => {
+					respond({
+						type: "query_agent_session_pty_host_readonly_status_response",
+						requestId,
+						macOSLoginSession,
+						hostProcessId: process.pid,
+						hostStartedAtEpochMs: this.hostStartedAtEpochMs,
+						hostProcessInstanceId: this.hostProcessInstanceId,
+						hostBuildIdentity: this.options.hostBuildIdentity,
+						hostLifecycleState: this.hostLifecycleState,
+						controllerProcessId: this.currentControllerProcessId,
+						hostedSessions: this.hostedSessionRegistry.listHostedSessions().map((listing) => ({
+							hostedSessionKey: listing.hostedSessionKey,
+							workspaceId: listing.hostedSessionDescriptor.workspaceId,
+							conversationSessionId: listing.hostedSessionDescriptor.taskId,
+							hostedSessionKind: listing.hostedSessionDescriptor.hostedSessionKind,
+							processId: listing.pid,
+							processStartedAtEpochMs: listing.spawnedAtEpochMs,
+							exited: listing.exitRecord !== null,
+							adoptionRecordPresent: listing.adoptionRecord !== null,
+							outputEndByteOffset: listing.outputEndByteOffset,
+						})),
+					});
 				});
 				return;
 			}

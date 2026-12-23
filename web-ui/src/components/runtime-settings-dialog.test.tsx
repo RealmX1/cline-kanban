@@ -2443,6 +2443,61 @@ describe("RuntimeSettingsDialog", () => {
 		expect(onOpenChange).toHaveBeenCalledWith(false);
 	});
 
+	it("图形运行时仍展示保留的后台宿主及旧版宿主的登录钥匙串风险", async () => {
+		const host: NonNullable<AgentSessionPtyHostDiagnostics["generations"][number]["hostStatus"]> = {
+			hostProcessId: 42,
+			hostStartedAtEpochMs: 1,
+			hostProcessInstanceId: null,
+			hostBuildIdentity: "old",
+			hostLifecycleState: "retiring_when_drained",
+			controllerProcessId: 40,
+			hostedSessions: [],
+		};
+		const generation: AgentSessionPtyHostDiagnostics["generations"][number] = {
+			socketPath: "old.sock",
+			observationSource: "readonly_host_query",
+			readiness: "ready",
+			failureMessage: null,
+			hostStatus: host,
+		};
+		ptyHostDiagnosticsMock.data = {
+			reportGeneratedAtEpochMs: 1,
+			runtimeIdentity: { runtimeHomeDirectoryPath: "/isolated", runtimePort: 3484 },
+			runtimeProcessId: 40,
+			runtimeProcessStartTimeText: null,
+			runtimeProcessStatus: "running",
+			startupDecision: null,
+			configurationReadError: null,
+			configuredPersistentPreference: null,
+			configuredPreferenceSource: "default_enabled",
+			currentGenerationSocketPath: "current.sock",
+			nextReadOnlyHostProbeAtEpochMs: null,
+			recoveryProgress: null,
+			nonPtyAgentSessionsPreventingContinuity: [],
+			pendingHostedSessionSpawnOwnership: [],
+			newSessionHostingMode: "independent_host",
+			runtimePtySessions: [],
+			macOSLoginSession: { manager: "Aqua", loginKeychain: "settings_readable" },
+			generations: [
+				{
+					...generation,
+					socketPath: "previous.sock",
+					hostStatus: {
+						...host,
+						hostProcessId: 41,
+						macOSLoginSession: { manager: "Background", loginKeychain: "interaction_not_allowed" },
+					},
+				},
+				generation,
+			],
+		};
+		await renderSettings();
+		expect(document.body.textContent).toMatch(/PTY 宿主 PID 41.*Background.*登录钥匙串不允许交互/u);
+		expect(document.body.textContent).toMatch(/PTY 宿主 PID 42.*未知/u);
+		expect(document.body.textContent).toContain("等待旧会话自然结束");
+		expect(document.body.textContent).not.toContain("运行时 处于 Background");
+	});
+
 	it("热接管开关保存持久选择并提示下次启动生效，其他设置保存不补写缺省偏好", async () => {
 		const onOpenChange = vi.fn();
 		await renderSettings(true, onOpenChange);

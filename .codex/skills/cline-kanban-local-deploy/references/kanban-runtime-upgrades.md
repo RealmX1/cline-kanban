@@ -164,12 +164,14 @@ For the running Cline Kanban server:
 
 ```sh
 lsof -nP -iTCP:3484 -sTCP:LISTEN
-tmux list-panes -a -F '#{session_name}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}'
+if [ "$(uname -s)" != Darwin ]; then
+  tmux list-panes -a -F '#{session_name}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}'
+fi
 curl -sfI http://127.0.0.1:3484
 curl -sS 'http://127.0.0.1:3484/api/trpc/runtime.getConfig' | jq '.result.data.detectedCommands'
 ```
 
-Confirm the listener PID from `lsof` appears under tmux session `cline-kanban` or `cline-kanban-*`. If it is in another tmux session, or not in tmux, treat the listener as foreign even when the command is `kanban`.
+macOS 上按[图形会话与登录钥匙串](../../../../docs/local-redeployment-standard-entry-and-offline-recovery.md#macos-图形会话与登录钥匙串)核验。核对监听 PID、原生进程代际、绑定 runner、目标目录及加载版本，检查运行时和新 PTY 宿主均处于 Aqua。离线恢复由 GUI LaunchAgent 启动，进程无需隶属于 tmux。其他平台沿用原检查，确认监听 PID 属于 `cline-kanban` 或 `cline-kanban-*` tmux 会话。归属无法确认时停止操作。
 
 If this machine exposes Kanban over Tailscale Serve (see `docs/remote-access-via-tailscale-serve.md`):
 

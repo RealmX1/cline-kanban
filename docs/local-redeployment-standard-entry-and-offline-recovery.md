@@ -194,7 +194,32 @@ v2 manifest 在候选完成后固定产物摘要。`runtimeStartingState` 区分
 
 锁协议改变时仍消费既有迁移 producer 的真实退休写入者清单与预检；放在本执行目录的 `filesystem-lock-protocol-retiring-writer-inventory.json` 绑定候选与 runtime home。缺件保存机器等待条件，不捏造 admission-closed，不强杀旧写入者。
 
-离线启动由仍存活的执行者调用绑定 canonical runner，继续使用服务原有单实例锁。原 tmux pane 和日志保留，新建窗口；已有活启动 pane 时只等待，避免重复派发。runtime 不依赖自己已经停止的恢复循环启动自己。主机重启后由已有服务或再次调用恢复入口接续，不承诺没有任何执行宿主时凭空自启。
+离线启动由仍存活的执行者调用绑定 canonical runner，继续使用服务原有单实例锁。macOS 上向当前用户的图形会话提交一次性 LaunchAgent，按已登记的唯一标签识别仍在运行的 runner。其他平台保留原 tmux pane 和日志，新建窗口。已有活启动进程时只等待，避免重复派发。runtime 不依赖自己已经停止的恢复循环启动自己。主机重启后由已有服务或再次调用恢复入口接续，不承诺没有任何执行宿主时凭空自启。
+
+## macOS 图形会话与登录钥匙串
+
+在已登录的 Mac 图形桌面打开**新的终端窗口**，先运行 `/bin/launchctl managername`，确认输出为 `Aqua`。从这个终端调用上文绑定的服务入口或标准部署命令。需要常驻时，可用该用户已配置的 `gui/<uid>` 域 LaunchAgent 直接执行同一入口，让运行时派生独立 PTY 宿主。不要从 SSH 新起服务，也不要让 LaunchAgent 再接入 SSH 启动的 tmux 服务。
+
+即便从图形终端新建 tmux 服务，实际 pane 仍可能是 `Background`，不能以换窗口或 socket 名证明进程已在图形会话。macOS 离线恢复不经过 tmux，`tmuxSessionName` 在此平台不控制启动。不要为换域清除原 tmux 服务、强停宿主或丢弃活会话。
+
+离线恢复使用 `launchctl bootstrap gui/<uid>` 和 `LimitLoadToSessionType=Aqua`。临时 plist 只放在部署目录，提交后删除，不安装开机项或登录项。它使用冻结的命令和工作目录，只传递绑定服务所需的路径、端口和主机设置。runner 应自行提供必需的服务配置，避免依赖调用者的 shell 初始化。提交成功后仍须核对实际监听进程与加载版本，不能用 launchd 受理代替就绪。
+
+图形用户注销会结束该域的服务。已退出的一次性任务标签可能保留至注销，不能仅凭标签存在判断存活。若 runner 无法启动，检查图形会话下对工作目录的访问权限，特别是位于 Documents 下的目录。不要自动修改隐私授权。监督记录仅保存提交结果，不采集可能含敏感信息的 runner 输出。
+
+- 新运行时启动、部署派发、切版和重启要确认图形会话。无法确认 Aqua 或登录钥匙串明确拒绝交互时会报错。实际启动的 CLI 再次自检。SSH 仍可查询已有运行时。**首次升级**时，旧版运行时没有会话字段，会拒绝在线交接。保留当前实例，待活会话自然结束，在获准的维护窗口按既有流程安全停止旧实例，从图形终端运行标准离线部署。只读查询、取消和存量会话不受此限制。
+- 在设置页「终端 agent 可靠性」查看警告。也可运行以下只读命令，仅展示运行时和各代宿主的枚举、PID 及提示。各进程独立采样，正常缓存 30 秒，异常在 2 秒后可重查。复查时重新打开设置。离线不沿用快照中的运行时结果，旧宿主缺字段按未知处理。
+
+```sh
+kanban diagnostics agent-session-pty-hosts --json | jq '{
+  runtime: .macOSLoginSession,
+  hosts: [.generations[].hostStatus | select(.) | {pid: .hostProcessId, session: .macOSLoginSession}],
+  warnings: .macOSLoginSessionWarnings
+}'
+```
+
+目标为运行时和接收新会话的宿主均显示 `Aqua`、`settings_readable`。后者仅指 [security 能读取钥匙串设置](https://github.com/apple-oss-distributions/Security/blob/main/SecurityTool/macOS/keychain_show_info.c)，不证明具体应用已登录。`Background` 表示后台会话，`interaction_not_allowed` 表示系统拒绝交互，`unknown` 包括缺少文件和探测超时。诊断不查条目、不解锁、不改登录配置。热交接保留的旧进程不会换域，等旧会话自然结束并复查新宿主，不能只看运行时的结果。
+
+[Antigravity CLI 文档](https://antigravity.google/docs/cli/reference/)说明其登录依赖系统密钥环。M4 上的 Google 登录阻塞仍需对照验证。保持同一应用版本、工作区和登录配置，仅对照原有后台会话与图形会话中正常使用时是否停在登录提示。只记录枚举、宿主代际和有无阻塞。若两边都阻塞或缺少对照，保留未证实结论，不做登录、登出或凭据检查。
 
 ## 历史接受与 Agent 交回
 

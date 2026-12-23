@@ -20,7 +20,13 @@ export const agentSessionPtyHostStartupDecisionSchema = z.object({
 	environmentOverride: z.string().nullable(),
 });
 
+export const macOSLoginSessionSchema = z.object({
+	manager: z.enum(["Aqua", "Background", "other", "unknown"]),
+	loginKeychain: z.enum(["settings_readable", "interaction_not_allowed", "unknown"]),
+});
+
 export const agentSessionPtyHostReadOnlyHostStatusSchema = z.object({
+	macOSLoginSession: macOSLoginSessionSchema.optional(),
 	hostProcessId: z.number().int().positive(),
 	hostStartedAtEpochMs: z.number().nonnegative(),
 	hostProcessInstanceId: z.string().nullable(),
@@ -78,6 +84,7 @@ export const runtimePtySessionProcessOwnershipSchema = z.object({
 export type RuntimePtySessionProcessOwnership = z.infer<typeof runtimePtySessionProcessOwnershipSchema>;
 
 const agentSessionPtyHostDiagnosticsStructureSchema = z.object({
+	macOSLoginSession: macOSLoginSessionSchema.optional(),
 	reportGeneratedAtEpochMs: z.number(),
 	runtimeIdentity: z.object({ runtimeHomeDirectoryPath: z.string(), runtimePort: z.number().int().positive() }),
 	runtimeProcessId: z.number().int().positive().nullable(),
@@ -144,3 +151,31 @@ const agentSessionPtyHostDiagnosticsStructureSchema = z.object({
 export interface AgentSessionPtyHostDiagnostics extends z.infer<typeof agentSessionPtyHostDiagnosticsStructureSchema> {}
 export const agentSessionPtyHostDiagnosticsSchema: z.ZodType<AgentSessionPtyHostDiagnostics> =
 	agentSessionPtyHostDiagnosticsStructureSchema;
+
+export function macOSLoginSessionWarnings(report: AgentSessionPtyHostDiagnostics): string[] {
+	const warnings: string[] = [];
+	function check(label: string, session: AgentSessionPtyHostDiagnostics["macOSLoginSession"]) {
+		const issues: string[] = [];
+		if (!session) issues.push("未取得进程自身的登录会话诊断，钥匙串交互能力未知");
+		else {
+			if (session.manager === "Background") issues.push("处于 Background 后台会话");
+			if (session.manager === "other") issues.push("未处于 Aqua 图形会话");
+			if (session.manager === "unknown") issues.push("图形会话状态未知");
+			if (session.loginKeychain === "interaction_not_allowed") issues.push("登录钥匙串不允许交互");
+			if (session.loginKeychain === "unknown") issues.push("登录钥匙串交互能力未知");
+		}
+		if (issues.length) warnings.push(`${label} ${issues.join("，")}。`);
+	}
+	if (report.runtimeProcessStatus !== "offline") check("运行时", report.macOSLoginSession);
+	for (const generation of report.generations) {
+		if (generation.readiness === "not_listening") continue;
+		const host = generation.hostStatus;
+		check(host ? `PTY 宿主 PID ${host.hostProcessId}` : "未响应的 PTY 宿主", host?.macOSLoginSession);
+	}
+	if (warnings.length) {
+		warnings.push(
+			"gh 等依赖钥匙串的登录可能失败。请从图形桌面启动运行时，避免复用 SSH 创建的 tmux 服务。重启不会迁移已有 PTY 宿主，请等待旧会话自然结束并复查新宿主。",
+		);
+	}
+	return warnings;
+}

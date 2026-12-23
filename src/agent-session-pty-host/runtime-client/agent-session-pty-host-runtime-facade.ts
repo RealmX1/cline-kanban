@@ -27,6 +27,7 @@ import type {
 	HostedTerminalPtySessionAdoptionCandidate,
 	TerminalPtyProcessHandle,
 } from "../../terminal/terminal-pty-process-handle";
+import { readMacOSLoginSession } from "../host-process/macos-login-session";
 import type {
 	AgentSessionPtyHostHostedSessionListing,
 	SpawnHostedSessionOutcome,
@@ -325,11 +326,13 @@ export class AgentSessionPtyHostRuntimeFacade {
 					const diagnostics = await facade.queryDiagnostics();
 					const fingerprint = JSON.stringify([
 						diagnostics.newSessionHostingMode,
+						await readMacOSLoginSession(),
 						diagnostics.generations.map((generation) => [
 							generation.socketPath,
 							generation.readiness,
 							generation.hostStatus?.hostProcessId,
 							generation.hostStatus?.controllerProcessId,
+							generation.hostStatus?.macOSLoginSession,
 						]),
 					]);
 					if (facade.lastObservedHostReadinessFingerprint !== fingerprint) {

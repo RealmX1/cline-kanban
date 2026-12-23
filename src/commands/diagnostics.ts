@@ -1,5 +1,8 @@
 import { queryAgentSessionPtyHostDiagnosticsWithoutRuntime } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
-import type { AgentSessionPtyHostDiagnostics } from "../core/agent-session-pty-host-diagnostics-contract";
+import {
+	type AgentSessionPtyHostDiagnostics,
+	macOSLoginSessionWarnings,
+} from "../core/agent-session-pty-host-diagnostics-contract";
 import { getKanbanRuntimePort } from "../core/runtime-endpoint";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { createRuntimeTrpcClient } from "./task";
@@ -149,7 +152,7 @@ export function registerDiagnosticsCommand(program: Command): void {
 
 	diagnostics
 		.command("agent-session-pty-hosts")
-		.description("只读核对热接管偏好、host 就绪、会话归属与持久恢复进度；不抢占 controller。")
+		.description("只读核对热接管偏好、host 就绪、会话归属、macOS 登录钥匙串交互状态与持久恢复进度。")
 		.option("--json", "输出机器可读 JSON。")
 		.action(async () => {
 			let report: AgentSessionPtyHostDiagnostics;
@@ -164,7 +167,10 @@ export function registerDiagnosticsCommand(program: Command): void {
 					runtimePort: getKanbanRuntimePort(),
 				});
 			}
-			process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+			const warnings = process.platform === "darwin" ? macOSLoginSessionWarnings(report) : [];
+			process.stdout.write(
+				`${JSON.stringify(warnings.length ? { ...report, macOSLoginSessionWarnings: warnings } : report, null, 2)}\n`,
+			);
 		});
 
 	diagnostics
