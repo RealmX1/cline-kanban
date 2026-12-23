@@ -194,6 +194,7 @@ import {
 	isRestorationContinuationGuardArmed,
 	isRestorationContinuationGuardDeclaredArmedIgnoringMaximumArmedDuration,
 	isSessionInActiveTurn,
+	isSessionInterruptedMidWork,
 	MODAL_USER_DECISION_TURN_KINDS,
 	mergeSummaryWithFacets,
 	resolveSessionFacets,
@@ -9621,7 +9622,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!entry) {
 			return null;
 		}
-		if (entry.active || !isSummaryInActiveTurn(entry.summary)) {
+		// 终端重连不能把异常退出、熔断或等待重启的会话当作空闲回收。
+		if (
+			entry.active ||
+			entry.pendingAutoRestart !== null ||
+			entry.pendingAutoRestartBackoffTimer !== null ||
+			isSessionInterruptedMidWork(resolveSessionFacets(entry.summary)) ||
+			!isSummaryInActiveTurn(entry.summary)
+		) {
 			return cloneSummary(entry.summary);
 		}
 
