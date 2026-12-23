@@ -127,6 +127,12 @@ import { createExplorationThreadGraphMaintenanceTrigger } from "../exploration-t
 import { loadExplorationThreadGraphProjection } from "../exploration-thread-graph/exploration-thread-graph-projection-loader";
 import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread-graph/exploration-thread-graph-session-refs";
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
+import {
+	BROWSER_FILE_EXCHANGE_DOWNLOAD_PATH,
+	BROWSER_FILE_EXCHANGE_UPLOAD_PATH,
+	handleBrowserFileExchangeDownloadHttpRequest,
+	handleBrowserFileExchangeUploadHttpRequest,
+} from "../file-exchange/browser-file-exchange-http-handler";
 import { FileExchangeService } from "../file-exchange/file-exchange-service";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
@@ -717,11 +723,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			for (const column of board.columns) {
 				const card = column.cards.find((entry) => entry.id === taskId);
 				if (card) {
+					const ownershipBlock = resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card);
 					return {
 						workspaceId,
 						taskId: card.id,
 						columnId: column.id,
 						createdAtEpochMs: card.createdAt,
+						peerOwnershipTransferBlockReason: ownershipBlock?.message ?? null,
 					};
 				}
 			}
@@ -3661,6 +3669,32 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				await handleTaskFileDownloadHttpRequest(req, res, (input) =>
 					runtimeApi.openTaskFileDownload(workspaceScope, input),
 				);
+				return;
+			}
+			if (pathname === BROWSER_FILE_EXCHANGE_UPLOAD_PATH) {
+				await handleBrowserFileExchangeUploadHttpRequest(req, res, requestUrl, {
+					fileExchangeApi,
+					resolveLocalWorkspaceScopeById: async (workspaceId) => {
+						const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
+						return workspace ? { workspaceId, workspacePath: workspace.repoPath } : null;
+					},
+					verifyWebUiPageLoadRequestOriginNonce: (request) =>
+						verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
+							request.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
+						),
+					warn: deps.warn,
+				});
+				return;
+			}
+			if (pathname === BROWSER_FILE_EXCHANGE_DOWNLOAD_PATH) {
+				await handleBrowserFileExchangeDownloadHttpRequest(req, res, requestUrl, {
+					fileExchangeApi,
+					resolveLocalWorkspaceScopeById: async (workspaceId) => {
+						const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
+						return workspace ? { workspaceId, workspacePath: workspace.repoPath } : null;
+					},
+					warn: deps.warn,
+				});
 				return;
 			}
 			if (pathname.startsWith("/api/trpc")) {

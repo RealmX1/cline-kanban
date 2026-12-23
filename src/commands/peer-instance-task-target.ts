@@ -48,6 +48,8 @@ export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<strin
 	"unshelve",
 	"trash",
 	"delete",
+	"file list",
+	"file inspect",
 ]);
 
 // 会改变目标卡的子命令；只有它们接受 --expect-task-incarnation。
@@ -99,7 +101,14 @@ export async function activatePeerInstanceTaskTargetFromCommandOptions(input: {
 	const expectTaskIncarnation = input.options.expectTaskIncarnation?.trim();
 	if (!instance) {
 		if (project) throw new Error("--project 只与 --instance 一起使用；本机项目请用 --project-path。");
-		if (hasExpectTaskIncarnationOption) throw new Error("--expect-task-incarnation 只与 --instance 一起使用。");
+		// file send / file pull 使用 --to-instance / --from-instance 并自行消费 --expect-task-incarnation，不在此拦。
+		if (
+			hasExpectTaskIncarnationOption &&
+			input.taskSubcommandPath !== "file send" &&
+			input.taskSubcommandPath !== "file pull"
+		) {
+			throw new Error("--expect-task-incarnation 只与 --instance 一起使用。");
+		}
 		return;
 	}
 	if (!project) throw new Error("--instance 需要同时用 --project 指明所属实例上的项目 ID（workspaceId）。");

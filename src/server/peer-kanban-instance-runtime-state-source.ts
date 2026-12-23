@@ -182,6 +182,7 @@ function toProjectSummaries(
 		acceptsNewTasksFromPeerInstances:
 			catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
 		releasesTasksToPeerInstances: catalog.owningInstanceAdvertisedAccess?.releasesTasksToPeerInstances ?? null,
+		acceptsPeerFileTransfers: catalog.owningInstanceAdvertisedAccess?.acceptsPeerFileTransfers ?? null,
 		peerProtocolVersionCompatible: catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
 		supportsTaskVisualizationRead: catalog.owningInstanceAdvertisedAccess?.supportsTaskVisualizationRead,
 		supportsTaskEvidenceSearch: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceSearch,
@@ -479,6 +480,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 				acceptsNewTasksFromPeerInstances:
 					catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
 				releasesTasksToPeerInstances: catalog.owningInstanceAdvertisedAccess?.releasesTasksToPeerInstances ?? null,
+				acceptsPeerFileTransfers: catalog.owningInstanceAdvertisedAccess?.acceptsPeerFileTransfers ?? null,
 				peerProtocolVersionCompatible:
 					catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
 				lastObservedRoundTripLatencyMs: lastObservedLatencyMsByPeerId.get(peerId) ?? null,
