@@ -1,7 +1,7 @@
 import { ChevronDown, Clock, Maximize2, Minimize2, PenLine, SendHorizontal } from "lucide-react";
 import { type KeyboardEvent, type ReactElement, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { useTrialMessageGuard } from "@/chief-of-staff/trial";
+import { isTrialNotice, trialManaged, useTrialMessageGuard } from "@/chief-of-staff/trial";
 import {
 	describeTaskMessageDraftSync,
 	TaskMessageDraftStatus,
@@ -42,7 +42,7 @@ export function TaskMessageComposer({
 	const draft = useTaskMessageDraft(target);
 	const trialGuard = useTrialMessageGuard(
 		target,
-		draft.outgoingMessages.find((m) => m.note?.includes("这张卡现在由助理管"))?.note ?? draft.notice?.message,
+		draft.outgoingMessages.find((m) => isTrialNotice(m.note))?.note ?? draft.notice?.message,
 	);
 	const serializedKey = serializeTaskMessageDraftKey(target);
 	const isOverlay = terminalOverlay !== undefined;
@@ -88,7 +88,7 @@ export function TaskMessageComposer({
 	const status = (
 		<TaskMessageDraftStatus
 			draft={draft}
-			sendBlockedReason={trialGuard.blocked ? "这张卡现在由助理管" : sendBlockedReason}
+			sendBlockedReason={trialGuard.blocked ? trialManaged : sendBlockedReason}
 			terminalInputBoxOccupiedNotice={terminalInputBoxOccupiedNotice}
 			showsSyncWarning={isOverlay}
 			className={isOverlay ? "min-h-11 max-h-36 overflow-y-auto p-1" : undefined}

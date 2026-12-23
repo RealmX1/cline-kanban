@@ -2,21 +2,28 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TRPCError } from "@trpc/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocalControl } from "../../../src/chair/local";
 import { installChair } from "../../../src/chair/owner";
 import { Trial } from "../../../src/chair/trial";
 import { findTrial, type TrialOperation } from "../../../src/chair/trial-config";
 import { createTrialEvidence } from "../../../src/chair/trial-evidence";
+import { AlreadyLaunchedWithoutBinding } from "../../../src/chair/trial-owner";
 import { type HostOptions, launchHost, type TrialHost } from "../../../src/chief-of-staff/host";
 import { getKanbanRuntimePort } from "../../../src/core/runtime-endpoint";
 import { readOrCreatePersistentKanbanInstanceIdentity } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { getRuntimeHomePath } from "../../../src/state/runtime-home-path";
 import {
 	BROWSER_UTTERANCE_SCHEMA_VERSION,
+	BrowserRecordError,
 	collectBrowserRecord,
 } from "../../../src/user-intent-records/browser-records";
-import { formatDecisionReference, proposeDecision } from "../../../src/user-intent-records/decision-ledger";
+import {
+	formatDecisionReference,
+	proposeDecision,
+	UserIntentRecordsError,
+} from "../../../src/user-intent-records/decision-ledger";
 import { createRecordsStorage } from "../../../src/user-intent-records/records-storage";
 import { loadUtteranceIndex } from "../../../src/user-intent-records/utterance-index";
 
@@ -141,6 +148,42 @@ it("仅查看启动不签发、不收录，停止后单例锁已释放", async (
 	const again = await trial.act(session, { action: "start", revision: stopped?.revision ?? "" });
 	expect(again?.mode).toBe("chat");
 });
+it("只有已启动、无受管记录、无待送委托时，状态和对话才一致标为只问答", async () => {
+	select();
+	const { trial, board, launch, owner, preview } = await setup();
+	const reason = new AlreadyLaunchedWithoutBinding();
+	preview.mockRejectedValue(reason);
+	const view = await trial.act(session, { action: "start", revision: (await trial.status(session))?.revision ?? "" });
+	expect(view).toMatchObject({ mode: "chat", questionsOnly: true });
+	expect(view?.reason).toBeUndefined();
+	expect(view?.ticket).toBeUndefined();
+	expect(await trial.status(session, task)).toBeNull();
+	const check = launch.mock.calls[0][0].questionsOnly;
+	expect(await check?.(reason)).toBe(true);
+	const managed = vi.spyOn(board, "isManaged").mockResolvedValue(true);
+	expect(await check?.(reason)).toBe(false);
+	managed.mockResolvedValue(false);
+	const deliveries = vi.spyOn(owner, "readDeliveries");
+	for (const status of ["queued", "unknown"] as const) {
+		deliveries.mockResolvedValue([{ deliveryId: "prior", status }]);
+		expect(await check?.(reason)).toBe(false);
+		expect((await trial.status(session))?.reason).toBe(reason.message);
+	}
+	deliveries.mockRejectedValueOnce(new Error("暂未读全"));
+	expect(await check?.(reason)).toBe(false);
+	deliveries.mockResolvedValue([]);
+	vi.spyOn(owner, "attached").mockReturnValueOnce(true);
+	expect(await check?.(reason)).toBe(false);
+	const ambiguous = new TRPCError({ code: "PRECONDITION_FAILED", message: reason.message });
+	preview.mockRejectedValue(ambiguous);
+	expect(await check?.(ambiguous)).toBe(false);
+	const unverified = await trial.status(session);
+	expect(unverified?.questionsOnly).toBeUndefined();
+	expect(unverified?.reason).toBe(reason.message);
+	select(20);
+	expect(await check?.(reason)).toBe(false);
+});
+
 it("预览绑定本人会话及原卡版本，换人或改题后不得签发", async () => {
 	select();
 	const { trial, preview, store } = await setup();
@@ -201,6 +244,22 @@ async function seedRunning() {
 	store.save(prior);
 	return prior;
 }
+it("重启后有预留未绑定的委托，启动聊天仍保留原拒绝", async () => {
+	const prior = await seedRunning();
+	const store = await findTrial();
+	if (!store) throw Error("缺少试用记录");
+	store.save({ ...prior, phase: "reserved" });
+	const { trial, preview } = await setup();
+	const error = new AlreadyLaunchedWithoutBinding();
+	preview.mockRejectedValue(error);
+	const initial = await trial.status(session);
+	expect(initial?.mode).toBe("off");
+	const view = await trial.act(session, { action: "start", revision: initial?.revision ?? "" });
+	expect(view?.mode).toBe("chat");
+	expect(view?.questionsOnly).toBeUndefined();
+	expect(view?.reason).toBe(error.message);
+});
+
 it("重启交接时旧看板不再提供重签预览，包含已经开始的读取", async () => {
 	await seedRunning();
 	const { trial, preview } = await setup();
@@ -276,6 +335,55 @@ it("冻结只取消主持权，点一次恢复沿用原委托，结束操作优�
 	expect(attach.mock.calls[1][1].delegationId).toBe(attach.mock.calls[0][1].delegationId);
 	expect((await trial.act(session, { action: "end", revision: second?.revision ?? "" }))?.mode).toBe("ended");
 	expect(trial.installation.trial?.isCurrent(attach.mock.calls[1][0].grant)).toBe(false);
+});
+it("亲选和维持时前置拒绝返回过期，可能已经落盘的故障即使断管也只提示核对结果", async () => {
+	const prior = await seedRunning();
+	const { trial, preview, owner, launch, disconnect } = await setup();
+	preview.mockResolvedValue({ title: prior.title, prompt: text, fingerprint, started: true });
+	vi.spyOn(LocalControl.prototype, "bind").mockResolvedValue();
+	vi.spyOn(LocalControl.prototype, "subscribe").mockResolvedValue();
+	vi.spyOn(owner, "attach").mockResolvedValue({ started: true });
+	const view = await trial.status(session);
+	if (!view?.ticket) throw Error("缺少恢复入口");
+	const active = await trial.act(session, { action: "sign", revision: view.revision, ticket: view.ticket });
+	const launched = launch.mock.results.at(-1);
+	if (active?.mode !== "active" || launched?.type !== "return") throw Error("试用未启动");
+	const confirm = vi.spyOn(await launched.value, "confirmChange");
+	const request = {
+		action: "confirmChange" as const,
+		inputId: randomUUID(),
+		revision: active.revision,
+		selectionId: randomUUID(),
+	};
+	const stale = { code: "PRECONDITION_FAILED", message: "请核对原消息和当前要求" };
+	await expect(trial.act("", request)).rejects.toMatchObject(stale);
+	expect(confirm).not.toHaveBeenCalled();
+	for (const error of [
+		new Error("本人输入证据缺失"),
+		new Error("未核实本人选择"),
+		new Error("决定并非本次委托独有，暂停核对"),
+		new Error("预期决定已改变，请重读后判断"),
+		new BrowserRecordError("filtered", "内容不适合收录"),
+		new BrowserRecordError("conflict", "记录号对应的内容已变化"),
+		new UserIntentRecordsError("quote_not_verified", "内部原话详情"),
+	]) {
+		confirm.mockRejectedValueOnce(error);
+		await expect(trial.act(session, request)).rejects.toMatchObject(stale);
+	}
+	const dependency = new TRPCError({ code: "PRECONDITION_FAILED", message: "工作依据没有读全，请先核对。" });
+	confirm.mockRejectedValueOnce(dependency);
+	await expect(trial.act(session, { ...request, action: "keepChange" })).rejects.toBe(dependency);
+	expect(confirm).toHaveBeenLastCalledWith(request.inputId, request.revision, request.selectionId, session, false);
+	confirm.mockRejectedValueOnce(new Error("上一轮仍在进行，请稍后再试"));
+	await expect(trial.act(session, request)).rejects.toMatchObject({ code: "CONFLICT" });
+	const unknown = { code: "SERVICE_UNAVAILABLE", message: "核对结果待确认，请先查看原消息。" };
+	confirm.mockRejectedValueOnce(new BrowserRecordError("invalid", "本人记录不可读"));
+	await expect(trial.act(session, request)).rejects.toMatchObject(unknown);
+	confirm.mockImplementationOnce(async () => {
+		disconnect();
+		throw new Error("回执存储的内部诊断");
+	});
+	await expect(trial.act(session, request)).rejects.toMatchObject(unknown);
 });
 it("签发卡片核验仍在等待时结束试用，迟到的核验不能重新领卡", async () => {
 	await seedRunning();

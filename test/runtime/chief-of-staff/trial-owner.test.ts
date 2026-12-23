@@ -3,16 +3,25 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { submittedPromptSha256 } from "../../../src/agent-session-history/codex-prompt-submission-acceptance-reconciliation";
 import {
 	readBacklogTaskStartReadinessOperation,
 	writeBacklogTaskStartReadinessOperation,
 } from "../../../src/backlog-task-start-readiness/backlog-task-start-readiness-operation-store";
 import { createBacklogTaskStartReadinessRecovery } from "../../../src/backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { type Credential, openDatabase } from "../../../src/chair/grant";
+import { LocalControl } from "../../../src/chair/local";
 import { type ChairAdministration, installChair } from "../../../src/chair/owner";
 import { CHAIR_SCHEMA_VERSION } from "../../../src/chair/protocol";
-import { trialSettings } from "../../../src/chair/trial-owner";
+import { AlreadyLaunchedWithoutBinding, trialSettings } from "../../../src/chair/trial-owner";
 import { deliveryStatus } from "../../../src/chair/trial-owner-deliveries";
+import {
+	assertDirectTrialStart,
+	assertTrialHandedPrompt,
+	localTrialSources,
+	trialDependency,
+	trialPrompt,
+} from "../../../src/chair/trial-start";
 import { previewStorage } from "../../../src/chief-of-staff/board-port";
 import { runtimeBoardCardSchema } from "../../../src/core/api-contract";
 import {
@@ -21,13 +30,15 @@ import {
 	recordTaskMessageTerminalDeliveryOutcome,
 	withTaskMessageInjectionLedgerLock,
 } from "../../../src/core/task-message-injection-ledger";
+import { readOrCreatePersistentKanbanInstanceIdentity } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { enqueueAgentIdleGatedProgrammaticInjectionIntoQueue } from "../../../src/state/enqueue-agent-idle-gated-programmatic-injection-into-prompt-delivery-queue";
+import { createTaskConversationSessionOperationStore } from "../../../src/task-conversation-sessions/task-conversation-session-operation-store";
 import {
 	formatDecisionReference,
 	loadDecisionLedger,
 	reviseDecision,
 } from "../../../src/user-intent-records/decision-ledger";
-import { createRecordsStorage } from "../../../src/user-intent-records/records-storage";
+import { createRecordsStorage, writeJsonFileAtomic } from "../../../src/user-intent-records/records-storage";
 import {
 	appendRevisionNotificationRecords,
 	buildMissingNotifications,
@@ -37,6 +48,7 @@ import {
 import {
 	answerDecisionChange,
 	declareTaskDecisionDependencies,
+	declareTaskUtteranceQuoteDependencies,
 	findPendingDecisionChanges,
 	loadTaskDecisionDependencies,
 } from "../../../src/user-intent-records/task-decision-dependencies";
@@ -64,7 +76,7 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 let root: string;
-const task = { workspaceId: "studio", taskId: "proof", taskCreatedAt: 5 };
+const task = { workspaceId: "studio", taskId: "proof", taskCreatedAt: Date.now() - 60000 };
 const creator = { workspaceId: "studio", taskId: "editor", taskCreatedAt: 1 };
 const card = runtimeBoardCardSchema.parse({
 	id: task.taskId,
@@ -73,8 +85,8 @@ const card = runtimeBoardCardSchema.parse({
 	prompt: "校对目录。",
 	baseRef: "main",
 	startInPlanMode: false,
-	createdAt: 5,
-	updatedAt: 5,
+	createdAt: task.taskCreatedAt,
+	updatedAt: task.taskCreatedAt,
 });
 const evidence = { decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" as const } };
 beforeEach(async () => {
@@ -98,9 +110,10 @@ async function fixture(enqueue: Parameters<typeof installChair>[1] = async () =>
 	let active: string | null = null;
 	const host = vi.fn(async () => true);
 	const serialize = async <T>(fn: () => Promise<T>) => fn();
+	const instanceId = (await readOrCreatePersistentKanbanInstanceIdentity()).persistentKanbanInstanceId;
 	const options = {
-		task,
-		creator,
+		task: { ...task, instanceId },
+		creator: { ...creator, instanceId },
 		isCurrent: (id: string) => id === active,
 		hostingReady: host,
 		serialize,
@@ -135,7 +148,13 @@ async function fixture(enqueue: Parameters<typeof installChair>[1] = async () =>
 	admin.replace("host", null, save);
 	const proof = save.mock.calls[0][0];
 	active = proof.grant;
-	const input = { delegationId: randomUUID(), fingerprint: trialSettings(card), reference: "D-abcd@1" };
+	const input = {
+		delegationId: randomUUID(),
+		fingerprint: trialSettings(card),
+		reference: "D-abcd@1",
+		initialReceived: vi.fn(async () => true),
+		initialPromptSha256: "",
+	};
 	const stop = () => {
 		active = null;
 	};
@@ -212,12 +231,146 @@ it("结束与待完成的接管竞争，迟到的预览没有写入资格", asyn
 	expect(await api.isManaged(task.workspaceId, task.taskId)).toBe(false);
 });
 
+it("首启拒绝延迟发送、已有会话和需要启动前复核的卡", async () => {
+	const { trial } = await fixture();
+	for (const choice of [
+		{ startInPlanMode: true },
+		{ parentSessionId: "old-thread" },
+		{ backlogTaskStartReadinessConditionsText: "等待确认" },
+	]) {
+		source.state.mockResolvedValueOnce({
+			board: { columns: [{ id: "backlog", cards: [{ ...card, ...choice }] }] },
+			sessions: {},
+		});
+		await expect(trial.preview()).rejects.toThrow(/计划|已有会话|复核/u);
+	}
+	expect(() => assertDirectTrialStart({ ...card, createdAt: Date.now() - 86_400_000 })).toThrow("24 小时");
+});
+
+it("已启动且无绑定的卡仍拒绝预览和签发，首启不明和已有绑定不归入只问答", async () => {
+	const { trial, proof, input } = await fixture();
+	const state = (started: boolean) => ({
+		board: {
+			columns: [
+				{
+					id: "in_progress",
+					cards: [started ? { ...card, mostRecentlyLaunchedAgentSessionAgentId: "codex" } : card],
+				},
+			],
+		},
+		sessions: {},
+	});
+	source.state.mockResolvedValueOnce(state(false));
+	const unknown = await trial.preview().catch((error) => error);
+	expect(unknown).toMatchObject({ message: "首启情况未核实，不能重复启动。" });
+	expect(unknown).not.toBeInstanceOf(AlreadyLaunchedWithoutBinding);
+	source.state.mockResolvedValueOnce(state(true)).mockResolvedValueOnce(state(true));
+	await expect(trial.preview()).rejects.toBeInstanceOf(AlreadyLaunchedWithoutBinding);
+	await expect(trial.attach(proof, input)).rejects.toBeInstanceOf(AlreadyLaunchedWithoutBinding);
+	expect(trial.attached()).toBe(false);
+	await trial.attach(proof, input);
+	source.state.mockResolvedValueOnce(state(true));
+	const managed = await trial.preview().catch((error) => error);
+	expect(managed).toMatchObject({ message: "首启情况未核实，不能重复启动。" });
+	expect(managed).not.toBeInstanceOf(AlreadyLaunchedWithoutBinding);
+});
+
+it("明确停止的卡保留原来的拒绝原因，不用成功启动史替代", async () => {
+	const { trial } = await fixture();
+	const scope = { workspaceId: task.workspaceId, workspacePath: root };
+	await createTaskConversationSessionOperationStore().recordExplicitStopMarkers(scope, [task.taskId]);
+	source.state.mockResolvedValue({
+		board: {
+			columns: [{ id: "in_progress", cards: [{ ...card, mostRecentlyLaunchedAgentSessionAgentId: "codex" }] }],
+		},
+		sessions: {},
+	});
+	await expect(trial.preview()).rejects.toThrow("这张卡已停止");
+});
+
+it("首轮只加当前引用与全文，完整附件保留，不能截短、夹入受限信息或漏附件", async () => {
+	const { trial, proof, input } = await fixture();
+	const image = { id: "image", name: "book.png", mimeType: "image/png", data: "YWJj" };
+	const withImage = { ...card, images: [image] };
+	source.state.mockResolvedValue({ board: { columns: [{ id: "backlog", cards: [withImage] }] }, sessions: {} });
+	const selected = await trial.preview();
+	const requirement = "改成只检查日期。\n对照两份样书，不改原文件。";
+	const text = trialPrompt(selected, input.reference, requirement);
+	input.fingerprint = selected.fingerprint;
+	input.initialPromptSha256 = submittedPromptSha256(text);
+	await trial.attach(proof, input);
+	expect(trial.prepareStart(withImage, input.reference, requirement)).toBe(text);
+	expect(() => trial.prepareStart(withImage, input.reference, requirement.slice(0, -1))).toThrow("确认");
+	expect(text).toContain(requirement);
+	expect(text).toContain(`## 全局 Agent 试用的现行要求\n依据 ${input.reference}\n`);
+	expect(text).toContain(input.reference);
+	expect(text).toContain(card.prompt);
+	expect(withImage.images).toEqual([image]);
+	const wrapped = `Attached reference images:\n1. /temporary/book.png (book.png)\n\nTask:\n${text}`;
+	expect(() => assertTrialHandedPrompt(wrapped, text, 1)).not.toThrow();
+	expect(() => assertTrialHandedPrompt(text, text, 1)).toThrow("不符");
+	expect(() => assertTrialHandedPrompt(wrapped.replace(requirement, ""), text, 1)).toThrow("不符");
+	expect(() => assertTrialHandedPrompt(wrapped.replace("temporary", "usage-limit"), text, 1)).toThrow("不能发");
+	expect(() => trialPrompt(selected, input.reference, "这".repeat(34000))).toThrow("太长");
+	expect(() =>
+		trialPrompt({ ...selected, imageNames: ["rate-limit-exceeded"] }, input.reference, requirement),
+	).toThrow("不能发");
+	expect(() => trialPrompt({ ...selected, prompt: "usage" }, input.reference, "limit")).toThrow("不能发");
+});
+
+it("只允许空依据或预登记的专属同版决定，其他会话的终端来源不以主机显示名识别", async () => {
+	const storage = createRecordsStorage(join(root, "intent"));
+	const { board } = await previewStorage(root, "here");
+	await board.record({
+		text: "检查日期。",
+		inputId: randomUUID(),
+		browserSessionId: "local",
+		composed: false,
+		inputStatus: "received",
+		recordedAt: Date.now(),
+	});
+	const { utterances } = await loadUtteranceIndex(storage);
+	const current = localTrialSources(utterances, "here");
+	expect(current.some((u) => u.agent === "browser")).toBe(true);
+	const other = localTrialSources(utterances, "elsewhere");
+	expect(other.some((u) => u.agent === "browser")).toBe(false);
+	expect(other.some((u) => u.device === "合成样例")).toBe(true);
+	const ledger = await loadDecisionLedger(storage, current);
+	const first = ledger.decisions[0];
+	const ref = { decisionId: first.decisionId, version: 1 };
+	const target = { ...task, instanceId: "here" };
+	expect(
+		trialDependency({ instanceId: "here", records: await loadTaskDecisionDependencies(storage) }, target, null, true),
+	).toBeNull();
+	await declareTaskDecisionDependencies(storage, ledger, task, [first.versions[0].reference]);
+	const records = { instanceId: "here", records: await loadTaskDecisionDependencies(storage) };
+	expect(trialDependency(records, target, ref, true)).toMatchObject(ref);
+	expect(() => trialDependency(records, target, null, true)).toThrow("其他工作依据");
+	expect(() => trialDependency(records, target, { ...ref, version: 2 }, true)).toThrow("没有答复");
+	expect(trialDependency(records, target, { ...ref, version: 2 }, false)).toMatchObject(ref);
+	expect(() => trialDependency(records, { ...target, taskId: "other" }, ref, true)).toThrow("别的工作");
+	expect(() => trialDependency(records, { ...target, workspaceId: "elsewhere" }, ref, true)).toThrow("别的工作");
+	expect(() => trialDependency(records, { ...target, instanceId: "elsewhere" }, ref, true)).toThrow("所属实例");
+	const source = other[0];
+	await declareTaskUtteranceQuoteDependencies(
+		storage,
+		utterances,
+		task,
+		[{ utteranceId: source.utteranceId, quoteText: source.text }],
+		() => null,
+	);
+	const withQuote = await loadTaskDecisionDependencies(storage);
+	expect(() => trialDependency({ instanceId: "here", records: withQuote }, target, ref, true)).toThrow("独立的原话");
+});
+
 it.each(["suspend-first", "finish-first"])("首启等待期间 %s，随时解管，旧任不得再次拉起", async (order) => {
 	const { trial, proof, input, api, admin, stop } = await fixture();
 	const storage = createRecordsStorage(join(root, "intent"));
 	await previewStorage(root);
 	const ledger = await loadDecisionLedger(storage, (await loadUtteranceIndex(storage)).utterances);
 	input.reference = ledger.decisions[0].versions[0].reference;
+	const expected = trialPrompt(card, input.reference, ledger.decisions[0].versions[0].content);
+	input.initialPromptSha256 = submittedPromptSha256(expected);
 	await trial.attach(proof, input);
 	const entered = deferred<void>();
 	const release = deferred<void>();
@@ -230,7 +383,14 @@ it.each(["suspend-first", "finish-first"])("首启等待期间 %s，随时解管
 				throw Error("禁改题");
 			},
 			startTaskCardAgentSessionMovingItIntoInProgress: async () => {
-				trial.assertStart(task.workspaceId, task.taskId, op, card);
+				const first = trial.assertStart(task.workspaceId, task.taskId, op, card);
+				expect(first?.prompt).toBe(expected);
+				expect(first?.prompt).toContain(input.reference);
+				expect(first?.prompt).toContain(ledger.decisions[0].versions[0].content);
+				expect(first?.prompt).toContain("校对目录。");
+				expect(card.prompt).toBe("校对目录。");
+				expect(() => first?.checkHanded(card.prompt)).toThrow("不符");
+				expect(() => first?.checkHanded(expected)).not.toThrow();
 				entered.resolve();
 				await release.promise;
 				trial.assertStart(task.workspaceId, task.taskId, op, card);
@@ -275,7 +435,7 @@ async function recordLaunch(id: string, operationId: string) {
 		workspaceId: task.workspaceId,
 		workspacePath: root,
 		taskId: id,
-		taskIncarnationCreatedAtEpochMs: 5,
+		taskIncarnationCreatedAtEpochMs: task.taskCreatedAt,
 		acceptedAtEpochMs: 6,
 		startRequested: true,
 		acceptedStartRequest: { taskId: id },
@@ -303,7 +463,7 @@ it("启动恢复跳过受管意图，普通卡仍可恢复", async () => {
 	const operationId = randomUUID();
 	const entered = deferred<void>();
 	for (const id of [task.taskId, "ordinary"]) await recordLaunch(id, operationId);
-	const restored = await readBacklogTaskStartReadinessOperation(task.workspaceId, task.taskId, 5);
+	const restored = await readBacklogTaskStartReadinessOperation(task.workspaceId, task.taskId, task.taskCreatedAt);
 	expect(restored?.acceptedRequestOriginEvidence.verifiedChairOperation).toBe(operationId);
 	const scope = vi.fn(async () => ({ workspaceId: task.workspaceId, workspacePath: root }));
 	const recovery = createBacklogTaskStartReadinessRecovery({
@@ -432,13 +592,20 @@ it("重签只能沿用原委托，跨进程重读不自动取得主持权", asyn
 	await trial.attach(proof, input);
 	const ready = vi.fn<(admin: ChairAdministration) => void>();
 	const options = {
-		task,
-		creator,
+		task: { ...task, instanceId: admin.instanceId },
+		creator: { ...creator, instanceId: admin.instanceId },
 		isCurrent: (id: string) => id === ready.mock.calls[0][0].current(),
 		hostingReady: () => true,
 		serialize: <T>(run: () => Promise<T>) => run(),
 		live: () => null,
 	};
+	for (const key of ["task", "creator"] as const) {
+		const foreign = { ...options, [key]: { ...options[key], instanceId: "foreign" } };
+		await expect(
+			installChair({ workspaceId: task.workspaceId, ready, trial: foreign }, async () => {}),
+		).rejects.toThrow();
+	}
+	expect(ready).not.toHaveBeenCalled();
 	const next = await installChair({ workspaceId: task.workspaceId, ready, trial: options }, async () => {});
 	if (!next.trial) throw Error("试用未恢复");
 	expect(() => next.authorized(proof)).toThrow();
@@ -471,7 +638,7 @@ it("仅原试用请求确证尚未拉起时允许重签重新首启，不凭未�
 	const id = randomUUID();
 	const db = openTrialDatabase(admin.instanceId);
 	try {
-		trial.reserveStart(db, id);
+		trial.reserveStart(db, id, card.prompt);
 		db.prepare("UPDATE delegations SET started=-1 WHERE id=?").run(input.delegationId);
 	} finally {
 		db.close();
@@ -518,6 +685,245 @@ it("未入队和丢回执分开，只有前者解除同文禁重发", async () =
 	await expect(trial.assertMessage(task.workspaceId, task.taskId, "第二条")).rejects.toThrow("原回执");
 });
 
+async function pendingRevision() {
+	const enqueue = vi.fn<Parameters<typeof installChair>[1]>().mockResolvedValue(undefined);
+	const { admin, trial, proof, input, renew } = await fixture(enqueue);
+	const storage = createRecordsStorage(join(root, "intent"));
+	const { board } = await previewStorage(root, admin.instanceId);
+	const read = async () => loadDecisionLedger(storage, (await loadUtteranceIndex(storage)).utterances);
+	const original = (await read()).decisions[0];
+	input.reference = original.versions[0].reference;
+	input.initialReceived.mockResolvedValue(false);
+	await trial.attach(proof, input);
+	const db = openTrialDatabase(admin.instanceId);
+	try {
+		db.prepare("UPDATE delegations SET started=1 WHERE id=?").run(input.delegationId);
+	} finally {
+		db.close();
+	}
+	const launched = { columns: [{ id: "in_progress", cards: [card] }] };
+	source.board.mockResolvedValue(launched);
+	source.state.mockResolvedValue({ board: launched, sessions: {} });
+	await declareTaskDecisionDependencies(storage, read, task, [input.reference]);
+	const connect = (credential: Credential) => {
+		const authority = admin.local(credential, { ownerAvailable: async () => true, verifyReporter: async () => null });
+		authority.host.listWorkspaces = async () => [{ workspaceId: task.workspaceId, repoPath: root }];
+		authority.host.listSessions = async () => [];
+		return new LocalControl(storage, authority, 2000, root);
+	};
+	const control = connect(proof);
+	await control.bind(input.delegationId, task, input.reference);
+	const id = randomUUID();
+	const text = "只核对封面的日期。";
+	await board.record({
+		text,
+		inputId: id,
+		browserSessionId: "demo",
+		composed: false,
+		inputStatus: "received",
+		recordedAt: Date.now(),
+	});
+	await control.reserve(id, text, input.reference, Date.now());
+	const apply = () => control.apply(id, text, { kind: "revise", quote: text }, admin.instanceId);
+	input.initialReceived.mockRejectedValueOnce(new Error("回执未读到"));
+	expect(await apply()).toBe(`${original.decisionId}@2`);
+	expect((await read()).decisions[0].currentVersion).toBe(2);
+	await control.onInitialReceipt();
+	expect(enqueue).not.toHaveBeenCalled();
+	expect((await control.read()).inputs[0].awaitingInitialFor).toBe(input.delegationId);
+	const pending = findPendingDecisionChanges(await read(), (await loadTaskDecisionDependencies(storage)).dependencies);
+	const notification = buildMissingNotifications(pending, [], new Date())[0];
+	const key = `user-intent-${notification.notificationId}-1`;
+	const reconnect = async () => {
+		await trial.suspend();
+		const fresh = renew();
+		input.initialReceived.mockResolvedValue(true);
+		await trial.attach(fresh, input);
+		return connect(fresh);
+	};
+	return {
+		id,
+		apply,
+		text,
+		control,
+		reconnect,
+		notification,
+		key,
+		enqueue,
+		storage,
+		proof,
+		trial,
+		admin,
+		input,
+		board,
+	};
+}
+
+it("首发前改口先保存，重签并核实首发后只补第一次通知，巡查失败后可接续", async () => {
+	const { id, control, reconnect, notification, key, text, enqueue, storage, admin } = await pendingRevision();
+	const renewed = await reconnect();
+	const patrol = vi.spyOn(renewed, "patrol").mockRejectedValueOnce(new Error("锁忙"));
+	await renewed.onInitialReceipt();
+	expect(enqueue).not.toHaveBeenCalled();
+	expect((await renewed.read()).inputs[0].awaitingInitialFor).toBeDefined();
+	await Promise.all([renewed.onInitialReceipt(), renewed.onInitialReceipt()]);
+	expect(patrol).toHaveBeenLastCalledWith(id, {
+		task: { ...task, instanceId: admin.instanceId },
+		notificationId: notification.notificationId,
+	});
+	expect(enqueue).toHaveBeenCalledExactlyOnceWith(task, expect.stringContaining(text), key);
+	expect((await loadRevisionNotifications(storage))[0].sendAttempts[0].idempotencyKey).toBe(key);
+	expect((await renewed.read()).inputs[0].awaitingInitialFor).toBeUndefined();
+	await renewed.onInitialReceipt();
+	await control.onInitialReceipt();
+	expect(enqueue).toHaveBeenCalledTimes(1);
+});
+
+it("同任确认只巡查一次，重复输入不触发第二次派送", async () => {
+	const { apply, control, input, enqueue } = await pendingRevision();
+	input.initialReceived.mockResolvedValue(true);
+	await control.onInitialReceipt();
+	await apply();
+	expect(enqueue).toHaveBeenCalledTimes(1);
+});
+
+it.each(["suspend", "unavailable"])("写入投递意图前 %s，重签后仍能按原号首次通知", async (failure) => {
+	const { control, reconnect, input, trial, enqueue, storage, key, text } = await pendingRevision();
+	// 首次读取允许进入巡查。模拟所属端在真正写入投递意图前停写或核验失败。
+	input.initialReceived.mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+		if (failure === "suspend") await trial.suspend();
+		else throw Error("首条回执暂时不可读");
+		return true;
+	});
+	await control.onInitialReceipt();
+	expect((await loadRevisionNotifications(storage))[0].sendAttempts).toEqual([]);
+	expect((await control.read()).inputs[0].awaitingInitialFor).toBe(input.delegationId);
+	expect(await trial.readDeliveries()).toEqual([]);
+	expect(enqueue).not.toHaveBeenCalled();
+	const renewed = await reconnect();
+	await renewed.onInitialReceipt();
+	await renewed.onInitialReceipt();
+	expect(enqueue).toHaveBeenCalledExactlyOnceWith(task, expect.stringContaining(text), key);
+});
+
+it("已写入投递意图但入队结果未知，重签后只核对旧号", async () => {
+	const { control, reconnect, input, trial, enqueue, storage, key } = await pendingRevision();
+	input.initialReceived.mockResolvedValue(true);
+	enqueue.mockRejectedValueOnce(Error("入队回执丢失"));
+	await control.onInitialReceipt();
+	expect((await loadRevisionNotifications(storage))[0].sendAttempts).toEqual([]);
+	expect(await trial.readDeliveries()).toMatchObject([{ deliveryId: key, status: "unknown" }]);
+	const renewed = await reconnect();
+	await renewed.onInitialReceipt();
+	await renewed.onInitialReceipt();
+	expect((await renewed.read()).inputs[0].awaitingInitialFor).toBeUndefined();
+	expect(await trial.readDeliveries()).toMatchObject([{ deliveryId: key, status: "unknown" }]);
+	expect(enqueue).toHaveBeenCalledTimes(1);
+});
+
+it("读取首发回执时再次改口，不等下轮定时观察就处理最新版本", async () => {
+	const { control, input, board, admin, enqueue, notification } = await pendingRevision();
+	const entered = deferred<void>();
+	const release = deferred<boolean>();
+	input.initialReceived.mockResolvedValue(true).mockImplementationOnce(() => {
+		entered.resolve();
+		return release.promise;
+	});
+	const observing = control.onInitialReceipt();
+	await entered.promise;
+	const id = randomUUID();
+	const text = "改为只核对书脊日期。";
+	await board.record({
+		text,
+		inputId: id,
+		browserSessionId: "demo",
+		composed: false,
+		inputStatus: "received",
+		recordedAt: Date.now(),
+	});
+	await control.reserve(id, text, notification.changedTo, Date.now());
+	const joined = deferred<void>();
+	const check = control.onInitialReceipt.bind(control);
+	vi.spyOn(control, "onInitialReceipt").mockImplementationOnce((fresh) => {
+		joined.resolve();
+		return check(fresh);
+	});
+	const applied = control.apply(id, text, { kind: "revise", quote: text }, admin.instanceId);
+	try {
+		await Promise.race([joined.promise, applied]);
+	} finally {
+		release.resolve(true);
+	}
+	await Promise.all([observing, applied]);
+	expect(enqueue).toHaveBeenCalledTimes(1);
+	expect(enqueue.mock.calls[0][1]).toContain(text);
+	expect(enqueue.mock.calls[0][1]).toContain(`${notification.decisionId}@3`);
+});
+
+it.each(["cancelled", "unknown", "attempt", "queue", "ledger", "old", "foreign"])(
+	"重签时不因等待标记重发 %s",
+	async (kind) => {
+		const { control, reconnect, key, notification, enqueue, storage, proof, trial, admin } = await pendingRevision();
+		const nowIso = new Date().toISOString();
+		if (kind === "cancelled" || kind === "unknown") {
+			const db = openTrialDatabase(admin.instanceId);
+			try {
+				trial.deliveries.reserve(db, key, proof.grant, "旧通知");
+			} finally {
+				db.close();
+			}
+			if (kind === "cancelled") await trial.deliveries.rejected(key);
+		} else if (kind === "attempt") {
+			await appendRevisionNotificationRecords(storage, [
+				notification,
+				{
+					v: 1,
+					recordType: "notification_send_attempted",
+					notificationId: notification.notificationId,
+					idempotencyKey: key,
+					attemptedAt: nowIso,
+					accepted: false,
+					detail: "未接受",
+				},
+			]);
+		} else if (kind === "queue") {
+			await enqueueAgentIdleGatedProgrammaticInjectionIntoQueue({
+				workspaceId: task.workspaceId,
+				enqueue: {
+					taskId: task.taskId,
+					queueEntryId: randomUUID(),
+					text: "旧通知",
+					injectionLedgerIdempotencyKey: key,
+					injectionSource: "chief_of_staff",
+					agentIdleWaitDeadlineAtEpochMs: Date.now() + 60000,
+				},
+			});
+		} else if (kind === "ledger") {
+			await withTaskMessageInjectionLedgerLock(getTaskMessageInjectionLedgerPath(join(root, "state")), async () => ({
+				records: [
+					createPendingTaskMessageInjectionRecord({
+						source: "chief_of_staff",
+						taskId: task.taskId,
+						idempotencyKey: key,
+						promptSha256: sha256Hex("旧通知"),
+						nowIso,
+					}),
+				],
+				result: null,
+			}));
+		} else {
+			const saved = await control.read();
+			if (kind === "old") saved.v = 1;
+			else saved.inputs[0].awaitingInitialFor = randomUUID();
+			await writeJsonFileAtomic(join(root, "local-delegations.json"), saved);
+		}
+		const renewed = await reconnect();
+		await renewed.onInitialReceipt();
+		await renewed.onInitialReceipt();
+		expect(enqueue).not.toHaveBeenCalled();
+	},
+);
+
 it("已取消的改口只在明确重派时用新号重建，旧号、未知和已答复都不能再发", async () => {
 	const enqueue = vi
 		.fn<Parameters<typeof installChair>[1]>()
@@ -525,7 +931,7 @@ it("已取消的改口只在明确重派时用新号重建，旧号、未知和�
 		.mockResolvedValue(undefined);
 	const { admin, api, trial, proof, input, renew } = await fixture(enqueue);
 	const storage = createRecordsStorage(join(root, "intent"));
-	const { board } = await previewStorage(root);
+	const { board } = await previewStorage(root, admin.instanceId);
 	const read = async () => loadDecisionLedger(storage, (await loadUtteranceIndex(storage)).utterances);
 	const original = (await read()).decisions[0];
 	input.reference = original.versions[0].reference;
@@ -585,6 +991,9 @@ it("已取消的改口只在明确重派时用新号重建，旧号、未知和�
 				text: body,
 				idempotencyKey: id,
 			});
+	input.initialReceived.mockResolvedValueOnce(false);
+	await dispatch(proof);
+	expect(enqueue).not.toHaveBeenCalled();
 	await dispatch(proof);
 	expect(enqueue).toHaveBeenCalledTimes(1);
 	expect(await trial.readDeliveries()).toMatchObject([

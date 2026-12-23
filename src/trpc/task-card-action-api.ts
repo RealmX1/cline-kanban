@@ -211,7 +211,7 @@ export interface CreateTaskCardActionApiDependencies {
 		taskId: string,
 		operationId?: string,
 		card?: RuntimeBoardCard,
-	) => { previousStart?: string } | undefined;
+	) => { previousStart?: string; prompt: string; checkHanded: (actual: string) => void } | undefined;
 	// 永久删除丢弃排队 prompt 之后，让出队引擎刷新缓存并重发投影。
 	onQueuedTaskPromptDeliveriesDiscardedForPermanentlyDeletedTaskCards?: (
 		workspaceId: string,
@@ -1758,6 +1758,11 @@ export function createTaskCardActionApi(
 					: null;
 				if (readinessWorktree?.ok)
 					await revalidateReadiness(initialFound.taskCard, initialFound.boardColumnId, readinessWorktree.path);
+				if (trialStart) {
+					if (!readinessOperation) throw new TRPCError({ code: "CONFLICT", message: "无法核实首启记录。" });
+					// 准备工作树可能耗时。只对试用原卡在移列前再核一次当任授权和当前决定。
+					await beforeAgentProcessLaunch?.();
+				}
 				// 先移列、再起会话：与浏览器一致，也守住「backlog 单向」——启动失败后卡留在 in_progress，
 				// 会话状态与错误保持可见，而不是悄悄回到 backlog 像从没点过。
 				const movement = await mutateWorkspaceState<{
@@ -1990,9 +1995,13 @@ export function createTaskCardActionApi(
 						startedAgentSessionSummary: null,
 					});
 				}
+				// 试用首轮只影响本次启动参数及其确认依据。原题面、附件、启动复核指纹与后续续接均不改写。
+				const launchCard = trialStart
+					? { ...foundAfterMovement.taskCard, prompt: trialStart.prompt }
+					: foundAfterMovement.taskCard;
 				const started = await startTaskSessionReportingFailure(
 					workspaceScope,
-					foundAfterMovement.taskCard,
+					launchCard,
 					{ agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn },
 					"Could not start task session.",
 					readinessOperation
@@ -2046,7 +2055,7 @@ export function createTaskCardActionApi(
 								readinessOperation.review.phase = "launching";
 								readinessOperation.launchingSessionSnapshot = launchingSummary;
 								const rawInitialPromptText = (
-									buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? ""
+									buildTaskSessionStartRequestFromBoardCard(launchCard).prompt ?? ""
 								).trim();
 								const handedStartupPromptText = launchContext?.startupPromptTextAsHandedToAgent?.trim() ?? "";
 								readinessOperation.launchedWithoutInitialPrompt =
@@ -2060,6 +2069,7 @@ export function createTaskCardActionApi(
 								readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs = Date.now();
 								readinessOperation.agentProcessLaunchConfirmedAtEpochMs = undefined;
 								try {
+									trialStart?.checkHanded(handedStartupPromptText);
 									await writeBacklogTaskStartReadinessOperation(readinessOperation);
 									await beforeAgentProcessLaunch?.();
 									const immediatelyBeforeLaunch =

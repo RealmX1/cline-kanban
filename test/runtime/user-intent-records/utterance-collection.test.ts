@@ -259,6 +259,22 @@ it("投递归档缺失时只排除带完整固定声明的会话回报，保留�
 	expect(result.utterances.map((entry) => entry.messageId)).toEqual(["quote", "similar"]);
 });
 
+it.each(["全局 Agent 试用", "助理试用"])("%s 首轮追加的决定即使缺投递记录也不重复收为本人输入", (label) => {
+	const body = "只检查封面。";
+	const text = `${body}\n\n## ${label}的现行要求\n依据 D-abcd@2\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\n\n只检查目录。`;
+	const first = prompt({ text });
+	expect(matchesTaskPrompt(first, body, 1)).toBe(true);
+	expect(matchesTaskPrompt(first, "其他卡", 1)).toBe(false);
+	const inputs = [first, prompt({ text: "只检查目录。", startLine: 2, messageId: "later" })];
+	const result = classifySessionUserInputs(inputs, context({ firstInputMatchesTaskPrompt: true }));
+	expect(result.utterances.map((u) => u.messageId)).toEqual(["later"]);
+	const typed = classifySessionUserInputs(
+		[first],
+		context({ firstInputMatchesTaskPrompt: true, taskCreatedByHumanUser: true }),
+	);
+	expect(typed.utterances.map(userWrittenWholeText)).toEqual([body]);
+});
+
 it("带图题面核对正文，路径头和启动前复核修订不能当引文", () => {
 	const body = "绘制图表";
 	const header = "Attached reference images:\r\n1. /fixture/example.png\r\n\r\nTask:\r\n";
@@ -698,6 +714,31 @@ it("程序片段隔开的整句、分散在题面和回答里的额度数字都�
 	);
 	expect(result.excludedCounts.contains_quota_information).toBe(2);
 	expect(result.utterances).toEqual([]);
+});
+
+it("带工作区和计划模式的试用首轮只收本人题面，复核修订与临时要求保留在程序范围内", () => {
+	const body = "核对展台标牌。";
+	const suffix =
+		"\n\n## 全局 Agent 试用的现行要求\n依据 D-abcd@3\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\n\n重点看编号。";
+	const revision = "\n\n## 启动前复核修订\n来源：开启复核 sample\n另行确认。";
+	const prefix = `/plan /inspect\n# Kanban Task Workspace\n\n指导${suffix}\n\n# Task\nAttached reference images:\n1. /fixture/note.png\n\nTask:\n`;
+	for (const extra of ["", revision]) {
+		const input = prompt({ text: (prefix + body + extra + suffix).replaceAll("\n", "\r\n") });
+		expect(matchesTaskPrompt(input, body + extra, 0)).toBe(true);
+		expect(matchesTaskPrompt(input, "其他题面", 0)).toBe(false);
+		for (const human of [true, false]) {
+			const result = classifySessionUserInputs(
+				[input],
+				context({ agent: "antigravity", firstInputMatchesTaskPrompt: true, taskCreatedByHumanUser: human }),
+			);
+			expect(result.utterances.map(userWrittenWholeText)).toEqual(human ? [body] : []);
+			if (human) {
+				const item = result.utterances[0] ?? null;
+				expect(verifyQuoteAgainstUtterance(item, "重点看编号").verified).toBe(false);
+				expect(verifyQuoteAgainstUtterance(item, body).verified).toBe(true);
+			}
+		}
+	}
 });
 
 it("提升的命令、工作区、图片路径及复核修订都不属于本人题面，原文坐标保留", () => {
