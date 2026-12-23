@@ -300,6 +300,7 @@ export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	owningKanbanRuntimeCodeVersion: z.string(),
 	supportsTaskVisualizationRead: z.boolean().optional(),
 	supportsTaskEvidenceSearch: z.boolean().optional(),
+	supportsTaskEvidenceFilter: z.boolean().optional(),
 	grantId: z.string(),
 	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 	acceptsNewTasksFromPeerInstances: z.boolean(),

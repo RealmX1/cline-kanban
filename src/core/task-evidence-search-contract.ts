@@ -1,9 +1,15 @@
 import { z } from "zod";
 
+const taskFilterSchema = z.object({
+	mode: z.enum(["only", "exclude"]),
+	taskId: z.string().trim().min(1).max(128),
+});
+
 export const evidenceQuerySchema = z.object({
 	query: z.string().trim().min(1).max(512),
 	includeToolOutput: z.boolean().default(false),
 	limit: z.number().int().positive().max(20).default(5),
+	taskFilter: taskFilterSchema.optional(),
 });
 
 export const taskEvidenceSearchSchema = evidenceQuerySchema
@@ -48,6 +54,8 @@ export const workspaceEvidenceSchema = z.object({
 	cards: z.number(),
 	sessions: z.number(),
 	indexed: z.number(),
+	reusedSessions: z.number().int().nonnegative().optional(),
+	pendingSessions: z.number().int().nonnegative().optional(),
 	gaps: z.array(z.string()),
 	notices: z.array(z.string()).optional(),
 });
@@ -55,6 +63,7 @@ export const evidenceResultSchema = z.object({
 	scope: z.enum(["same_repository", "selected_projects", "all_projects"]),
 	coverageStatus: z.enum(["complete", "partial", "unavailable"]),
 	includeToolOutput: z.boolean(),
+	taskFilter: taskFilterSchema.optional(),
 	coverage: z.array(
 		workspaceEvidenceSchema.omit({ hits: true }).extend({
 			workspaceId: z.string(),
@@ -67,6 +76,9 @@ export const evidenceResultSchema = z.object({
 	hits: z.array(evidenceHitSchema.extend({ workspaceId: z.string() })),
 });
 export type EvidenceQuery = z.infer<typeof evidenceQuerySchema>;
+export function matchesTaskFilter(id: string, filter: EvidenceQuery["taskFilter"]): boolean {
+	return !filter || (filter.mode === "only" ? id === filter.taskId : id !== filter.taskId);
+}
 export type TaskEvidenceSearch = z.infer<typeof taskEvidenceSearchSchema>;
 export type EvidenceHit = z.infer<typeof evidenceHitSchema>;
 export type WorkspaceEvidence = z.infer<typeof workspaceEvidenceSchema>;

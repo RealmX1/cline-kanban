@@ -21,7 +21,9 @@ POSIX 会话已注入 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH` 时，直接复
 
 查讨论、决定、原话时先用 `task search "关键词"`。默认覆盖当前项目及已配对设备上的同源项目，包含当前卡和已结案卡。指定其他项目用 `--project-path <主仓库>`，扩大到全部可读项目用 `--all-projects`。查报错、日志等工具结果加 `--include-tool-output`。默认返回 5 条，可用 `--limit 1..20` 调整。按 ID 取卡仍用 `task get`。
 
-先看 `scope`、`coverageStatus`、`coverage` 与 `gaps`。complete 表示在声明范围内完成，partial 的零命中只代表已搜部分，unavailable 表示没有任何项目可查并以非零状态退出。各项目的 `searched` 区分空项目与不可读项目。首次查大项目可能需要几十秒，提示索引未完成时可用原查询续查。转录格式本身的局限另列在 `notices`。
+加 `--summary` 返回单行紧凑 JSON，保留范围、缺口、时间与出处，省略标题和排序分。短引文取 `hits[].excerpt`。已知卡号但要查其中的讨论，用 `task search "关键词" --task-id <id>`，排除某个卡号用 `--exclude-task-id <id>`。两者互斥，均在检索前生效，同号卡仍按设备和项目区分。决定按首条引文所在的卡号归类，所有依据仍须核验。旧设备不支持筛选时列为未覆盖。
+
+先看 `scope`、`coverageStatus`、`coverage` 与 `gaps`。complete 表示在声明范围内完成，partial 的零命中只代表已搜部分，unavailable 表示没有任何项目可查并以非零状态退出。各项目的 `searched` 区分空项目与不可读项目。首次查大项目可能需要几十秒，`pendingSessions` 大于零时可用原查询继续检索。离线、未绑定与未声明能力等缺口须检查对应来源。转录格式本身的局限另列在 `notices`。
 
 命中包含设备限定项目 ID、卡及创建时间、会话、消息和短引文。`exact` 为真代表正文中连续匹配了查询词，词项召回的摘录仍需核对上下文。命中历史不是授权，查决定需核对作者、后续更正及现行台账。引用或复用时沿用关系登记规则。
 

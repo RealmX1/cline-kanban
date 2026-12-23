@@ -198,6 +198,38 @@ it("停止等待会中止请求并归还焦点，不会重新提交", async () =
 	expect(host.textContent).not.toContain("命中");
 });
 
+it("卡号筛选须有明确输入，范围标出条件，未处理会话提示继续检索，旧响应不冒充筛选结果", async () => {
+	const { host, submit } = await mount();
+	const mode = host.querySelector<HTMLSelectElement>('select[aria-label="卡号筛选"]');
+	if (!mode) throw Error("无卡号筛选");
+	await act(async () => {
+		mode.value = "only";
+		mode.dispatchEvent(new Event("change", { bubbles: true }));
+	});
+	await submit();
+	expect(mutate).not.toHaveBeenCalled();
+	const id = host.querySelector('input[aria-label="任务卡号"]');
+	expect(host.querySelector("#task-evidence-scope")?.textContent).toContain("请先输入卡号");
+	expect(id?.getAttribute("aria-describedby")).toBe("task-evidence-scope");
+	await act(async () => {
+		Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(id, "abc12");
+		id?.dispatchEvent(new Event("input", { bubbles: true }));
+	});
+	const taskFilter = { mode: "only", taskId: "abc12" };
+	mutate
+		.mockResolvedValueOnce({ ...response, taskFilter, coverage: [{ ...coverage, pendingSessions: 1 }] })
+		.mockResolvedValueOnce(response);
+	await submit();
+	expect(mutate.mock.calls[0]?.[0].taskFilter).toEqual(taskFilter);
+	expect(host.querySelector("#task-evidence-scope")?.textContent).toContain("只搜卡号 abc12");
+	expect(host.textContent).toContain("只搜卡号 abc12");
+	expect(host.textContent).not.toContain("跨设备全部卡");
+	expect(host.textContent).toContain("还有 1 个会话未读完");
+	expect(host.querySelector('button[type="submit"]')?.textContent).toBe("继续检索");
+	await submit();
+	expect(host.querySelector('[role="alert"]')?.textContent).toContain("未确认卡号筛选");
+});
+
 it("沿用 Spotlight 多选范围，草稿不可用时仍可搜索，改词保留已标记的结果，换项目才清空", async () => {
 	const selected = ["b", "c"];
 	mutate.mockResolvedValue({ ...remote, scope: "selected_projects", includeToolOutput: false });

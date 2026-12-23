@@ -11,6 +11,8 @@ import {
 	listWorkspaceIndexEntries,
 	readRegisteredWorkspaceBoardAndSessionsReadOnly,
 } from "../../../src/state/workspace-state";
+import { TaskEvidenceIndex } from "../../../src/task-indexing-support/task-evidence-index";
+import { createDecisionReader } from "../../../src/task-indexing-support/workspace-decision-evidence";
 import { createWorkspaceEvidenceSearch } from "../../../src/task-indexing-support/workspace-evidence-search";
 
 vi.mock("../../../src/state/workspace-state", () => ({
@@ -21,6 +23,7 @@ vi.mock("../../../src/agent-session-history/task-conversation-history-page", () 
 	loadTaskConversationHistoryPage: vi.fn(),
 }));
 vi.mock("../../../src/task-indexing-support/workspace-decision-evidence", () => ({
+	createDecisionReader: () => async () => null,
 	mergeWorkspaceDecisions: async (
 		_id: string,
 		_cards: unknown,
@@ -80,6 +83,96 @@ afterEach(async () => {
 });
 
 describe("项目会话证据索引", () => {
+	it("卡号筛选在读取原文与截取前生效，不清除其他会话缓存或混入已排除的命中", async () => {
+		workspace(3);
+		const one = await search("a", { ...query, taskFilter: { mode: "only", taskId: "bcd23" } });
+		expect(one.cards).toBe(1);
+		expect(one.sessions).toBe(1);
+		expect(one.hits.map((hit) => hit.taskId)).toEqual(["bcd23"]);
+		expect(read).toHaveBeenCalledTimes(1);
+		const other = await search("a", { ...query, taskFilter: { mode: "exclude", taskId: "bcd23" } });
+		expect(other.hits.map((hit) => hit.taskId).sort()).toEqual(["abc12", "cde34"]);
+		expect(read).toHaveBeenCalledTimes(3);
+		read.mockResolvedValue({ ...page([]), deltaMode: "unchanged" });
+		const all = await search("a", query);
+		expect(all.reusedSessions).toBe(3);
+		expect(all.hits).toHaveLength(3);
+		const missing = await search("a", { ...query, taskFilter: { mode: "only", taskId: "missing" } });
+		expect(missing).toMatchObject({ cards: 0, sessions: 0, hits: [] });
+	});
+	it("两个常用项目可跨 15 分钟复用，批量和工具搜索不延长寿命或抢占名额，2 小时后回收", async () => {
+		workspace();
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const direct = { retain: true, readDecisions: createDecisionReader() };
+		try {
+			for (const id of ["a", "b", "c"]) await search(id, query, undefined, undefined, direct);
+			await search("a", { ...query, includeToolOutput: true }, undefined, undefined, direct);
+			await search("d", query);
+			await vi.advanceTimersByTimeAsync(16 * 60000);
+			read.mockImplementation(async ({ request }) =>
+				request.afterSnapshotCursor ? { ...page([]), deltaMode: "unchanged" } : evidence,
+			);
+			for (const id of ["a", "d"]) expect((await search(id, query)).reusedSessions).toBe(0);
+			for (const id of ["b", "c"]) expect((await search(id, query)).reusedSessions).toBe(1);
+			expect((await search("a", { ...query, includeToolOutput: true })).reusedSessions).toBe(0);
+			await vi.advanceTimersByTimeAsync(105 * 60000);
+			expect((await search("c", query)).reusedSessions).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it("超出临时库空间预算时不保留额外索引，超大单库不会清空另一个项目", async () => {
+		workspace();
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const direct = { retain: true, readDecisions: createDecisionReader() };
+		const bytes = vi.spyOn(TaskEvidenceIndex.prototype, "sizeBytes", "get").mockReturnValue(70 * 1024 * 1024);
+		try {
+			for (const id of ["a", "b"]) await search(id, query, undefined, undefined, direct);
+			bytes.mockReturnValueOnce(150 * 1024 * 1024);
+			await search("c", query, undefined, undefined, direct);
+			await vi.advanceTimersByTimeAsync(20 * 60000);
+			read.mockImplementation(async ({ request }) =>
+				request.afterSnapshotCursor ? { ...page([]), deltaMode: "unchanged" } : evidence,
+			);
+			for (const id of ["a", "c"]) expect((await search(id, query)).reusedSessions).toBe(0);
+			expect((await search("b", query)).reusedSessions).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it("两个慢会话轮流超时也不会阻止第三条会话，单卡短符号和词项查询均可独立命中", async () => {
+		workspace(3);
+		const now = vi.spyOn(Date, "now").mockReturnValue(0);
+		const slow = async () => {
+			now.mockReturnValue(Date.now() + 101);
+			return page([], "more");
+		};
+		read.mockImplementationOnce(slow).mockImplementationOnce(slow);
+		for (const deadline of [100, 201]) expect((await search("a", query, deadline)).pendingSessions).toBe(3);
+		read.mockResolvedValue(page([{ id: "msg", role: "user", createdAt: 2, content: "AI 查卡 #1 案例" }]));
+		const result = await search("a", query, 500);
+		const firstThree = read.mock.calls.slice(0, 3).map(([input]) => input.request.workspaceTaskId);
+		expect(new Set(firstThree).size).toBe(3);
+		expect(result.indexed).toBe(3);
+		for (const q of ["#1", "AI", "查卡", "AI 案例"]) {
+			const scoped = await search("a", { ...query, query: q, taskFilter: { mode: "only", taskId: "abc12" } }, 600);
+			expect(scoped.hits.map((h) => h.taskId)).toEqual(["abc12"]);
+		}
+	});
+	it("分页未读完的会话下一轮让出位置，未完成数只包括未处理的会话", async () => {
+		workspace(2);
+		const now = vi.spyOn(Date, "now").mockReturnValue(0);
+		read.mockImplementationOnce(async () => {
+			now.mockReturnValue(101);
+			return page([], "more");
+		});
+		const result = await search("a", query, 100);
+		expect(result.pendingSessions).toBe(2);
+		const blocked = read.mock.calls[0][0].request.workspaceTaskId;
+		now.mockReturnValue(102);
+		expect((await search("a", query, 500)).pendingSessions).toBe(0);
+		expect(read.mock.calls[1][0].request.workspaceTaskId).not.toBe(blocked);
+	});
 	it("已登记但未初始化的空项目可读，投影缺失仍拒绝", async () => {
 		const snapshot = { commitId: null, board: null, sessions: {} };
 		vi.mocked(readRegisteredWorkspaceBoardAndSessionsReadOnly)

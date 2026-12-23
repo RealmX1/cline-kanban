@@ -1,5 +1,5 @@
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../core/api-contract";
-import type { EvidenceQuery, WorkspaceEvidence } from "../core/task-evidence-search-contract";
+import { type EvidenceQuery, matchesTaskFilter, type WorkspaceEvidence } from "../core/task-evidence-search-contract";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
 import { decisionChangeRecordSchema, projectDecisionLedger } from "../user-intent-records/decision-ledger";
 import {
@@ -94,6 +94,8 @@ export async function mergeWorkspaceDecisions(
 			const source = refs[0];
 			const timestamp = Date.parse(entry.recordedAt);
 			if (!source || refs.some((ref) => !ref) || !Number.isFinite(timestamp)) continue;
+			// 全部依据仍需核验，结果按首条引文的所属卡归类。
+			if (!matchesTaskFilter(source.card.id, query.taskFilter)) continue;
 			index ??= new TaskEvidenceIndex();
 			index.replace(
 				version.reference,

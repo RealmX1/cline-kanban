@@ -84,6 +84,7 @@ async function findFreeLoopbackPort(): Promise<number> {
 interface CliResult {
 	exitCode: number | null;
 	json: Record<string, unknown>;
+	lineCount: number;
 }
 
 interface IsolatedInstance {
@@ -183,7 +184,11 @@ async function startIsolatedInstance(packagedCli?: string, captureInput = false)
 	): Promise<CliResult> => {
 		const { exitCode, stdout, stderr } = await runCli(args, extraEnvironment);
 		try {
-			return { exitCode, json: JSON.parse(stdout) as Record<string, unknown> };
+			return {
+				exitCode,
+				json: JSON.parse(stdout) as Record<string, unknown>,
+				lineCount: stdout.trim().split("\n").length,
+			};
 		} catch {
 			throw new Error(`CLI 输出不是 JSON：kanban ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
 		}
@@ -1450,6 +1455,7 @@ describe(
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
 				supportsTaskEvidenceSearch: true,
+				supportsTaskEvidenceFilter: true,
 				defaultAgentId: "claude",
 				installedAgentIds: expect.arrayContaining(["claude"]),
 			});
@@ -1466,6 +1472,54 @@ describe(
 					}),
 				]),
 			});
+			const filtered = await accessor.cli(
+				"task",
+				"search",
+				"来访实例改的标题",
+				"--all-projects",
+				"--task-id",
+				owningTaskId,
+				"--summary",
+			);
+			expect(filtered.exitCode).toBe(0);
+			expect(filtered.lineCount).toBe(1);
+			expect(filtered.json).toMatchObject({
+				ok: true,
+				scope: "all_projects",
+				taskFilter: { mode: "only", taskId: owningTaskId },
+				hits: expect.arrayContaining([
+					expect.objectContaining({ taskId: owningTaskId, excerpt: expect.stringContaining("来访实例改的标题") }),
+				]),
+			});
+			const filteredHits = (filtered.json as { hits: Array<Record<string, unknown>> }).hits;
+			expect(
+				filteredHits.every((hit) => hit.taskId === owningTaskId && !("title" in hit) && !("score" in hit)),
+			).toBe(true);
+			const excluded = await accessor.cli(
+				"task",
+				"search",
+				"来访实例改的标题",
+				"--all-projects",
+				"--exclude-task-id",
+				owningTaskId,
+			);
+			expect(excluded.json).toMatchObject({ ok: true, taskFilter: { mode: "exclude", taskId: owningTaskId } });
+			expect(
+				(excluded.json as { hits: Array<{ taskId: string }> }).hits.some((hit) => hit.taskId === owningTaskId),
+			).toBe(false);
+			const conflict = await accessor.cli(
+				"task",
+				"search",
+				"证据",
+				"--task-id",
+				"abc12",
+				"--exclude-task-id",
+				"bcd23",
+				"--summary",
+			);
+			expect(conflict.exitCode).toBe(1);
+			expect(conflict.lineCount).toBe(1);
+			expect(conflict.json).toMatchObject({ ok: false, error: expect.stringContaining("互斥") });
 			const createFromWebUi = async (idempotencyKey: string) =>
 				(
 					(await (
