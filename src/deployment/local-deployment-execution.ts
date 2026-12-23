@@ -57,6 +57,11 @@ import {
 	publicationPredecessorIsCurrent,
 } from "./local-redeployment-publication-predecessor";
 import {
+	assertNoDeploymentTrainConflict,
+	currentTrainRefusal,
+	trainRefusalAction,
+} from "./local-redeployment-train-gate";
+import {
 	readLocalRedeploymentBackgroundValidationStatus,
 	readLocalRedeploymentFullValidationObservation,
 } from "./local-redeployment-validation";
@@ -889,7 +894,7 @@ async function readPreparedLocalRedeploymentAnalysis(
 				deploymentOutcome === "permission_revoked"
 					? "本次执行已有持久撤销"
 					: deploymentOutcome === "human_decision_required"
-						? deploymentIdentityAction
+						? (trainRefusalAction(businessResult?.error) ?? deploymentIdentityAction)
 						: (preflight?.recoveryCondition ??
 							(blockingFailure.success ? blockingFailure.data.recoveryCondition : null) ??
 							businessResult?.error ??
@@ -1085,7 +1090,7 @@ async function executeOneStage(
 	const publicationBudget = publication
 		? await readLocalDeploymentTargetStageRecoveryBudget(record.manifest, stage.stage)
 		: undefined;
-	let recoveringChangedPredecessor = false;
+	let recoveringPublicationRefusal = false;
 	if (stage.readOnlyRecoveryEvidenceObservationCommand) {
 		readOnlyRecoveryEvidenceSha256 = "unavailable";
 		const outputDirectory = join(
@@ -1114,7 +1119,7 @@ async function executeOneStage(
 				/^[a-f0-9]{64}$/u.test(observation.evidenceSha256)
 			) {
 				readOnlyRecoveryEvidenceSha256 = observation.evidenceSha256;
-				recoveringChangedPredecessor =
+				recoveringPublicationRefusal =
 					publication &&
 					"publicationPredecessorRecovery" in observation &&
 					observation.publicationPredecessorRecovery === true;
@@ -1287,13 +1292,14 @@ async function executeOneStage(
 								(await readBoundVersionedRelease(directory, frozen, record.manifest)).previous.sourceCommit
 						: record.manifest.previousDeployedSourceCommit;
 					await assertDeploymentDecisions(frozen.request, previous);
+					await assertNoDeploymentTrainConflict(frozen.request, record.manifest.previousDeployedSourceCommit);
 				} catch (error) {
-					await stopForPublicationIdentityMismatch(
-						directory,
-						error instanceof LocalRedeploymentIdentityMismatch
-							? error.message
-							: "无法核对前一发布版本，请重新准备。",
-					);
+					// 暂时读不到派发或前驱记录时保持待证，不把读错当成持久授权失配。
+					if (error instanceof LocalRedeploymentIdentityMismatch)
+						await stopForPublicationIdentityMismatch(
+							directory,
+							trainRefusalAction(String(error)) ?? error.message,
+						);
 					return false;
 				}
 			}
@@ -1310,20 +1316,23 @@ async function executeOneStage(
 				recoveryEvidenceReady,
 				expectedBudget: publicationBudget,
 				// 观察来自冻结子进程。只在相同预算快照下复读原件、现网及归属，不能只信传回的 ready。
-				revalidateEvidence: recoveringChangedPredecessor
-					? async () => {
-							if (!publicationBudget) return false;
-							const evidence = await observePublicationPredecessorRecovery(
-								directory,
-								publicationBudget,
-								record.manifest,
-							);
-							return (
-								evidence?.recoveryEvidenceReady === true &&
-								evidence.evidenceSha256 === readOnlyRecoveryEvidenceSha256
-							);
-						}
-					: undefined,
+				revalidateEvidence:
+					publication &&
+					(recoveringPublicationRefusal || (publicationBudget?.blockingFailure && recoveryEvidenceReady))
+						? async () => {
+								if (!publicationBudget) return false;
+								const evidence = await observePublicationPredecessorRecovery(
+									directory,
+									publicationBudget,
+									record.manifest,
+								);
+								return evidence === null
+									? !recoveringPublicationRefusal
+									: recoveringPublicationRefusal &&
+											evidence.recoveryEvidenceReady === true &&
+											evidence.evidenceSha256 === readOnlyRecoveryEvidenceSha256;
+							}
+						: undefined,
 			}))
 		)
 			return false;
@@ -1382,7 +1391,7 @@ async function executeOneStage(
 		let humanDecisionRequired = false;
 		let machineEvidencePending = false;
 		let blockingFailure: unknown;
-		let decisionRefusal: string | undefined;
+		let publicationRefusal: string | undefined;
 		try {
 			const reported: unknown = JSON.parse(result.stdout);
 			if (reported !== null && typeof reported === "object") {
@@ -1393,9 +1402,10 @@ async function executeOneStage(
 				if (
 					"error" in reported &&
 					typeof reported.error === "string" &&
-					reported.error.startsWith(DeploymentDecisionRefusal.prefix)
+					(reported.error.startsWith(DeploymentDecisionRefusal.prefix) ||
+						currentTrainRefusal(reported.error) !== null)
 				)
-					decisionRefusal = reported.error;
+					publicationRefusal = reported.error;
 				qualityValidationFailed =
 					result.processWasStarted === true &&
 					reportedFailure &&
@@ -1447,18 +1457,20 @@ async function executeOneStage(
 						attempt,
 						classified.data,
 						deps.releaseRoot,
-						decisionRefusal,
+						publicationRefusal,
 					).catch(() => false))
 				) {
 					// 预留会保留先前的阻塞。未验证发布效果时，不能顺带解除其他恢复路径的失败。
-					if (!publicationBudget?.blockingFailure || recoveringChangedPredecessor)
+					if (!publicationBudget?.blockingFailure || recoveringPublicationRefusal)
 						await completeLocalDeploymentTargetStageAttempt(record.manifest, stage.stage, {
 							executionDirectory: directory,
 							attemptNumber: attempt,
 						});
 					await stopForPublicationIdentityMismatch(
 						directory,
-						decisionRefusal?.slice(DeploymentDecisionRefusal.prefix.length),
+						publicationRefusal &&
+							(trainRefusalAction(publicationRefusal) ??
+								publicationRefusal.slice(DeploymentDecisionRefusal.prefix.length)),
 					);
 					return false;
 				}

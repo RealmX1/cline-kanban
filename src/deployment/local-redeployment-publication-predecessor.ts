@@ -24,6 +24,7 @@ import type {
 	LocalDeploymentBlockingFailure,
 	LocalDeploymentTargetStageRecoveryBudget,
 } from "./local-deployment-target-stage-recovery-budget";
+import { DeploymentDecisionRefusal } from "./local-redeployment-decision-gate";
 import {
 	chooseBoundDeploymentValidationProfile,
 	type FrozenLocalRedeploymentRequest,
@@ -32,6 +33,7 @@ import {
 	readFrozenLocalRedeploymentRequest,
 	resolveLocalRedeploymentCurrentOwner,
 } from "./local-redeployment-preparation";
+import { currentTrainRefusal, trainConflictFromPublicationError } from "./local-redeployment-train-gate";
 
 const stage = "build_publication";
 export const deploymentIdentityAction =
@@ -55,12 +57,18 @@ async function sameRuntimeHome(left: string, right: string) {
 	return left === right || (await realpath(left)) === (await realpath(right));
 }
 
+export async function readPublicationMarkerForTarget(runtimeHomeDirectoryPath: string) {
+	if (!(await sameRuntimeHome(getRuntimeHomePath(), runtimeHomeDirectoryPath)))
+		throw new LocalRedeploymentIdentityMismatch("发布登记目录与目标不一致");
+	return readDeployMarker({ requireValid: true });
+}
 export async function publicationPredecessorIsCurrent(manifest: LocalDeploymentExecutionManifest) {
 	if (manifest.schemaVersion !== 2 || manifest.previousDeploymentId === undefined)
 		throw new LocalRedeploymentIdentityMismatch("缺少发布前驱身份");
-	if (!(await sameRuntimeHome(getRuntimeHomePath(), manifest.runtimeIdentity.runtimeHomeDirectoryPath)))
-		throw new LocalRedeploymentIdentityMismatch("发布登记目录与目标不一致");
-	return matchesPublicationPredecessor(manifest, await readDeployMarker({ requireValid: true }));
+	return matchesPublicationPredecessor(
+		manifest,
+		await readPublicationMarkerForTarget(manifest.runtimeIdentity.runtimeHomeDirectoryPath),
+	);
 }
 
 async function original(path: string): Promise<unknown> {
@@ -159,10 +167,13 @@ export async function provesPublicationPredecessorFailure(
 	attemptNumber: number,
 	failure: LocalDeploymentBlockingFailure,
 	releaseRoot?: string,
-	decisionRefusal?: string,
+	refusal?: string,
 ) {
 	const { manifest } = record;
 	const reference = failure.originalErrorReference;
+	const error = refusal ?? `LocalRedeploymentIdentityMismatch: ${publicationPredecessorChanged}`;
+	const trainConflict = currentTrainRefusal(error) !== null;
+	if (refusal !== undefined && !trainConflict && !refusal.startsWith(DeploymentDecisionRefusal.prefix)) return false;
 	const output = join(directory, "stage-command-originals", stage, `attempt-${attemptNumber}`);
 	const publication = manifest.stages.find((entry) => entry.stage === stage);
 	const events = record.observations.filter(
@@ -199,11 +210,9 @@ export async function provesPublicationPredecessorFailure(
 		terminal.commandOutputDirectory !== output ||
 		terminal.exitCode !== 2 ||
 		record.finishedOutcome !== null ||
-		!(await hasNoPublicationEffects(directory, record, releaseRoot))
+		!(await hasNoPublicationEffects(directory, record, trainConflict ? undefined : releaseRoot))
 	)
 		return false;
-	// 只有当前尝试允许带入本次决定拒绝。历史前驱恢复仍只认固定前驱错误。
-	const error = decisionRefusal ?? `LocalRedeploymentIdentityMismatch: ${publicationPredecessorChanged}`;
 	const command = localDeploymentCommandOriginalSchema
 		.strict()
 		.parse(await original(join(output, "command-result.json")));
@@ -216,6 +225,17 @@ export async function provesPublicationPredecessorFailure(
 		"--stage",
 		stage,
 	];
+	// 列车检查在切版意图之前。即使版本指针尚未变化，发现意图也不能按列车拒绝释放。
+	// 命令原件不含进程代际；旧 PID 仍在或无法探测时，不能断定原命令已退出。
+	if (trainConflict) {
+		if (!command.processId || command.signal !== null || command.backupProgressTimedOut) return false;
+		try {
+			process.kill(command.processId, 0);
+			return false;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
+		}
+	}
 	const report = await original(join(output, "stdout.txt"));
 	const cause = await original(reference);
 	return (
@@ -240,7 +260,10 @@ export async function provesPublicationPredecessorFailure(
 			.strictObject({
 				stage: z.literal(stage),
 				error: z.literal(error),
-				stack: z.string().startsWith(error),
+				stack: z
+					.string()
+					.startsWith(error)
+					.refine((stack) => !trainConflict || stack.split("\n", 1)[0] === error),
 				code: z.null(),
 				syscall: z.null(),
 				sourcePath: z.null(),
@@ -273,6 +296,7 @@ function isPublicationFailureOriginal(budget: LocalDeploymentTargetStageRecovery
 async function observe(
 	directory: string,
 	budget: LocalDeploymentTargetStageRecoveryBudget,
+	trainRefusal: string | undefined,
 	expectedManifest?: LocalDeploymentExecutionManifest,
 ) {
 	const attempt = budget.attempts.at(-1);
@@ -317,8 +341,9 @@ async function observe(
 		intent.recoveryEvidenceSha256 !==
 			localRedeploymentSha256(JSON.stringify([attempt.recoveryEvidenceSha256 ?? "unavailable"])) ||
 		failed.manifest.executionId !== attempt.executionId ||
-		matchesPublicationPredecessor(failed.manifest, marker) ||
-		!(await provesPublicationPredecessorFailure(old, failed, attempt.attemptNumber, failure))
+		// 旧前驱冲突必须已经换代；列车冲突必须仍是同一现网前驱。
+		matchesPublicationPredecessor(failed.manifest, marker) !== (trainRefusal !== undefined) ||
+		!(await provesPublicationPredecessorFailure(old, failed, attempt.attemptNumber, failure, undefined, trainRefusal))
 	)
 		return null;
 
@@ -368,6 +393,7 @@ async function observe(
 			JSON.stringify({
 				failedExecutionId: attempt.executionId,
 				failedAttempt: attempt.attemptNumber,
+				...(trainRefusal ? { trainRefusal, marker } : {}),
 				receipt,
 				distribution: manifest.candidateDistributionSha256,
 			}),
@@ -388,8 +414,10 @@ export async function observePublicationPredecessorRecovery(
 	const cause = await original(failure.originalErrorReference).catch(() => null);
 	const parsed = z.object({ error: z.string() }).safeParse(cause);
 	if (parsed.success && !parsed.data.error.startsWith("LocalRedeploymentIdentityMismatch: ")) return null;
+	const trainRefusal =
+		parsed.success && trainConflictFromPublicationError(parsed.data.error) !== null ? parsed.data.error : undefined;
 	const recovery = await realpath(directory)
-		.then((canonical) => observe(canonical, budget, expectedManifest))
+		.then((canonical) => observe(canonical, budget, trainRefusal, expectedManifest))
 		.catch(() => null);
 	return (
 		recovery ?? {
