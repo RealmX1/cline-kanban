@@ -112,6 +112,8 @@ const env = {
 	NODE_ENV: "development",
 	...process.env,
 	KANBAN_RUNTIME_PORT: String(runtimePort),
+	KANBAN_DISABLE_USER_INTENT_BACKUP: "1",
+ KANBAN_USER_INTENT_RECORDS_STORAGE_ROOT: process.env.KANBAN_USER_INTENT_RECORDS_STORAGE_ROOT ?? join(homedir(), ".cline", "kanban-dev-full-isolated-user-intent-records"),
 	KANBAN_WEB_UI_PORT: String(webUiPort),
 	...(shouldShareRealInterWorkUnitRelationLedger
 		? {}

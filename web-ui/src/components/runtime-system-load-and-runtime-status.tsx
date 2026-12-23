@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
+import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { useRuntimeSystemLoadAndRuntimeStatus } from "@/stores/runtime-system-load-and-runtime-status-store";
 
 const UNAVAILABLE = "暂不可用";
@@ -19,6 +20,39 @@ function formatUptime(seconds: number): string {
 		: hours > 0
 			? `${hours} 小时 ${minutes % 60} 分钟`
 			: `${minutes} 分钟`;
+}
+
+function BackupStatus() {
+	const [status, setStatus] = useState<{ summary: string; warning: boolean } | null>(null);
+	useEffect(() => {
+		let active = true;
+		getRuntimeTrpcClient(null)
+			.runtime.getBackupStatus.query()
+			.then((value) => {
+				if (active) setStatus(value);
+			})
+			.catch(() => {
+				if (active) setStatus({ summary: UNAVAILABLE, warning: true });
+			});
+		return () => {
+			active = false;
+		};
+	}, []);
+	return (
+		<div className="mt-3 border-t border-border pt-3">
+			<p className="mb-1 font-medium">
+				本机台账备份<span className="ml-2 text-xs font-normal text-text-secondary">打开时查询</span>
+			</p>
+			<p
+				className={cn(
+					"whitespace-pre-line text-xs leading-5 break-words",
+					status?.warning ? "text-status-orange" : "text-text-secondary",
+				)}
+			>
+				{status?.summary.split("  ").join("\n") ?? "查询中…"}
+			</p>
+		</div>
+	);
 }
 
 export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: boolean }) {
@@ -80,7 +114,7 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 					sideOffset={6}
 					collisionPadding={12}
 					aria-label="系统负载与运行状态"
-					className="z-50 w-80 max-w-[calc(100vw-24px)] rounded-lg border border-border-bright bg-surface-2 p-4 text-sm text-text-primary"
+					className="z-50 max-h-[var(--radix-popover-content-available-height)] overflow-y-auto w-80 max-w-[calc(100vw-24px)] rounded-lg border border-border-bright bg-surface-2 p-4 text-sm text-text-primary"
 				>
 					<div className="mb-3 flex items-center justify-between gap-3">
 						<h2 className="font-semibold">系统与运行状态</h2>
@@ -126,6 +160,7 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 						{isStale ? "数据已过期，等待更新" : "每 5 秒更新 · 运行 Kanban 的宿主机"}
 					</p>
 					<p className="mt-1 text-xs text-text-secondary">磁盘指数据目录所在卷；内存用量含缓存。</p>
+					<BackupStatus />
 				</Popover.Content>
 			</Popover.Portal>
 		</Popover.Root>

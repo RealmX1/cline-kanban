@@ -6,13 +6,13 @@
 - **决定**：从原话得出的要求，带编号和版本，带状态。
 - **依据**：派出去的卡记着自己依据哪几条决定的哪个版本。决定变了，卡会收到通知，并在提交、推送、远端交回、本机部署之前被拦下，直到它答复。
 
-代码在 `src/user-intent-records/`，命令是 `kanban user-intent …`。全部是查表，不调用模型。没有界面，不做跨设备汇总，也不自动判断「这句话是不是决定」。
+台账代码在 `src/user-intent-records/`，命令是 `kanban user-intent …`。全部是查表，不调用模型。备份状态可在系统概况查看。台账不做跨设备汇总，也不自动判断「这句话是不是决定」。
 
 ## 存在哪里
 
 - 位置：`~/.cline/user-intent-records/`，环境变量 `KANBAN_USER_INTENT_RECORDS_STORAGE_ROOT` 可改到别处。目录权限 0700，文件 0600。
 - 格式：带版本号的纯文本（JSON Lines 和 JSON）。根目录的 `format-version.json` 记格式版本，当前是 1。
-- **这些内容是私密的。只放本机，不进 git、不推远端。** 原话、决定的内容和真实卡片的内容不得出现在会提交的文件或提交说明里；测试数据自己造，测试用独立的存储目录。
+- **明文只放本机。密文可以进私有伴生仓和中转机，绝不进公开仓。** 原话、决定的内容和真实卡片的内容不得出现在会提交的文件或提交说明里；测试数据自己造，测试用独立的存储目录。
 - 记录只追加。已经写下的行不改、不删；更正靠再追加一行。
 
 | 文件 | 内容 | 是不是真源 |
@@ -27,6 +27,63 @@
 | `revision-notifications.jsonl` | 改口通知：建了哪些、发了几次、读到没有 | 是 |
 | `pending-items.jsonl` | 巡检发现的、要让人看见的事 | 是 |
 | `gate/mode.json`、`gate/verdicts.jsonl`、`gate/task-markers/` | 拦截开关、每次裁决、登记过依据的卡的标记 | 标记可由依据登记推出 |
+
+## 加密备份与换机恢复
+
+### 第一次启用
+
+在 macOS 本机独立的「终端」中由本人运行。先把下列路径换成已经配置私有伴生仓的项目主仓绝对路径。需要现有的 Git 和 GitHub 私有性核验权限，未核验通过不会启用。
+
+```sh
+kanban user-intent backup init --repo /path/to/project
+```
+
+1. 暂停剪贴板历史和跨设备同步，再按回车。程序用 age 生成密钥，将恢复私钥放入本机剪贴板，设置隐藏和临时标记。第三方工具可能忽略这些标记。
+2. 直接粘贴到密码管理器的安全条目，确认已保存且换机可取。回到终端按回车，程序清空剪贴板。
+3. 从密码管理器重新复制密钥，回到终端只按回车。程序读取剪贴板并清空，用取回的密钥解开随机测试内容才保存公钥、启用自动备份并立即备份一次。每个确认限时三分钟，取消或异常退出后请检查并清空剪贴板。丢失私钥就无法解密。
+
+私钥不得进入命令行、文件、日志、任何 agent 会话或看板消息。初始化、恢复和中转机启停要求交互式本机终端，拒绝看板、tmux、SSH 及已知 agent 环境。不要在共享屏幕或录制会话中操作。已启用时不会重新生成密钥覆盖现有配置。
+
+### 检查与重试
+
+- 运行时启动及之后每两分钟检查一次。决定变更、依据答复、改口通知、待办或浏览器提交有变化即备份。只有转录原话、收录进度等其他文件变化时，离上一版满四小时再备份。开发实例和 dogfood 默认不自动备份。内容相同不新增版本。手动执行 `kanban user-intent backup run` 可提前备份变化或重试失败项。
+- 打开看板的「系统负载与运行状态」浮层，在「本机台账备份」中查看打开时的结果。命令 `kanban user-intent backup status` 或 `kanban user-intent status` 显示各端上次回读成功时间、是否已收到最近快照和异常。前者加 `--json` 便于监控。snapshot 表示读取或加密失败，private 表示伴生仓核验、传输或回读失败，relay 表示中转机失败，cache 表示缓存损坏，interrupted 表示上一次运行中断。已发布版本的缓存损坏时优先从私有仓找回，未发布的最近版本下轮重新拍摄，无法找回的历史缺口会告警。运行时也会告警。未接入的中转机不计成功。
+- 取快照依次持有依据锁、决定变更锁和底层快照锁，按普通文件原始字节读取，跳过写锁和写入临时文件。释放锁后生成 SHA-256 清单，打包为 tar.gz，用 age 公钥加密。文件名、内容、数量和清单均在密文内。拒绝软链和硬链。未压缩归档上限 128 MiB，单份装甲密文上限 90 MiB。
+- 本机配置、去重摘要、重试队列和密文缓存位于台账目录的同级目录 `user-intent-records.backup/`。工作仓只用于定位并复核已配置的 GitHub 私有伴生仓，使用独立裸仓和专用引用 `refs/kanban-backups/intent/v1`，每个版本只有 `snapshot.age`。按父链保留全部历史，以租约阻止并发覆盖。推送后从空仓回读校验密文。累计密文超过 500 MB 时提示，不自动清理历史。
+- 中转机独立开通。管理员需先准备仅限 SFTP 的写账号、本机别名 `kanban-ledger-writer`、已固定的主机指纹和隔离目录 `/snapshots`，允许上传、同目录改名和回读。恢复机另配只读别名 `kanban-ledger-reader`。SSH 登录身份和 age 恢复密钥分开管理。就绪后由本人运行 `kanban user-intent backup enable-relay`，补传最近快照，之后按顺序上传通过私有仓回读的同一份密文。远端先写临时文件，同目录改名为「时间戳-密文摘要.age」再下载校验。失败下轮先探测已上传的版本，发现远端摘要不符则另存带 retry 的版本，第一份照常运行。用 `kanban user-intent backup disable-relay` 停止后续中转上传，远端历史保留。
+
+### 换机恢复
+
+在已配置同一伴生仓的项目目录执行。先停用恢复机上对目标台账的写入，选择不存在的私有目录。按终端提示从密码管理器复制密钥，只按回车。完整解密并核对清单后才写入临时目录，逐文件重读校验通过后整目录改名。密钥错误、归档损坏、路径不安全或目标已存在均拒绝发布。
+
+```sh
+kanban user-intent backup list
+kanban user-intent backup restore --to "$HOME/.cline/recovered-latest"
+kanban user-intent backup restore --version <完整版本号> --to "$HOME/.cline/recovered-older"
+```
+
+从中转机恢复时，用 `sftp kanban-ledger-reader` 在 `/snapshots` 中下载选定版本，核对 `shasum -a 256` 与文件名中的摘要。运行 `kanban user-intent backup restore --file /path/to/snapshot.age --to "$HOME/.cline/recovered"`，无需连接伴生仓。省略 `--to` 时目标为本机台账目录，已有目录须先另行保全。切换到恢复目录前核对版本时间，避免两台机器同时写入。只恢复数据，不复制备份配置。
+
+没有看板程序时，可从上述 SFTP 目录取得密文，或在核验过的私有仓独立副本中取回专用引用。以下命令假定 origin 指向该私有仓，绝不能在公开工作仓操作。先查看历史，再把版本号换成所需的完整提交号。
+
+~~~sh
+git fetch --no-tags origin refs/kanban-backups/intent/v1
+git log --first-parent --format="%H %cI" FETCH_HEAD
+git show <完整版本号>:snapshot.age > snapshot.age
+~~~
+
+仅在本机独立终端使用支持混合密钥的官方 [age](https://github.com/FiloSottile/age/releases/tag/v1.3.0)（1.3 或更高版本）。以下示例在新建的私有临时目录中操作。执行解密前从密码管理器复制密钥，私钥只通过管道送入 age。请逐行执行，任一步失败就停止，清空剪贴板并丢弃临时目录。
+
+```sh
+umask 077
+work=$(mktemp -d)
+pbpaste | age -d -i - -o "$work/backup.tar.gz" snapshot.age
+pbcopy </dev/null
+tar -xzf "$work/backup.tar.gz" -C "$work"
+(cd "$work/records" && shasum -a 256 -c ../SHA256SUMS)
+```
+
+逐项显示 OK 后，`$work/records` 即还原的目录。只使用来自可信备份源的版本，公钥加密无法证明上传者身份。
 
 ## 原话
 
