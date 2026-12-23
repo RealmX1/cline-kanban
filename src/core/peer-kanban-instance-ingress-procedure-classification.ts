@@ -55,6 +55,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"projects.getAllProjectsTaskSearchIndex": read("instance"),
 	"projects.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon": read("instance"),
 	"projects.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries": read("instance"),
+	"dailyWorkProgressStatistics.getTokenUsageSummary": read("instance"),
 	"dailyWorkProgressStatistics.getTaskEstimatedCostBatch": read("instance"),
 	// 详情同样走实例级只读入口，由聚合方估价扇出器统一承接（有界超时、离线短路、老版冷却与归属校验），不走通用 workspace 转发器绕行。
 	"dailyWorkProgressStatistics.getTaskEstimatedCostDetail": read("instance"),

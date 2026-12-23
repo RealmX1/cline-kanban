@@ -607,10 +607,15 @@ describe("对端入口估价白名单与路由防线", () => {
 			decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", "dailyWorkProgressStatistics.getSummary"),
 		).toMatchObject({ allowed: false });
 		expect(
-			decidePeerKanbanInstanceIngressProcedureAccess(
-				"act_as_user",
+			decidePeerKanbanInstanceIngressProcedureAccess("read", "dailyWorkProgressStatistics.getTokenUsageSummary"),
+		).toMatchObject({ allowed: true, classification: { minimumPermissionLevel: "read", scope: "instance" } });
+		expect(
+			isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(
 				"dailyWorkProgressStatistics.getTokenUsageSummary",
 			),
+		).toBe(false);
+		expect(
+			decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", "dailyWorkProgressStatistics.claimCelebrations"),
 		).toMatchObject({ allowed: false });
 		expect(
 			decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", "dailyWorkProgressStatistics.setWorkDayStart"),

@@ -563,6 +563,15 @@ describe("统计持久化与庆祝领取", () => {
 		const request = { workspaceId: null, dateKey: "2026-10-23", timeZone: "UTC" };
 		try {
 			expect((await service.getSummary(request)).workDayStartMinuteOfDay).toBe(240);
+			expect(await service.getWorkDayStartMinuteOfDay()).toBe(240);
+			// 请求级 workDayStartMinuteOfDay 覆盖仅对当次 token 投影生效，不得改写持久化设置。
+			const overriddenTokenSummary = await service.getTokenUsageSummary({
+				...request,
+				workDayStartMinuteOfDay: 60,
+			});
+			expect(overriddenTokenSummary.workDayStartMinuteOfDay).toBe(60);
+			expect(await service.getWorkDayStartMinuteOfDay()).toBe(240);
+			expect((await service.getSummary(request)).workDayStartMinuteOfDay).toBe(240);
 			expect((await otherRuntime.getSummary(request)).workDayStartMinuteOfDay).toBe(240);
 			const updatesBefore = updates.length;
 			await expect(service.setWorkDayStart({ workDayStartMinuteOfDay: 0 })).resolves.toEqual({

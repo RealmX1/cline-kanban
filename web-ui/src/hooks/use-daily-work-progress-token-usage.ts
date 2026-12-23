@@ -14,6 +14,7 @@ import { LocalStorageKey, readLocalStorageItem, writeLocalStorageItem } from "@/
 
 export type DailyWorkProgressTokenUsageWindow = "today" | "24h" | "6h" | "1h";
 export type DailyWorkProgressTokenUsageHeatmapMeasure = "cost" | "total" | "input_output";
+export type DailyWorkProgressTokenUsageDeviceScope = "all_devices" | "local_only";
 const WINDOW_DURATION_MS: Record<Exclude<DailyWorkProgressTokenUsageWindow, "today">, number> = {
 	"24h": 24 * 3_600_000,
 	"6h": 6 * 3_600_000,
@@ -21,6 +22,8 @@ const WINDOW_DURATION_MS: Record<Exclude<DailyWorkProgressTokenUsageWindow, "tod
 };
 const WINDOWS: readonly DailyWorkProgressTokenUsageWindow[] = ["today", "24h", "6h", "1h"];
 const HEATMAP_MEASURES: readonly DailyWorkProgressTokenUsageHeatmapMeasure[] = ["cost", "total", "input_output"];
+const DEVICE_SCOPES: readonly DailyWorkProgressTokenUsageDeviceScope[] = ["all_devices", "local_only"];
+const PEER_AGGREGATION_BACKGROUND_REFRESH_INTERVAL_MS = 60_000;
 
 function createEmptyBreakdown(): RuntimeDailyWorkProgressTokenUsageBreakdown {
 	return {
@@ -119,12 +122,13 @@ export function useDailyWorkProgressTokenUsage(input: {
 	request: RuntimeDailyWorkProgressRequest;
 	workDayStartMinuteOfDay: number;
 	isExpanded: boolean;
+	refreshGeneration?: number;
 }) {
 	const updates = useSyncExternalStore(
 		subscribeToDailyWorkProgressStatisticsUpdates,
 		readDailyWorkProgressStatisticsUpdateSnapshot,
 	);
-	// 摘要带上它所属的请求：切换项目、日期或日界线后，旧摘要不再显示，失败时显示错误而不是上一范围的数字。
+	// 摘要带上它所属的请求：切换项目、日期、日界线或设备范围后，旧摘要不再显示，失败时显示错误而不是上一范围的数字。
 	const [loaded, setLoaded] = useState<{
 		requestKey: string;
 		summary: RuntimeDailyWorkProgressTokenUsageSummary;
@@ -132,17 +136,33 @@ export function useDailyWorkProgressTokenUsage(input: {
 	} | null>(null);
 	const [error, setError] = useState<{ requestKey: string; message: string } | null>(null);
 	const [nowPerformanceMs, setNowPerformanceMs] = useState(() => performance.now());
+	const [peerRefreshTick, setPeerRefreshTick] = useState(0);
 	const [selectedWindow, setSelectedWindow] = useState<DailyWorkProgressTokenUsageWindow>(() =>
 		readStoredChoice(LocalStorageKey.DailyWorkProgressTokenUsageWindow, WINDOWS, "today"),
 	);
 	const [heatmapMeasure, setHeatmapMeasure] = useState<DailyWorkProgressTokenUsageHeatmapMeasure>(() =>
 		readStoredChoice(LocalStorageKey.DailyWorkProgressTokenUsageHeatmapMeasure, HEATMAP_MEASURES, "cost"),
 	);
+	const [deviceScope, setDeviceScope] = useState<DailyWorkProgressTokenUsageDeviceScope>(() =>
+		readStoredChoice(LocalStorageKey.DailyWorkProgressTokenUsageDeviceScope, DEVICE_SCOPES, "all_devices"),
+	);
 	const requestGenerationRef = useRef(0);
 	const { workspaceId, dateKey, timeZone } = input.request;
-	const requestKey = JSON.stringify([workspaceId, dateKey, timeZone, input.workDayStartMinuteOfDay]);
+	const includePeerInstances = workspaceId === null ? deviceScope === "all_devices" : undefined;
+	const requestKey = JSON.stringify([
+		workspaceId,
+		dateKey,
+		timeZone,
+		input.workDayStartMinuteOfDay,
+		includePeerInstances ?? null,
+	]);
 	useEffect(() => {
-		const request: RuntimeDailyWorkProgressRequest = { workspaceId, dateKey, timeZone };
+		const request: RuntimeDailyWorkProgressRequest = {
+			workspaceId,
+			dateKey,
+			timeZone,
+			...(includePeerInstances !== undefined ? { includePeerInstances } : {}),
+		};
 		const generation = ++requestGenerationRef.current;
 		let cancelled = false;
 		void readDailyWorkProgressTokenUsageSummary(request)
@@ -152,7 +172,13 @@ export function useDailyWorkProgressTokenUsage(input: {
 				if (next.workDayStartMinuteOfDay !== input.workDayStartMinuteOfDay) return;
 				const receivedAt = performance.now();
 				setLoaded({
-					requestKey: JSON.stringify([workspaceId, dateKey, timeZone, next.workDayStartMinuteOfDay]),
+					requestKey: JSON.stringify([
+						workspaceId,
+						dateKey,
+						timeZone,
+						next.workDayStartMinuteOfDay,
+						includePeerInstances ?? null,
+					]),
 					summary: next,
 					receivedAtPerformanceMs: receivedAt,
 				});
@@ -162,7 +188,13 @@ export function useDailyWorkProgressTokenUsage(input: {
 			.catch(() => {
 				if (cancelled || generation !== requestGenerationRef.current) return;
 				setError({
-					requestKey: JSON.stringify([workspaceId, dateKey, timeZone, input.workDayStartMinuteOfDay]),
+					requestKey: JSON.stringify([
+						workspaceId,
+						dateKey,
+						timeZone,
+						input.workDayStartMinuteOfDay,
+						includePeerInstances ?? null,
+					]),
 					message: "token 用量暂时无法读取。",
 				});
 			});
@@ -174,23 +206,32 @@ export function useDailyWorkProgressTokenUsage(input: {
 		dateKey,
 		timeZone,
 		input.workDayStartMinuteOfDay,
+		includePeerInstances,
+		input.refreshGeneration,
+		peerRefreshTick,
 		updates.tokenUsageGeneration,
 		updates.quietGeneration,
 	]);
+	const summary = loaded?.requestKey === requestKey ? loaded.summary : null;
+	const hasActivePeerAggregation =
+		summary?.peerAggregation?.scope === "all_devices" && summary.peerAggregation.peers.length > 0;
 	useEffect(() => {
-		// 展开且页面可见时每分钟重算滚动窗口；新数据另由推流触发重读。
-		if (!input.isExpanded) return;
+		// 展开且页面可见时每分钟重算滚动窗口；若已启用跨机汇总且存在对端，同时低频刷新远端设备用量，
+		// 避免本机空闲而对端活跃时顶栏与面板数字停滞（服务端带 15s 短缓存与在途合并）。
+		if (!input.isExpanded && !hasActivePeerAggregation) return;
 		const tick = () => {
-			if (document.visibilityState === "visible") setNowPerformanceMs(performance.now());
+			if (document.visibilityState !== "visible") return;
+			if (input.isExpanded) setNowPerformanceMs(performance.now());
+			if (hasActivePeerAggregation) setPeerRefreshTick((count) => count + 1);
 		};
-		tick();
-		const timer = window.setInterval(tick, 60_000);
+		if (input.isExpanded && document.visibilityState === "visible") setNowPerformanceMs(performance.now());
+		const timer = window.setInterval(tick, PEER_AGGREGATION_BACKGROUND_REFRESH_INTERVAL_MS);
 		document.addEventListener("visibilitychange", tick);
 		return () => {
 			window.clearInterval(timer);
 			document.removeEventListener("visibilitychange", tick);
 		};
-	}, [input.isExpanded]);
+	}, [input.isExpanded, hasActivePeerAggregation]);
 	const selectWindow = useCallback((window: DailyWorkProgressTokenUsageWindow) => {
 		setSelectedWindow(window);
 		writeLocalStorageItem(LocalStorageKey.DailyWorkProgressTokenUsageWindow, window);
@@ -199,7 +240,10 @@ export function useDailyWorkProgressTokenUsage(input: {
 		setHeatmapMeasure(measure);
 		writeLocalStorageItem(LocalStorageKey.DailyWorkProgressTokenUsageHeatmapMeasure, measure);
 	}, []);
-	const summary = loaded?.requestKey === requestKey ? loaded.summary : null;
+	const selectDeviceScope = useCallback((scope: DailyWorkProgressTokenUsageDeviceScope) => {
+		setDeviceScope(scope);
+		writeLocalStorageItem(LocalStorageKey.DailyWorkProgressTokenUsageDeviceScope, scope);
+	}, []);
 	const anchorEpochMs =
 		summary && loaded
 			? summary.generatedAtEpochMs + Math.max(0, nowPerformanceMs - loaded.receivedAtPerformanceMs)
@@ -215,6 +259,8 @@ export function useDailyWorkProgressTokenUsage(input: {
 		selectWindow,
 		heatmapMeasure,
 		selectHeatmapMeasure,
+		deviceScope,
+		selectDeviceScope,
 		displayed,
 	};
 }
