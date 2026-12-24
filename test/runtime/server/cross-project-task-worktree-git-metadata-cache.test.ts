@@ -150,7 +150,6 @@ describe("createCrossProjectTaskWorktreeGitMetadataCache", () => {
 				baseRef: "base-of-inplace-a2",
 				worktreeMode: "inplace",
 				taskCardBoardColumnId: "in_progress",
-				taskCardAutoReviewEnabled: false,
 			},
 			null,
 			"resolver:/repos/a",
@@ -158,7 +157,7 @@ describe("createCrossProjectTaskWorktreeGitMetadataCache", () => {
 		expect(probeMocks.loadTaskWorkspaceMetadata).toHaveBeenCalledWith(
 			"ws-b",
 			"/repos/b",
-			{ taskId: "b1", baseRef: "base-of-b1", taskCardBoardColumnId: "review", taskCardAutoReviewEnabled: false },
+			{ taskId: "b1", baseRef: "base-of-b1", taskCardBoardColumnId: "review" },
 			null,
 			"resolver:/repos/b",
 		);

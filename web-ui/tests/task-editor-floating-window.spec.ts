@@ -86,8 +86,6 @@ async function openEditorHarness(
 	await page.routeWebSocket("**/*", () => {});
 	let preferences = {
 		taskProjectAssignmentAutomaticAnalysisEnabled: null as boolean | null,
-		newTaskAutoReviewEnabled: null,
-		newTaskAutoReviewMode: null,
 		taskCreateDialogPrimaryStartAction: null,
 		taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: {},
 		workspaceOpenTargetPreferredApplicationId: null,

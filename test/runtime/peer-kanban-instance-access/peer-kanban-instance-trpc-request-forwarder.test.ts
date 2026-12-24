@@ -382,6 +382,46 @@ describe("聚合方的 tRPC 转发", () => {
 		expect(ownerRequests).toHaveLength(0);
 	});
 
+	it("旧网页自动操作在转发给旧属主前被拒绝，手动 Git 正常转发", async () => {
+		const { call, ownerRequests } = await scenario();
+		const post = (path: string, input: unknown) =>
+			call(`/api/trpc/${path}`, {
+				workspaceId: qualified,
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(input),
+			});
+		const old = {
+			taskId: "6fb5e",
+			text: "commit",
+			deliveryOrigin: { messageType: "task_action", sourceLabel: "commit" },
+		};
+		const manual = { ...old, manualGitAction: "commit" };
+		expect((await post("runtime.sendTaskChatMessage", old)).status).toBe(400);
+		expect(
+			(
+				await post("taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree", {
+					taskId: old.taskId,
+					boardMutationInitiator: "web_ui_client_automation_auto_review_commit_mode_completion",
+				})
+			).status,
+		).toBe(400);
+		expect(
+			(await post("workspace.createBacklogTaskCardForPeerInstance", { requested: { autoReviewEnabled: true } }))
+				.status,
+		).toBe(400);
+		const mixed = await post("runtime.sendTaskChatMessage,runtime.sendTaskChatMessage?batch=1", {
+			0: manual,
+			1: old,
+		});
+		expect(mixed.status).toBe(400);
+		expect(mixed.body).toMatchObject(
+			[0, 1].map(() => ({ error: { message: expect.stringContaining("本批请求均未转发") } })),
+		);
+		expect(ownerRequests).toHaveLength(0);
+		await post("runtime.sendTaskChatMessage", manual);
+		expect(ownerRequests).toHaveLength(1);
+	});
 	it("实例级只读 procedure 不接受带限定项目 ID 的转发", async () => {
 		const { call, ownerRequests } = await scenario();
 		expect((await call("/api/trpc/projects.list", { workspaceId: qualified })).status).toBe(403);

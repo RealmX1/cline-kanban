@@ -145,7 +145,7 @@ import { useTaskWorkspaceInfoValue, useTaskWorkspaceStateVersionValue } from "@/
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
 import { stashTerminalInputBoxToPromptLibrary } from "@/terminal/terminal-input-box-stash-shortcut";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
-import { type BoardCard, type CardSelection, getTaskAutoReviewCancelButtonLabel } from "@/types";
+import type { BoardCard, CardSelection } from "@/types";
 import {
 	type AgentInputShortcutInsertionFocusHandle,
 	shouldHandOffKeyboardFocusToAgentEntryNow,
@@ -788,7 +788,6 @@ export function CardDetailView({
 	onRestoreTaskFromTrash,
 	onStartFreshTaskSessionWithOriginalPrompt,
 	onDeleteTask,
-	onCancelAutomaticTaskAction,
 	onRequestPinToTaskPinboard,
 	onUnpinFromTaskPinboard,
 	initiatives,
@@ -879,7 +878,6 @@ export function CardDetailView({
 	// 「对话从未建立」时以卡片原 prompt 全新开局（终端面板的恢复提示条调用；面板负责先让人确认 prompt）。
 	onStartFreshTaskSessionWithOriginalPrompt?: (taskId: string) => Promise<void>;
 	onDeleteTask?: (taskId: string) => void;
-	onCancelAutomaticTaskAction?: (taskId: string) => void;
 	// Task Pinboard：Focus View 主卡上的置顶 / 取消置顶与搁置。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
@@ -2107,18 +2105,6 @@ export function CardDetailView({
 			showMoveToValidation={isMainTaskConversationSessionSelected && showMoveToValidationActions}
 			onMoveToValidation={onMoveToValidation}
 			isMoveToValidationLoading={isMoveToValidationLoading}
-			onCancelAutomaticAction={
-				isMainTaskConversationSessionSelected &&
-				selection.card.autoReviewEnabled === true &&
-				onCancelAutomaticTaskAction
-					? () => onCancelAutomaticTaskAction(selection.card.id)
-					: undefined
-			}
-			cancelAutomaticActionLabel={
-				selection.card.autoReviewEnabled === true
-					? getTaskAutoReviewCancelButtonLabel(selection.card.autoReviewMode)
-					: null
-			}
 			// 「存为 finding」（蓝图 §D.2.1）：查重集合 + turn 投影（锚三元 commit 解析）；
 			// 不传 exploratoryFindings 时消息项不出该 affordance。聊天内锚 chip 已休眠：不传 resolver。
 			exploratoryFindings={exploratoryFindings}
@@ -2299,19 +2285,6 @@ export function CardDetailView({
 			}
 			onMoveToValidation={isTaskExecutionWriteDisabled ? undefined : onMoveToValidation}
 			isMoveToValidationLoading={isMoveToValidationLoading}
-			onCancelAutomaticAction={
-				!isTaskExecutionWriteDisabled &&
-				isMainTaskConversationSessionSelected &&
-				selection.card.autoReviewEnabled === true &&
-				onCancelAutomaticTaskAction
-					? () => onCancelAutomaticTaskAction(selection.card.id)
-					: undefined
-			}
-			cancelAutomaticActionLabel={
-				!isTaskExecutionWriteDisabled && selection.card.autoReviewEnabled === true
-					? getTaskAutoReviewCancelButtonLabel(selection.card.autoReviewMode)
-					: null
-			}
 			panelBackgroundColor="var(--color-surface-0)"
 			terminalBackgroundColor={terminalThemeColors.surfacePrimary}
 			cursorColor={terminalThemeColors.textPrimary}
@@ -2569,9 +2542,6 @@ export function CardDetailView({
 										onMoveToReviewTask: isPeerInstanceWriteDisabled ? undefined : onMoveCardToReview,
 										onRestoreFromTrashTask: isPeerInstanceWriteDisabled ? undefined : onRestoreTaskFromTrash,
 										onDeleteTask: isPeerInstanceWriteDisabled ? undefined : onDeleteTask,
-										onCancelAutomaticTaskAction: isPeerInstanceWriteDisabled
-											? undefined
-											: onCancelAutomaticTaskAction,
 										onRequestPinToTaskPinboard: isPeerInstanceWriteDisabled
 											? undefined
 											: onRequestPinToTaskPinboard,

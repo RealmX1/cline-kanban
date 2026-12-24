@@ -39,8 +39,6 @@ interface UseAgentConversationChatPanelControllerInput {
 	onOpenPr?: () => void;
 	onMoveToTrash?: () => void;
 	onMoveToValidation?: () => void;
-	onCancelAutomaticAction?: () => void;
-	cancelAutomaticActionLabel?: string | null;
 	showMoveToTrash?: boolean;
 	showMoveToValidation?: boolean;
 }
@@ -60,7 +58,6 @@ interface UseAgentConversationChatPanelControllerResult {
 	showReviewActions: boolean;
 	showAgentProgressIndicator: boolean;
 	showActionFooter: boolean;
-	showCancelAutomaticAction: boolean;
 	handleSendText: (text: string, mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]) => Promise<boolean>;
 	handleSendDraft: (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]) => Promise<boolean>;
 	handleCancelTurn: () => void;
@@ -80,8 +77,6 @@ export function useAgentConversationChatPanelController({
 	onOpenPr,
 	onMoveToTrash,
 	onMoveToValidation,
-	onCancelAutomaticAction,
-	cancelAutomaticActionLabel,
 	showMoveToTrash = false,
 	showMoveToValidation = false,
 }: UseAgentConversationChatPanelControllerInput): UseAgentConversationChatPanelControllerResult {
@@ -130,7 +125,6 @@ export function useAgentConversationChatPanelController({
 	const showAgentProgressIndicator = isAgentTurn;
 	const showActionFooter =
 		(showMoveToTrash && Boolean(onMoveToTrash)) || (showMoveToValidation && Boolean(onMoveToValidation));
-	const showCancelAutomaticAction = Boolean(cancelAutomaticActionLabel && onCancelAutomaticAction);
 
 	const handleSendText = useCallback(
 		async (text: string, mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]): Promise<boolean> => {
@@ -191,7 +185,6 @@ export function useAgentConversationChatPanelController({
 		showReviewActions,
 		showAgentProgressIndicator,
 		showActionFooter,
-		showCancelAutomaticAction,
 		handleSendText,
 		handleSendDraft,
 		handleCancelTurn,

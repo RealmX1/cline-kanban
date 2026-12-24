@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { act, useState } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { notifyError } from "@/components/app-toaster";
@@ -51,8 +51,6 @@ function createCard(overrides?: Partial<BoardCard>): BoardCard {
 		title: "Review API changes",
 		prompt: "Review API changes",
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit" as const,
 		baseRef: "main",
 		createdAt: 1,
 		updatedAt: 1,
@@ -88,29 +86,6 @@ function setControlledTextareaValue(textarea: HTMLTextAreaElement, value: string
 	const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
 	setter?.call(textarea, value);
 	textarea.dispatchEvent(new Event("input", { bubbles: true }));
-}
-
-function Harness(): React.ReactElement {
-	const [card, setCard] = useState(
-		createCard({
-			autoReviewEnabled: true,
-			autoReviewMode: "pr",
-		}),
-	);
-
-	return (
-		<TaskCardBody
-			renderRole={CARD_ROLE}
-			card={card}
-			columnId="backlog"
-			onCancelAutomaticAction={() => {
-				setCard((currentCard) => ({
-					...currentCard,
-					autoReviewEnabled: false,
-				}));
-			}}
-		/>
-	);
 }
 
 // agent 角标改为纯图标 + accessible name（aria-label）+ hover tooltip：完整「agent · 模型」
@@ -172,25 +147,21 @@ describe("TaskCardBody 卡体行为", () => {
 		}
 	});
 
-	it("shows a mode-specific cancel button and hides it after canceling auto review", async () => {
+	it("旧卡不展示取消自动操作按钮", async () => {
 		await act(async () => {
-			root.render(<Harness />);
+			root.render(
+				<TaskCardBody
+					renderRole={CARD_ROLE}
+					card={{ ...createCard(), ...{ autoReviewEnabled: true, autoReviewMode: "pr" } }}
+					columnId="backlog"
+				/>,
+			);
 		});
 
 		const cancelButton = Array.from(container.querySelectorAll("button")).find(
 			(button) => button.textContent?.trim() === "Cancel Auto-PR",
 		);
-		expect(cancelButton).toBeDefined();
-
-		await act(async () => {
-			cancelButton?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-			cancelButton?.click();
-		});
-
-		const nextCancelButton = Array.from(container.querySelectorAll("button")).find((button) =>
-			button.textContent?.includes("Cancel Auto-"),
-		);
-		expect(nextCancelButton).toBeUndefined();
+		expect(cancelButton).toBeUndefined();
 	});
 
 	it("offers an in-place retry only when an In Progress task has no session", async () => {

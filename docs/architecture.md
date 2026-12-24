@@ -181,7 +181,7 @@ This is important because Kanban is not designed around browser polling. The run
 - workspace diff 是定时轮询。
 - 跨项目切换面板里各行（含当前项目里不在推流探测范围内的行）的 git 元数据（ahead/behind、未提交改动）由面板按需轮询 `projects.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries`，服务端按 (workspaceId, taskId) 缓存（`server/cross-project-task-worktree-git-metadata-cache.ts`）。`workspace_metadata_updated` 只为有浏览器连着的项目推流；而未提交改动几秒一变，并入 `projects_updated` 会让整份广播变频繁。单任务探针与 git spawn 并发上限由 `workspace/task-worktree-git-metadata-probe.ts` 统一提供，推流 monitor 与按需缓存共用。
 
-`workspace_metadata_updated` 的**探测范围由每个连接声明**（2026-10-05）：单项目范围要整个项目，All projects（Board Scope）只要焦点任务（服务端并上 auto-review 的 Review 列任务），同一项目多个连接取并集。初值在 WS URL 参数里，之后经状态流**唯一一种浏览器 → 服务端消息** `declare_workspace_metadata_probe_scope` 更新（schema `runtimeStateStreamClientMessageSchema`）。这样跨项目打开不必等目标项目每张卡的 git 跑完才收到快照。细节与代价见 `docs/context-cross-project-recently-active-task-switcher.md` 的 Workspace Metadata Probe Scope。
+`workspace_metadata_updated` 的**探测范围由每个连接声明**（2026-10-05）：两种范围都只声明焦点任务，同一项目多个连接取并集。初值在 WS URL 参数里，之后经状态流**唯一一种浏览器 → 服务端消息** `declare_workspace_metadata_probe_scope` 更新（schema `runtimeStateStreamClientMessageSchema`）。这样跨项目打开不必等目标项目每张卡的 git 跑完才收到快照。细节与代价见 `docs/context-cross-project-recently-active-task-switcher.md` 的 Workspace Metadata Probe Scope。
 
 ## Frontend Architecture
 
@@ -330,3 +330,14 @@ A new engineer opening this repo will probably notice a few things quickly:
 - the architecture now favors clean ownership over compatibility glue because this area did not have legacy users to preserve
 
 If you approach the code with those assumptions, the rest of the system starts to make sense much faster.
+
+### Auto Review 退役与旧版本兼容
+
+Review 卡上的 Commit 和 Open PR 由用户点击后发给原会话，仍受项目的 [Remote-first 规则](cross-device-git-sync.md) 约束。工作区变干净不会触发结案。会话交棒驱动的移列、人工结案、发布检查和部署后验证继续走各自入口。
+
+- 旧卡进入活动看板时忽略 `autoReviewEnabled` 和 `autoReviewMode`，下次正常保存时自然移除。已冻结的创建请求按原文校验指纹，历史事件和结案记录保留。旧 CLI 参数会被拒绝。若旧的跨实例建卡结果未确认，先到所属实例核对。删参会改变请求指纹和默认幂等键，直接重试可能重复建卡。
+- 升级前已冻结但尚未完成的迁出，若卡片快照仍开启自动评审或无法核对，来源端会拒绝下载，在恢复或最终确认时中止并解除占用。请重新认领以生成没有旧开关的快照。已完成的迁出不会回滚。
+- 旧版会逐条过滤草稿再整份重写。镜像、保存与迁移请求、运行时响应以及磁盘上的当前草稿和冲突副本均补固定关闭值，避免整条草稿被丢弃。建卡请求和字段补丁不使用草稿的兼容序列化。支持启动快照的旧版可保留显式清除和权限选择。更早的版本（如 fc30fbf0）仍可保留正文和附件，但回写时会丢弃当时未知的启动快照和显式权限标记。请刷新旧页面再编辑启动设置。
+- 旧网页的手动和自动 Git 请求同形。新网页在快捷请求顶层携带 `manualGitAction`，运行时在唤醒会话前拒绝缺少或不匹配的标记。标记只用于版本兼容，不授予权限。旧的自动结案请求也会被拒绝，重启恢复会取消其剩余操作，不回滚已经发生的结案。
+- 跨实例批次中如果还有退役操作，整批不转发，刷新后可分别重试其他操作。旧页面留下的未确认建卡请求只按唯一旧键查询。匹配到多份或未查到结果时保留草稿，先到所属设备核对，确认需要另建时再修改标题或正文。
+- 升级时请更新所有参与的实例并刷新已打开的页面。新转发器拦截旧页面发出的自动操作，完全经旧版本处理的请求仍受旧逻辑控制。更早的网页可能直接向终端粘贴或发送不带来源的聊天消息，服务端无法将其与人工输入区分。已经交给 Agent 的指令无法撤回。出现旧请求提示时，先检查会话与工作树，再决定是否手动操作。

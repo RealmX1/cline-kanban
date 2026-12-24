@@ -55,7 +55,6 @@ export interface TaskCardActionHandlerBundle {
 	onMoveToReviewTask?: (taskId: string) => void;
 	onRestoreFromTrashTask?: (taskId: string) => void;
 	onDeleteTask?: (taskId: string) => void;
-	onCancelAutomaticTaskAction?: (taskId: string) => void;
 	onSaveTitle?: (taskId: string, title: string) => void;
 	/** 打开任务编辑弹窗（仅 backlog 卡有此入口，单击也走它）。 */
 	onEditTask?: (card: BoardCard) => void;
@@ -147,7 +146,6 @@ export function buildTaskCardBusinessProps({
 		onRestoreFromTrash: !isShelved && isTrash ? handlers.onRestoreFromTrashTask : undefined,
 		// 迁移进行中的卡不能删（删了迁移就没有了来源或落点）；已迁出的墓碑卡可以删。
 		onDeleteTask: isTaskCardFencedByPeerInstanceOwnershipTransfer(card) ? undefined : handlers.onDeleteTask,
-		onCancelAutomaticAction: handlers.onCancelAutomaticTaskAction,
 		// 迁移进行中与已迁出的卡运行时拒绝改字段、置顶也会被整板保存改回：不给入口。
 		onSaveTitle: isWithheldByPeerTransfer ? undefined : handlers.onSaveTitle,
 		onOpenTaskEditor: canEditBacklog ? handlers.onEditTask : undefined,

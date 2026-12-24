@@ -258,8 +258,6 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 				baseRef: requested.baseRef,
 				startInPlanMode: requested.startInPlanMode,
 				taskAgentPermissionMode: requested.taskAgentPermissionMode,
-				autoReviewEnabled: requested.autoReviewEnabled,
-				autoReviewMode: requested.autoReviewMode,
 				agentId: requested.agentId,
 				worktreeMode: requested.worktreeMode,
 			},
@@ -330,8 +328,6 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 								effectiveAgentId === "omp")
 								? { agentId: effectiveAgentId, modelId }
 								: undefined,
-						autoReviewEnabled: requested.autoReviewEnabled,
-						autoReviewMode: requested.autoReviewMode,
 						agentId: requested.agentId,
 						baseRef: resolvedBaseRef,
 						worktreeMode: requested.worktreeMode,

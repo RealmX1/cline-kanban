@@ -118,7 +118,7 @@ Backlog 行可勾选，或 Shift / ⌘ / Ctrl 点击，在范围内跨项目、�
 - 单项目 `KanbanBoard` 管线：拖放与列内手动排序、程序化移卡动画、列宽与列折叠偏好、看板 Pinned 横条、Focus View 阶段列表与 `StageHeaderRails`、单项目相邻热键。跨阶段移动、启动、搁置由卡片 hover 动作承担：Start（Backlog→In Progress）、Move to review（In Progress→Review 交还回合）、Move to validation（Review→Validation）、Move back to review（Validation→Review，原本只有拖放能做，与 Move to review 共用同一个按来源列分派的 handler）、结案（Review / Validation→Done）、重新打开（Done→Review）。原来只能拖放的 In Progress→Validation / Done 改为先移到 Review 再操作。
 - 9256f 的同源合成看板：复合 ID `same-repository-sibling:*`、兄弟卡组件、按成员换算拖放、两种合成排序、设备筛选控件、跨设备在途冻结列表。同源分组工具、设备标识、成员整板读取（改作数据源）保留。
 - 阶段批量动作的 UI 与热键：Start all ready backlog（按钮、⌘⇧B、确认框）、Clear done、Done 折叠头上的「重新打开最近结案」（Done 行的卡片动作仍可逐张重新打开）。AI 接口沿用 CLI：`kanban task list --column backlog` + `kanban task start --task-id`、`kanban task delete --column done`。⌘⇧B 不再拦截。
-- git 元数据探测范围不再随范围变化：两种范围都只声明焦点任务（+ 服务端并上的 auto-review 任务），行上的 git 状态走按需轮询。
+- git 元数据探测范围不再随范围变化：两种范围都只声明焦点任务，行上的 git 状态走按需轮询。
 - PDV 旧锚点由新锚点承接（`resolveRetiredVerificationAnchorKeySuccessors`）：`board-column:<id>` → 同名 Stage 分区，Action 分组下没有阶段分区时落到 View 控件（在那里切到 Stage 分组）；`same-repository-merged-board-view-controls` → 项目 / 设备筛选，筛选隐藏时落到 View 控件；`board-task-card:<taskId>` → 任一项目里同号任务的主行。
 
 ## 已知边界与后续

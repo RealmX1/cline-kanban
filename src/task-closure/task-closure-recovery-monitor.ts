@@ -1,4 +1,6 @@
 import type { RuntimeBoardCard } from "../core/api-contract";
+import { isRetiredAutoReviewCompletion, RETIRED_AUTO_REVIEW_DONE_MESSAGE } from "../core/retired-auto-review";
+import { isTaskClosureOperationProgressActive, isTaskReopeningOperationActive } from "../core/task-closure-contract";
 import { loadWorkspaceBoardById } from "../state/workspace-state";
 import { getTaskWorkspacePathInfo } from "../workspace/task-worktree";
 import {
@@ -61,7 +63,14 @@ export function createTaskClosureRecoveryMonitor(
 						const card = board.columns
 							.flatMap((column) => column.cards)
 							.find((card) => card.id === current.taskIdentity.taskId);
-						if (await isTaskClosureLifecycleCancellationRequested(current)) {
+						// 旧操作可能在移列之前或之后中断。只取消余下的自动步骤，不回滚已结案的卡，也不取消人工重开。
+						const retired =
+							current.preservationPurpose !== "permanently_delete_task" &&
+							isTaskClosureOperationProgressActive(current.progress) &&
+							!isTaskReopeningOperationActive(current.reopening) &&
+							isRetiredAutoReviewCompletion(current.request.boardMutationInitiator);
+						if (retired || (await isTaskClosureLifecycleCancellationRequested(current))) {
+							if (retired) current.progress.lastError = RETIRED_AUTO_REVIEW_DONE_MESSAGE;
 							if (current.reopening && !["completed", "cancelled"].includes(current.reopening.phase))
 								current.reopening.phase = "cancelled";
 							current.progress.phase = "cancelled";

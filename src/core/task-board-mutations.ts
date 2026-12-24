@@ -8,7 +8,6 @@ import type {
 	RuntimeBoardData,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskAgentSessionInitialization,
-	RuntimeTaskAutoReviewMode,
 	RuntimeTaskCommentEntry,
 	RuntimeTaskConversationMode,
 	RuntimeTaskImage,
@@ -20,6 +19,7 @@ import {
 	resolveTaskDescriptionLastUpdatedAt,
 	sortBacklogColumnCardsByTaskDescriptionLastUpdatedAtDescending,
 } from "./backlog-task-description-last-updated-ordering";
+import { withoutRetiredAutoReview } from "./retired-auto-review";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "./task-agent-permission-mode";
 import { createUniqueTaskId } from "./task-id";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "./task-peer-instance-ownership-transfer-execution-gate";
@@ -44,8 +44,6 @@ export interface RuntimeCreateTaskInput {
 	prompt: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: RuntimeTaskAutoReviewMode;
 	images?: RuntimeTaskImage[];
 	taskCommentEntries?: RuntimeTaskCommentEntry[];
 	agentId?: RuntimeAgentId;
@@ -78,8 +76,6 @@ export interface RuntimeUpdateTaskInput {
 	prompt: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode | null;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: RuntimeTaskAutoReviewMode;
 	images?: RuntimeTaskImage[];
 	taskCommentEntries?: RuntimeTaskCommentEntry[] | null;
 	agentId?: RuntimeAgentId | null;
@@ -95,13 +91,6 @@ export interface RuntimeUpdateTaskInput {
 	parentSessionId?: string | null;
 	worktreeMode?: RuntimeTaskWorktreeMode | null;
 	prepFilePath?: string | null;
-}
-
-function normalizeTaskAutoReviewMode(value: RuntimeTaskAutoReviewMode | null | undefined): RuntimeTaskAutoReviewMode {
-	if (value === "pr") {
-		return value;
-	}
-	return "commit";
 }
 
 // Copy image metadata so board tasks do not retain caller-owned array or object references.
@@ -315,8 +304,6 @@ export function addTaskToColumn(
 		prompt,
 		startInPlanMode: input.startInPlanMode ?? true,
 		taskAgentPermissionMode: input.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE,
-		autoReviewEnabled: Boolean(input.autoReviewEnabled),
-		autoReviewMode: normalizeTaskAutoReviewMode(input.autoReviewMode),
 		images: cloneTaskImages(input.images),
 		taskCommentEntries: cloneTaskCommentEntries(input.taskCommentEntries),
 		...(input.agentId ? { agentId: input.agentId } : {}),
@@ -512,7 +499,7 @@ export function moveTaskToColumn(
 		};
 	}
 	const movedTask: RuntimeBoardCard = {
-		...task,
+		...withoutRetiredAutoReview(task),
 		updatedAt: now,
 	};
 	// 列顶 = 最近移入：与浏览器程序化移列的 insertAtTop、以及建卡置顶同一语义。曾经只有 trash 置顶、
@@ -702,7 +689,7 @@ export function updateTask(
 			const nextTitle =
 				resolveTaskTitle(input.title, prompt || nextTaskDescription || "") || card.title || "独立任务";
 			const nextTask: RuntimeBoardCard = {
-				...card,
+				...withoutRetiredAutoReview(card),
 				externalWorkflowRunBinding: input.externalWorkflowRunBinding ?? card.externalWorkflowRunBinding,
 				codexReasoningEffortOverride:
 					input.codexReasoningEffortOverride === undefined
@@ -738,8 +725,6 @@ export function updateTask(
 					input.taskAgentPermissionMode === undefined
 						? card.taskAgentPermissionMode
 						: (input.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE),
-				autoReviewEnabled: Boolean(input.autoReviewEnabled),
-				autoReviewMode: normalizeTaskAutoReviewMode(input.autoReviewMode),
 				images: nextImages,
 				taskCommentEntries:
 					input.taskCommentEntries === undefined
@@ -806,7 +791,7 @@ export interface RuntimeApplyMostRecentlyLaunchedAgentSessionAgentIdResult {
 // 把「这张卡最近一次真正启动成功的会话用的是哪个 agent」记到卡片上。
 //
 // 刻意不复用 updateTask：那个入口是**用户编辑意图**的载体，要求 prompt / baseRef 非空，且
-// title / startInPlanMode / autoReview* 不是三态字段——漏传即复位（见 runtime-api.ts 里
+// title / startInPlanMode 不是三态字段——漏传即复位（见 runtime-api.ts 里
 // persistResolvedTerminalAgentSessionModelOverrideSettingsOntoCard 的同款警告）。为写一个
 // runtime 观测值而去回填七个用户字段，是纯粹白送的踩雷面。
 //

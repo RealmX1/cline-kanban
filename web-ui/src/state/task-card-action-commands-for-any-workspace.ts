@@ -85,7 +85,7 @@ function expectedBoardEffectsForSingleTaskCard(
 	return expectedBoardEffect ? new Map([[taskId, expectedBoardEffect]]) : undefined;
 }
 
-// --- 改字段：行内改名、取消自动动作、编辑器保存 ---
+// --- 改字段：行内改名、编辑器保存 ---
 // patch 三态语义见 runtimeTaskCardFieldValuePatchSchema：键缺省 = 保留服务端最新现值，null = 清除，值 = 改成它。
 // 合并在服务端 board 锁内对最新卡片进行，所以「只改标题」不会抹掉别人刚改的 prompt。
 // overlay 的乐观值由调用方给的 board 变换算出（与改动前浏览器 setBoard 用的是同一个纯函数）。

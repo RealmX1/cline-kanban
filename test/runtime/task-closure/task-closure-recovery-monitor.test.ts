@@ -304,6 +304,27 @@ describe("六请求结案事故的有界恢复", () => {
 		await monitor.close();
 		expect(failArchiveVerification).toHaveBeenCalledTimes(6);
 	});
+	it("旧自动结案在移列前后都停止，不再执行清理，释放人工操作资格", async () => {
+		recoveryHarness.operations = recoveryHarness.operations.slice(0, 2);
+		const [commit, pr] = recoveryHarness.operations;
+		commit.request.boardMutationInitiator = "web_ui_client_automation_auto_review_commit_mode_completion";
+		pr.preservationPurpose = "close_task";
+		pr.request.boardMutationInitiator = "web_ui_client_automation_auto_review_pull_request_mode_completion";
+		pr.progress.phase = "closed_cleanup_pending";
+		pr.schemaVersion = 2;
+		const execute = vi.fn();
+		const monitor = createTaskClosureRecoveryMonitor(execute);
+		monitor.start();
+		await vi.advanceTimersByTimeAsync(30_000);
+		await monitor.close();
+		expect(execute).not.toHaveBeenCalled();
+		expect(recoveryHarness.archiveReconciliation).not.toHaveBeenCalled();
+		for (const op of recoveryHarness.operations) {
+			expect(op.progress.phase).toBe("cancelled");
+			expect(op.progress.lastError).toContain("自动评审已退役");
+			expect(op.progress.nextRetryAtEpochMs).toBeNull();
+		}
+	});
 	it("已取消的原请求跨重启不恢复", async () => {
 		failArchiveVerification.mockClear();
 		for (const operation of recoveryHarness.operations) operation.progress.phase = "cancelled";

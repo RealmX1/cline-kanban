@@ -254,7 +254,6 @@ describe("createWorkspaceMetadataMonitor", () => {
 			baseRef: "main",
 			worktreeMode: "inplace",
 			taskCardBoardColumnId: "in_progress",
-			taskCardAutoReviewEnabled: false,
 		};
 		const resolveTip = async (declaredBaseRef: string) => ({
 			declaredBaseRef,
@@ -444,7 +443,7 @@ describe("createWorkspaceMetadataMonitor", () => {
 				focusedTaskIds,
 			}) as const;
 
-		it("只探焦点任务与 Review 列开了 auto-review 的卡，快照也只含它们", async () => {
+		it("旧卡开关不扩大焦点探测范围", async () => {
 			const metadata = await monitor.connectWorkspace({
 				workspaceId: "workspace-1",
 				workspacePath: WORKSPACE_PATH,
@@ -453,8 +452,8 @@ describe("createWorkspaceMetadataMonitor", () => {
 				probeScope: focusedTaskProbeScope(["task-branch"]),
 			});
 
-			expect(probedTaskIds()).toEqual(new Set(["task-branch", "task-review-auto-review"]));
-			expect(metadata.taskWorkspaces.map((task) => task.taskId)).toEqual(["task-branch", "task-review-auto-review"]);
+			expect(probedTaskIds()).toEqual(new Set(["task-branch"]));
+			expect(metadata.taskWorkspaces.map((task) => task.taskId)).toEqual(["task-branch"]);
 		});
 
 		it("同一项目另一个连接要整个项目时取并集", async () => {
@@ -897,23 +896,15 @@ describe("createWorkspaceMetadataMonitor", () => {
 			taskId: "task-idle",
 			baseRef: "main",
 			taskCardBoardColumnId: "review",
-			taskCardAutoReviewEnabled: false,
 			...overrides,
 		});
 		const NOW_MS = 1_800_000_000_000;
 
-		it("In Progress、Review 列开了 auto-review、近期观察到变化的卡走 10 秒热档", () => {
+		it("In Progress、近期观察到变化的卡走 10 秒热档", () => {
 			const hotIntervalMs = GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_HOME_REPOSITORY_AND_ACTIVE_TASK_WORKTREE_MS;
 			expect(
 				resolveGitMetadataFullRefreshIntervalForTaskWorktreeMs({
 					task: idleTaskTarget({ taskCardBoardColumnId: "in_progress" }),
-					lastObservedTaskWorktreeGitChangeAtMs: null,
-					nowMs: NOW_MS,
-				}),
-			).toBe(hotIntervalMs);
-			expect(
-				resolveGitMetadataFullRefreshIntervalForTaskWorktreeMs({
-					task: idleTaskTarget({ taskCardAutoReviewEnabled: true }),
 					lastObservedTaskWorktreeGitChangeAtMs: null,
 					nowMs: NOW_MS,
 				}),
@@ -928,7 +919,7 @@ describe("createWorkspaceMetadataMonitor", () => {
 			).toBe(hotIntervalMs);
 		});
 
-		it("其余为冷档：60 秒起、按 taskId 确定性抖动，不足 90 秒；auto-review 只在 Review 列算热", () => {
+		it("其余为冷档：60 秒起、按 taskId 确定性抖动，不足 90 秒", () => {
 			const coldIntervalOf = (task: TaskWorktreeGitMetadataProbeTarget, lastObservedAtMs: number | null = null) =>
 				resolveGitMetadataFullRefreshIntervalForTaskWorktreeMs({
 					task,
@@ -946,16 +937,16 @@ describe("createWorkspaceMetadataMonitor", () => {
 			expect(new Set(intervals.map((intervalMs) => Math.floor(intervalMs / 3_000))).size).toBeGreaterThanOrEqual(8);
 			// 同一 taskId 每次得到同一个间隔。
 			expect(coldIntervalOf(idleTaskTarget({ taskId: "task-7" }))).toBe(intervals[7]);
-			// 变化超过 10 分钟前、Done / Trash 里开着 auto-review：都按冷档。
+			// 变化超过 10 分钟前、Done / Trash ：都按冷档。
 			expect(
 				coldIntervalOf(
 					idleTaskTarget(),
 					NOW_MS - TASK_WORKTREE_GIT_ACTIVITY_RECENCY_WINDOW_AFTER_LAST_OBSERVED_CHANGE_MS,
 				),
 			).toBeGreaterThanOrEqual(GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_IDLE_TASK_WORKTREE_MS);
-			expect(
-				coldIntervalOf(idleTaskTarget({ taskCardBoardColumnId: "trash", taskCardAutoReviewEnabled: true })),
-			).toBeGreaterThanOrEqual(GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_IDLE_TASK_WORKTREE_MS);
+			expect(coldIntervalOf(idleTaskTarget({ taskCardBoardColumnId: "trash" }))).toBeGreaterThanOrEqual(
+				GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_IDLE_TASK_WORKTREE_MS,
+			);
 		});
 
 		describe("按 3 秒一轮推进假时钟", () => {

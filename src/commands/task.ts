@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createTRPCProxyClient, httpBatchLink, splitLink, type TRPCClient } from "@trpc/client";
-import type { Command } from "commander";
+import { type Command, InvalidArgumentError, Option } from "commander";
 import packageJson from "../../package.json" with { type: "json" };
 import { loadRuntimeConfig } from "../config/runtime-config";
 import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
@@ -212,14 +212,15 @@ function parseListColumn(value: string | undefined): ListTaskColumn | undefined 
 	throw new Error(`Invalid column "${value}". Expected one of: ${LIST_TASK_COLUMNS.join(", ")}, done.`);
 }
 
-function parseAutoReviewMode(value: string | undefined): "commit" | "pr" | undefined {
-	if (value === undefined) {
-		return undefined;
-	}
-	if (value === "commit" || value === "pr") {
-		return value;
-	}
-	throw new Error(`Invalid auto review mode "${value}". Expected: commit, pr.`);
+function retiredGitAutomationOption(flags: string) {
+	return new Option(flags)
+		.hideHelp()
+		.preset("true")
+		.argParser(() => {
+			throw new InvalidArgumentError(
+				"Auto Review 已退役。若上次跨实例建卡结果未确认，请先到所属实例核对，直接删参重试可能重复建卡。新请求请移除此参数。",
+			);
+		});
 }
 
 const VALID_WORKTREE_MODES = runtimeTaskWorktreeModeSchema.options;
@@ -560,8 +561,6 @@ function formatTaskRecordWithSessionSummary(
 		baseRef: task.baseRef,
 		startInPlanMode: task.startInPlanMode,
 		taskAgentPermissionMode: task.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE,
-		autoReviewEnabled: task.autoReviewEnabled === true,
-		autoReviewMode: task.autoReviewMode ?? "commit",
 		taskCommentEntries: task.taskCommentEntries ?? [],
 		...(task.agentId ? { agentId: task.agentId } : {}),
 		...(task.clineSettings ? { clineSettings: task.clineSettings } : {}),
@@ -1100,8 +1099,6 @@ interface TaskCreateCommandInput {
 	baseRef?: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: "commit" | "pr";
 	agentId?: RuntimeAgentId;
 	taskAgentSessionInitialization?: RuntimeTaskAgentSessionInitialization;
 	parentSessionId?: string;
@@ -1144,8 +1141,6 @@ async function createTaskOnPeerInstance(
 		baseRef: input.baseRef,
 		startInPlanMode: input.startInPlanMode,
 		taskAgentPermissionMode: input.taskAgentPermissionMode,
-		autoReviewEnabled: input.autoReviewEnabled,
-		autoReviewMode: input.autoReviewMode,
 		agentId: input.agentId,
 		worktreeMode: input.worktreeMode,
 		modelId: input.modelId,
@@ -1239,6 +1234,14 @@ async function createTaskOnPeerInstance(
 		};
 	}
 	const created = response.createdBacklogTaskCard ?? null;
+	// 旧属主仍返回退役的默认值。只过滤展示字段，保留属主签发的原指纹。
+	const settings = response.resolvedSettings;
+	const resolvedSettings =
+		settings && typeof settings === "object" && !Array.isArray(settings)
+			? Object.fromEntries(
+					Object.entries(settings).filter(([key]) => key !== "autoReviewEnabled" && key !== "autoReviewMode"),
+				)
+			: settings;
 	return {
 		ok: true,
 		// 这个键此前已建过卡时，本次没有新建：taskCreated 如实为 false，返回的是当时那张卡。
@@ -1247,7 +1250,7 @@ async function createTaskOnPeerInstance(
 		idempotencyKey,
 		idempotencyKeyDerivedByCli: explicitIdempotencyKey === null,
 		...describePeerInstanceTargetForOutput(peerInstanceTarget),
-		...(response.resolvedSettings === undefined ? {} : { resolvedSettings: response.resolvedSettings }),
+		...(resolvedSettings === undefined ? {} : { resolvedSettings }),
 		...(response.resolvedSettingsFingerprint
 			? { resolvedSettingsFingerprint: response.resolvedSettingsFingerprint }
 			: {}),
@@ -1281,8 +1284,6 @@ function toTaskCreateRequestedSettings(input: TaskCreateCommandInput): TaskCreat
 		baseRef: input.baseRef,
 		startInPlanMode: input.startInPlanMode,
 		taskAgentPermissionMode: input.taskAgentPermissionMode,
-		autoReviewEnabled: input.autoReviewEnabled,
-		autoReviewMode: input.autoReviewMode,
 		agentId: input.agentId,
 		taskAgentSessionInitialization: input.taskAgentSessionInitialization,
 		parentSessionId: input.parentSessionId,
@@ -1450,8 +1451,6 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 							modelId: effectiveSettings.resolvedSettings.modelId.value,
 						}
 					: undefined,
-			autoReviewEnabled: input.autoReviewEnabled,
-			autoReviewMode: input.autoReviewMode,
 			agentId: input.agentId,
 			taskAgentSessionInitialization: input.taskAgentSessionInitialization,
 			baseRef: resolvedBaseRef,
@@ -1481,8 +1480,6 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 			baseRef: created.baseRef,
 			startInPlanMode: created.startInPlanMode,
 			taskAgentPermissionMode: created.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE,
-			autoReviewEnabled: created.autoReviewEnabled === true,
-			autoReviewMode: created.autoReviewMode ?? "commit",
 			...(created.agentId ? { agentId: created.agentId } : {}),
 			...(created.taskAgentSessionInitialization
 				? { taskAgentSessionInitialization: created.taskAgentSessionInitialization }
@@ -1505,8 +1502,6 @@ async function updateTaskCommand(input: {
 	baseRef?: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: "commit" | "pr";
 	agentId?: RuntimeAgentId | null;
 	taskAgentSessionInitializationId?: string | null;
 	taskAgentSessionInitializationMode?: RuntimeTaskAgentSessionInitializationReuseMode;
@@ -1522,8 +1517,6 @@ async function updateTaskCommand(input: {
 		input.baseRef === undefined &&
 		input.startInPlanMode === undefined &&
 		input.taskAgentPermissionMode === undefined &&
-		input.autoReviewEnabled === undefined &&
-		input.autoReviewMode === undefined &&
 		input.agentId === undefined &&
 		input.taskAgentSessionInitializationId === undefined &&
 		input.taskAgentSessionInitializationMode === undefined &&
@@ -1576,8 +1569,6 @@ async function updateTaskCommand(input: {
 				baseRef: input.baseRef,
 				startInPlanMode: input.startInPlanMode,
 				taskAgentPermissionMode: input.taskAgentPermissionMode,
-				autoReviewEnabled: input.autoReviewEnabled,
-				autoReviewMode: input.autoReviewMode,
 				agentId: input.agentId,
 				taskAgentSessionInitializationId: input.taskAgentSessionInitializationId,
 				taskAgentSessionInitializationMode: input.taskAgentSessionInitializationMode,
@@ -4094,8 +4085,8 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			"--task-agent-permission-mode <mode>",
 			`Agent permission tier: ${VALID_TASK_AGENT_PERMISSION_MODES.join(" | ")}.`,
 		)
-		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
-		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
+		.addOption(retiredGitAutomationOption("--auto-review-enabled [value]"))
+		.addOption(retiredGitAutomationOption("--auto-review-mode <mode>"))
 		.option("--agent-id <id>", "Agent override, for example claude, codex, antigravity, or default.")
 		.option(
 			"--agent-session-initialization-id <uuid>",
@@ -4133,8 +4124,6 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				baseRef?: string;
 				startInPlanMode?: unknown;
 				taskAgentPermissionMode?: string;
-				autoReviewEnabled?: unknown;
-				autoReviewMode?: "commit" | "pr";
 				agentId?: string;
 				agentSessionInitializationId?: string;
 				agentSessionInitializationMode?: string;
@@ -4182,8 +4171,6 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						baseRef: options.baseRef,
 						startInPlanMode: parseOptionalBooleanOption(options.startInPlanMode, "--start-in-plan-mode"),
 						taskAgentPermissionMode: parseTaskAgentPermissionMode(options.taskAgentPermissionMode),
-						autoReviewEnabled: parseOptionalBooleanOption(options.autoReviewEnabled, "--auto-review-enabled"),
-						autoReviewMode: options.autoReviewMode,
 						agentId: parseAgentId(options.agentId) ?? undefined,
 						taskAgentSessionInitialization,
 						parentSessionId,
@@ -4231,8 +4218,8 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			"--task-agent-permission-mode <mode>",
 			`Agent permission tier: ${VALID_TASK_AGENT_PERMISSION_MODES.join(" | ")}.`,
 		)
-		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
-		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
+		.addOption(retiredGitAutomationOption("--auto-review-enabled [value]"))
+		.addOption(retiredGitAutomationOption("--auto-review-mode <mode>"))
 		.option("--agent-id <id>", 'Agent override, for example claude, codex, or antigravity. Use "default" to clear.')
 		.option(
 			"--agent-session-initialization-id <uuid>",
@@ -4262,8 +4249,6 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				baseRef?: string;
 				startInPlanMode?: unknown;
 				taskAgentPermissionMode?: string;
-				autoReviewEnabled?: unknown;
-				autoReviewMode?: "commit" | "pr";
 				agentId?: string;
 				agentSessionInitializationId?: string;
 				agentSessionInitializationMode?: string;
@@ -4284,8 +4269,6 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 							baseRef: options.baseRef,
 							startInPlanMode: parseOptionalBooleanOption(options.startInPlanMode, "--start-in-plan-mode"),
 							taskAgentPermissionMode: parseTaskAgentPermissionMode(options.taskAgentPermissionMode),
-							autoReviewEnabled: parseOptionalBooleanOption(options.autoReviewEnabled, "--auto-review-enabled"),
-							autoReviewMode: options.autoReviewMode,
 							agentId: parseAgentId(options.agentId),
 							taskAgentSessionInitializationId: parseAgentSessionInitializationIdCliOption(
 								options.agentSessionInitializationId,
