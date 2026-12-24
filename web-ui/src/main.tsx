@@ -13,12 +13,10 @@ import { isThemeId } from "@/hooks/use-theme";
 import { startLoadingUserInterfacePreferencesSharedAcrossBrowserOrigins } from "@/runtime/user-interface-preferences-shared-across-browser-origins-store";
 import { migrateRenamedLocalStorageKeysIntoCurrentKeys } from "@/storage/legacy-local-storage-key-rename-migration";
 import { TelemetryProvider } from "@/telemetry/posthog-provider";
-import { initializeSentry } from "@/telemetry/sentry";
 import "@/styles/globals.css";
 
 import { expireClips } from "@/voice/retry";
 
-initializeSentry();
 void expireClips().catch(() => {});
 window.addEventListener("pageshow", () => void expireClips().catch(() => {}));
 

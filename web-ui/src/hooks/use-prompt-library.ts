@@ -225,7 +225,7 @@ export function usePromptLibrary(
 	);
 
 	// 每个调用点都是 fire-and-forget（用户点一下就走，没人等这个 promise），所以异常必须**在这里**吞掉：
-	// 让它漏出去就是一条 unhandled rejection——在生产里会被 Sentry 当成崩溃上报，在测试里会污染别的用例。
+	// 让它漏出去就是一条 unhandled rejection，也会污染其他测试用例。
 	// 对新增/删除/换 scope 这几条路径，吞掉就够了：写失败时服务端快照不变，界面继续显示上一次的真相，
 	// 用户再点一次即可。
 	//

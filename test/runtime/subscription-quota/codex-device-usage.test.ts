@@ -206,6 +206,14 @@ describe("Codex 本机只读设备摘要", () => {
 			codex: { status: "disabled" },
 		});
 	});
+	it("探测开始前已取消时不启动缺失的命令", async () => {
+		const result = await probeCodexQuotaViaAppServer({
+			codexBinary: join(home.path, "missing-codex"),
+			samplingInstanceId: "local",
+			signal: AbortSignal.abort(),
+		});
+		expect(result.pools[0]?.error).toBe("Codex quota probe aborted.");
+	});
 	it("原有 app-server 只读 RPC 的样本可直接使用，不需额外探测", async () => {
 		const fetchImpl = vi.fn<typeof fetch>();
 		await probeCodexQuotaViaAppServer({
