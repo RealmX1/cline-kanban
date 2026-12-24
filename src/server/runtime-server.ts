@@ -91,11 +91,6 @@ import {
 	resolveMainTaskConversationSessionId,
 } from "../core/task-main-conversation-session-binding";
 import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/task-main-session-handover-contract";
-import {
-	findTaskMessageInjectionRecord,
-	getTaskMessageInjectionLedgerPath,
-	readTaskMessageInjectionLedger,
-} from "../core/task-message-injection-ledger";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import { refreshConfiguration } from "../cross-device-sync/configuration-delivery";
@@ -231,7 +226,6 @@ import {
 	listWorkspaceIndexEntries,
 	loadPersistedWorkspaceSessionsById,
 	loadWorkspaceBoardById,
-	loadWorkspaceState,
 	persistHookReviewLifecycleApplicationInWorkspaceSnapshot,
 	probeHookReviewLifecycleWorkspaceSnapshotCommitReadiness,
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
@@ -320,9 +314,12 @@ import { withCompressedHttpResponses } from "./http-response-compression";
 import { handleHttpRequest, handleSocketUpgrade } from "./middleware";
 import {
 	deliverOwnedCommandResultToActiveSession,
+	observeOwnedCommandResultSubmission,
 	readOwnedCommandResultReadinessTimeoutObservedAtEpochMs,
 	reconcileOwnedCommandResultPromptDelivery,
+	resumeOwnedCommandResultSession,
 } from "./owned-command-result-prompt-delivery";
+import { readOwnedCommandWorkspaceState } from "./owned-command-workspace-state";
 import {
 	createPeerKanbanInstanceIngressServerManager,
 	type PeerKanbanInstanceIngressServerManager,
@@ -2360,12 +2357,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			columnAutoflow.reconsider(workspaceId, taskId);
 			void deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
 		},
-		readOwner: async (workspaceId, taskId, execution) => {
+		readOwner: async (workspaceId, taskId, execution, observationOnly) => {
 			const workspacePath =
 				deps.workspaceRegistry.getWorkspacePathById(workspaceId) ??
 				(await listWorkspaceIndexEntries()).find((entry) => entry.workspaceId === workspaceId)?.repoPath;
 			if (!workspacePath) return null;
-			const state = await loadWorkspaceState(workspacePath);
+			const state = await readOwnedCommandWorkspaceState(workspaceId, workspacePath, observationOnly);
 			const card = state.board.columns.flatMap((column) => column.cards).find((item) => item.id === taskId);
 			if (
 				!card ||
@@ -2453,33 +2450,17 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			let summary = findRuntimeSessionSummary(record.workspaceId, record.originatingConversationSessionId);
 			if (!summary || resolveSessionFacets(summary).liveness !== "live") {
 				await validateBeforeTerminalWrite();
-				const board = await loadWorkspaceBoardById(record.workspaceId);
-				const card = board.columns.flatMap((column) => column.cards).find((item) => item.id === record.taskId);
-				if (!card) throw new Error("原任务已不存在");
-				const originatingSessionLaunchSettings =
-					summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings;
-				const restored = await runtimeApi.startTaskSession(
+				summary ??=
+					(await readOwnedCommandWorkspaceState(record.workspaceId, workspacePath)).sessions[
+						record.originatingConversationSessionId
+					] ?? null;
+				summary = await resumeOwnedCommandResultSession(
+					runtimeApi,
 					scope,
-					{
-						taskId: record.originatingConversationSessionId,
-						workspaceTaskId: record.taskId,
-						prompt: "",
-						baseRef: card.baseRef ?? "main",
-						codexReasoningEffortOverride: originatingSessionLaunchSettings
-							? originatingSessionLaunchSettings.codexReasoningEffortOverride
-							: card.codexReasoningEffortOverride,
-						priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
-					},
-					undefined,
-					undefined,
-					{ kind: "existing_session_resume", reason: "task_owned_command_result_delivery_wake" },
+					record,
+					summary,
+					validateBeforeTerminalWrite,
 				);
-				summary = restored.summary;
-				if (
-					!restored.ok ||
-					summary?.agentNativeConversationSessionIdentity?.nativeSessionId !== record.originatingNativeSessionId
-				)
-					throw new Error("原主会话尚未通过持久恢复入口恢复到同一原生身份");
 			}
 			return deliverOwnedCommandResultToActiveSession({
 				record,
@@ -2531,13 +2512,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					: null;
 			let submissionEvidence: unknown = null;
 			if (purpose === "reconcile_submission" && record.resultDelivery) {
-				const managed = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(record.workspaceId)).entriesByTaskId[
-					record.originatingConversationSessionId
-				]?.find((entry) => entry.queueEntryId === record.resultDelivery?.resultId);
-				const ledgerPath = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(record.workspaceId));
-				const entry = findTaskMessageInjectionRecord(
-					await readTaskMessageInjectionLedger(ledgerPath),
-					record.taskId,
+				const { managed, entry } = await observeOwnedCommandResultSubmission(
+					record,
 					record.resultDelivery.resultId,
 				);
 				submissionEvidence = {

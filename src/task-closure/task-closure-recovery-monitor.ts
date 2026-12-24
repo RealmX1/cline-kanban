@@ -73,16 +73,18 @@ export function createTaskClosureRecoveryMonitor(
 									automaticAttemptCount: 0,
 									lastError: null,
 								};
-							await persistTaskClosureProgressAndProjectOntoCurrentCard(
-								{ workspacePath: current.workspacePath },
-								current,
-							);
-							await publishProgress?.(current.taskIdentity.workspaceId, current.workspacePath);
+							if (
+								await persistTaskClosureProgressAndProjectOntoCurrentCard(
+									{ workspacePath: current.workspacePath },
+									current,
+								)
+							)
+								await publishProgress?.(current.taskIdentity.workspaceId, current.workspacePath);
 						}
 						if (
 							current.progress.phase === "cancelled" &&
 							current.progress.unverifiedCandidateReclamation &&
-							card?.createdAt === current.taskIdentity.taskIncarnationCreatedAtEpochMs
+							(!card || card.createdAt === current.taskIdentity.taskIncarnationCreatedAtEpochMs)
 						) {
 							try {
 								await reclaimCancelledTaskClosureRestorationWorktrees(current);

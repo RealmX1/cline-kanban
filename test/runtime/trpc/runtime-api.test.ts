@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -145,7 +145,12 @@ vi.mock("../../../src/state/workspace-state.js", () => ({
 }));
 
 import { buildQueuedProgrammaticInjectionQueueEntryId } from "../../../src/core/queued-programmatic-injection-ledger-receipt-mirroring";
+import type { TaskCommandExecutionRecord } from "../../../src/core/task-command-execution-contract";
 import type * as TaskMessageDeliveryRequestEventRecordingModule from "../../../src/inter-work-unit-relation-ledger/task-message-delivery-request-event-recording";
+import {
+	deliverOwnedCommandResultToActiveSession,
+	resumeOwnedCommandResultSession,
+} from "../../../src/server/owned-command-result-prompt-delivery";
 import {
 	readAgentRaisedPendingUserDecisions,
 	recordAgentRaisedPendingUserDecision,
@@ -167,7 +172,6 @@ import {
 import { getRuntimeHomePath as getTaskConversationSessionOperationsRuntimeHomePath } from "../../../src/state/runtime-home-path";
 import { type StartTaskSessionRequest, TerminalSessionManager } from "../../../src/terminal/session-manager";
 import type { HostedTerminalPtyProcessSpawnRequest } from "../../../src/terminal/terminal-pty-process-handle";
-import type { RuntimeTrpcContext } from "../../../src/trpc/app-router";
 import { type CreateRuntimeApiDependencies, createRuntimeApi } from "../../../src/trpc/runtime-api";
 import { KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE } from "../../utilities/task-mutation-intent-for-test-fixture";
 
@@ -176,7 +180,7 @@ function createTestRuntimeApi(
 		Partial<
 			Pick<CreateRuntimeApiDependencies, "getUpdateStatus" | "runUpdateNow" | "getScopedAcpTaskSessionService">
 		>,
-): RuntimeTrpcContext["runtimeApi"] {
+) {
 	return createRuntimeApi({
 		...deps,
 		// 用真实的（空的）ACP service 而不是抛错桩：聊天类端点是「先问 ACP，没有该会话再回落
@@ -2679,6 +2683,168 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		);
 	});
 
+	it.each([
+		["codex", "claude"],
+		["claude", "codex"],
+	] as const)("默认 %s 时，命令结果唤醒原 %s 会话并投递到原生身份", async (selectedAgentId, agentId) => {
+		const scope = { workspaceId: randomUUID(), workspacePath: "/tmp/repo" };
+		const nativeSessionId = randomUUID();
+		const taskId = "task-1";
+		const text = "后台命令已完成";
+		const model = { agentId, modelId: "original-model" };
+		const original = createSummary({
+			agentId,
+			pid: null,
+			sessionTransport: "pty_terminal",
+			taskConversationMode: "exploratory",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: agentId,
+				nativeSessionId,
+				transcriptPath: null,
+				observedAt: 1,
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: taskId,
+				taskConversationSessionRole: "main",
+				taskConversationSessionContextSource: "main",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: 1,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+				taskConversationSessionLaunchSettings: {
+					sessionTransport: "pty_terminal",
+					taskAgentPermissionMode: "ask_for_every_tool_use",
+					terminalAgentModelOverrideSettings: model,
+				},
+			},
+		});
+		const record = {
+			workspaceId: scope.workspaceId,
+			taskId,
+			executionId: randomUUID(),
+			originatingConversationSessionId: taskId,
+			originatingNativeSessionId: nativeSessionId,
+			specification: { label: "后台验证" },
+			resultDelivery: { resultId: randomUUID(), text, textSha256: createHash("sha256").update(text).digest("hex") },
+		} as TaskCommandExecutionRecord;
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/worktree");
+		workspaceStateMocks.loadPersistedConversationSessions.mockReturnValue({ [taskId]: original });
+		agentRegistryMocks.resolveAgentCommand.mockImplementation((config: RuntimeConfigState) => ({
+			agentId: config.selectedAgentId,
+			binary: config.selectedAgentId,
+			args: [],
+		}));
+		let current = original;
+		const terminal = {
+			getSummary: () => current,
+			startTaskSession: vi.fn(async (request) => {
+				current = { ...original, agentId: request.agentId, pid: 4321 };
+				return current;
+			}),
+			submitTaskChatInputWhenReady: vi.fn(() => current),
+		};
+		const transport = {
+			getScopedTerminalManager: async () => terminal as never,
+			getScopedAcpTaskSessionService: async () => createAcpTaskSessionService(),
+			loadScopedRuntimeConfig: async () => ({ ...createRuntimeConfigState(), selectedAgentId }),
+		};
+		const api = createTestRuntimeApi({
+			...transport,
+			getActiveWorkspaceId: () => scope.workspaceId,
+			setActiveRuntimeConfig: vi.fn(),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const validate = vi.fn(async () => {});
+		try {
+			const summary = await resumeOwnedCommandResultSession(api, scope, record, original, validate);
+			expect(terminal.startTaskSession).toHaveBeenCalledWith(
+				expect.objectContaining({
+					agentId,
+					taskId,
+					taskConversationMode: "exploratory",
+					prompt: "",
+					terminalAgentModelOverrideSettings: model,
+					taskAgentPermissionMode: "ask_for_every_tool_use",
+					priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
+				}),
+				expect.any(String),
+			);
+			expect(summary.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(nativeSessionId);
+			const delivered = await deliverOwnedCommandResultToActiveSession({
+				record,
+				scope,
+				summary,
+				transport,
+				validateBeforeTerminalWrite: validate,
+				settled: async () => true,
+				warn: vi.fn(),
+			});
+			expect(delivered.ok).toBe(true);
+			expect(terminal.submitTaskChatInputWhenReady).toHaveBeenCalledWith(
+				taskId,
+				text,
+				expect.objectContaining({ owningCommandExecutionId: record.executionId }),
+			);
+		} finally {
+			rmSync(`/tmp/kanban-workspaces/${scope.workspaceId}`, { recursive: true, force: true });
+		}
+	});
+
+	it("冷启 ACP 主会话使用原生身份并把归属复核传到进程启动前", async () => {
+		const taskId = "task-1";
+		const nativeSessionId = randomUUID();
+		const original = createSummary({
+			agentId: "omp",
+			workspacePath: null,
+			pid: null,
+			sessionTransport: "acp_stdio_subprocess",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "omp",
+				nativeSessionId,
+				transcriptPath: null,
+				observedAt: 1,
+			},
+		});
+		const scope = { workspaceId: randomUUID(), workspacePath: "/tmp/repo" };
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		const acp = createAcpTaskSessionService();
+		const start = vi.spyOn(acp, "startTaskSession").mockImplementation(async (request) => {
+			await request.beforeAgentProcessLaunch?.(createSummary({ agentId: "omp" }));
+			return { ...original, pid: 4321 };
+		});
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: () => scope.workspaceId,
+			loadScopedRuntimeConfig: async () => createRuntimeConfigState(),
+			getScopedTerminalManager: async () =>
+				({ getSummary: () => original, listSummaries: () => [original] }) as never,
+			getScopedAcpTaskSessionService: async () => acp,
+			setActiveRuntimeConfig: vi.fn(),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const validate = vi.fn(async () => {});
+		const summary = await resumeOwnedCommandResultSession(
+			api,
+			scope,
+			{
+				taskId,
+				originatingConversationSessionId: taskId,
+				originatingNativeSessionId: nativeSessionId,
+			},
+			original,
+			validate,
+		);
+		expect(validate).toHaveBeenCalledOnce();
+		expect(start.mock.invocationCallOrder[0]).toBeLessThan(validate.mock.invocationCallOrder[0]);
+		expect(summary.agentId).toBe("omp");
+		expect(start).toHaveBeenCalledWith(
+			expect.objectContaining({
+				observedAgentNativeConversationSessionIdentity: original.agentNativeConversationSessionIdentity,
+			}),
+		);
+	});
+
 	it.each([undefined, [], ["--cd", "/explicit restart"]])(
 		"Codex 重启保留原生续跑形状并传递单次参数 %j",
 		async (additionalAgentStartupArgumentsForThisRestart) => {
@@ -2695,6 +2861,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				getSummary: vi.fn(() =>
 					createSummary({
 						agentId: "codex",
+						taskConversationMode: "exploratory",
 						workspacePath: "/tmp/existing-worktree",
 						startedAt: 1_700_000_000_000,
 						lastOutputAt: null,
@@ -2724,6 +2891,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			expect(terminalManager.refreshTaskTerminal).toHaveBeenCalledWith(
 				expect.objectContaining({
 					agentId: "codex",
+					taskConversationMode: "operational",
 					prompt: "",
 					images: undefined,
 					startInPlanMode: undefined,
@@ -2739,6 +2907,9 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 	);
 
 	it("摘要完全丢失后重新构建会话", async () => {
+		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
+			columns: [{ id: "review", cards: [{ id: "task-1", baseRef: "main", taskConversationMode: "exploratory" }] }],
+		});
 		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
 		agentRegistryMocks.resolveAgentCommand.mockReturnValue({
 			agentId: "claude",
@@ -2769,6 +2940,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		expect(terminalManager.refreshTaskTerminal).toHaveBeenCalledWith(
 			expect.objectContaining({
 				agentId: "claude",
+				taskConversationMode: "exploratory",
 				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			}),
 			expect.any(String),
@@ -3587,6 +3759,60 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		latestUserMessagePreview: null,
 	};
 
+	it("交接报告待送达时重启既有接任者，保留已固定的会话模式", async () => {
+		const taskId = "peer";
+		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
+			columns: [
+				{
+					id: "review",
+					cards: [
+						{
+							id: "task-1",
+							baseRef: "main",
+							mainTaskConversationSessionId: taskId,
+							taskMainSessionHandover: {
+								status: "report_delivery_pending",
+								targetTaskConversationSessionId: taskId,
+								existingTargetSessionBinding: {
+									taskConversationSessionId: taskId,
+									taskConversationMode: "exploratory",
+								},
+							},
+						},
+					],
+				},
+			],
+		});
+		const current = createSummary({
+			taskId,
+			taskConversationMode: "exploratory",
+			taskConversationSessionMetadata: {
+				...BY_THE_WAY_CONVERSATION_SESSION_METADATA,
+				taskConversationSessionRole: "main",
+				taskConversationSessionRoleAtCreation: "task_collaborator",
+			},
+		});
+		const terminal = { getSummary: () => current, refreshTaskTerminal: vi.fn(async () => current) };
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: () => "workspace-1",
+			loadScopedRuntimeConfig: async () => createRuntimeConfigState(),
+			getScopedTerminalManager: async () => terminal as never,
+			setActiveRuntimeConfig: vi.fn(),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const response = await api.refreshTaskTerminal(
+			{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+			{ taskId },
+		);
+		expect(response.ok).toBe(true);
+		expect(terminal.refreshTaskTerminal).toHaveBeenCalledWith(
+			expect.objectContaining({ taskConversationMode: "exploratory" }),
+			expect.any(String),
+		);
+	});
+
 	it.each(["by_the_way", "task_collaborator"] as const)("按宿主目录刷新 %s 会话，保留自身启动配置", async (role) => {
 		const metadata = {
 			...BY_THE_WAY_CONVERSATION_SESSION_METADATA,
@@ -3606,6 +3832,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				createSummary({
 					taskId: BY_THE_WAY_TASK_CONVERSATION_SESSION_ID,
 					agentId: "claude",
+					taskConversationMode: "exploratory",
 					taskConversationSessionMetadata: metadata,
 				}),
 			),
@@ -3638,6 +3865,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			expect.objectContaining({
 				// 会话身份仍是会话自己的。
 				taskId: BY_THE_WAY_TASK_CONVERSATION_SESSION_ID,
+				taskConversationMode: "exploratory",
 				workspaceTaskId: "task-1",
 				cwd: "/tmp/existing-worktree",
 				// 只读约束靠这份 metadata 传下去；丢了就等于重启一次侧问会话它就能写文件了。

@@ -7,9 +7,10 @@ import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { spawn as spawnPty } from "node-pty";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { RuntimeTaskSessionSummary, RuntimeWorkspaceStateResponse } from "../../src/core/api-contract";
 import { quoteShellArg } from "../../src/core/shell";
+import { loadWorkspaceContext } from "../../src/state/workspace-state";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 it.skipIf(!process.env.KANBAN_NATIVE_IDENTITY_CODEX_BINARY)(
@@ -112,6 +113,13 @@ process.stdout.write(JSON.stringify({continue:false, stopReason:'隔离身份测
 		const keys = ["native-main", "task-conversation-session-native-fork", "task-conversation-session-native-scratch"];
 		const nativeIds: string[] = [];
 		try {
+			// 普通启动不再隐式登记项目，先在本测试的隔离 HOME 建立归属。
+			vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+			try {
+				await loadWorkspaceContext(repository.repositoryPath);
+			} finally {
+				vi.unstubAllEnvs();
+			}
 			await startServer();
 			const projects = await rpc<{ projects: Array<{ id: string; workspaceId?: string }> }>("projects.list", "");
 			const workspaceId = projects.projects[0]?.workspaceId ?? projects.projects[0]?.id;
