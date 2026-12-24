@@ -169,6 +169,8 @@ export function ReadOnlyTaskConversationHistoryPanel({
 				) : null}
 				{history.page && history.page.messages.length > 0 ? (
 					<AgentConversationTimeline
+						voiceSession={taskConversationSessionId}
+						manualSpeechOnly
 						messages={history.page.messages}
 						reasoningLabel="可读推理"
 						onLoadDeferredBodies={handleLoadDeferredBodies}

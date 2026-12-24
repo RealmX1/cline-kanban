@@ -297,7 +297,9 @@ export function CockpitActions({
 }) {
 	const [mode, setMode] = useState<"hold" | "comment" | null>(null);
 	const commentField = useRef<HTMLTextAreaElement>(null);
-	const [comments, setComments] = useState<Record<string, { text: string; voiceInput?: VoiceSource }>>({});
+	const [comments, setComments] = useState<
+		Record<string, { text: string; voiceInput?: VoiceSource; keyboardOnly?: boolean }>
+	>({});
 	const [time, setTime] = useState("");
 	const editing = mode ?? (part ? "comment" : null);
 	const compact = channel === "conversation";
@@ -316,7 +318,17 @@ export function CockpitActions({
 				...current,
 				[commentKey]: {
 					text: next,
-					voiceInput: editVoice(previous?.voiceInput, previous?.text ?? "", next, original, typed, 48000),
+					keyboardOnly:
+						typed && !original && !previous?.voiceInput && (!previous?.text.trim() || previous.keyboardOnly),
+					voiceInput: editVoice(
+						previous?.voiceInput,
+						previous?.text ?? "",
+						next,
+						original,
+						typed,
+						48000,
+						previous?.keyboardOnly,
+					),
 				},
 			};
 		});

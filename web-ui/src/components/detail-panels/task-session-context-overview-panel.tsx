@@ -1072,6 +1072,10 @@ export function TaskSessionContextOverviewPanel({
 
 						{condensedTimeline.nodes.length > 0 ? (
 							<AgentConversationTimeline
+								voiceSession={taskConversationSessionId}
+								autoReadBlocked={!enabled || !isVisible || activeLens !== "condensed"}
+								answerStreaming={summaryTurnOwner === "agent"}
+								manualSpeechOnly={offlineOnly}
 								messages={condensedFilterResult.messages}
 								visibility="conversation_and_tools"
 								searchQuery={condensedSearchQuery}
@@ -1149,6 +1153,7 @@ export function TaskSessionContextOverviewPanel({
 			{hasVisitedFullDocumentLens || activeLens === "full_document" ? (
 				<div className={cn("min-h-0 flex-1 flex-col", activeLens === "full_document" ? "flex" : "hidden")}>
 					<TaskConversationTranscriptDocumentReaderPanel
+						answerStreaming={summaryTurnOwner === "agent"}
 						workspaceId={workspaceId}
 						workspaceTaskId={workspaceTaskId}
 						taskConversationSessionId={taskConversationSessionId}

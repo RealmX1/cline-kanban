@@ -7,6 +7,7 @@ import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { deviceName, voiceDevice } from "./device";
 import { maximumSeconds, startRecording } from "./record";
 import { type Clip, deleteClip, encodeAudio, lifetime, pendingClip, saveClip } from "./retry";
+import { cancelSpeech } from "./speech";
 
 const errors = {
 	configuration: "请在 AI 与播报设置中配置 OpenAI 密钥",
@@ -273,6 +274,7 @@ function Recorder({
 		setRemaining(maximumSeconds);
 		keep.current = false;
 		try {
+			cancelSpeech();
 			stop.current = startRecording(
 				() => setPhase("live"),
 				(audio, reason) => {

@@ -132,6 +132,10 @@ export default defineConfig({
 				__dirname,
 				"../src/agent-conversation/agent-conversation-tool-call-display.ts",
 			),
+			"@runtime-spoken-form": resolve(
+				__dirname,
+				"../src/notifications/notification-speech-technical-text-to-spoken-form.ts",
+			),
 			"@runtime-agent-conversation-timeline-grouping": resolve(
 				__dirname,
 				"../src/agent-conversation/agent-conversation-timeline-grouping.ts",

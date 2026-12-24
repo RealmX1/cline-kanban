@@ -103,6 +103,7 @@ export interface AgentConversationChatPanelProps {
 	turnProjection?: RuntimeConversationSessionTurnProjectionResponse | null;
 	// 只读模式（如跨实例 read 档位或临时断连）：保留结构化消息渲染，禁用输入框与写按钮。
 	isReadOnly?: boolean;
+	isPanelVisible?: boolean;
 	readOnlyNotice?: string | null;
 	readOnlyNoticeAction?: React.ReactNode;
 	// 非空时仍可写草稿，只是不能发送（例如任务还没开始）。
@@ -147,6 +148,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		exploratoryFindings,
 		turnProjection = null,
 		isReadOnly = false,
+		isPanelVisible = true,
 		readOnlyNotice = null,
 		readOnlyNoticeAction = null,
 		sendBlockedReason = null,
@@ -430,6 +432,9 @@ export const AgentConversationChatPanel = React.forwardRef<
 						</button>
 					) : null}
 					<AgentConversationTimeline
+						answerStreaming={showAgentProgressIndicator}
+						manualSpeechOnly={isReadOnly}
+						autoReadBlocked={!isPanelVisible}
 						messages={visibleMessages}
 						className="space-y-2"
 						reasoningLabel="Reasoning"
