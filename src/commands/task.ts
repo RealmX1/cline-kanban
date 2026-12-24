@@ -3579,6 +3579,10 @@ export function registerTaskCommand(program: Command): void {
 	task
 		.command("search <query>")
 		.description("跨设备检索项目所有卡的会话证据，默认不调用模型。")
+		.addHelpText(
+			"after",
+			'\n原句或完整标识符可单独搜。只记得大意时，将关键词用空格分隔，放在同一对引号里，如 task search "草稿 切换 保存"。词项匹配可能只含部分关键词，请核对 hits[].excerpt。',
+		)
 		.option("--project-path <path>", "选择已登记项目，默认当前项目及同源设备。")
 		.option("--all-projects", "扩大至所有可读项目。")
 		.option("--include-tool-output", "同时检索工具输出。")

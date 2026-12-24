@@ -145,6 +145,7 @@ it("默认本项目，展示覆盖和缺口，切换范围后清除旧命中并�
 	const [jump, cite] = host.querySelectorAll<HTMLButtonElement>("article button");
 	if (!jump || !cite) throw Error("缺少跳转或引用操作");
 	expect(host.textContent).toContain("连续匹配");
+	expect(host.textContent).not.toContain("可能只包含部分关键词");
 	expect(cite.getAttribute("aria-label")).toContain("任务 id");
 	cite.click();
 	expect(add).toHaveBeenCalledWith(expect.stringContaining("命中"));
@@ -153,6 +154,63 @@ it("默认本项目，展示覆盖和缺口，切换范围后清除旧命中并�
 	expect(mutate).toHaveBeenCalledTimes(2);
 	jump.click();
 	expect(open).toHaveBeenCalledWith("peer~a", "id", 123);
+});
+
+it("提示多词查询，保留用户原文并区分词项匹配与连续匹配", async () => {
+	const query = "草稿 切换 保存";
+	const { host, field, submit } = await mount(false, query);
+	const descriptions = field.getAttribute("aria-describedby")?.split(" ") ?? [];
+	expect(descriptions).toContain("task-evidence-scope");
+	expect(host.querySelector("#task-evidence-query-tip")?.textContent).toContain("完整标识符可以单独搜");
+	expect(descriptions.map((id) => host.querySelector(`#${id}`)?.textContent).join(" ")).toContain("用空格分隔关键词");
+	expect(mutate).not.toHaveBeenCalled();
+	const termHit = {
+		...remote.hits[0],
+		workspaceId: coverage.workspaceId,
+		kind: "user_prompt" as const,
+		exact: false,
+		excerpt: "切换窗口",
+	};
+	mutate.mockResolvedValueOnce({ ...response, hits: [termHit] });
+	await submit();
+	expect(mutate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ query }), independent);
+	const status = host.querySelector('[role="status"]')?.textContent;
+	expect(status).toContain("部分覆盖");
+	expect(status).toContain("可能只包含部分关键词");
+	const article = host.querySelector("article");
+	expect(article?.textContent).toContain("本机");
+	expect(article?.textContent).toContain("词项匹配");
+	expect(article?.textContent).not.toContain("连续匹配");
+
+	mutate.mockResolvedValueOnce({
+		...response,
+		hits: [{ ...termHit, messageId: "m2", exact: true, excerpt: query }, termHit],
+	});
+	await submit();
+	expect(host.querySelector('[role="status"]')?.textContent).toContain("可能只包含部分关键词");
+	const articles = host.querySelectorAll("article");
+	expect(articles[0]?.textContent).toContain("连续匹配");
+	expect(articles[1]?.textContent).toContain("词项匹配");
+});
+
+it("带入超长查询时读屏说明包含原因，修正后移除错误关联", async () => {
+	const { host, field, submit } = await mount(false, "长".repeat(513));
+	expect(field.getAttribute("aria-invalid")).toBe("true");
+	expect(field.getAttribute("aria-describedby")?.split(" ")).toContain("task-evidence-query-error");
+	expect(host.querySelector("#task-evidence-query-error")?.textContent).toContain("512");
+	await submit();
+	expect(mutate).not.toHaveBeenCalled();
+	await act(async () => {
+		Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(field, "短".repeat(512));
+		field.dispatchEvent(new Event("input", { bubbles: true }));
+	});
+	expect(field.getAttribute("aria-invalid")).toBe("false");
+	expect(field.getAttribute("aria-describedby")?.split(" ")).toEqual([
+		"task-evidence-scope",
+		"task-evidence-query-tip",
+	]);
+	expect(host.querySelector("#task-evidence-query-error")).toBeNull();
+	expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
 });
 
 it("带入关键词并聚焦，等待用户选择范围，不可用时不会误称没有匹配项", async () => {

@@ -235,6 +235,7 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 	await page.getByRole("dialog").getByRole("button", { name: "搜会话" }).click();
 	const keyword = page.getByRole("textbox", { name: "会话关键词" });
 	await expect(keyword).toBeFocused();
+	await expect(keyword).toHaveAccessibleDescription(/跨设备全部卡.*用空格分隔关键词/);
 	await expect(keyword).toHaveValue("回查");
 	expect(searches).toHaveLength(0);
 	await keyword.press("Enter");
