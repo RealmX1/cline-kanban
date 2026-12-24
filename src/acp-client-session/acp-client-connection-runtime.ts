@@ -4,6 +4,7 @@
 // 这层只管「连接生命周期与协议调用」，不认识 Kanban 的看板状态；SessionUpdate 到 facet /
 // 聊天消息的翻译在 acp-session-update-adapter.ts。
 import { type ChildProcessByStdio, spawn } from "node:child_process";
+import { once } from "node:events";
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -214,8 +215,13 @@ export class AcpClientConnectionRuntime {
 		// 好在握手失败时把 agent 自己的报错原文带回给用户，而不是只报一句 "connection closed"。
 		let stderrDiagnostics = "";
 		child.stderr.setEncoding("utf8");
-		child.stderr.on("data", (chunk: string) => {
+		const appendDiagnostic = (chunk: string) => {
 			stderrDiagnostics = (stderrDiagnostics + chunk).slice(-AGENT_STDERR_DIAGNOSTIC_BUFFER_CHARACTER_LIMIT);
+		};
+		child.stderr.on("data", appendDiagnostic);
+		// spawn 成功后发送信号也可能失败。保留诊断，连接的实际退出仍由 exit 处理。
+		child.on("error", (error) => {
+			if (child.pid !== undefined) appendDiagnostic(`\n${error.message}\n`);
 		});
 
 		const connection = connectKanbanAcpClient(createAcpNdJsonStreamOverChildProcessStdio(child), {
@@ -252,6 +258,8 @@ export class AcpClientConnectionRuntime {
 		this.startingConnectionsByTaskId.set(input.taskId, startingConnection);
 
 		try {
+			// PATH 预检后仍可能启动失败。once 同时监听 error，让失败走下面的清理和报错路径。
+			await once(child, "spawn");
 			const initializeResponse = await connection.agent.request(ACP_AGENT_METHODS.initialize, {
 				protocolVersion: ACP_PROTOCOL_VERSION,
 				clientCapabilities: buildKanbanAcpClientCapabilities(),

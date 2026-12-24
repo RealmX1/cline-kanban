@@ -160,9 +160,6 @@ for (const viewportWidthPx of [390, 700, 1440]) {
 		await page.setViewportSize({ width: viewportWidthPx, height: VIEWPORT_HEIGHT_PX });
 		await page.emulateMedia({ reducedMotion: "reduce" });
 		await page.route("**/api/**", (route) => route.fulfill({ json: { required: false, authenticated: true } }));
-		await page.route("**/src/telemetry/sentry.ts*", (route) =>
-			route.fulfill({ contentType: "text/javascript", body: "export function initializeSentry() {}" }),
-		);
 		await page.route("**/src/App.tsx*", (route) =>
 			route.fulfill({ contentType: "text/javascript", body: toastAndVirtualKeyBarFixtureApp }),
 		);

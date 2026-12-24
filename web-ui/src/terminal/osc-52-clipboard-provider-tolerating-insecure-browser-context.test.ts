@@ -20,6 +20,18 @@ describe("OSC_52_CLIPBOARD_PROVIDER_TOLERATING_INSECURE_BROWSER_CONTEXT", () => 
 		}
 	});
 
+	it("answers every OSC 52 query with empty text without reading the browser clipboard", async () => {
+		const readText = vi.fn().mockResolvedValue("private clipboard");
+		setNavigatorClipboard({ readText });
+
+		for (const selection of [SYSTEM, PRIMARY]) {
+			await expect(OSC_52_CLIPBOARD_PROVIDER_TOLERATING_INSECURE_BROWSER_CONTEXT.readText(selection)).resolves.toBe(
+				"",
+			);
+		}
+		expect(readText).not.toHaveBeenCalled();
+	});
+
 	it("writes OSC 52 system-clipboard copies through the Clipboard API in a secure context", async () => {
 		const writeText = vi.fn().mockResolvedValue(undefined);
 		setNavigatorClipboard({ writeText });

@@ -4,7 +4,6 @@ import {
 	CLI_TASK_GROUP_WATCH_INTERRUPTED_SHUTDOWN_TIMEOUT_MS,
 	installCliHardTimeoutIfNeeded,
 	installCliTaskGroupWatchInterruptionGuard,
-	registerCliFatalErrorReporter,
 	registerCliProcessExit,
 	resolveCliHardTimeoutMs,
 	resolveCliTrpcTimeoutMs,
@@ -237,14 +236,6 @@ describe("cli-process-guards", () => {
 			const cancel = installCliHardTimeoutIfNeeded([], true);
 			expect(() => {
 				cancel();
-			}).not.toThrow();
-		});
-	});
-
-	describe("registerCliFatalErrorReporter", () => {
-		it("accepts a reporter without throwing", () => {
-			expect(() => {
-				registerCliFatalErrorReporter(() => {});
 			}).not.toThrow();
 		});
 	});

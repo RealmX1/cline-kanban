@@ -1064,6 +1064,9 @@ function spawnBackgroundKanban(args: string[]): void {
 			stdio: "ignore",
 			env: process.env,
 		});
+		child.once("error", () => {
+			// As with synchronous launch failures, a missed notification must not block the agent.
+		});
 		child.unref();
 	} catch {
 		// Best effort: hook notification failures should never block agents.
