@@ -15,7 +15,6 @@ import {
 	type PostDeployVerificationTaskClosedWithinStateLock,
 	readConfirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlagOfKanbanCliCompletionAuthorization,
 	resolvePostDeployVerificationClosureProvableFromCurrentChecklist,
-	resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask,
 	runPostDeployVerificationClosureSideEffectsOutsideStateLock,
 } from "./post-deploy-verification-closure-application";
 import {
@@ -86,6 +85,7 @@ function isPostDeployVerificationTaskCarryingVerifiedUnexpiredDoneEntryAuthoriza
 
 export type PostDeployVerificationDoneEntryGateOutcome =
 	| "task_not_subject_to_post_deploy_verification_done_entry_gate"
+	| "no_checklist_items"
 	| "all_checklist_items_checked_so_move_into_done_closes_as_passed"
 	| "unchecked_checklist_items_require_per_item_closure_reasons";
 
@@ -113,6 +113,7 @@ export function evaluatePostDeployVerificationDoneEntryGateForTask(
 	if (!task || !isPostDeployVerificationTaskAwaitingVerification(task)) {
 		return "task_not_subject_to_post_deploy_verification_done_entry_gate";
 	}
+	if (task.checklist.length === 0) return "no_checklist_items";
 	return isChecklistOfPostDeployVerificationTaskFullyChecked(task)
 		? "all_checklist_items_checked_so_move_into_done_closes_as_passed"
 		: "unchecked_checklist_items_require_per_item_closure_reasons";
@@ -130,7 +131,7 @@ export type AuthorizePostDeployVerificationDoneEntryResult =
 	  };
 
 /**
- * 移列前的门禁：受门禁的任务要么全勾（结局 = 通过），要么请求里的原因覆盖全部未勾项（结局 = 带原因结案），否则拒绝。
+ * 移列前的门禁：空清单无需理由。非空任务要么全勾（结局 = 通过），要么请求里的原因覆盖全部未勾项（结局 = 带原因结案），否则拒绝。
  * 放行时写下在途授权（结局、逐项原因、确认项），之后的结案只认它。卡已经在 Done 时不受门禁（不会再移列）。
  */
 export async function authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone(input: {
@@ -176,12 +177,11 @@ export async function authorizePostDeployVerificationDoneEntryBeforeMovingTaskCa
 				};
 			}
 			const { task } = subject;
-			const fullyChecked = isChecklistOfPostDeployVerificationTaskFullyChecked(task);
-			const resolution = resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask(
+			const resolution = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(
 				task,
 				input.postDeployVerificationDoneEntryClosure,
 			);
-			if (!fullyChecked && !resolution.uncheckedChecklistItemClosureReasonsCoverAllUncheckedItems) {
+			if (!resolution.postDeployVerificationClosureProvableFromCurrentChecklist) {
 				return {
 					postDeployVerificationDoneEntryGateDecision:
 						"move_into_done_rejected_because_unchecked_items_lack_closure_reasons",
@@ -190,8 +190,7 @@ export async function authorizePostDeployVerificationDoneEntryBeforeMovingTaskCa
 					),
 				};
 			}
-			const anticipatedPostDeployVerificationClosureOutcome: RuntimePostDeployVerificationClosureOutcome =
-				fullyChecked ? "all_checklist_items_checked" : "closed_into_done_with_unchecked_items_reasoned";
+			const anticipatedPostDeployVerificationClosureOutcome = resolution.postDeployVerificationClosureOutcome;
 			// CLI 完成动词（`kanban deployment verification-complete / verification-confirm`）在调本 procedure 之前先落了
 			// 在途完成记录：完成路径与是否 `--force` 据它推导，「PDV 通过」/ 带原因结案事件才能认出是 CLI 完成、用没用 --force。
 			// 不加请求字段让客户端自报。
@@ -205,10 +204,7 @@ export async function authorizePostDeployVerificationDoneEntryBeforeMovingTaskCa
 					Date.parse(input.nowIso) + DONE_ENTRY_CLOSURE_AUTHORIZATION_IN_FLIGHT_TTL_MS,
 				).toISOString(),
 				anticipatedPostDeployVerificationClosureOutcome,
-				uncheckedChecklistItemClosureReasons:
-					!fullyChecked && resolution.uncheckedChecklistItemClosureReasonsCoverAllUncheckedItems
-						? resolution.resolvedReasons
-						: [],
+				uncheckedChecklistItemClosureReasons: resolution.uncheckedChecklistItemClosureReasons,
 				confirmedAcknowledgements: input.postDeployVerificationDoneEntryClosure?.confirmedAcknowledgements ?? [],
 				postDeployVerificationCompletionPath: kanbanCliCompletionAuthorization
 					? KANBAN_CLI_POST_DEPLOY_VERIFICATION_COMPLETION_VERB_COMPLETION_PATH
@@ -264,10 +260,7 @@ export async function finalizePostDeployVerificationClosureAfterTaskCardMovedInt
 			if (!group || !task || !authorization || isPostDeployVerificationTaskClosed(task)) {
 				return null;
 			}
-			const provableClosure = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(
-				task,
-				authorization.uncheckedChecklistItemClosureReasons,
-			);
+			const provableClosure = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(task, authorization);
 			if (!provableClosure.postDeployVerificationClosureProvableFromCurrentChecklist) {
 				markPostDeployVerificationTaskEnteredDoneWithoutProvableClosureWithinStateLock(task, {
 					workspaceId: group.workspaceId,

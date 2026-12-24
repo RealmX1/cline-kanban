@@ -671,6 +671,13 @@ describe.sequential("驾驶舱核验与严格来源", () => {
 				deploymentGroups: [group, { ...group, deploymentId: next, foldedAtIso: null, tasks: [task] }],
 			});
 			const file = getPostDeployVerificationStatePath();
+			await writeFile(
+				file,
+				JSON.stringify({
+					deploymentGroups: [{ ...group, foldedAtIso: null, tasks: [{ ...task, checklist: [] }] }],
+				}),
+			);
+			expect((await collectItems(() => [])).items.filter((i) => i.source === "verification")).toEqual([]);
 			await writeFile(file, data);
 			const snapshot = await collectItems(() => []);
 			const rows = snapshot.items.filter((i) => i.source === "verification");

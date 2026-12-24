@@ -57,7 +57,7 @@ const PASSED_RUN = {
 } as const;
 
 describe("assemblePostDeployVerificationTaskForDeploymentGroup", () => {
-	it("没有任何具体验证项时补通用兜底项；有 authored 项时不补", () => {
+	it("没有定义时保留空清单，有定义时只装配具体核对项", () => {
 		const withoutAuthored = assemblePostDeployVerificationTaskForDeploymentGroup({
 			taskId: "task-1",
 			columnIdAtMatch: "validation",
@@ -68,9 +68,8 @@ describe("assemblePostDeployVerificationTaskForDeploymentGroup", () => {
 			taskDeploymentAttributionComputation: null,
 			includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded: false,
 		});
-		expect(withoutAuthored.task.checklist.map((item) => item.id)).toEqual([
-			GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_ID,
-		]);
+		expect(withoutAuthored.task.checklist).toEqual([]);
+		expect(isPostDeployVerificationTaskAwaitingVerification(withoutAuthored.task)).toBe(true);
 
 		const withAuthored = assemblePostDeployVerificationTaskForDeploymentGroup({
 			taskId: "task-1",
@@ -84,6 +83,24 @@ describe("assemblePostDeployVerificationTaskForDeploymentGroup", () => {
 		});
 		expect(withAuthored.task.checklist.map((item) => item.id)).toEqual(["authored:a"]);
 		expect(withAuthored.appendedAuthoredItemCount).toBe(1);
+	});
+
+	it("无新定义时只删除未勾的旧占位项，保留已勾证据、同名自定义项和具体断言", () => {
+		const placeholder = buildAuthoredItem("legacy", {
+			id: GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_ID,
+			source: "commit",
+			label: "在已部署 build 上手工验证",
+			cleanup: null,
+		});
+		const custom = buildAuthoredItem("custom", { id: "custom:one", source: "custom", label: placeholder.label });
+		const concrete = buildAuthoredItem("a");
+		const checklist = [placeholder, custom, concrete];
+		const expected = structuredClone([custom, concrete]);
+		expect(mergeAuthoredChecklistItemsAndReconcileGenericManualSmokeTestItem(checklist, [])).toBe(0);
+		expect(checklist).toEqual(expected);
+		const checked = [{ ...placeholder, checked: true }];
+		mergeAuthoredChecklistItemsAndReconcileGenericManualSmokeTestItem(checked, []);
+		expect(checked).toEqual([{ ...placeholder, checked: true }]);
 	});
 
 	it("跨部署延续：勾选与脚本结果保留，定义字段按最新注册刷新，未勾的兜底项去掉，首次上线与历经部署沿用", () => {
@@ -456,9 +473,7 @@ describe("reconcileCarriedForwardDeploymentGroupTaskAgainstPreviousCopyWithinSta
 			deploymentIdsRecordedWhileTaskAwaitingVerification: ["deployment-2"],
 		});
 		// 只读展示不 seed authored 项（与 record 对 Done 卡一致）。
-		expect(shippedInThisDeployment.task.checklist.map((item) => item.id)).toEqual([
-			GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_ID,
-		]);
+		expect(shippedInThisDeployment.task.checklist).toEqual([]);
 		expect(isPostDeployVerificationTaskAwaitingVerification(shippedInThisDeployment.task)).toBe(false);
 
 		expect(
