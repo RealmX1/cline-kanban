@@ -30,11 +30,14 @@ const draftHistory = z.object({
 	programmatic: z.boolean(),
 });
 export type DraftHistory = z.infer<typeof draftHistory>;
+const voiceOriginal = z.string().min(1).max(48000);
 const entry = z
 	.object({
 		inputId: z.string().uuid(),
 		text: z.string(),
 		composed: z.boolean(),
+		// 与执行所需的本人证据分开，语音仅作收录标注。
+		voice: z.strictObject({ composed: z.boolean() }).optional(),
 		inputEvidence: inputEvidence.optional(),
 		draftHistory: draftHistory.optional(),
 		recordedAt: z.number(),
@@ -79,20 +82,33 @@ const entry = z
 	.refine(
 		(e) => !(e.itemRef && e.conflictRef) && (e.program ? !!e.programToken && !e.browserSessionId : !e.programToken),
 	);
-export const CHIEF_CONVERSATION_SCHEMA_VERSION = 6;
-export const conversationSchema = z.object({
-	v: z.union([
-		z.literal(1),
-		z.literal(2),
-		z.literal(3),
-		z.literal(4),
-		z.literal(5),
-		z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION),
-	]),
-	cursor: z.number().int().nonnegative(),
-	threadId: z.string().uuid().optional(),
-	messages: z.array(entry),
-});
+export const CHIEF_CONVERSATION_SCHEMA_VERSION = 7;
+export const conversationSchema = z
+	.object({
+		v: z.union([
+			z.literal(1),
+			z.literal(2),
+			z.literal(3),
+			z.literal(4),
+			z.literal(5),
+			z.literal(6),
+			z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION),
+		]),
+		cursor: z.number().int().nonnegative(),
+		threadId: z.string().uuid().optional(),
+		messages: z.array(entry),
+		// 单独持久化，不能进入对话快照、模型或引文。
+		voiceOriginals: z.record(z.uuid(), voiceOriginal).optional(),
+	})
+	.refine((data) => {
+		const originals = data.voiceOriginals ?? {};
+		const voiced = data.messages.filter((m) => m.voice);
+		return (
+			(!data.voiceOriginals || data.v === 7) &&
+			voiced.length === Object.keys(originals).length &&
+			voiced.every((m) => m.composed && !m.program && !!originals[m.inputId])
+		);
+	});
 export type Conversation = z.infer<typeof conversationSchema>;
 export type Exchange = z.infer<typeof entry>;
 export const submission = z
@@ -105,6 +121,7 @@ export const submission = z
 		replyTo: z.string().uuid().optional(),
 		fresh: z.boolean().optional(),
 		inputEvidence: inputEvidence.default("unknown"),
+		voiceInput: z.strictObject({ original: voiceOriginal, composed: z.boolean() }).optional(),
 		draftHistory: draftHistory.strict().optional(),
 		itemRef: reference.strict().optional(),
 		conflictRef: conflict.strict().optional(),
@@ -205,21 +222,26 @@ export class ConversationService {
 		}
 	}
 	// 本人输入可与程序回报收尾交错。每次在前一笔持久化成功后重新取最新列表。
-	private update(message: Exchange, threadId?: string) {
-		const saved = this.saving.then(() => this.saveMessage(message, threadId ?? this.state.threadId));
+	private update(message: Exchange, threadId?: string, original?: string) {
+		const saved = this.saving.then(() => this.saveMessage(message, threadId ?? this.state.threadId, original));
 		// 调用者仍接收错误，并可在确认回合号后补存未知状态。
 		this.saving = saved.catch(() => {});
 		return saved;
 	}
-	private async saveMessage(message: Exchange, threadId?: string) {
+	private async saveMessage(message: Exchange, threadId?: string, original?: string) {
 		if (this.persistenceError) throw new Error("对话存储已暂停");
 		const messages = this.state.messages.slice();
 		const index = messages.findIndex((m) => m.inputId === message.inputId);
 		if (index === -1) messages.push(message);
 		else messages[index] = message;
+		const originals = { ...this.state.voiceOriginals };
+		if (original) originals[message.inputId] = original;
+		const retained = new Set(messages.filter((m) => m.voice).map((m) => m.inputId));
+		for (const id of Object.keys(originals)) if (!retained.has(id)) delete originals[id];
 		const next: Conversation = {
 			...this.state,
 			v: CHIEF_CONVERSATION_SCHEMA_VERSION,
+			voiceOriginals: retained.size ? originals : undefined,
 			messages,
 			threadId,
 			cursor: this.state.cursor + 1,
@@ -410,6 +432,8 @@ export class ConversationService {
 			if (
 				existing.program ||
 				existing.text !== input.text ||
+				this.state.voiceOriginals?.[input.inputId] !== input.voiceInput?.original ||
+				existing.voice?.composed !== input.voiceInput?.composed ||
 				existing.replyTo !== input.replyTo ||
 				!isDeepStrictEqual(
 					{ ...existing.itemRef, questionId: existing.itemRef?.questionId },
@@ -433,23 +457,27 @@ export class ConversationService {
 		}
 		if (this.busy) throw new ConversationError("上一轮仍在进行，请稍后再发");
 		// 本人会话由 HTTP 入口验证。听写和输入法与键入同级，旧来源标记只可降级。
+		const { voiceInput, ...submitted } = input;
 		const history = input.draftHistory;
+		const mixed =
+			!history ||
+			history.pasted ||
+			history.dropped ||
+			history.programmatic ||
+			["pasted", "template", "mixed", "composed"].includes(input.inputEvidence);
 		const message: Exchange = {
-			...input,
-			composed:
-				!history ||
-				history.pasted ||
-				history.dropped ||
-				history.programmatic ||
-				["pasted", "template", "mixed", "composed"].includes(input.inputEvidence),
+			...submitted,
+			...(voiceInput ? { voice: { composed: voiceInput.composed } } : {}),
+			// 即使定稿可作为本人原话收录，也不能授予执行权限。
+			composed: !!voiceInput || mixed,
 			browserSessionId,
 			recordedAt: Date.now(),
 			inputStatus: "received",
 		};
 		// 本机委托在持久受理前先封住关联交付。未完成核验时保持挂起，重启重放同一输入号。
 		const promise = this.board.reserveInput
-			? this.board.reserveInput(message).then(() => this.update(message))
-			: this.update(message);
+			? this.board.reserveInput(message).then(() => this.update(message, undefined, voiceInput?.original))
+			: this.update(message, undefined, voiceInput?.original);
 		this.accepting = { inputId: input.inputId, promise };
 		try {
 			await promise;

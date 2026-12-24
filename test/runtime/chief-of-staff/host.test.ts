@@ -899,3 +899,48 @@ it("查证可读粘贴材料，但回答不能成为签发、确认、改口或�
 	expect((await loadUtteranceIndex(storage)).utterances.some((u) => u.text.includes("不一定是本人写的"))).toBe(false);
 	expect(followUp).not.toHaveBeenCalled();
 });
+
+it("全局对话中语音定稿只用于问答，即使委托已开启也不预占、签发、转告、继续或改口", async () => {
+	const { launch, activate, followUp, read, control, cancelled } = await trial();
+	const host = await launch();
+	const voiceInput = { original: "合成听写", composed: false };
+	await send(host, "只检查红色封面。", { voiceInput, inputEvidence: "typed" });
+	expect(await host.basis()).toBeNull();
+	const topic = await send(host, "仅校对目录。", { fresh: true });
+	const { ref } = await activate(host);
+	const reserve = vi.spyOn(control, "reserve");
+	const apply = vi.spyOn(control, "apply");
+	cancelled.push("合成待办");
+	const mixed = await send(host, "把书脊换成银灰色，另查一下目录原文。", {
+		replyTo: topic,
+		voiceInput,
+		inputEvidence: "typed",
+	});
+	const mixedMessage = (await host.connection.snapshot()).messages.find((m) => m.inputId === mixed);
+	expect(mixedMessage).toMatchObject({ lookup: true, mixedQuestion: true, composed: true });
+	expect(mixedMessage?.reply).toContain("语音消息只用于问答");
+	expect(mixedMessage?.reply).toContain("目录");
+
+	for (const [idx, text] of [
+		"转告：请重新检查。",
+		"继续处理这项任务。",
+		"把封面改成蓝色。",
+		"所有要求不变。",
+	].entries()) {
+		const id = await send(host, text, {
+			replyTo: topic,
+			inputEvidence: "typed",
+			voiceInput: { ...voiceInput, composed: idx === 3 },
+			draftHistory: { ...typed, edits: idx + 1, pasted: idx === 3 },
+		});
+		expect((await host.connection.snapshot()).messages.find((m) => m.inputId === id)?.reply).toContain(
+			"未转告、派发或更改要求",
+		);
+		expect(await host.basis()).toBeNull();
+		expect(await host.basis(ref)).toBeNull();
+	}
+	expect(reserve).not.toHaveBeenCalled();
+	expect(apply).not.toHaveBeenCalled();
+	expect(followUp).not.toHaveBeenCalled();
+	expect((await read()).decisions).toHaveLength(1);
+}, 30000);

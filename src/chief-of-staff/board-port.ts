@@ -279,7 +279,23 @@ async function conversationStorage(
 				recordedAt: m.recordedAt,
 				channel: "conversation",
 				kind: "message",
-				entries: [{ text: m.text, composed: m.composed }],
+				entries: [
+					m.voice
+						? {
+								text: m.text,
+								voice: true,
+								composed:
+									m.voice.composed ||
+									!m.draftHistory ||
+									m.draftHistory.pasted ||
+									m.draftHistory.dropped ||
+									m.draftHistory.programmatic ||
+									["pasted", "template", "mixed", "composed", "unknown"].includes(
+										m.inputEvidence ?? "unknown",
+									),
+							}
+						: { text: m.text, composed: m.composed },
+				],
 			});
 		},
 		async search(text) {

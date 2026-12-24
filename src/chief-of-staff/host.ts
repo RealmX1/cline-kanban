@@ -372,6 +372,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			if (options.accepting?.() === false) throw new Error("正在核对试用，请稍后再发");
 			reservation = undefined;
 			basisInput = undefined;
+			if (message.voice) return;
 			const owner = current();
 			if (!owner) return;
 			const expected = await owner.control.activeReference(owner.delegationId).catch(() => null);
@@ -395,19 +396,38 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 					return "本次判读未完成，没有作为工作要求。请稍后再试。";
 				}
 				const { reading, card } = determined;
-				if (!pending && determined.declineWork) {
-					if (!determined.question) return questionsOnlyReply;
+				const voiceWork =
+					message.voice &&
+					(workRequest(reading.kind) ||
+						reading.kind === "continue" ||
+						determined.question ||
+						(reading.kind !== "lookup" &&
+							/^(?:请)?(?:转告|继续|接着做|重新派|重派|重新交给|重新安排|再派|(?:所有要求)?不变[。！!]?$)/u.test(
+								message.text.trim(),
+							)));
+				const refusal = voiceWork
+					? "语音消息只用于问答，未转告、派发或更改要求。"
+					: !pending && determined.declineWork
+						? questionsOnlyReply
+						: null;
+				if (refusal && !determined.question) return refusal;
+				const owner = message.voice && (reading.kind === "lookup" || refusal) ? current() : null;
+				const queryReference = owner
+					? await owner.control.activeReference(owner.delegationId).catch(() => null)
+					: pending?.expected;
+				if (owner && !matches(owner)) return "委托状态已变化，请重新查询。";
+				if (refusal && determined.question) {
 					const result = await lookup(
 						{ ...message, text: determined.question },
 						determined.terms,
 						signal,
 						discussion,
-						undefined,
+						queryReference,
 						determined.asksProgress,
 					);
 					return {
 						...result,
-						answer: `${questionsOnlyReply}\n${result.answer}`,
+						answer: `${refusal}\n${result.answer}`,
 						lookup: true,
 						mixedQuestion: true,
 					};
@@ -419,7 +439,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 							reading.terms.length ? reading.terms : determined.terms,
 							signal,
 							discussion,
-							pending?.expected,
+							queryReference,
 							determined.asksProgress,
 						)),
 						lookup: true,
@@ -671,7 +691,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 					(!inputId || m.inputId === inputId) &&
 					(!discussionId || (owners.get(m.inputId) ?? "main") === discussionId),
 			);
-		if (!latest || latest.inputStatus !== "completed" || !latest.turnId) return null;
+		if (!latest || latest.voice || latest.inputStatus !== "completed" || !latest.turnId) return null;
 		if (
 			!reference &&
 			(basisInput?.inputId !== latest.inputId ||

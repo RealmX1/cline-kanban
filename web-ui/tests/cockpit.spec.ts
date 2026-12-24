@@ -825,3 +825,81 @@ for (const outcome of ["offline", "conflict"] as const) {
 		expect(calls).not.toContain("cockpit.handleItem");
 	});
 }
+
+test.describe("全局 Agent 语音", () => {
+	for (const width of [390, 1440]) {
+		test(`全局语音只填草稿，点击后才提交 ${width}`, async ({ page }) => {
+			await page.setViewportSize({ width, height: 844 });
+			const snapshot = {
+				generation: "one",
+				gaps: [],
+				inputStatus: "not_found",
+				asOf: "now",
+				opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+				cursor: 1,
+				writable: true,
+				messages: [
+					{
+						inputId: "00000000-0000-4000-8000-000000000001",
+						text: "合成查询",
+						recordedAt: 10,
+						composed: false,
+						inputStatus: "completed",
+						lookup: true,
+						reply: "简短回答。\n出处 · W1 ｜ C1\n\n本次查询（合成材料）",
+					},
+				],
+			};
+			await isolated(page, { snapshot });
+			await page.route("**/api/trpc/chiefConversation.waitForChange**", () => {});
+			await page.route("**/api/trpc/voice.transcribe**", async (route) => {
+				const request = readIsolatedRuntimeTrpcRequest(route);
+				expect(request.calls[0]?.input.purpose).toBe("chief_conversation");
+				await fulfillIsolatedRuntimeTrpcRequest(route, request.isBatch, [
+					{ result: { data: { ok: true, text: "语音校对", accounted: true, corrections: [] } } },
+				]);
+			});
+			let sent: Record<string, unknown> | undefined;
+			await page.route("**/api/trpc/chiefConversation.send**", async (route) => {
+				const request = readIsolatedRuntimeTrpcRequest(route);
+				sent = request.calls[0]?.input;
+				await fulfillIsolatedRuntimeTrpcRequest(route, request.isBatch, [
+					{ result: { data: { ...snapshot, messages: [{ ...snapshot.messages[0], inputId: sent?.inputId }] } } },
+				]);
+			});
+			await page.addInitScript(() => {
+				navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream;
+				Object.defineProperty(window, "speechSynthesis", {
+					configurable: true,
+					value: {
+						getVoices: () => [],
+						speak: (u: SpeechSynthesisUtterance) => {
+							document.body.dataset.played = u.text;
+							u.onend?.call(u, {} as SpeechSynthesisEvent);
+						},
+						cancel: () => {},
+					},
+				});
+			});
+			await page.goto(item.href);
+			if (width === 390) await page.getByRole("button", { name: "全局 Agent 对话" }).click();
+			const panel = page.getByRole(width === 390 ? "dialog" : "complementary", { name: "全局 Agent 对话" });
+			const box = panel.getByRole("textbox", { name: "消息" });
+			await panel.getByRole("button", { name: "念给我听" }).click();
+			await expect(page.locator("body")).toHaveAttribute("data-played", "简短回答。");
+			await box.pressSequentially("Hi ");
+			await panel.getByRole("button", { name: "开始录音" }).click();
+			await expect(panel.getByText("保留本次 WAV 供下载")).toBeVisible();
+			await panel.getByRole("button", { name: "停止录音" }).click();
+			await expect(box).toHaveValue("Hi 语音校对");
+			await box.press("Enter");
+			expect(sent).toBeUndefined();
+			await box.press("End");
+			await box.press("!");
+			await panel.getByRole("button", { name: "发送", exact: true }).click();
+			await expect
+				.poll(() => sent)
+				.toMatchObject({ text: "Hi 语音校对!", voiceInput: { original: "语音校对", composed: false } });
+		});
+	}
+});

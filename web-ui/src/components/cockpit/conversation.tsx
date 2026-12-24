@@ -352,6 +352,7 @@ export function ConversationDock({
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 					{(started || wide || open) && (
 						<CockpitConversation
+							panelVisible={wide || modal}
 							subject={view.online ? subjectOf(view.selected, part) : null}
 							restoreInputId={restoreInputId}
 							renderReference={(reference) => (

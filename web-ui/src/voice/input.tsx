@@ -2,6 +2,7 @@ import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-k
 import { TRPCClientError } from "@trpc/client";
 import { Mic, Square } from "lucide-react";
 import { type RefObject, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { deviceName, voiceDevice } from "./device";
@@ -21,7 +22,7 @@ const errors = {
 type Props = {
 	workspaceId: string | null;
 	taskId?: string | null;
-	purpose: "task_message" | "cockpit_comment";
+	purpose: "task_message" | "cockpit_comment" | "chief_conversation";
 	target: string;
 	textarea: RefObject<HTMLTextAreaElement | null>;
 	value: string;
@@ -147,7 +148,7 @@ function Recorder({
 	}
 	async function insert(record: Clip, result: Transcript) {
 		const field = textarea.current;
-		const originalLimit = purpose === "cockpit_comment" ? 48000 : 500000;
+		const originalLimit = purpose === "task_message" ? 500000 : 48000;
 		const previous = lengths.current ?? 0;
 		setPreview(result);
 		if (!field || field.disabled || field.readOnly) {
@@ -174,10 +175,9 @@ function Recorder({
 			return;
 		}
 		current.current = next;
-		write.current(next, result.text);
-		requestAnimationFrame(() => {
-			if (field.value === next) field.setSelectionRange(at + text.length, at + text.length);
-		});
+		// 在用户能再次选中文字前同步落下光标，下一帧再移动会抢走刚做好的全选。
+		flushSync(() => write.current(next, result.text));
+		if (field.value === next) field.setSelectionRange(at + text.length, at + text.length);
 		setChanges(suggestions);
 		setPreview(undefined);
 		setError(result.accounted ? "" : "已识别，但用量保存失败");
