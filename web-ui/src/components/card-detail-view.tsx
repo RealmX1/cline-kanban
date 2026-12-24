@@ -2032,6 +2032,11 @@ export function CardDetailView({
 			: null;
 	const showsTerminalOverlay =
 		isTaskTerminalEnabled && !isTaskExecutionWriteDisabled && !showAgentConversationChatPanel;
+	const isAgentPanelVisible =
+		!taskLookupWorkbenchContent &&
+		(isMobile
+			? visibleMobileTab === "chat"
+			: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden));
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([
@@ -2057,6 +2062,7 @@ export function CardDetailView({
 		</div>
 	) : showAgentConversationChatPanel ? (
 		<AgentConversationChatPanel
+			isPanelVisible={isAgentPanelVisible}
 			ref={agentConversationChatPanelRef}
 			taskId={selectedTaskConversationSessionId}
 			messageDraftTarget={messageDraftTarget}
@@ -2185,6 +2191,7 @@ export function CardDetailView({
 				</div>
 			) : null}
 			<TaskConversationTranscriptDocumentReaderPanel
+				answerStreaming={turnProjectionRefreshFacets?.turnOwner === "agent"}
 				key={JSON.stringify([
 					currentProjectId,
 					selection.card.id,
@@ -2202,7 +2209,7 @@ export function CardDetailView({
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.nativeSessionId,
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.transcriptPath,
 				])}
-				isVisible
+				isVisible={isAgentPanelVisible}
 				scrollContainerRef={peerTranscriptReaderScrollContainerRef}
 			/>
 			{isMobile && !taskLookupWorkbenchContent && mobileTab === "chat" ? (
@@ -2228,12 +2235,7 @@ export function CardDetailView({
 			workspaceId={currentProjectId}
 			terminalEnabled={isTaskTerminalEnabled}
 			messageComposer={showsTerminalOverlay ? messageComposer : null}
-			isVisible={
-				!taskLookupWorkbenchContent &&
-				(isMobile
-					? visibleMobileTab === "chat"
-					: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden))
-			}
+			isVisible={isAgentPanelVisible}
 			disableTerminalInput={isTaskExecutionWriteDisabled}
 			isMouseWheelScrollInteractionEnabled={!taskLookupWorkbenchContent && (!isMobile || mobileTab === "chat")}
 			isRestartHotkeyEnabled={isAgentTerminalRestartHotkeyEnabled}

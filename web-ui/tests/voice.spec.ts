@@ -83,7 +83,12 @@ for (const width of [1440, 390]) {
 		await composer.getByRole("button", { name: "停止录音" }).click();
 		await expect(composer.getByText(/无法连接识别服务/)).toBeVisible();
 		await open();
-		await field.fill("开始结束");
+		await field.evaluate((element: HTMLTextAreaElement) => {
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(element, "开始结束");
+			element.dispatchEvent(
+				new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: "开始结束" }),
+			);
+		});
 		await field.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(2, 2));
 		await composer.getByRole("button", { name: "重试识别" }).click();
 		await expect(field).toHaveValue("开始卡号 ab123结束");
@@ -105,14 +110,15 @@ for (const width of [1440, 390]) {
 		await composer.getByRole("button", { name: "停止录音" }).click();
 		await expect(composer.getByText(/这一段可能没识别全/)).toBeVisible();
 		await expect(field).toHaveValue("");
+		await field.pressSequentially("Hi ");
 		await composer.getByRole("button", { name: "插入这段文字" }).click();
-		await expect(field).toHaveValue("卡号 ab123");
+		await expect(field).toHaveValue("Hi 卡号 ab123");
 		await composer.getByRole("button", { name: "原文", exact: true }).click();
-		await expect(field).toHaveValue("卡号 AB123");
+		await expect(field).toHaveValue("Hi 卡号 AB123");
 		await composer.getByRole("button", { name: "发送", exact: true }).click();
 		await expect
 			.poll(() => sent)
-			.toMatchObject({ text: "卡号 AB123", deliveryOrigin: { voiceInput: { composed: false } } });
+			.toMatchObject({ text: "Hi 卡号 AB123", deliveryOrigin: { voiceInput: { composed: false } } });
 		await page.evaluate(() => {
 			navigator.mediaDevices.getUserMedia = async () => {
 				throw new DOMException("denied", "NotAllowedError");

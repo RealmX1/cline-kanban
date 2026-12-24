@@ -26,6 +26,7 @@ import {
 	markTabVisible,
 } from "@/utils/tab-visibility-presence";
 import { truncateTaskPromptLabel } from "@/utils/task-prompt";
+import { canPlayNotification } from "@/voice/speech";
 
 interface UseReviewReadyNotificationsOptions {
 	activeWorkspaceId: string | null;
@@ -380,10 +381,12 @@ export function useReviewReadyNotifications({
 								triggeredAt: latestTaskReadyForReview.triggeredAt,
 							});
 						} catch {
+							if (!canPlayNotification()) return;
 							recordSoundDisposition("speech_chime_fallback_requested");
 							playReviewReadyNotificationSound(latestTaskReadyForReview.userTurnKind);
 						}
 					} else {
+						if (!canPlayNotification()) return;
 						recordSoundDisposition("chime_requested");
 						playReviewReadyNotificationSound(latestTaskReadyForReview.userTurnKind);
 					}

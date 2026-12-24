@@ -60,6 +60,7 @@ mac:
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
+    NSMicrophoneUsageDescription: "点按录音时使用麦克风，把语音转为可编辑的看板消息。"
     NSAppSleepDisabled: true
     NSSupportsAutomaticTermination: false
     NSSupportsSuddenTermination: false

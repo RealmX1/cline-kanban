@@ -155,6 +155,8 @@ function withinContractLimits(content: TaskMessageDraftContent): TaskMessageDraf
 
 export class TaskMessageDraftSession {
 	private readonly drafts = new Map<string, LocalTaskMessageDraft>();
+	// 键入证据只属于本页亲自编辑的这份对象。保存回执复用正文，重载、跨标签页替换和合并会换对象。
+	private readonly keyboardDrafts = new WeakSet<TaskMessageDraftContent>();
 	private readonly views = new Map<string, TaskMessageDraftView>();
 	private readonly indicators = new Map<string, TaskMessageDraftIndicator>();
 	private index: readonly TaskMessageDraftIndexEntry[] = [];
@@ -233,10 +235,19 @@ export class TaskMessageDraftSession {
 			(content) => ({
 				...content,
 				taskTitle,
-				voiceInput: editVoice(content.voiceInput, content.text, text, original, typed),
+				voiceInput: editVoice(
+					content.voiceInput,
+					content.text,
+					text,
+					original,
+					typed,
+					TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH,
+					this.keyboardDrafts.has(content),
+				),
 				text: text.slice(0, TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
 			}),
 			{
+				keyboardInput: typed && !original,
 				notice:
 					text.length > TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH
 						? { tone: "danger", message: "最多写 50 万字，超出的部分没有放进来。" }
@@ -427,6 +438,7 @@ export class TaskMessageDraftSession {
 			notice?: LocalTaskMessageDraft["notice"];
 			conflictingText?: null;
 			saveDelayMs?: number;
+			keyboardInput?: boolean;
 		} = {},
 	): void {
 		const serializedKey = serializeTaskMessageDraftKey(key);
@@ -455,6 +467,17 @@ export class TaskMessageDraftSession {
 			if (merged.conflictingText !== null) next.conflictingVoice = current.content.voiceInput;
 		}
 		next.content = withinContractLimits(next.content);
+		// 只改送达状态的异步回执不改变文字归属，显式程序填入同文则清掉证据。
+		const keyboardInput =
+			options.keyboardInput ?? (options.conflictingText === undefined && next.content.text === current.content.text);
+		if (
+			current === seenByUser &&
+			keyboardInput &&
+			!next.content.voiceInput &&
+			next.content.text.trim() &&
+			(!current.content.text.trim() || this.keyboardDrafts.has(current.content))
+		)
+			this.keyboardDrafts.add(next.content);
 		if (options.notice !== undefined) next.notice = options.notice;
 		this.commit(serializedKey, next);
 		if (isDirty(next)) this.scheduleSave(serializedKey, options.saveDelayMs ?? SAVE_DEBOUNCE_MS);
