@@ -8,13 +8,16 @@ import {
 	taskCommandExecutionOwnedProcessesExitConfirmationSchema,
 	taskCommandExecutionSpecificationSchema,
 } from "../core/task-command-execution-contract";
-import { publicDestination, publicMainRef } from "../cross-device-sync/public-first";
+import { readDeployFollowState } from "../cross-device-sync/deploy-follow-state";
+import { digest as followDigest, publicDestination, publicMainRef } from "../cross-device-sync/public-first";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import {
 	readTaskCommandExecutions,
 	taskCommandExecutionArtifactDirectory,
 } from "../task-command-execution/task-command-execution-store";
 import { inspectOwnedCommandSupervisor } from "../task-command-execution/task-command-execution-supervisor";
+import { createRecordsStorage, resolveUserIntentRecordsRootDirectory } from "../user-intent-records/records-storage";
+import { loadUtteranceIndex, type UtteranceRecord } from "../user-intent-records/utterance-index";
 import {
 	captureCleanCandidateTreeSnapshot,
 	evaluateSharedValidationReceiptSafetyGate,
@@ -45,6 +48,8 @@ import {
 	resolveLocalRedeploymentCurrentOwner,
 	sessionInterruptionAuthorizationFilename,
 } from "./local-redeployment-preparation";
+import { readPublicationMarkerForTarget } from "./local-redeployment-publication-predecessor";
+import { readFailedAutomaticTrain } from "./local-redeployment-repair-continuation";
 import { completedTrainChecks } from "./local-redeployment-reverified-train";
 import { createLocalRedeploymentValidationPlans } from "./local-redeployment-validation";
 
@@ -375,6 +380,33 @@ async function readFailedCheck(
 	return { suite: suiteForCheck[check.name], treeOid: report.treeOid, finishedAtEpochMs };
 }
 
+/** 这里只核验来源和时序。发布范围仍由发起方按用户原话核实。 */
+export function matchesRecoveryRequest(
+	frozen: FrozenLocalRedeploymentRequest,
+	message: UtteranceRecord,
+	after: number,
+) {
+	const { owner, request } = frozen;
+	const at = Date.parse(message.utteredAt ?? "");
+	return (
+		!!owner &&
+		message.utteranceId === request.authorization.sourceReference &&
+		message.kind === "typed" &&
+		!message.supersededBy &&
+		!message.spans.length &&
+		(message.channel === "kanban_task_creation" || message.channel === "kanban_page_message") &&
+		message.kanbanTask?.taskId === request.taskId &&
+		message.kanbanTask.workspaceId === request.workspaceId &&
+		message.kanbanTask.taskCreatedAt === owner.taskIncarnationCreatedAtEpochMs &&
+		message.kanbanTask.conversationSessionId === owner.conversationSessionId &&
+		message.nativeSessionId === owner.nativeSessionId &&
+		at > after &&
+		at <= Date.now() &&
+		message.text === request.authorization.userRequestQuote &&
+		message.textSha256 === localRedeploymentSha256(message.text)
+	);
+}
+
 async function observe(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
@@ -420,11 +452,25 @@ async function observe(
 		/^LocalRedeploymentQualityFailure: 源码验证真实失败，读取 (.+\/source-validation-[a-f0-9-]{36})$/u.exec(
 			originalFailure.error,
 		)?.[1];
-	if (!commandDir || dirname(commandDir) !== join(old, "standard-command-originals")) return null;
-	const revocation = localRedeploymentRevocationSchema.parse(
-		await original(join(old, "redeployment-revocation.json")),
-	);
-	if (revocation.executionId !== prior.executionId || revocation.source !== "explicit_redeployment_cancel")
+	const revocationPath = join(old, "redeployment-revocation.json");
+	const revocation = !(await absent(revocationPath))
+		? localRedeploymentRevocationSchema.parse(await original(revocationPath))
+		: null;
+	if (commandDir) {
+		if (
+			dirname(commandDir) !== join(old, "standard-command-originals") ||
+			revocation?.executionId !== prior.executionId ||
+			revocation.source !== "explicit_redeployment_cancel"
+		)
+			return null;
+	} else if (
+		!/^LocalRedeploymentQualityFailure: 同一候选的完整列车 \S+ 失败，禁止发布$/u.test(originalFailure.error) ||
+		request.sourceValidationProfile !== "full_before_publication" ||
+		(revocation &&
+			(revocation.executionId !== prior.executionId || revocation.source !== "explicit_redeployment_cancel")) ||
+		!(await absent(join(old, "local-deployment-execution-restriction.json"))) ||
+		!(await absent(join(old, "deployment-repair-continuations")))
+	)
 		return null;
 	if (
 		(await readdir(join(old, "standard-command-originals"))).some((name) =>
@@ -490,14 +536,50 @@ async function observe(
 			resolveGitCommonDirectory(previous.sourceCheckoutPath) !== common)
 	)
 		return null;
-	const check = await readFailedCheck(
-		old,
-		failed,
-		common,
-		commandDir,
-		prior.reservedAtEpochMs,
-		revocation.revokedAtEpochMs,
-	);
+	let check: Awaited<ReturnType<typeof readFailedCheck>>;
+	let trainDigest: string | undefined;
+	if (commandDir && revocation) {
+		check = await readFailedCheck(
+			old,
+			failed,
+			common,
+			commandDir,
+			prior.reservedAtEpochMs,
+			revocation.revokedAtEpochMs,
+		);
+	} else {
+		if (!failed.owner || request.taskId === previous.taskId || (await absent(previous.sourceCheckoutPath)))
+			return null;
+		const train = await readFailedAutomaticTrain(old, failed, failure.originalErrorReference);
+		if (
+			!train ||
+			train.finishedAtEpochMs < prior.reservedAtEpochMs ||
+			(revocation && revocation.revokedAtEpochMs < train.finishedAtEpochMs) ||
+			!(await confirmedExit(old, failed, train.finishedAtEpochMs))
+		)
+			return null;
+		const follow = (await readDeployFollowState(request.sourceCheckoutPath))?.lastRequest;
+		const marker = await readPublicationMarkerForTarget(request.runtimeIdentity.runtimeHomeDirectoryPath);
+		if (
+			!marker ||
+			follow?.outcome !== "execution_failed" ||
+			!follow.startedAt ||
+			follow.taskId !== previous.taskId ||
+			follow.workspaceId !== previous.workspaceId ||
+			follow.target !== previous.candidateSourceCommit ||
+			follow.predecessor !== marker.deployedSourceCommit ||
+			follow.authorizationDigest !== followDigest(previous.authorization.userRequestQuote)
+		)
+			return null;
+		const index = await loadUtteranceIndex(createRecordsStorage(resolveUserIntentRecordsRootDirectory()));
+		if (
+			index.unreadableLineCount ||
+			!index.utterances.some((message) => matchesRecoveryRequest(frozen, message, train.finishedAtEpochMs))
+		)
+			return null;
+		trainDigest = train.digest;
+		check = train;
+	}
 	if (!check) return null;
 	const commit = request.candidateSourceCommit;
 	const git = async (...args: string[]) =>
@@ -520,6 +602,7 @@ async function observe(
 		await publicDestination(request.sourceCheckoutPath, ref);
 		await git("merge-base", "--is-ancestor", commit, ref);
 	}
+	if (trainDigest && !ref) return null;
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	delete env.KANBAN_COMMAND_EXECUTION_ID;
 	delete env.KANBAN_COMMAND_EXECUTION_REVOCATION_FILE;
@@ -576,7 +659,9 @@ async function observe(
 		excluded: excluded.map(localRedeploymentSha256),
 		evidenceSha256: localRedeploymentSha256(
 			JSON.stringify({
-				cancelledSourceFailure: failed.requestSha256,
+				...(trainDigest
+					? { failedAutomaticTrain: failed.requestSha256, trainDigest }
+					: { cancelledSourceFailure: failed.requestSha256 }),
 				attempt: prior.attemptNumber,
 				original: originalFailure.error,
 				tree: snapshot.treeOid,
