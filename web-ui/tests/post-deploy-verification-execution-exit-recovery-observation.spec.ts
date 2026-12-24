@@ -25,9 +25,6 @@ for (const observation of recoveryObservations) {
 		page.on("pageerror", (error) => pageErrors.push(error.message));
 		await page.route("**/api/**", (route) => route.fulfill({ json: { required: false, authenticated: true } }));
 		await page.routeWebSocket("**/*", () => {});
-		await page.route("**/src/telemetry/sentry.ts*", (route) =>
-			route.fulfill({ contentType: "text/javascript", body: "export function initializeSentry() {}" }),
-		);
 		await page.route("**/src/App.tsx*", (route) =>
 			route.fulfill({
 				contentType: "text/javascript",
