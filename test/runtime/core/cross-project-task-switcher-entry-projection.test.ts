@@ -83,6 +83,27 @@ function collect(
 }
 
 describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
+	it("跨项目保留主会话用量，移交后不借用原主会话的数据", () => {
+		const usage = {
+			usedTokens: 250123,
+			windowTokens: null,
+			observedAtMs: NOW_MS,
+			source: "last_input" as const,
+			recovery: "unknown" as const,
+		};
+		const project = (mainTaskConversationSessionId?: string) =>
+			collectCrossProjectTaskSwitcherEntriesFromBoard({
+				board: makeBoard({
+					in_progress: [makeCard("owner", { createdAt: NOW_MS - 1, mainTaskConversationSessionId })],
+				}),
+				sessionFactsByTaskId: new Map([["owner", makeFacts({ contextUsage: usage })]]),
+				lastOpenedByUserAtByTaskId: new Map(),
+				nowMs: NOW_MS,
+				activityHorizonMs: null,
+			});
+		expect(runtimeCrossProjectTaskSwitcherEntrySchema.parse(project()[0]).contextUsage).toEqual(usage);
+		expect(project("new-main")[0].contextUsage).toBeUndefined();
+	});
 	it("后台等待归属须同时匹配当前卡、主会话与原生会话", () => {
 		const card = makeCard("owner", { createdAt: NOW_MS - 1 });
 		const facts = makeFacts({
@@ -390,25 +411,28 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 		expect(collect(makeBoard({ review: [makeCard("old")] }))).toEqual([]);
 	});
 
-	it("Backlog 启动声明独立于会话 Agent，跟随默认显式投影 null", () => {
+	it("Backlog 首启前图标跟随原卡选择，已有会话仍保留历史 Agent", () => {
 		const recent = { taskDescriptionLastUpdatedAt: NOW_MS };
 		const entries = collect(
 			makeBoard({
-				backlog: [makeCard("follow", recent), makeCard("fixed", { ...recent, agentId: "codex" })],
+				backlog: [
+					makeCard("follow", recent),
+					makeCard("fixed", { ...recent, agentId: "codex" }),
+					makeCard("launched", { ...recent, agentId: "codex" }),
+				],
 				review: [makeCard("old", recent)],
 			}),
 			new Map([
-				["fixed", makeFacts({ hasPriorConversation: true })],
+				["launched", makeFacts({ hasPriorConversation: true })],
+				["fixed", makeFacts()],
 				["follow", makeFacts()],
 			]),
 		);
-		expect(entries.find((entry) => entry.taskId === "follow")?.backlogTaskAgentId).toBeNull();
-		expect(entries.find((entry) => entry.taskId === "fixed")).toMatchObject({
-			backlogTaskAgentId: "codex",
-			backlogTaskHasLaunchHistory: true,
-			agentId: "claude",
-		});
-		expect(entries.find((entry) => entry.taskId === "old")).not.toHaveProperty("backlogTaskAgentId");
+		const byId = new Map(entries.map((entry) => [entry.taskId, entry]));
+		expect(byId.get("follow")).toMatchObject({ agentId: null, backlogTaskHasLaunchHistory: false });
+		expect(byId.get("fixed")).toMatchObject({ agentId: "codex", backlogTaskHasLaunchHistory: false });
+		expect(byId.get("launched")).toMatchObject({ agentId: "claude", backlogTaskHasLaunchHistory: true });
+		expect(byId.get("old")?.backlogTaskHasLaunchHistory).toBeUndefined();
 	});
 
 	it("Description 刚编辑过 / 我刚打开过 / 对话刚推进过的卡进广播，并带上列与时间戳", () => {
@@ -503,6 +527,25 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 		);
 		expect(entry).toMatchObject(inProgressDetail ?? {});
 		expect(entry?.userTurnKind).toBe("review");
+		expect(entry).not.toHaveProperty("agentTurnFailureType");
+	});
+
+	it("上一轮因错误停下时带上错误类型，供卡片说明原因", () => {
+		const [entry] = collect(
+			makeBoard({ in_progress: [makeCard("a", { taskDescriptionLastUpdatedAt: NOW_MS })] }),
+			new Map([
+				[
+					"a",
+					makeFacts({
+						turnOwner: "user",
+						liveness: "live",
+						userTurnKind: "error",
+						agentTurnFailureType: "rate_limit",
+					}),
+				],
+			]),
+		);
+		expect(entry?.agentTurnFailureType).toBe("rate_limit");
 	});
 });
 

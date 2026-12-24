@@ -14,13 +14,17 @@ import {
 	resolveTaskMessageNativeAcceptance,
 } from "../core/task-message-injection-ledger";
 import { readOrCreatePersistentKanbanInstanceIdentity } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
-import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
+import {
+	readWorkspaceQueuedTaskPromptDeliverySnapshot,
+	readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus,
+} from "../state/queued-task-prompt-delivery-store";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { getWorkspaceDirectoryPath, loadWorkspaceBoardById } from "../state/workspace-state";
 import type { AgentIdleGatedProgrammaticTaskChatMessageQueueDependencies } from "../trpc/agent-idle-gated-programmatic-task-chat-message-enqueue";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
 import {
+	answerCurrentDecision,
 	answerDecisionReferenceStanding,
 	loadDecisionLedger,
 	parseDecisionReference,
@@ -31,6 +35,7 @@ import {
 	appendRecordLines,
 	createRecordsStorage,
 	ensureRecordsRoot,
+	readRecordLines,
 	recordsPaths,
 	resolveUserIntentRecordsRootDirectory,
 	writeEmptyMarkerFile,
@@ -39,6 +44,7 @@ import {
 	appendRevisionNotificationRecords,
 	buildMissingNotifications,
 	formatRevisionNotificationMessage,
+	notificationRecordSchema,
 } from "../user-intent-records/revision-notifications";
 import type { DependentTask } from "../user-intent-records/task-decision-dependencies";
 import {
@@ -52,6 +58,7 @@ import type { LocalAuthority } from "./local";
 
 import { type ChairReceipt, type ChairRequest, receipt } from "./protocol";
 import { type TrialInstallation, TrialOwner, trialSettings } from "./trial-owner";
+import { localTrialSources, trialDependency } from "./trial-start";
 export type { TrialOwner, TrialInstallation };
 type WriteContext = Pick<RuntimeTrpcContext, "kanbanRequestOriginActorEvidence"> & {
 	taskCardActionApi: Pick<
@@ -149,17 +156,20 @@ export async function installChair(
 	const workspaces = new Set(
 		[configuration.workspaceId, ...(configuration.additionalWorkspaceIds ?? [])].map((w) => key.parse(w)),
 	);
+	if (
+		configuration.trial &&
+		(configuration.trial.task.instanceId !== instanceId ||
+			configuration.trial.creator.instanceId !== instanceId ||
+			configuration.trial.task.workspaceId !== configuration.workspaceId ||
+			workspaces.size !== 1)
+	)
+		deny();
 	const root = privateDirectory(join(getRuntimeHomePath(), "chair", sha256Hex(instanceId)));
 	const admin = Symbol();
 	const authority = new RoleAuthority(root, instanceId, admin);
 	const store = createRecordsStorage(resolveUserIntentRecordsRootDirectory());
 	const journalPath = (workspace: string) =>
 		join(privateDirectory(join(root, sha256Hex(workspace))), "operations.sqlite");
-	if (
-		configuration.trial &&
-		(configuration.trial.task.workspaceId !== configuration.workspaceId || workspaces.size !== 1)
-	)
-		deny();
 	for (const workspace of workspaces) {
 		const journal = journalPath(workspace);
 		const db = openDatabase(journal, true);
@@ -279,6 +289,8 @@ export async function installChair(
 					}
 				},
 				readMonitoring: checks.readMonitoring,
+				initialReceived: trial ? () => trial.hasReceived(proof.grant) : undefined,
+				revisionAttempted: trial ? revisionAttempted : undefined,
 				verifyTask,
 				ownerAvailable: available,
 				verifyReporter: checks.verifyReporter,
@@ -296,24 +308,23 @@ export async function installChair(
 	});
 	const getLedger = async () => {
 		const index = await loadUtteranceIndex(store);
-		const ledger = await loadDecisionLedger(store, index.utterances);
+		const ledger = await loadDecisionLedger(
+			store,
+			trial ? localTrialSources(index.utterances, instanceId) : index.utterances,
+		);
 		if (index.unreadableLineCount || ledger.skippedChangeRecordCount) conflict();
 		return ledger;
 	};
-	const getExclusiveLedger = async (reference: string) => {
+	const getExclusiveLedger = async (reference: string, beforeStart = true) => {
 		const selected = parseDecisionReference(reference);
 		const ledger = await getLedger();
 		const standing = answerDecisionReferenceStanding(ledger, reference);
 		const records = await loadTaskDecisionDependencies(store);
-		if (
-			!trial ||
-			!selected ||
-			standing.answer !== "仍是当前版本" ||
-			standing.status !== "有效" ||
-			records.skippedRecordCount ||
-			records.dependencies.some((d) => d.decisionId === selected.decisionId && !trial.matches(d.task))
-		)
+		if (!configuration.trial || !selected || standing.answer !== "仍是当前版本" || standing.status !== "有效")
 			conflict();
+		trialDependency({ instanceId, records }, configuration.trial.task, selected, beforeStart);
+		const current = answerCurrentDecision(ledger, selected.decisionId)?.current;
+		if (!current || current.quotes.some((q) => !q.verified || q.hidden)) conflict();
 		return ledger;
 	};
 	const readBasis = async (workspace: string, taskId: string, created: number, allowEmpty = false) => {
@@ -334,6 +345,46 @@ export async function installChair(
 		return references;
 	};
 	// 改口的收件人仍依赖旧版。每次派送都从当前未答变更重新生成正文，而非允许任意过期依据。
+	async function revisionAttempted(notificationId: string) {
+		if (!configuration.trial || !/^N-[a-f0-9]{10}$/u.test(notificationId)) conflict();
+		const { workspaceId, taskId } = configuration.trial.task;
+		const prefix = `user-intent-${notificationId}-`;
+		// 无论取消、未知、已送还是只写了投递意图，都不能借启动回执自动重发。
+		const history = await readRecordLines(recordsPaths.revisionNotifications(store.rootDirectory));
+		if (history.unreadableLineCount) conflict();
+		for (const raw of history.records) {
+			const r = notificationRecordSchema.parse(raw);
+			if (r.notificationId !== notificationId) continue;
+			if (
+				r.recordType === "notification_send_attempted" ||
+				(r.recordType === "notification_observed" && r.state !== "not_sent_recipient_absent")
+			)
+				return true;
+		}
+		const ledger = await readTaskMessageInjectionLedger(
+			getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceId)),
+		);
+		if (ledger.some((r) => r.task_id === taskId && r.idempotency_key.startsWith(prefix))) return true;
+		const queue = await readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus(workspaceId);
+		if (queue.filePresentButUnreadable) conflict();
+		if (
+			Object.values(queue.snapshot.entriesByTaskId)
+				.flat()
+				.some((e) => e.programmaticInjectionLedgerReceiptLink?.injectionLedgerIdempotencyKey.startsWith(prefix))
+		)
+			return true;
+		const db = openDatabase(journalPath(workspaceId));
+		try {
+			return !!db
+				.prepare(
+					"SELECT 1 FROM trial_outgoing WHERE id LIKE ? UNION ALL SELECT 1 FROM outgoing WHERE id LIKE ? LIMIT 1",
+				)
+				.get(`${prefix}%`, `${prefix}%`);
+		} finally {
+			db.close();
+		}
+	}
+
 	async function revision(
 		t: DependentTask,
 		query: { id: string; text: string } | { reference: string; requestId: string },
@@ -373,49 +424,59 @@ export async function installChair(
 		t: DependentTask,
 		query: { id: string; text: string } | { reference: string; requestId: string },
 	) {
-		if (!trial || !trial.matches(t) || !trial.isCurrent(proof.grant)) deny();
+		if (!trial || !trial.matches(t) || !(await trial.hasReceived(proof.grant))) deny();
 		const retry = "requestId" in query;
-		if (retry) await getExclusiveLedger(query.reference);
+		if (retry) await getExclusiveLedger(query.reference, false);
 		const { id, text, notification, summary, basis } = await revision(t, query);
+		if (
+			!retry &&
+			(id !== `user-intent-${notification.notificationId}-1` ||
+				(await revisionAttempted(notification.notificationId)))
+		)
+			deny();
 		await trial.deliveries.assertNew(text);
 		const previous = retry ? await trial.readDeliveries() : [];
 		const db = openDatabase(journalPath(t.workspaceId));
 		try {
-			authority.withGrant(proof, () =>
-				db
-					.transaction(() => {
-						if (!trial.isCurrent(proof.grant)) deny();
-						const row = db
-							.prepare(
-								"SELECT reference FROM delegations d JOIN prelaunch p ON d.id=p.delegation WHERE d.id=? AND task=? AND created=? AND started=1",
-							)
-							.pluck()
-							.get(delegation, t.taskId, t.taskCreatedAt);
-						if (typeof row !== "string" || parseDecisionReference(row)?.decisionId !== notification.decisionId)
-							deny();
-						// 重签不重派。仅在新的明确请求下，按最新未答变更重建通知；不能夹带其他正文或越过未知回执。
-						const prior = db
-							.prepare("SELECT id FROM outgoing WHERE delegation=? AND basis=? AND id LIKE 'user-intent-%'")
-							.pluck()
-							.all(delegation, basis);
-						if (
-							retry
-								? !prior.length ||
-									!prior.every((k) => previous.some((p) => p.deliveryId === k && p.status === "cancelled"))
-								: prior.length > 0
+			// 巡查已持有授权库的读事务。此处只写独立投递账，复核凭证并保持同样的
+			// 读锁即可阻止吊销提交，不能在授权库中嵌套申请排他写锁。
+			const release = authority.beginDelivery(admin, proof.grant);
+			try {
+				authority.confirm(proof);
+				db.transaction(() => {
+					if (!trial.isCurrent(proof.grant)) deny();
+					const row = db
+						.prepare(
+							"SELECT reference FROM delegations d JOIN prelaunch p ON d.id=p.delegation WHERE d.id=? AND task=? AND created=? AND started=1",
 						)
-							deny();
-						trial.deliveries.reserve(db, id, proof.grant, text, summary);
-						db.prepare("INSERT INTO outgoing VALUES (?,?,?,?,?)").run(
-							id,
-							delegation,
-							proof.grant,
-							sha256Hex(text),
-							basis,
-						);
-					})
-					.immediate(),
-			);
+						.pluck()
+						.get(delegation, t.taskId, t.taskCreatedAt);
+					if (typeof row !== "string" || parseDecisionReference(row)?.decisionId !== notification.decisionId)
+						deny();
+					// 重签不重派。仅在新的明确请求下，按最新未答变更重建通知；不能夹带其他正文或越过未知回执。
+					const prior = db
+						.prepare("SELECT id FROM outgoing WHERE delegation=? AND basis=? AND id LIKE 'user-intent-%'")
+						.pluck()
+						.all(delegation, basis);
+					if (
+						retry
+							? !prior.length ||
+								!prior.every((k) => previous.some((p) => p.deliveryId === k && p.status === "cancelled"))
+							: prior.length > 0
+					)
+						deny();
+					trial.deliveries.reserve(db, id, proof.grant, text, summary);
+					db.prepare("INSERT INTO outgoing VALUES (?,?,?,?,?)").run(
+						id,
+						delegation,
+						proof.grant,
+						sha256Hex(text),
+						basis,
+					);
+				}).immediate();
+			} finally {
+				release();
+			}
 		} finally {
 			db.close();
 		}
@@ -469,7 +530,7 @@ export async function installChair(
 			if (!row || row.digest !== sha256Hex(text) || authority.current(admin) !== row.grant_id) return null;
 			if (
 				trial &&
-				(!trial.isCurrent(row.grant_id) ||
+				(!(await trial.hasReceived(row.grant_id)) ||
 					!trial.matches({ workspaceId: workspace, taskId, taskCreatedAt: row.created }))
 			)
 				return null;
@@ -567,6 +628,7 @@ export async function installChair(
 				}
 				if (input.kind === "reissue") assertPrompt(input.prompt);
 				if (input.kind === "send") {
+					if (trial && !(await trial.hasReceived(proof.grant))) conflict();
 					assertPrompt(input.text);
 					if (input.text.startsWith("/")) deny();
 				}
@@ -826,13 +888,21 @@ export async function installChair(
 							if (JSON.stringify([...input.references].sort()) !== JSON.stringify(references)) conflict();
 							if (input.kind === "start") {
 								if (prior.started || found || !references.includes(pending.reference)) conflict();
-								if (trial) await getExclusiveLedger(pending.reference);
+								const firstPrompt = async (card: RuntimeBoardCard) => {
+									if (!trial) return "";
+									const ledger = await getExclusiveLedger(pending.reference);
+									const selected = parseDecisionReference(pending.reference);
+									const current = selected && answerCurrentDecision(ledger, selected.decisionId)?.current;
+									if (!current) conflict();
+									return trial.prepareStart(card, pending.reference, current.content);
+								};
+								const prompt = await firstPrompt(original);
 								const reserveStart = () =>
 									log
 										.transaction(() => {
 											trial?.guard(proof, input);
 											reserve();
-											trial?.reserveStart(log, input.operationId);
+											trial?.reserveStart(log, input.operationId, prompt);
 											log.prepare("UPDATE delegations SET started=-1 WHERE id=?").run(input.delegationId);
 										})
 										.immediate();
@@ -843,8 +913,8 @@ export async function installChair(
 									{ taskId: input.taskId, expectedTaskIncarnationCreatedAtEpochMs: input.createdAt },
 									evidence,
 									async () => {
-										await verifyCard();
-										if (trial) await getExclusiveLedger(pending.reference);
+										const card = await verifyCard();
+										if (trial && (await firstPrompt(card)) !== prompt) conflict();
 										if (configuration.trial && !(await configuration.trial.hostingReady())) deny();
 										if (JSON.stringify(await basis()) !== JSON.stringify(references)) conflict();
 										if (!current()) deny();

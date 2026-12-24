@@ -104,6 +104,8 @@ describe("cross-device-sync 跟进 deploy-ready", () => {
 		expect(prompt).toContain(deployed);
 		expect(prompt).toContain(`--from ${deployed} --to ${next}`);
 		expect(prompt).toContain("versioned-rollback");
+		expect(prompt).toContain("目标已上线的旧自动部署卡");
+		expect(prompt).toContain("后续自动部署会暂停，以及需要用户回答的具体问题");
 		expect(prompt).toContain("state-migration 时，不得直接切回旧版本");
 	});
 
@@ -119,6 +121,7 @@ describe("cross-device-sync 跟进 deploy-ready", () => {
 				deployedOid: "a".repeat(40),
 				deployReadyOid: "b".repeat(40),
 				authorizationQuote: "本机允许",
+				requestId: "12345678-1234-4000-8000-123456789012",
 				plan: {
 					stepCount: 1,
 					effectiveCategories: [],
@@ -145,7 +148,13 @@ describe("cross-device-sync 跟进 deploy-ready", () => {
 				board: { columns: [{ id: "review", title: "Review", cards: [card] }] },
 			});
 			expect(await followHistory.readFollowHistory(scope)).toMatchObject([
-				{ taskId: "old", startedAt: 17, authorizationDigest: digest("本机允许"), closed: false },
+				{
+					taskId: "old",
+					requestId: "12345678-1234-4000-8000-123456789012",
+					startedAt: 17,
+					authorizationDigest: digest("本机允许"),
+					closed: false,
+				},
 			]);
 		} finally {
 			snapshot.mockRestore();

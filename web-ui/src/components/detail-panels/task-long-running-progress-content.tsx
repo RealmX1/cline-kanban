@@ -1,11 +1,15 @@
 import {
 	AlertTriangle,
 	Archive,
+	Bot,
 	CheckCircle2,
 	ChevronDown,
 	ChevronRight,
+	Circle,
+	CircleDot,
 	Clock,
 	Copy,
+	Cpu,
 	ExternalLink,
 	FileCheck2,
 	FolderGit2,
@@ -13,11 +17,14 @@ import {
 	Layers,
 	ListTodo,
 	Monitor,
+	OctagonAlert,
 	Plus,
 	RefreshCw,
 	RotateCcw,
 	ShieldAlert,
 	Sparkles,
+	User,
+	X,
 	XCircle,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -63,13 +70,13 @@ function copyTextWithToast(value: string, label: string) {
 
 const OBJECTIVE_STATUS_META: Record<
 	RuntimeTaskDeliveryObjective["status"],
-	{ label: string; badgeClass: string; symbol: string }
+	{ label: string; badgeClass: string; Icon: typeof Circle }
 > = {
-	open: { label: "待完成", badgeClass: "bg-surface-3 text-text-secondary", symbol: "○" },
-	blocked: { label: "阻塞", badgeClass: "bg-status-red/15 text-status-red", symbol: "!" },
-	achieved: { label: "已声明达成", badgeClass: "bg-status-green/15 text-status-green", symbol: "✓" },
-	dropped: { label: "已放弃", badgeClass: "bg-surface-3 text-text-tertiary line-through", symbol: "✗" },
-	unknown: { label: "未知", badgeClass: "bg-status-orange/15 text-status-orange", symbol: "?" },
+	open: { label: "待完成", badgeClass: "bg-surface-3 text-text-secondary", Icon: Circle },
+	blocked: { label: "阻塞", badgeClass: "bg-status-red/15 text-status-red", Icon: OctagonAlert },
+	achieved: { label: "已声明达成", badgeClass: "bg-status-green/15 text-status-green", Icon: CheckCircle2 },
+	dropped: { label: "已放弃", badgeClass: "bg-surface-3 text-text-tertiary line-through", Icon: XCircle },
+	unknown: { label: "未知", badgeClass: "bg-status-orange/15 text-status-orange", Icon: HelpCircle },
 };
 
 const DEVICE_STATUS_META: Record<
@@ -84,11 +91,40 @@ const DEVICE_STATUS_META: Record<
 	unknown: { label: "未知", dotClass: "bg-text-tertiary", textClass: "text-text-tertiary" },
 };
 
-const WRITER_ROLE_LABELS: Record<RuntimeTaskDeliveryObjective["writerRole"], string> = {
-	worker: "Worker",
-	orchestrator: "Orchestrator",
-	user: "人工",
+const WRITER_ROLE_META: Record<RuntimeTaskDeliveryObjective["writerRole"], { label: string; Icon: typeof Bot }> = {
+	worker: { label: "Worker", Icon: Bot },
+	orchestrator: { label: "Orchestrator", Icon: Cpu },
+	user: { label: "人工", Icon: User },
 };
+
+function renderProgressOutcomeIcon(outcome: string) {
+	if (outcome === "completed") {
+		return (
+			<span role="img" aria-label="已完成" className="mt-0.5 inline-flex shrink-0 text-status-green">
+				<CheckCircle2 size={11} aria-hidden="true" />
+			</span>
+		);
+	}
+	if (outcome === "abandoned") {
+		return (
+			<span role="img" aria-label="已放弃" className="mt-0.5 inline-flex shrink-0 text-status-red">
+				<XCircle size={11} aria-hidden="true" />
+			</span>
+		);
+	}
+	if (outcome === "outcome_unknown") {
+		return (
+			<span role="img" aria-label="结果未记录" className="mt-0.5 inline-flex shrink-0 text-text-tertiary">
+				<HelpCircle size={11} aria-hidden="true" />
+			</span>
+		);
+	}
+	return (
+		<span role="img" aria-label="正在进行" className="mt-0.5 inline-flex shrink-0 text-status-blue">
+			<CircleDot size={11} aria-hidden="true" />
+		</span>
+	);
+}
 
 function ObjectiveRow({
 	phaseId,
@@ -110,6 +146,9 @@ function ObjectiveRow({
 	onKeepOpen?: () => void;
 }) {
 	const meta = OBJECTIVE_STATUS_META[objective.status];
+	const StatusIcon = meta.Icon;
+	const writerMeta = WRITER_ROLE_META[objective.writerRole];
+	const WriterIcon = writerMeta.Icon;
 	return (
 		<div
 			className="flex items-start gap-2 rounded border border-border/60 bg-surface-1/70 px-2 py-1.5 text-xs"
@@ -117,12 +156,9 @@ function ObjectiveRow({
 		>
 			<span
 				aria-hidden="true"
-				className={cn(
-					"mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[11px] font-semibold",
-					meta.badgeClass,
-				)}
+				className={cn("mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded", meta.badgeClass)}
 			>
-				{meta.symbol}
+				<StatusIcon size={11} aria-hidden="true" />
 			</span>
 			<div className="min-w-0 flex-1">
 				<div className="flex flex-wrap items-center gap-1.5">
@@ -168,16 +204,23 @@ function ObjectiveRow({
 							{objective.targetDeviceLabel}
 						</span>
 					) : null}
-					<span className="text-[10px] text-text-tertiary">{WRITER_ROLE_LABELS[objective.writerRole]}</span>
+					<span
+						className="inline-flex items-center text-text-tertiary"
+						role="img"
+						aria-label={writerMeta.label}
+						title={`写入者：${writerMeta.label}`}
+					>
+						<WriterIcon size={11} aria-hidden="true" />
+					</span>
 					{canMutate ? (
 						<button
 							type="button"
 							aria-label={`移除目标「${objective.title}」`}
 							title="移除此目标"
 							onClick={() => onRemove(phaseId, objective.objectiveId)}
-							className="ml-auto rounded px-1 text-[10px] text-text-tertiary hover:bg-surface-3 hover:text-status-red"
+							className="ml-auto inline-flex items-center justify-center rounded p-0.5 text-text-tertiary hover:bg-surface-3 hover:text-status-red"
 						>
-							×
+							<X size={11} aria-hidden="true" />
 						</button>
 					) : null}
 				</div>
@@ -1056,15 +1099,7 @@ export function TaskLongRunningProgressContent({
 					<div className="space-y-1 rounded-md border border-border bg-surface-1/70 p-2">
 						{snapshot.turnProgress.currentTurnEntries.map((entry) => (
 							<div key={entry.progressEntryId} className="flex items-start gap-1.5 text-[11px]">
-								<span className="shrink-0 text-text-tertiary">
-									{entry.outcome === "completed"
-										? "✓"
-										: entry.outcome === "abandoned"
-											? "✗"
-											: entry.outcome === "outcome_unknown"
-												? "?"
-												: "●"}
-								</span>
+								{renderProgressOutcomeIcon(entry.outcome)}
 								<div className="min-w-0 flex-1">
 									<span
 										className={cn(
@@ -1111,15 +1146,7 @@ export function TaskLongRunningProgressContent({
 											key={entry.progressEntryId}
 											className="flex items-start gap-1.5 text-[11px] text-text-secondary"
 										>
-											<span className="shrink-0 text-text-tertiary">
-												{entry.outcome === "completed"
-													? "✓"
-													: entry.outcome === "abandoned"
-														? "✗"
-														: entry.outcome === "outcome_unknown"
-															? "?"
-															: "●"}
-											</span>
+											{renderProgressOutcomeIcon(entry.outcome)}
 											<span className="min-w-0 flex-1 break-words">{entry.progressText}</span>
 											<span className="shrink-0 text-[10px] text-text-tertiary">
 												{formatClock(entry.updatedAt)}
@@ -1186,15 +1213,35 @@ export function TaskLongRunningProgressContent({
 								key={entry.id ?? `${idx}-${entry.content.slice(0, 20)}`}
 								className="flex items-start gap-1.5 text-[11px]"
 							>
-								<span className="shrink-0 text-text-tertiary">
-									{entry.status === "completed"
-										? "✓"
-										: entry.status === "in_progress"
-											? "●"
-											: entry.status === "cancelled"
-												? "✗"
-												: "○"}
-								</span>
+								{entry.status === "completed" ? (
+									<span
+										role="img"
+										aria-label="已完成"
+										className="mt-0.5 inline-flex shrink-0 text-status-green"
+									>
+										<CheckCircle2 size={11} aria-hidden="true" />
+									</span>
+								) : entry.status === "in_progress" ? (
+									<span
+										role="img"
+										aria-label="正在进行"
+										className="mt-0.5 inline-flex shrink-0 text-status-blue"
+									>
+										<CircleDot size={11} aria-hidden="true" />
+									</span>
+								) : entry.status === "cancelled" ? (
+									<span role="img" aria-label="已取消" className="mt-0.5 inline-flex shrink-0 text-status-red">
+										<XCircle size={11} aria-hidden="true" />
+									</span>
+								) : (
+									<span
+										role="img"
+										aria-label="待完成"
+										className="mt-0.5 inline-flex shrink-0 text-text-tertiary"
+									>
+										<Circle size={11} aria-hidden="true" />
+									</span>
+								)}
 								<span
 									className={cn(
 										"min-w-0 flex-1 break-words",

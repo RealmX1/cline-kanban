@@ -1152,6 +1152,70 @@ describe("RuntimeSettingsDialog", () => {
 			expect(document.body.textContent).toContain("凭据已配置（…a1b2 · 钥匙串）");
 		});
 
+		it.each([true, false])("空共享主备保存后使用服务端补选结果，单独保存 %s", async (single) => {
+			notificationSettingsMocks.getSettings.mockResolvedValueOnce({
+				settings: savedNotificationSettings,
+				providers: [keychainTextProvider],
+				auxiliaryAi: { ...sharedRoutePreferringKeychainText, sharedRoute: { preferred: null, fallback: null } },
+				defaultSystemPrompts: { task_name_suggestion: "起名提示词" },
+			});
+			notificationSettingsMocks.saveProvider.mockResolvedValue({
+				ok: true,
+				provider: keychainTextProvider,
+				sharedRoute: sharedRoutePreferringKeychainText.sharedRoute,
+			});
+			await renderSettings();
+			const selection = (role: string) =>
+				document.querySelector<HTMLSelectElement>(`select[aria-label="共享${role} Provider"]`)?.value;
+			expect(selection("首选")).toBe("");
+			expect(selection("备用")).toBe("");
+			await changeInput("延期兜底", "15");
+			await changeInput("显示名称", "更新后的文本服务", "语言模型");
+			if (single) {
+				await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+				expect(selection("首选")).toBe("keychain-text");
+				expect(selection("备用")).toBe("");
+			}
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(notificationSettingsMocks.saveSettings).toHaveBeenCalledWith(
+				expect.objectContaining({ auxiliaryAi: sharedRoutePreferringKeychainText }),
+			);
+		});
+
+		it("补选回包保留用户在等待期间手选的首选", async () => {
+			notificationSettingsMocks.getSettings.mockResolvedValueOnce({
+				settings: savedNotificationSettings,
+				providers: [
+					keychainTextProvider,
+					{ ...savedNotificationProviders[0], baseUrl: "https://fixture.invalid", defaultModelId: "model" },
+				],
+				auxiliaryAi: { ...sharedRoutePreferringKeychainText, sharedRoute: { preferred: null, fallback: null } },
+				defaultSystemPrompts: { task_name_suggestion: "起名提示词" },
+			});
+			let finishSave: (value: unknown) => void = () => {};
+			notificationSettingsMocks.saveProvider.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						finishSave = resolve;
+					}),
+			);
+			await renderSettings();
+			await changeInput("显示名称", "更新后的文本服务", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			await selectValue("共享首选 Provider", "saved-text");
+			await act(async () =>
+				finishSave({
+					ok: true,
+					provider: keychainTextProvider,
+					sharedRoute: sharedRoutePreferringKeychainText.sharedRoute,
+				}),
+			);
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(notificationSettingsMocks.saveSettings.mock.calls[0]?.[0]).toMatchObject({
+				auxiliaryAi: { sharedRoute: { preferred: { modelProviderId: "saved-text" } } },
+			});
+		});
+
 		it("保存此 Provider 不关窗、不冲掉其他草稿，成功后自动测试", async () => {
 			const onOpenChange = vi.fn();
 			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
@@ -2443,6 +2507,81 @@ describe("RuntimeSettingsDialog", () => {
 		expect(onOpenChange).toHaveBeenCalledWith(false);
 	});
 
+	it.each(["settings_readable", "interaction_not_allowed", "unknown"] as const)(
+		"后台会话类型仅展示，宿主钥匙串状态 %s 仅明确拒绝时提示",
+		async (loginKeychain) => {
+			const host: NonNullable<AgentSessionPtyHostDiagnostics["generations"][number]["hostStatus"]> = {
+				hostProcessId: 42,
+				hostStartedAtEpochMs: 1,
+				hostProcessInstanceId: null,
+				hostBuildIdentity: "old",
+				hostLifecycleState: "retiring_when_drained",
+				controllerProcessId: 40,
+				hostedSessions: [],
+			};
+			const generation: AgentSessionPtyHostDiagnostics["generations"][number] = {
+				socketPath: "old.sock",
+				observationSource: "readonly_host_query",
+				readiness: "ready",
+				failureMessage: null,
+				hostStatus: host,
+			};
+			ptyHostDiagnosticsMock.data = {
+				reportGeneratedAtEpochMs: 1,
+				runtimeIdentity: { runtimeHomeDirectoryPath: "/isolated", runtimePort: 3484 },
+				runtimeProcessId: 40,
+				runtimeProcessStartTimeText: null,
+				runtimeProcessStatus: "running",
+				startupDecision: {
+					agentSessionPtyHostModeEnabled: true,
+					canAdoptExistingHostedSessions: true,
+					disabledReason: null,
+					enablementPreferenceSource: "default_enabled",
+					effectiveStartupIntent: "enabled",
+					persistentPreference: null,
+					environmentOverride: null,
+				},
+				configurationReadError: null,
+				configuredPersistentPreference: null,
+				configuredPreferenceSource: "default_enabled",
+				currentGenerationSocketPath: "current.sock",
+				nextReadOnlyHostProbeAtEpochMs: null,
+				recoveryProgress: null,
+				nonPtyAgentSessionsPreventingContinuity: [],
+				pendingHostedSessionSpawnOwnership: [],
+				newSessionHostingMode: "independent_host",
+				runtimePtySessions: [],
+				macOSLoginSession: { manager: "Background", loginKeychain: "settings_readable" },
+				generations: [
+					{
+						...generation,
+						socketPath: "previous.sock",
+						hostStatus: {
+							...host,
+							hostProcessId: 41,
+							macOSLoginSession: { manager: "Background", loginKeychain },
+						},
+					},
+					generation,
+				],
+			};
+			await renderSettings();
+			const diagnostics = document.querySelector(
+				'[data-verification-anchor="runtime-settings-pty-host-diagnostics"]',
+			);
+			expect(diagnostics?.textContent).toContain("运行时的 macOS 会话类型为 Background");
+			expect(diagnostics?.textContent).toContain("PTY 宿主 PID 41 的 macOS 会话类型为 Background");
+			expect(diagnostics?.textContent).not.toContain("PID 42");
+			if (loginKeychain === "interaction_not_allowed") {
+				expect(diagnostics?.textContent).toContain("PTY 宿主 PID 41 的登录钥匙串不允许交互");
+				expect(diagnostics?.textContent).not.toContain("运行时的登录钥匙串不允许交互");
+			} else {
+				expect(diagnostics?.textContent).not.toContain("登录钥匙串");
+				expect(diagnostics?.querySelector(".text-status-orange")).toBeNull();
+			}
+		},
+	);
+
 	it("热接管开关保存持久选择并提示下次启动生效，其他设置保存不补写缺省偏好", async () => {
 		const onOpenChange = vi.fn();
 		await renderSettings(true, onOpenChange);
@@ -2732,8 +2871,10 @@ describe("RuntimeSettingsDialog", () => {
 		);
 		expect(minTokensInput?.value).toBe("250000");
 
-		await selectValue("Idle auto-compaction mode", "dry_run");
+		expect(minTokensInput?.disabled).toBe(false);
 		await changeInput("Min context tokens", "280000");
+		await changeInput("Conservative minimum tokens", "390000");
+		await selectValue("Idle auto-compaction mode", "dry_run");
 		const agyMinTokensInput = document.querySelector<HTMLInputElement>(
 			'input[aria-label="Antigravity idle auto-compaction minimum context tokens"]',
 		);
@@ -2752,6 +2893,7 @@ describe("RuntimeSettingsDialog", () => {
 				idleContextCompaction: expect.objectContaining({
 					mode: "dry_run",
 					defaultMinContextTokens: 280_000,
+					conservativeMinContextTokens: 390_000,
 					leadTimeBeforeExpiryMinutes: 6,
 					harnessOverrides: expect.objectContaining({
 						antigravity: expect.objectContaining({

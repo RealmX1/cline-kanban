@@ -22,9 +22,14 @@ import { type BuildOptions, build } from "esbuild";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { runtimeTaskSessionSummarySchema } from "../../src/core/api-contract";
 import { taskCommandExecutionRecordSchema } from "../../src/core/task-command-execution-contract";
+import { followAuthorizationSource } from "../../src/cross-device-sync/deploy-follow-state";
 import { enablePublicFirst, publicDestination } from "../../src/cross-device-sync/public-first";
 import { readLocalDeploymentTargetStageRecoveryBudget } from "../../src/deployment/local-deployment-target-stage-recovery-budget";
-import { LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME } from "../../src/deployment/local-redeployment-preparation";
+import {
+	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
+	localRedeploymentRequestSchema,
+	localRedeploymentSha256,
+} from "../../src/deployment/local-redeployment-preparation";
 import {
 	mainlineTrainStageNameSchema,
 	writeMainlineTrainRunRecord,
@@ -127,6 +132,132 @@ const program = new Command(); registerDeploymentCommand(program); await program
 	});
 	const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 	afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit());
+	it.for(["必需验证环境配置无效", "未配置私有协调仓", "自动跟进授权", "发布登记目录与目标不一致"] as const)(
+		"列车冲突核不清时打包执行器在准备和验证前结束，不占两个阶段的预算：%s",
+		async (reason, testContext) => {
+			const parent = join(repositoryRoot, "test-results", "standard-redeployment");
+			await mkdir(parent, { recursive: true });
+			const fixture = createIsolatedGitTestWorkspaceFixture({ fixtureRootParentDirectoryPath: parent });
+			onTestFinished(fixture.cleanup);
+			const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "source" });
+			await writeFile(join(repo.repositoryPath, "input"), "fixture");
+			const candidateSourceCommit = repo.commitAllRepositoryFilesAtDate({
+				message: "fixture",
+				authorAndCommitterIsoDate: "2025-01-01T00:00:00Z",
+			});
+			if (reason === "必需验证环境配置无效")
+				repo.runGit(["config", "kanban.crossDeviceSync.deployReadyPlatforms", "invalid/platform"]);
+			const directory = join(fixture.fixtureRootDirectoryPath, "execution");
+			const processHome = join(fixture.isolatedHomeDirectoryPath, ".cline", "kanban");
+			const runtimeHomeDirectoryPath =
+				reason === "发布登记目录与目标不一致" ? join(fixture.fixtureRootDirectoryPath, "other") : processHome;
+			await mkdir(directory);
+			await mkdir(runtimeHomeDirectoryPath, { recursive: true });
+			const entrypoint = join(directory, "frozen-local-redeployment-executor.mjs");
+			await writeFile(entrypoint, executorSource);
+			const automatic = reason === "未配置私有协调仓" || reason === "自动跟进授权";
+			if (processHome !== runtimeHomeDirectoryPath) {
+				await mkdir(processHome, { recursive: true });
+				await writeFile(join(processHome, "last-deployed-source-commit.json"), "{");
+			}
+			const request = localRedeploymentRequestSchema.parse({
+				schemaVersion: 1,
+				executionId: randomUUID(),
+				workspaceId: "isolated",
+				taskId: "fixture",
+				sourceCheckoutPath: repo.repositoryPath,
+				originatingTaskWorktreePath: repo.repositoryPath,
+				candidateSourceCommit,
+				deploymentNodeBinaryPath: process.execPath,
+				distributionDirectoryPath: join(repo.repositoryPath, "dist"),
+				runtimeIdentity: { runtimeHomeDirectoryPath, runtimeHost: "127.0.0.1", runtimePort: 39984 },
+				serviceLaunch: { command: [process.execPath] },
+				authorization: {
+					sourceReference: automatic ? followAuthorizationSource : "test",
+					userRequestQuote: "仅限隔离验证",
+				},
+			});
+			if (reason === "未配置私有协调仓") {
+				const predecessor = "a".repeat(40);
+				await writeFile(
+					join(processHome, "last-deployed-source-commit.json"),
+					JSON.stringify({
+						deploymentId: randomUUID(),
+						deployedSourceCommit: predecessor,
+						sourceCheckoutPath: repo.repositoryPath,
+						deployedAtIso: new Date().toISOString(),
+						packageVersion: "1",
+					}),
+				);
+				repo.runGit(["config", "kanban.crossDeviceSync.autoDeploy", "true"]);
+				repo.runGit(["config", followAuthorizationSource, request.authorization.userRequestQuote]);
+				await writeFile(
+					join(repo.repositoryPath, ".git", "kanban-deploy-follow.json"),
+					JSON.stringify({
+						schemaVersion: 1,
+						pendingOid: null,
+						blockedReason: null,
+						lastStartedAt: 1,
+						cooldownUntil: null,
+						lastRequest: {
+							workspaceId: request.workspaceId,
+							taskId: request.taskId,
+							requestId: randomUUID(),
+							target: candidateSourceCommit,
+							predecessor,
+							authorizationDigest: localRedeploymentSha256(request.authorization.userRequestQuote),
+							requestedAt: 1,
+							startedAt: 1,
+							outcome: "started",
+						},
+					}),
+				);
+			}
+			await writeFile(
+				join(directory, "frozen-redeployment-request.json"),
+				JSON.stringify({
+					request,
+					requestSha256: localRedeploymentSha256(JSON.stringify(request)),
+					executorSha256: localRedeploymentSha256(executorSource),
+					serviceExecutableSha256: "a".repeat(64),
+					npmCliEntrypointPath: process.execPath,
+					owner: null,
+				}),
+			);
+			const child = children.register(
+				spawn(process.execPath, [entrypoint, "run-redeployment", "--execution-directory", directory], {
+					cwd: repo.repositoryPath,
+					env: fixture.createIsolatedChildProcessEnvironment(),
+					stdio: ["ignore", "pipe", "pipe"],
+				}),
+			);
+			let output = "";
+			child.stdout?.on("data", (chunk) => {
+				output += chunk.toString();
+			});
+			child.stderr?.on("data", (chunk) => {
+				output += chunk.toString();
+			});
+			await waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline(testContext, child, {
+				waitedForDescription: "等待列车冲突早检",
+				softDeadlineMsExpectedOnUncontendedHost: 15000,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 60000,
+			});
+			expect(child.exitCode, output).toBe(2);
+			expect(
+				JSON.parse(await readFile(join(directory, "owned-command-business-result.json"), "utf8")),
+			).toMatchObject({
+				disposition: "agent_judgment_required",
+				error: expect.stringContaining(reason),
+				...(processHome === runtimeHomeDirectoryPath ? { nextAction: expect.stringContaining(reason) } : {}),
+			});
+			expect(existsSync(join(directory, "candidate-source-checkout"))).toBe(false);
+			expect(existsSync(join(directory, "source-validation"))).toBe(false);
+			expect(await readLocalDeploymentTargetStageRecoveryBudget(request, "candidate_bootstrap")).toBeNull();
+			expect(await readLocalDeploymentTargetStageRecoveryBudget(request, "build_publication")).toBeNull();
+		},
+	);
+
 	const cases = [false, true, "cancelled", "cancelled-web"] as const;
 	it.for(cases)("隔离部署与分支修复接续=%s", async (repairAfterQualityFailure, testContext) => {
 		const recoverWeb = repairAfterQualityFailure === "cancelled-web";
@@ -689,8 +820,17 @@ process.stdout.write(receipt);
 						await writeRecoveryTrain(worktreePath, environment, new Date(1).toISOString());
 						expect((await observe()).recoveryEvidenceReady).toBe(false);
 						const green = await writeRecoveryTrain(worktreePath, environment);
+						environment.KANBAN_3484_SERVICE_RUNTIME_PORT = String(port);
+						environment.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY = join(failedDirectory, "dist");
+						environment.KANBAN_LOCAL_DEPLOYMENT_STAGE = "runtime_restart";
+						environment.KANBAN_UNKNOWN_ROOT_TEST_OPTION = "1";
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						delete environment.KANBAN_UNKNOWN_ROOT_TEST_OPTION;
 						const ready = await observe();
 						expect(ready.recoveryEvidenceReady, JSON.stringify(ready)).toBe(true);
+						delete environment.KANBAN_3484_SERVICE_RUNTIME_PORT;
+						delete environment.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY;
+						delete environment.KANBAN_LOCAL_DEPLOYMENT_STAGE;
 						expect(existsSync(join(executionDirectory, "candidate-source-checkout"))).toBe(false);
 						const scope = { workspaceId, workspacePath: repository.repositoryPath };
 						const stops = createTaskConversationSessionOperationStore(

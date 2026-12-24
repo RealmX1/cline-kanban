@@ -55,6 +55,7 @@ import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/deta
 import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
 import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
+import { TaskFileExchangePanel } from "@/components/detail-panels/task-file-exchange-panel";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskLongRunningProgressPanel } from "@/components/detail-panels/task-long-running-progress-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
@@ -82,6 +83,7 @@ import {
 } from "@/components/task-long-running-progress-preview-button";
 import { OtherSessionTaskMessageDraftNotice } from "@/components/task-message-draft/other-session-task-message-draft-notice";
 import { TaskMessageComposer } from "@/components/task-message-draft/task-message-composer";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
@@ -525,20 +527,18 @@ const MOBILE_WORKSPACE_CHANGES_TABS: { id: MobileTab; label: string; icon: React
 	{ id: "files", label: "Files", icon: <Files size={14} /> },
 ];
 
-type DetailUtilityTab = "prompts" | "commands" | "queue";
+type DetailUtilityTab = "prompts" | "commands";
 
 const DETAIL_UTILITY_TABS: { id: DetailUtilityTab; label: string; icon: React.ReactElement }[] = [
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
 	{ id: "commands", label: "Commands", icon: <SquareTerminal size={14} /> },
-	{ id: "queue", label: "Queue", icon: <ListOrdered size={14} /> },
 ];
 
 function isDetailUtilityTab(tab: MobileTab): tab is DetailUtilityTab {
-	return tab === "prompts" || tab === "commands" || tab === "queue";
+	return tab === "prompts" || tab === "commands";
 }
 
-// Queue 页签上的计数角标。页签条在 Prompts / Commands / Queue 三个页签下都渲染，所以不管停在哪个页签，
-// 「还有几条在排队」都看得见、点一下就过去。有失败条目时转红；有重启后待确认的条目时转 warning 色。
+// Queue 模块与移动端 Queue 页签上的计数角标。有失败条目时转红；有重启后待确认或未确认送达条目时转 warning 色。
 function QueuedTaskPromptDeliveryCountBadge({
 	indicator,
 }: {
@@ -620,40 +620,37 @@ function MobileDetailTabBar({
 function DetailUtilityTabList({
 	activeTab,
 	onTabChange,
-	queuedPromptTaskId,
-	queuedPromptCountIndicator,
-	emitsQueueTabAnchor,
 	compact = false,
 }: {
 	activeTab: DetailUtilityTab;
 	onTabChange: (tab: DetailUtilityTab) => void;
-	queuedPromptTaskId: string;
-	queuedPromptCountIndicator: QueuedTaskPromptDeliveryCountIndicator;
-	// 窄屏下顶部 MobileDetailTabBar 才是常驻可见的那份页签，锚点挂在那边；这里再挂一份会让 spotlight
-	// 命中到一个可能被 display:none 藏起来的元素上。
-	emitsQueueTabAnchor: boolean;
 	compact?: boolean;
 }): React.ReactElement {
 	if (compact)
 		return (
-			<select
+			<div
+				role="tablist"
 				aria-label="工具内部导航"
-				value={activeTab}
-				onChange={(event) => onTabChange(event.target.value as DetailUtilityTab)}
-				className="h-7 min-w-0 flex-1 rounded-sm bg-surface-2 px-1 text-xs text-text-primary"
-				{...(emitsQueueTabAnchor
-					? { [VERIFICATION_ANCHOR_ATTR]: queuedTaskPromptDeliveryQueueTabAnchorKey(queuedPromptTaskId) }
-					: {})}
+				className="inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-border bg-surface-0 p-0.5"
 			>
 				{DETAIL_UTILITY_TABS.map((tab) => (
-					<option key={tab.id} value={tab.id}>
+					<button
+						key={tab.id}
+						type="button"
+						role="tab"
+						aria-selected={activeTab === tab.id}
+						className={cn(
+							"inline-flex h-5 shrink-0 items-center rounded-sm px-1.5 text-[11px] font-medium transition-colors",
+							activeTab === tab.id
+								? "bg-surface-3 text-text-primary"
+								: "text-text-secondary hover:text-text-primary",
+						)}
+						onClick={() => onTabChange(tab.id)}
+					>
 						{tab.label}
-						{tab.id === "queue" && queuedPromptCountIndicator.pendingCount > 0
-							? ` (${queuedPromptCountIndicator.pendingCount})`
-							: ""}
-					</option>
+					</button>
 				))}
-			</select>
+			</div>
 		);
 	return (
 		<div
@@ -674,15 +671,9 @@ function DetailUtilityTabList({
 							: "text-text-secondary hover:bg-surface-3 hover:text-text-primary",
 					)}
 					onClick={() => onTabChange(tab.id)}
-					{...(tab.id === "queue" && emitsQueueTabAnchor
-						? { [VERIFICATION_ANCHOR_ATTR]: queuedTaskPromptDeliveryQueueTabAnchorKey(queuedPromptTaskId) }
-						: {})}
 				>
 					{tab.icon}
 					<span className="truncate">{tab.label}</span>
-					{tab.id === "queue" ? (
-						<QueuedTaskPromptDeliveryCountBadge indicator={queuedPromptCountIndicator} />
-					) : null}
 				</button>
 			))}
 		</div>
@@ -1141,7 +1132,7 @@ export function CardDetailView({
 				setVisualizationOverridesWorkspaceChanges(false);
 				setWorkbenchModuleSelectionRequest({
 					slot: 1,
-					module: "prompt_tools",
+					module: "prompt_queue",
 					requestKey: ++workbenchModuleSelectionRequestSequence.current,
 					persistSelection: false,
 				});
@@ -1685,47 +1676,61 @@ export function CardDetailView({
 	);
 	const detailUtilityTabs = (compact = false) => (
 		<>
-			<PostDeployVerificationEntryNavigationButton taskId={selection.card.id} />
+			{!compact ? <PostDeployVerificationEntryNavigationButton taskId={selection.card.id} /> : null}
 			<DetailUtilityTabList
 				compact={compact}
 				activeTab={detailUtilityTab}
 				onTabChange={handleDetailUtilityTabChange}
-				queuedPromptTaskId={selectedTaskConversationSessionId}
-				queuedPromptCountIndicator={queuedPromptCountIndicator}
-				emitsQueueTabAnchor={!isMobile}
 			/>
-			{/* 重启后提醒的屏幕阅读器播报：Queue 页签的高亮是纯视觉的，看不见它的人需要一句话。 */}
-			<span className="sr-only" role="status" aria-live="polite">
-				{queuedPromptRestartReminderAnnouncement ?? ""}
-			</span>
 		</>
 	);
-	const detailUtilityPanel = (headerNavigationContent?: ReactNode, headerEndActions?: ReactNode) =>
-		detailUtilityTab === "prompts" || detailUtilityTab === "commands" ? (
-			<PromptLibraryPanel
-				headerNavigationContent={headerNavigationContent}
-				headerEndActions={headerEndActions}
-				isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
-				targetAgentId={effectiveTaskConversationSessionAgentId}
-				entryKind={detailUtilityTab === "commands" ? "reusable_command" : "draft_prompt"}
-				taskId={selectedTaskConversationSessionId}
-				projectId={promptLibraryProjectId}
-				onFillInput={handleFillPromptIntoActiveInput}
-				onQueuePromptForAfterCurrentTurn={
-					currentProjectId && !isTaskExecutionWriteDisabled ? handleQueuePromptForAfterCurrentTurn : undefined
-				}
-				headerContent={detailUtilityTabs(Boolean(headerNavigationContent))}
-				taskIdsOnBoard={promptLibraryIdentifiersStillOwnedByBoardTasks}
-			/>
-		) : (
-			<QueuedTaskPromptDeliveryQueuePanel
-				headerNavigationContent={headerNavigationContent}
-				headerEndActions={headerEndActions}
-				isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
-				controller={queuedPromptQueueController}
-				headerContent={detailUtilityTabs(Boolean(headerNavigationContent))}
-			/>
-		);
+	const detailUtilityPanel = (headerNavigationContent?: ReactNode, headerEndActions?: ReactNode) => (
+		<PromptLibraryPanel
+			headerNavigationContent={headerNavigationContent}
+			headerEndActions={headerEndActions}
+			isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
+			targetAgentId={effectiveTaskConversationSessionAgentId}
+			entryKind={detailUtilityTab === "commands" ? "reusable_command" : "draft_prompt"}
+			taskId={selectedTaskConversationSessionId}
+			projectId={promptLibraryProjectId}
+			onFillInput={handleFillPromptIntoActiveInput}
+			onQueuePromptForAfterCurrentTurn={
+				currentProjectId && !isTaskExecutionWriteDisabled ? handleQueuePromptForAfterCurrentTurn : undefined
+			}
+			headerContent={detailUtilityTabs(Boolean(headerNavigationContent))}
+			taskIdsOnBoard={promptLibraryIdentifiersStillOwnedByBoardTasks}
+		/>
+	);
+	const isWorkbenchContainerVisible =
+		!taskLookupWorkbenchContent &&
+		(isMobile ||
+			(!gitHistoryPanel &&
+				!isFocusViewWorkbenchSidebarHidden &&
+				!(isTaskChangesSidebarOpen && !visualizationOverridesWorkspaceChanges)));
+	const queuedTaskPromptDeliveryQueuePanel = (
+		headerNavigationContent?: ReactNode,
+		headerEndActions?: ReactNode,
+		isModuleVisible = true,
+	) => (
+		<QueuedTaskPromptDeliveryQueuePanel
+			headerNavigationContent={headerNavigationContent}
+			headerEndActions={headerEndActions}
+			isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
+			isPanelVisible={isWorkbenchContainerVisible && isModuleVisible}
+			controller={queuedPromptQueueController}
+			headerContent={
+				<div className="flex min-w-0 flex-1 items-center gap-1.5">
+					{!headerNavigationContent ? (
+						<>
+							<PostDeployVerificationEntryNavigationButton taskId={selection.card.id} />
+							<span className="text-xs font-medium text-text-primary">Queue</span>
+						</>
+					) : null}
+					<QueuedTaskPromptDeliveryCountBadge indicator={queuedPromptCountIndicator} />
+				</div>
+			}
+		/>
+	);
 
 	const showBottomTerminal =
 		bottomTerminalOpen &&
@@ -1874,11 +1879,18 @@ export function CardDetailView({
 		) : null;
 	// dd2db 1b Relations（只读邻域 + 静音切换）：与探索线 / findings 同位的独立可折叠 section，主体恒为**卡片**
 	// （关系挂在卡上，不随选中的 by-the-way 会话变）。只放在详情视图里，不在 BoardCard 上加入口。
-	const workUnitRelationNeighborhoodPanel = (headerNavigationContent?: ReactNode, headerEndActions?: ReactNode) => (
+	const workUnitRelationNeighborhoodPanel = (
+		headerNavigationContent?: ReactNode,
+		headerEndActions?: ReactNode,
+		isModuleVisible = true,
+	) => (
 		<WorkUnitRelationNeighborhoodPanel
+			key={JSON.stringify([currentProjectId, selection.card.id, selection.card.createdAt])}
 			headerNavigationContent={headerNavigationContent}
 			headerEndActions={headerEndActions}
 			initiallyExpanded={!isMobile}
+			narrowPreviewLayoutMode={!isMobile ? "floating_left_when_space_available" : "stacked"}
+			isPanelVisible={isWorkbenchContainerVisible && isModuleVisible}
 			workspaceId={currentProjectId}
 			kanbanBoardCardTaskId={selection.card.id}
 			taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
@@ -2020,6 +2032,11 @@ export function CardDetailView({
 			: null;
 	const showsTerminalOverlay =
 		isTaskTerminalEnabled && !isTaskExecutionWriteDisabled && !showAgentConversationChatPanel;
+	const isAgentPanelVisible =
+		!taskLookupWorkbenchContent &&
+		(isMobile
+			? visibleMobileTab === "chat"
+			: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden));
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([
@@ -2039,11 +2056,13 @@ export function CardDetailView({
 			}
 		/>
 	) : effectiveTaskConversationSessionAgentId === "cline" ? (
-		<div role="status" className="p-4 text-sm text-text-secondary">
-			Cline agent 已退役。旧卡片和会话数据仍保留；请选择其他 Agent 开始新会话。
+		<div role="status" className="flex items-center gap-2 p-4 text-sm text-text-secondary">
+			<AgentBrandIcon agentId="cline" size={16} muted />
+			<span>Cline agent 已退役。旧卡片和会话数据仍保留；请选择其他 Agent 开始新会话。</span>
 		</div>
 	) : showAgentConversationChatPanel ? (
 		<AgentConversationChatPanel
+			isPanelVisible={isAgentPanelVisible}
 			ref={agentConversationChatPanelRef}
 			taskId={selectedTaskConversationSessionId}
 			messageDraftTarget={messageDraftTarget}
@@ -2172,6 +2191,7 @@ export function CardDetailView({
 				</div>
 			) : null}
 			<TaskConversationTranscriptDocumentReaderPanel
+				answerStreaming={turnProjectionRefreshFacets?.turnOwner === "agent"}
 				key={JSON.stringify([
 					currentProjectId,
 					selection.card.id,
@@ -2189,7 +2209,7 @@ export function CardDetailView({
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.nativeSessionId,
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.transcriptPath,
 				])}
-				isVisible
+				isVisible={isAgentPanelVisible}
 				scrollContainerRef={peerTranscriptReaderScrollContainerRef}
 			/>
 			{isMobile && !taskLookupWorkbenchContent && mobileTab === "chat" ? (
@@ -2215,12 +2235,7 @@ export function CardDetailView({
 			workspaceId={currentProjectId}
 			terminalEnabled={isTaskTerminalEnabled}
 			messageComposer={showsTerminalOverlay ? messageComposer : null}
-			isVisible={
-				!taskLookupWorkbenchContent &&
-				(isMobile
-					? visibleMobileTab === "chat"
-					: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden))
-			}
+			isVisible={isAgentPanelVisible}
 			disableTerminalInput={isTaskExecutionWriteDisabled}
 			isMouseWheelScrollInteractionEnabled={!taskLookupWorkbenchContent && (!isMobile || mobileTab === "chat")}
 			isRestartHotkeyEnabled={isAgentTerminalRestartHotkeyEnabled}
@@ -2410,10 +2425,12 @@ export function CardDetailView({
 			: visibleMobileTab === "visualizations"
 				? ["task_visualizations"]
 				: visibleMobileTab === "sessions"
-					? ["task_sessions", "exploration_map", "cross_task_relations"]
-					: isDetailUtilityTab(visibleMobileTab)
-						? ["prompt_tools"]
-						: [];
+					? ["task_sessions", "file_exchange", "exploration_map", "cross_task_relations"]
+					: visibleMobileTab === "queue"
+						? ["prompt_queue"]
+						: isDetailUtilityTab(visibleMobileTab)
+							? ["prompt_tools"]
+							: [];
 
 	// 断点只改变布局与可见性；Agent、工作台模块和 iframe 始终留在同一棵内容树。
 	const isTaskListSidebarEffectivelyHidden =
@@ -2939,7 +2956,12 @@ export function CardDetailView({
 											}}
 										>
 											<TaskWorkbench
-												firstModuleHeaderEndActions={workbenchSidebarHideButton}
+												firstModuleHeaderEndActions={
+													<>
+														<PostDeployVerificationEntryNavigationButton taskId={selection.card.id} />
+														{workbenchSidebarHideButton}
+													</>
+												}
 												mobileModuleLayout={
 													isMobile
 														? {
@@ -2957,7 +2979,11 @@ export function CardDetailView({
 													}
 												}}
 												queueAnnouncement={queuedPromptRestartReminderAnnouncement}
-												onOpenQueue={() => handleDetailUtilityTabChange("queue")}
+												queueVerificationAnchorKey={
+													!isMobile
+														? queuedTaskPromptDeliveryQueueTabAnchorKey(selectedTaskConversationSessionId)
+														: undefined
+												}
 												isBelowAgent={isWorkbenchBelowAgent}
 												arrangementPreference={desktopArrangement.preference}
 												onArrangementPreferenceChange={desktopArrangement.setPreference}
@@ -2973,15 +2999,17 @@ export function CardDetailView({
 													queuedPromptCountIndicator.pendingCount > 0 ||
 													queuedPromptCountIndicator.hasFailedEntries ||
 													queuedPromptCountIndicator.hasUnconfirmedEntries ? (
-														<span>
+														<span className="inline-flex items-center gap-1">
+															<ListOrdered size={12} className="shrink-0" aria-hidden="true" />
 															<QueuedTaskPromptDeliveryCountBadge
 																indicator={queuedPromptCountIndicator}
-															/>{" "}
-															Queue
+															/>
 														</span>
 													) : undefined
 												}
 												modules={{
+													cross_task_relations: workUnitRelationNeighborhoodPanel,
+													prompt_queue: queuedTaskPromptDeliveryQueuePanel,
 													task_progress: (headerNavigationContent, headerEndActions, isModuleVisible) => (
 														<TaskLongRunningProgressPanel
 															key={JSON.stringify([
@@ -3013,6 +3041,8 @@ export function CardDetailView({
 															headerEndActions={headerEndActions}
 														/>
 													),
+													task_sessions: taskConversationSessionsPanel,
+													prompt_tools: detailUtilityPanel,
 													task_files: (headerNavigationContent, headerEndActions) => (
 														<TaskFilesPanel
 															key={JSON.stringify([
@@ -3027,8 +3057,6 @@ export function CardDetailView({
 															headerEndActions={headerEndActions}
 														/>
 													),
-													task_sessions: taskConversationSessionsPanel,
-													cross_task_relations: workUnitRelationNeighborhoodPanel,
 													exploration_map: (headerNavigationContent, headerEndActions) => (
 														<>
 															{explorationThreadGraph !== undefined && currentProjectId ? (
@@ -3042,7 +3070,48 @@ export function CardDetailView({
 															{sessionFindingsSection}
 														</>
 													),
-													prompt_tools: detailUtilityPanel,
+													file_exchange: (headerNavigationContent, headerEndActions, isModuleVisible) => {
+														const isRemoteProject = looksLikePeerKanbanInstanceQualifiedWorkspaceId(
+															currentProjectId ?? "",
+														);
+														const isTaskOwnershipWithheld =
+															isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card);
+														const isTaskDone = isDoneTaskReadOnly || selection.column.id === "trash";
+														const isRemoteFileTransferSwitchDisabled =
+															isRemoteProject &&
+															owningPeerKanbanInstance?.acceptsPeerFileTransfers !== true;
+														const isRemoteUploadBlocked =
+															isPeerInstanceWriteDisabled || isRemoteFileTransferSwitchDisabled;
+														const canUploadToTask =
+															!isTaskDone && !isTaskOwnershipWithheld && !isRemoteUploadBlocked;
+														const canUploadToWs = !isRemoteUploadBlocked;
+														const uploadDisabledReason = isPeerInstanceWriteDisabled
+															? "当前远端项目为只读或离线状态，暂不支持上传文件（仍可浏览与下载已发布文件）。"
+															: isRemoteFileTransferSwitchDisabled
+																? `所属设备「${owningPeerKanbanInstance?.displayName ?? "远端实例"}」未开启「允许其他设备向本机推送文件」（acceptsPeerFileTransfers）开关，当前仅支持浏览与下载。`
+																: isTaskOwnershipWithheld
+																	? "当前任务受跨实例认领单活围栏保护（已迁出或流转中），不允许向本实例任务 Inbox 写入文件（仍可下载或上传至 Workspace Inbox）。"
+																	: isTaskDone
+																		? "当前任务处于只读状态（Done），不允许继续向任务 Inbox 写入文件（仍可下载或上传至 Workspace Inbox）。"
+																		: null;
+														return (
+															<TaskFileExchangePanel
+																key={`${currentProjectId ?? ""}:${selection.card.id}:${selection.card.createdAt}`}
+																workspaceId={currentProjectId}
+																taskId={selection.card.id}
+																taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
+																isRemotePeerProject={isRemoteProject}
+																isVisible={
+																	isModuleVisible && (isMobile || !isFocusViewWorkbenchSidebarHidden)
+																}
+																canUploadToTaskInbox={canUploadToTask}
+																canUploadToWorkspaceInbox={canUploadToWs}
+																uploadDisabledReason={uploadDisabledReason}
+																headerNavigationContent={headerNavigationContent}
+																headerEndActions={headerEndActions}
+															/>
+														);
+													},
 													task_visualizations: taskVisualizationPanel,
 												}}
 											/>

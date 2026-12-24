@@ -42,6 +42,7 @@ Cursor 的既有按 ID 路径保留；本轮没有追加 Cursor 原生 CLI 实�
 
 - 绑定恢复清理旧 argv 的位置 prompt 与会话选择器，按各 CLI 的参数值边界保留模型、权限和系统提示。Kimi `-p` 是 prompt，OMP `-p` 是布尔 print，不做统一猜测；未知且有歧义的裸选项明确拒绝恢复，需登记真实语法后使用。
 - 同一身份的新确认也推进并持久化 `observedAt` 水位，拒绝 `A@10 → B@20 → B@40 → 迟到 A@30` 回退；保持业务状态、对话时钟、恢复守卫与 `summary.updatedAt` 不变。
+  - 2026-12-23 起，同一次启动内会话状态没变的再次确认，盘上水位最多滞后一分钟；进程内水位仍逐次推进。换身份后的一分钟内不滞后，上述序列在强杀重启后仍被拒绝。规则见 [工作区状态快照提交](../filesystem-kernel-write-locks-and-workspace-state-snapshot-commits.md)。
 - ACP 事件按来源连接归属任务；相同原生 ID 的并发加载、启动失败和旧连接关闭不会串任务或删除新连接映射。新增连接运行时回归测试，作为唯一 allowlist 范围扩展。
 
 最终合并候选的验证记录、范围降级说明和逐项结果见 RVF run `rvf-20260924T111559Z-agentic-initiation-start-97ea82ba` 的 `artifacts/handoff.md`。以下 251 项为 RVF 前实现阶段证据，不冒充修复后的最终结果。部署后验证定义已 reconcile，仍保留原两项，尚未执行部署。

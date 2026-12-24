@@ -1,5 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
-import { Activity, X } from "lucide-react";
+import { Activity, ClockAlert, Cpu, MemoryStick, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { TestAndTrainDetails } from "@/components/peer-kanban-instance-management/device-activity";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
@@ -42,15 +42,16 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 		? `${formatGigabytes(snapshot.memory.usedBytes)}/${formatGigabytes(snapshot.memory.totalBytes)} GB`
 		: UNAVAILABLE;
 	const connectionLabel = { connecting: "连接中", connected: "已连接", reconnecting: "重连中" }[connectionState];
+	const summaryTitle = `系统负载与运行状态 · CPU ${cpu} · 内存 ${memory}${isStale ? " · 数据已过期" : ""}`;
 	return (
 		<Popover.Root open={open} onOpenChange={setOpen}>
 			<Popover.Trigger asChild>
 				<Button
 					variant="ghost"
 					size="sm"
-					icon={<Activity size={16} aria-hidden="true" />}
+					icon={<Activity size={16} className={cn(!isMobile && "xl:hidden")} aria-hidden="true" />}
 					aria-label="查看系统负载与运行状态"
-					title="系统负载与运行状态"
+					title={summaryTitle}
 					data-verification-anchor="runtime-system-load-and-runtime-status"
 					className={cn(
 						"shrink-0 tabular-nums",
@@ -59,10 +60,18 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 					)}
 				>
 					{!isMobile ? (
-						<span className="hidden whitespace-nowrap xl:inline">
-							<span>CPU {cpu}</span>
-							<span className="hidden 2xl:inline"> · 内存 {memory}</span>
-							{isStale ? " · 数据已过期" : ""}
+						<span className="hidden items-center gap-2 whitespace-nowrap xl:inline-flex">
+							<span className="inline-flex items-center gap-1">
+								<Cpu size={13} className="shrink-0 opacity-80" aria-hidden="true" />
+								<span>{cpu}</span>
+							</span>
+							<span className="hidden items-center gap-1 2xl:inline-flex">
+								<MemoryStick size={13} className="shrink-0 opacity-80" aria-hidden="true" />
+								<span>{memory}</span>
+							</span>
+							{isStale ? (
+								<ClockAlert size={13} className="shrink-0 text-status-orange" aria-hidden="true" />
+							) : null}
 						</span>
 					) : null}
 				</Button>

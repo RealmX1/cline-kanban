@@ -27,11 +27,9 @@ import { registerWorkUnitCommand } from "./commands/work-unit";
 import { loadGlobalRuntimeConfig, loadRuntimeConfig } from "./config/runtime-config";
 import type { RuntimeAgentSessionCountsAffectedByRuntimeExit, RuntimeCommandRunResponse } from "./core/api-contract";
 import {
-	DEFAULT_CLI_TELEMETRY_FLUSH_MS,
 	installCliFatalErrorHandlers,
 	installCliHardTimeoutIfNeeded,
 	installCliTaskGroupWatchInterruptionGuard,
-	registerCliFatalErrorReporter,
 	registerCliProcessExit,
 	safeErrorMessage,
 } from "./core/cli-process-guards";
@@ -76,14 +74,10 @@ import type { RuntimeExitRequestHandler } from "./server/runtime-server";
 import type { RuntimeStateHub } from "./server/runtime-state-hub";
 import { resolveRegisteredWorkspaceInvocationContext } from "./state/registered-workspace-invocation-context";
 import { getRuntimeHomePath } from "./state/runtime-home-path";
-import { captureNodeException, flushNodeTelemetry } from "./telemetry/sentry-node.js";
 import type { TerminalSessionManager } from "./terminal/session-manager";
 import { runOnDemandUpdate } from "./update/update";
 
 registerCliProcessExit((code) => process.exit(code));
-registerCliFatalErrorReporter((error) => {
-	captureNodeException(error, { area: "fatal" });
-});
 installCliFatalErrorHandlers();
 
 interface CliOptions {
@@ -442,6 +436,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		{
 			createRuntimeStateHub,
 			createPeerKanbanInstanceRuntimeStateSource,
+			getPeerKanbanInstanceLastReadTokenUsageStore,
 			getPeerKanbanInstanceLastReadWorkspaceBoardStore,
 			getTaskConversationHistoryCacheStore,
 		},
@@ -526,6 +521,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		workspaceRegistry,
 		peerKanbanInstanceRuntimeStateSource: createPeerKanbanInstanceRuntimeStateSource({
 			lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
+			lastReadTokenUsageStore: getPeerKanbanInstanceLastReadTokenUsageStore(),
 			taskConversationHistoryCacheStore: getTaskConversationHistoryCacheStore(),
 		}),
 	});
@@ -872,7 +868,6 @@ async function runMainCommand(options: CliOptions, shouldAutoOpenBrowser: boolea
 		},
 		onShutdownError: (error) => {
 			shutdownIndicator.stop("failed");
-			captureNodeException(error, { area: "shutdown" });
 			const message = error instanceof Error ? error.message : String(error);
 			console.error(`Shutdown failed: ${message}`);
 		},
@@ -1021,6 +1016,13 @@ function createProgram(invocationArgs: string[]): Command {
 		);
 	});
 
+	// 仅在根命令自身启用位置选项解析，且必须放在所有子命令注册之后：
+	// Commander 会经 copyInheritedSettings 把 _enablePositionalOptions 遗传给之后注册的子命令，
+	// 而 `task` 刻意保留非位置解析以继续支持 `kanban task list --instance ... --project ...`；
+	// 仅根命令启用后，根级选项（含已弃用的 `--agent` 等）只在子命令之前生效，
+	// 不会吞掉 `task conversation-session create|preview|lookup --agent <id>` 等同名子命令选项。
+	program.enablePositionalOptions();
+
 	return program;
 }
 
@@ -1057,10 +1059,8 @@ async function run(): Promise<void> {
 		invocationFailed = true;
 		process.exitCode = 1;
 		console.error(`Kanban 执行失败：${safeErrorMessage(error)}`);
-		captureNodeException(error, { area: "startup" });
 	} finally {
 		if (!isServerStyleInvocation || invocationFailed || !runtimeServerStartedByThisInvocation) {
-			await flushNodeTelemetry(DEFAULT_CLI_TELEMETRY_FLUSH_MS);
 			// 空写回调在此前已排队的 JSON / 错误正文之后执行，避免 process.exit 截断 pipe 输出。
 			await Promise.allSettled(
 				[process.stdout, process.stderr].map(

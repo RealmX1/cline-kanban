@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { toSessionContextCoreHarnessKind } from "../agent-session-history/session-context-core-transcript-bridge";
 import {
+	EmptySessionContextError,
 	materializeSessionProgressiveContextBundleFromSummary,
 	removeReadOnlyProgressiveContextBundleDirectory,
 } from "../agent-session-history/session-progressive-context-bundle";
@@ -176,6 +177,16 @@ class TaskConversationSessionIdempotencyConflictError extends Error {
 	}
 }
 
+function describeSessionCreationError(error: unknown, evidence?: KanbanRequestOriginActorEvidence): string {
+	if (!(error instanceof EmptySessionContextError)) return error instanceof Error ? error.message : String(error);
+	const retry = `${error.message}请等来源会话有新对话后重试`;
+	if (!evidence) return `${retry}，或改用全新上下文。`;
+	if (evidence.decodedCliActorClaimsRequestHeader.cliActorClaimsRequestHeaderStatus === "present") {
+		return `${retry}，或指定 --context-source fresh。`;
+	}
+	return `${retry}，或在「更多设置 → 会话上下文」中选择「全新上下文」。`;
+}
+
 function creationRequestFingerprint(input: RuntimeTaskConversationSessionCreateRequest, creatorId: string) {
 	return createHash("sha256")
 		.update(
@@ -212,7 +223,7 @@ function resolveCreationContextSource(
 			throw new Error(`来源会话 Agent（${sourceAgentId ?? "未知"}）暂不支持提取关键上下文。`);
 		}
 		if (!source.agentNativeConversationSessionIdentity?.transcriptPath) {
-			throw new Error("来源会话尚未落盘可读的原生转录记录，无法提取关键上下文。");
+			throw new EmptySessionContextError("来源会话尚未落盘可读的原生转录记录，无法提取关键上下文。");
 		}
 		return { mode: "extracted" as const, sourceId, source };
 	}
@@ -1121,6 +1132,22 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 							let recoveredCreation: TaskConversationSessionCreationRecord;
 							try {
 								recoveredCreation = await recoveredPromise;
+							} catch (error) {
+								if (!(error instanceof EmptySessionContextError)) throw error;
+								await operations.update(scope, (nextStore) => {
+									const target = nextStore.creations.find(
+										(entry) => entry.progress.requestId === creation.progress.requestId,
+									);
+									if (
+										target?.progress.status !== "reserved" ||
+										target.processLaunchMayHaveStarted ||
+										target.launchRequest.taskConversationSessionMetadata?.extractedContextBundleDirectoryPath
+									)
+										return;
+									target.progress.status = "failed";
+									target.progress.notice = describeSessionCreationError(error);
+								});
+								continue;
 							} finally {
 								inFlightExtractedBundleMaterializations.delete(creation.progress.requestId);
 							}
@@ -1472,7 +1499,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 				resolveCreationContextSource(input, card, state.sessions, agentId, creatorId);
 				return { ok: true, resolvedSettings: await resolveStartupSettings(scope, input, agentId) };
 			} catch (error) {
-				return { ok: false, resolvedSettings: null, error: error instanceof Error ? error.message : String(error) };
+				return { ok: false, resolvedSettings: null, error: describeSessionCreationError(error, evidence) };
 			}
 		},
 		async isReportExecutionAllowed(
@@ -1834,7 +1861,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 					ok: false,
 					creation: null,
 					summary: null,
-					error: error instanceof Error ? error.message : String(error),
+					error: describeSessionCreationError(error, evidence),
 				};
 			}
 		},

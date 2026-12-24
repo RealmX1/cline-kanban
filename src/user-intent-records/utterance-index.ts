@@ -51,6 +51,7 @@ export const utteranceRecordSchema = z.object({
 	/** `<agent>:<原生会话 ID>#<消息 ID>`，与长期授权登记的出处写法一致。 */
 	utteranceId: z.string().min(1),
 	device: z.string().min(1),
+	openedFromInstanceId: z.string().min(1).optional(),
 	agent: z.string().min(1),
 	nativeSessionId: z.string().min(1),
 	messageId: z.string().min(1),
@@ -59,7 +60,12 @@ export const utteranceRecordSchema = z.object({
 	/** UTC；转录里没有时间时为 null，不推断。 */
 	utteredAt: z.string().nullable(),
 	kind: z.enum(UTTERANCE_KINDS),
+	/** 按钮生成的固定文案，只证明一次选择。 */
+	selection: z.literal("plan_approval").optional(),
+	/** 撤回后在同一输入位置重发的下一稿。 */
+	supersededBy: z.string().min(1).optional(),
 	channel: z.enum(UTTERANCE_CHANNELS),
+	inputMethod: z.literal("voice").optional(),
 	text: z.string(),
 	textSha256: z.string(),
 	spans: z.array(utteranceSpanSchema),
@@ -131,16 +137,18 @@ export function buildUtteranceDedupKey(input: {
 
 /** 出处的写法：`<设备> <UTC 时间> <agent>:<会话 ID>#<消息 ID> 「原话」`。 */
 export function formatUtteranceSourceQuote(
-	utterance: Pick<UtteranceRecord, "device" | "utteredAt" | "utteranceId">,
+	utterance: Pick<UtteranceRecord, "device" | "utteredAt" | "utteranceId" | "openedFromInstanceId">,
 	quoteText: string,
 ): string {
 	const time = utterance.utteredAt ? utterance.utteredAt.replace(/\.\d+Z$/u, "Z") : "时间未知";
-	return `${utterance.device} ${time} ${utterance.utteranceId} 「${quoteText}」`;
+	const via = utterance.openedFromInstanceId ? `（从 ${utterance.openedFromInstanceId} 打开）` : "";
+	return `${utterance.device}${via} ${time} ${utterance.utteranceId} 「${quoteText}」`;
 }
 
 export interface UtteranceIndexSnapshot {
 	utterances: UtteranceRecord[];
 	retractedUtteranceIds: Set<string>;
+	codexLineSources: Map<string, string>;
 	unreadableLineCount: number;
 }
 
@@ -155,13 +163,15 @@ function yearMonthOf(isoTime: string | null, fallback: Date): string {
  */
 export async function loadUtteranceIndex(storage: RecordsStorage): Promise<UtteranceIndexSnapshot> {
 	const browser = await readBrowserUtterances(storage);
+	const codexLineSources = new Map<string, string>();
+	const originalTimes = new Map<string, string>();
 	const directory = recordsPaths.utteranceDirectory(storage.rootDirectory);
 	let fileNames: string[];
 	try {
 		fileNames = (await readdir(directory)).filter((name) => name.endsWith(".jsonl")).sort();
 	} catch (error) {
 		if (!isMissingFileError(error)) throw error;
-		return { ...browser, retractedUtteranceIds: new Set() };
+		return { ...browser, codexLineSources, retractedUtteranceIds: new Set() };
 	}
 	const byId = new Map<string, UtteranceRecord>();
 	const latestRetractionAtById = new Map<string, string>();
@@ -173,6 +183,16 @@ export async function loadUtteranceIndex(storage: RecordsStorage): Promise<Utter
 		for (const record of read.records) {
 			const utterance = utteranceRecordSchema.safeParse(record);
 			if (utterance.success) {
+				if (
+					utterance.data.agent === "codex" &&
+					utterance.data.messageId.startsWith("line-") &&
+					utterance.data.transcript &&
+					(!originalTimes.has(utterance.data.utteranceId) ||
+						utterance.data.collectedAt < (originalTimes.get(utterance.data.utteranceId) ?? ""))
+				) {
+					originalTimes.set(utterance.data.utteranceId, utterance.data.collectedAt);
+					codexLineSources.set(utterance.data.utteranceId, utterance.data.transcript.path);
+				}
 				const existing = byId.get(utterance.data.utteranceId);
 				if (!existing || utterance.data.collectedAt >= existing.collectedAt)
 					byId.set(utterance.data.utteranceId, utterance.data);
@@ -197,6 +217,7 @@ export async function loadUtteranceIndex(storage: RecordsStorage): Promise<Utter
 	return {
 		utterances: [...byId.values()].filter((utterance) => !retractedUtteranceIds.has(utterance.utteranceId)),
 		retractedUtteranceIds,
+		codexLineSources,
 		unreadableLineCount,
 	};
 }
@@ -228,6 +249,7 @@ export async function retractUtterance(storage: RecordsStorage, utteranceId: str
 }
 
 export interface UtteranceSearchQuery {
+	includeSuperseded?: boolean;
 	/** 全部都要出现的关键词；不分大小写，逐字比对，不做分词或语义匹配。 */
 	keywords?: readonly string[];
 	sinceIso?: string;
@@ -267,6 +289,17 @@ export function countUtterancesWithheldFromOutput(utterances: readonly Utterance
 	return utterances.filter(isUtteranceWithheldFromOutput).length;
 }
 
+/** 原号恢复前分叉副本可能已单独入账。两号均可核对引文，列表只展示一份。 */
+export function withoutForkCopies(rows: readonly UtteranceRecord[]): UtteranceRecord[] {
+	const source = new Map<string, string>();
+	return rows.filter((row) => {
+		const session = source.get(row.dedupKey);
+		if (session !== undefined) return session === row.nativeSessionId;
+		source.set(row.dedupKey, row.nativeSessionId);
+		return true;
+	});
+}
+
 export function searchUtterances(
 	utterances: readonly UtteranceRecord[],
 	query: UtteranceSearchQuery,
@@ -275,6 +308,7 @@ export function searchUtterances(
 	const since = query.sinceIso ? Date.parse(query.sinceIso) : Number.NEGATIVE_INFINITY;
 	const until = query.untilIso ? Date.parse(query.untilIso) : Number.POSITIVE_INFINITY;
 	const matched = utterances.filter((utterance) => {
+		if (utterance.supersededBy && !query.includeSuperseded) return false;
 		if (isUtteranceWithheldFromOutput(utterance)) return false;
 		if (query.nativeSessionId && utterance.nativeSessionId !== query.nativeSessionId) return false;
 		if (query.taskId && utterance.kanbanTask?.taskId !== query.taskId) return false;
@@ -283,11 +317,12 @@ export function searchUtterances(
 			if (Number.isNaN(at) || at < since || at > until) return false;
 		}
 		if (keywords.length === 0) return true;
-		const haystack = `${utterance.text}\n${utterance.question?.text ?? ""}`.toLowerCase();
+		const haystack = `${userWrittenWholeText(utterance)}\n${utterance.question?.text ?? ""}`.toLowerCase();
 		return keywords.every((keyword) => haystack.includes(keyword));
 	});
-	matched.sort((left, right) => (right.utteredAt ?? "").localeCompare(left.utteredAt ?? ""));
-	return query.limit ? matched.slice(0, query.limit) : matched;
+	const unique = withoutForkCopies(matched);
+	unique.sort((left, right) => (right.utteredAt ?? "").localeCompare(left.utteredAt ?? ""));
+	return query.limit ? unique.slice(0, query.limit) : unique;
 }
 
 /** 接受完整的 `<agent>:<会话 ID>#<消息 ID>`，或只给其中的消息 ID 部分（要求唯一）。 */
@@ -309,7 +344,7 @@ export type QuoteVerificationFailure =
 	| "quote_overlaps_program_delivered_content";
 
 /** 引文落在哪一档：全在键入的部分，还是碰到了粘贴或拼成的部分。 */
-export type QuoteGrade = "typed" | "pasted_or_composed";
+export type QuoteGrade = "typed" | "pasted_or_composed" | "plan_approval" | "superseded";
 
 export type QuoteVerification =
 	| {
@@ -367,7 +402,14 @@ export function verifyQuoteAgainstUtterance(utterance: UtteranceRecord | null, q
 		searchFrom = start + 1;
 		if (overlapsSpan(utterance.spans, "program_delivered", start, end)) continue;
 		if (!overlapsSpan(utterance.spans, "pasted_or_composed", start, end))
-			return { verified: true, utterance, start, end, grade: "typed", isWholeUtterance };
+			return {
+				verified: true,
+				utterance,
+				start,
+				end,
+				grade: utterance.selection ?? (utterance.supersededBy ? "superseded" : "typed"),
+				isWholeUtterance,
+			};
 		pastedOccurrence ??= { start, end };
 	}
 	if (pastedOccurrence)

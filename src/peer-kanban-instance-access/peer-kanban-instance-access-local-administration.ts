@@ -27,6 +27,7 @@ import {
 } from "../core/peer-kanban-instance-access-contract";
 import type { RuntimeAgentId } from "../core/runtime-agent-id-schema";
 import { getKanbanRuntimeHost, getKanbanRuntimePort } from "../core/runtime-endpoint";
+import { DEFAULT_FILE_EXCHANGE_LIMITS } from "../file-exchange/file-exchange-contract";
 import { detectInstalledCommands } from "../terminal/agent-registry";
 import {
 	bindPeerKanbanInstanceAccessGrantToAccessorInstance,
@@ -143,6 +144,7 @@ async function resolveConfiguredIngressTlsCertificateSha256FingerprintBestEffort
 const EMPTY_LOCAL_PEER_ACCESS_SETTINGS: PeerKanbanInstanceAccessLocalSettings = {
 	acceptsNewTasksFromPeerInstances: false,
 	releasesTasksToPeerInstances: false,
+	acceptsPeerFileTransfers: false,
 	ingressListener: null,
 };
 
@@ -320,13 +322,21 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		owningKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
 		supportsTaskVisualizationRead: true,
 		supportsTaskEvidenceSearch: true,
+		supportsTaskEvidenceFilter: true,
 		grantId: bound.grant.grantId,
 		supportsTaskTopics: true,
 		supportsDeviceActivity: true,
 		supportsDeviceAccountUsage: true,
+		supportsCockpit: true,
 		grantedPermissionLevel: bound.grant.permissionLevel,
 		acceptsNewTasksFromPeerInstances: local.settings.acceptsNewTasksFromPeerInstances,
 		releasesTasksToPeerInstances: local.settings.releasesTasksToPeerInstances,
+		acceptsPeerFileTransfers: local.settings.acceptsPeerFileTransfers,
+		fileExchangeCapabilities: {
+			version: 1,
+			acceptsPeerFileTransfers: local.settings.acceptsPeerFileTransfers,
+			maxTransferBytes: DEFAULT_FILE_EXCHANGE_LIMITS.maxTransferBytes,
+		},
 		defaultAgentId: advertisedAgents.defaultAgentId,
 		...(advertisedAgents.installedAgentIds !== undefined
 			? { installedAgentIds: advertisedAgents.installedAgentIds }
@@ -786,6 +796,7 @@ export async function listPairedPeerKanbanInstancesWithLiveStatus(): Promise<Pai
 			grantedPermissionLevel: live?.grantedPermissionLevel ?? null,
 			acceptsNewTasksFromPeerInstances: live?.acceptsNewTasksFromPeerInstances ?? null,
 			releasesTasksToPeerInstances: live?.releasesTasksToPeerInstances ?? null,
+			acceptsPeerFileTransfers: live?.acceptsPeerFileTransfers ?? null,
 			peerProtocolVersionCompatible: live?.peerProtocolVersionCompatible ?? null,
 			lastObservedRoundTripLatencyMs: live?.lastObservedRoundTripLatencyMs ?? null,
 			lastObservedOwningDisplayName: getLastObservedOwningDisplayNameForPeer(record.persistentKanbanInstanceId),

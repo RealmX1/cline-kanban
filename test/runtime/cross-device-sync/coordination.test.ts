@@ -444,6 +444,15 @@ describe("cross-device-sync 部署影响 notes 与部署计划", () => {
 		expect(deletion.categories).toEqual(["restart-only", "state-migration"]);
 		expect(deletion.evidence.join("\n")).toContain("src/index-store.ts");
 		expect(deletion.evidence.join("\n")).not.toContain("/dev/null");
+		const fileExchange = commitFiles(
+			repo,
+			{
+				"src/core/peer-kanban-instance-access-contract.ts":
+					"fileExchangeCapabilities: peerKanbanInstanceFileExchangeCapabilitiesSchema.optional(),\n",
+			},
+			"file exchange capability",
+		);
+		expect((await classify(deleted, fileExchange)).categories).toEqual(["restart-only", "peer-protocol"]);
 	});
 
 	it("部署计划：并集取严，分歧可见；分界点判绿时只自动部署到分界点", async () => {

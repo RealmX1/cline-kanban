@@ -4,6 +4,16 @@ const UUID_PATTERN = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 const TITLE_PREFIX = "kanban-agy";
 const BACKGROUND_WORK_TOKEN_PATTERN = /^bg=(\d+),(\d+),(\d+)$/;
 
+export type AntigravityObservedCycleModeValue = "default" | "plan" | "accept-edits" | "auto" | "other";
+
+const ALLOWED_OBSERVED_CYCLE_MODES = new Set<AntigravityObservedCycleModeValue>([
+	"default",
+	"plan",
+	"accept-edits",
+	"auto",
+	"other",
+]);
+
 export function isAntigravityConversationId(value: string): boolean {
 	return UUID_PATTERN.test(value);
 }
@@ -49,7 +59,9 @@ export function isAntigravityActiveProcessEligibleForIdleStallAutoReview(input: 
 // agy runs this command with the documented title payload on stdin. Keep account, path and
 // conversation content out of the title stream. The incarnation ties it to this task's PTY.
 // Trailing `bg=<tasks>,<subagents>,<pendingInputs>` carries non-sensitive integer counts so
-// Kanban does not misclassify an idle-waiting-on-background-work turn as fully completed.
+// Kanban does not misclassify an idle-waiting-on-background-work turn as fully completed,
+// and `mode=<default|plan|accept-edits|auto|other>` carries the sanitized cycle_mode so
+// Plan Mode survives resume even when toggled via Shift+Tab before sending a turn.
 export const ANTIGRAVITY_TITLE_CALLBACK_SCRIPT = `
 const { readFileSync } = require("node:fs");
 try {
@@ -71,12 +83,20 @@ try {
          payload.pending_input_count > 0
             ? payload.pending_input_count
             : 0;
+      const rawCycleMode = typeof payload.cycle_mode === "string" ? payload.cycle_mode.trim().toLowerCase() : "";
+      const cycleMode =
+         rawCycleMode === "" || rawCycleMode === "default"
+            ? "default"
+            : rawCycleMode === "plan" || rawCycleMode === "accept-edits" || rawCycleMode === "auto"
+              ? rawCycleMode
+              : "other";
       process.stdout.write([
          "${TITLE_PREFIX}",
          process.argv[2],
          state,
          conversationId || "-",
          "bg=" + runningTaskCount + "," + runningSubagentCount + "," + pendingInputCount,
+         "mode=" + cycleMode,
       ].join(" "));
    }
 } catch {
@@ -89,8 +109,10 @@ export interface AntigravityTerminalStatus {
 	// can occur while a conversation is loading and carry no identity information.
 	nativeSessionId: string | null | undefined;
 	terminalState: string;
-	// null 表示旧版 4 段协议未上报后台计数；非 null 表示新版 5 段协议的实时非负整数计数。
+	// null 表示旧版 4 段协议未上报后台计数；非 null 表示 5/6 段协议的实时非负整数计数。
 	backgroundWork: AntigravityNativeBackgroundWorkCounts | null;
+	// null 表示旧版 4/5 段协议未上报 cycle_mode；非 null 表示 6 段协议白名单归一后的实时模式。
+	cycleMode: AntigravityObservedCycleModeValue | null;
 	event: SessionTransitionEvent | null;
 }
 
@@ -111,11 +133,20 @@ function parseBackgroundWorkToken(token: string | undefined): AntigravityNativeB
 	return { runningTaskCount, runningSubagentCount, pendingInputCount };
 }
 
+function parseCycleModeToken(token: string | undefined): AntigravityObservedCycleModeValue | null | "invalid" {
+	if (token === undefined) return null;
+	if (!token.startsWith("mode=")) return "invalid";
+	const value = token.slice("mode=".length);
+	return ALLOWED_OBSERVED_CYCLE_MODES.has(value as AntigravityObservedCycleModeValue)
+		? (value as AntigravityObservedCycleModeValue)
+		: "invalid";
+}
+
 export function readAntigravityTerminalStatus(
 	title: string,
 	runtimeSessionIncarnationId: string,
 ): AntigravityTerminalStatus | null {
-	const [prefix, incarnation, state, id, backgroundToken, ...extra] = title.split(" ");
+	const [prefix, incarnation, state, id, backgroundToken, cycleModeToken, ...extra] = title.split(" ");
 	if (
 		prefix !== TITLE_PREFIX ||
 		incarnation !== runtimeSessionIncarnationId ||
@@ -126,21 +157,31 @@ export function readAntigravityTerminalStatus(
 		return null;
 	const parsedBackgroundWork = parseBackgroundWorkToken(backgroundToken);
 	if (parsedBackgroundWork === "invalid") return null;
+	const parsedCycleMode = parseCycleModeToken(cycleModeToken);
+	if (parsedCycleMode === "invalid") return null;
 	const backgroundWork = parsedBackgroundWork;
+	const cycleMode = parsedCycleMode;
 	const hasActiveBackgroundWork = hasActiveAntigravityNativeBackgroundWork(backgroundWork);
 	const nativeSessionId = id === "-" ? (state === "idle" && !hasActiveBackgroundWork ? null : undefined) : id;
 	switch (state) {
 		case "initializing":
-			return { nativeSessionId, terminalState: state, backgroundWork, event: null };
+			return { nativeSessionId, terminalState: state, backgroundWork, cycleMode, event: null };
 		case "working":
 		case "tool_use":
-			return { nativeSessionId, terminalState: state, backgroundWork, event: { type: "hook.to_in_progress" } };
+			return {
+				nativeSessionId,
+				terminalState: state,
+				backgroundWork,
+				cycleMode,
+				event: { type: "hook.to_in_progress" },
+			};
 		case "authenticating":
 		case "reviewing":
 			return {
 				nativeSessionId,
 				terminalState: state,
 				backgroundWork,
+				cycleMode,
 				event: { type: "agent.terminal-status-user-turn", reviewReason: "attention" },
 			};
 		case "permission":
@@ -148,6 +189,7 @@ export function readAntigravityTerminalStatus(
 				nativeSessionId,
 				terminalState: state,
 				backgroundWork,
+				cycleMode,
 				event: {
 					type: "agent.terminal-status-user-turn",
 					reviewReason: "attention",
@@ -159,18 +201,26 @@ export function readAntigravityTerminalStatus(
 				nativeSessionId,
 				terminalState: state,
 				backgroundWork,
+				cycleMode,
 				event: { type: "agent.terminal-status-user-turn", reviewReason: "error" },
 			};
 		case "idle":
 			if (hasActiveBackgroundWork) {
 				// 主模型输出已结束，但原生后台任务/子代理/排队输入仍在运行：保持 agent 回合，
 				// 不误入 awaiting_review、不提前起算 1 小时空闲待命回收，待全部完成后再交棒。
-				return { nativeSessionId, terminalState: state, backgroundWork, event: { type: "hook.to_in_progress" } };
+				return {
+					nativeSessionId,
+					terminalState: state,
+					backgroundWork,
+					cycleMode,
+					event: { type: "hook.to_in_progress" },
+				};
 			}
 			return {
 				nativeSessionId,
 				terminalState: state,
 				backgroundWork,
+				cycleMode,
 				event: { type: "agent.terminal-status-user-turn", reviewReason: "hook" },
 			};
 		default:

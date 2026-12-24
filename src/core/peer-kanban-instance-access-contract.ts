@@ -189,12 +189,23 @@ export function isPeerKanbanInstanceIngressListenerTlsEnabled(
 	return listener?.tls !== undefined && listener.tls.mode !== "none";
 }
 
+export const peerKanbanInstanceFileExchangeCapabilitiesSchema = z.object({
+	version: z.literal(1),
+	acceptsPeerFileTransfers: z.boolean(),
+	maxTransferBytes: z.number().int().positive(),
+});
+export type PeerKanbanInstanceFileExchangeCapabilities = z.infer<
+	typeof peerKanbanInstanceFileExchangeCapabilitiesSchema
+>;
+
 export const peerKanbanInstanceAccessLocalSettingsSchema = z.object({
 	// 「能否接收新任务」与访问权限是两个独立维度：关着时即使来访方有 operate 也拒绝建卡。
 	acceptsNewTasksFromPeerInstances: z.boolean(),
 	// 「是否允许别的实例把这里的任务认领走」，同样与权限档位独立：关着时即使来访方有 operate 也拒绝新的认领请求
 	//（已受理的迁出照常完成或由所属用户取消）。旧设置文件没有这个字段，按关处理。
 	releasesTasksToPeerInstances: z.boolean().default(false),
+	// 「是否允许已配对对端向本实例推送文件（Task Inbox / Workspace Inbox）」：与权限档位独立，默认关闭。
+	acceptsPeerFileTransfers: z.boolean().default(false),
 	// null = 不开对端入口。经本机管理接口修改时立即生效；runtime 没在跑时直接改文件，下次启动生效。
 	ingressListener: peerKanbanInstanceIngressListenerSettingsSchema.nullable(),
 });
@@ -289,14 +300,19 @@ export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	owningKanbanRuntimeCodeVersion: z.string(),
 	supportsTaskVisualizationRead: z.boolean().optional(),
 	supportsTaskEvidenceSearch: z.boolean().optional(),
+	supportsTaskEvidenceFilter: z.boolean().optional(),
 	grantId: z.string(),
 	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 	acceptsNewTasksFromPeerInstances: z.boolean(),
 	supportsTaskTopics: z.boolean().optional(),
 	supportsDeviceActivity: z.boolean().optional(),
+	supportsCockpit: z.boolean().optional(),
 	supportsDeviceAccountUsage: z.boolean().optional(),
 	// 不认识跨实例认领的所属实例不会报这个字段，也不会受理认领。
 	releasesTasksToPeerInstances: z.boolean().default(false),
+	// 不认识跨实例文件传输的所属实例不会报这两个字段，来访端预检据此区分「未升级」与「开关关闭」。
+	acceptsPeerFileTransfers: z.boolean().default(false),
+	fileExchangeCapabilities: peerKanbanInstanceFileExchangeCapabilitiesSchema.optional(),
 	// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（可选且对未知 Agent ID 向前兼容）。
 	defaultAgentId: peerAdvertisedDefaultAgentIdWireSchema,
 	installedAgentIds: peerAdvertisedInstalledAgentIdsWireSchema,
@@ -395,6 +411,7 @@ export type LocalKanbanInstancePeerAccessOverviewResponse = z.infer<typeof local
 export const peerKanbanInstanceAccessLocalSettingsUpdateRequestSchema = z.object({
 	acceptsNewTasksFromPeerInstances: z.boolean().optional(),
 	releasesTasksToPeerInstances: z.boolean().optional(),
+	acceptsPeerFileTransfers: z.boolean().optional(),
 	ingressListener: peerKanbanInstanceIngressListenerSettingsSchema.nullable().optional(),
 	// 原子仅更新既有入口的 TLS 模式（保留文件锁内最新的 host/port），避免并发改端口与改 TLS 相互覆盖。
 	ingressListenerTls: peerKanbanInstanceIngressTlsSettingsSchema.optional(),
@@ -501,6 +518,7 @@ export const pairedPeerKanbanInstanceLiveStatusSchema = z.object({
 	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema.nullable(),
 	acceptsNewTasksFromPeerInstances: z.boolean().nullable(),
 	releasesTasksToPeerInstances: z.boolean().nullable(),
+	acceptsPeerFileTransfers: z.boolean().nullable().optional(),
 	peerProtocolVersionCompatible: z.boolean().nullable(),
 	lastObservedRoundTripLatencyMs: z.number().nonnegative().nullable(),
 	// 最近一次握手观测到的所属实例自报显示名（仅内存运行态，供本地自定义显示名与远端自报名不一致时作只读提示）。

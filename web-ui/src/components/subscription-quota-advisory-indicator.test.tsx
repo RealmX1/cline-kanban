@@ -184,9 +184,11 @@ describe("SubscriptionQuotaAdvisoryIndicator", () => {
 			'[data-testid="subscription-quota-advisory-pill"]',
 		) as HTMLButtonElement | null;
 		expect(trigger).not.toBeNull();
-		expect(trigger?.textContent).toContain("Codex");
+		expect(trigger?.querySelector('[data-agent-brand-icon="codex"]')).not.toBeNull();
 		expect(trigger?.textContent).toContain("65%");
-		expect(trigger?.textContent).toContain("券临期");
+		expect(trigger?.getAttribute("aria-label")).toContain("Codex");
+		expect(trigger?.getAttribute("aria-label")).toContain("ResetCredit 临期");
+		expect(trigger?.querySelector("svg.lucide-flame")).not.toBeNull();
 
 		act(() => {
 			trigger?.click();
@@ -194,6 +196,37 @@ describe("SubscriptionQuotaAdvisoryIndicator", () => {
 		expect(document.body.textContent).toContain("订阅配额节拍提醒");
 		expect(document.body.textContent).toContain("ρ=1.53 ≤ 1.75");
 		expect(document.body.textContent).toContain("仅人工决定，绝不自动消耗");
+	});
+
+	it("renders provider brand icon on mobile trigger and deduplicated brand icons for multi-pool alerts", () => {
+		act(() => {
+			observeSubscriptionQuotaForecastSnapshot(surfacedSnapshot);
+			root.render(<SubscriptionQuotaAdvisoryIndicator isMobile />);
+		});
+		const mobileTrigger = container.querySelector('[data-testid="subscription-quota-advisory-pill"]');
+		expect(mobileTrigger?.querySelector('[data-agent-brand-icon="codex"]')).not.toBeNull();
+		expect(mobileTrigger?.textContent).toBe("");
+
+		const multiPoolSnapshot: SubscriptionQuotaForecastSnapshot = {
+			...surfacedSnapshot,
+			accounts: [
+				...surfacedSnapshot.accounts,
+				{
+					...surfacedSnapshot.accounts[0]!,
+					providerId: "antigravity",
+					accountFingerprint: "acct-agy-1",
+					pools: [{ ...baseSurfacedPool, poolId: "gemini", poolLabel: "Gemini Models" }],
+				},
+			],
+		};
+		act(() => {
+			observeSubscriptionQuotaForecastSnapshot(multiPoolSnapshot);
+			root.render(<SubscriptionQuotaAdvisoryIndicator isMobile={false} />);
+		});
+		const multiTrigger = container.querySelector('[data-testid="subscription-quota-advisory-pill"]');
+		expect(multiTrigger?.querySelector('[data-agent-brand-icon="codex"]')).not.toBeNull();
+		expect(multiTrigger?.querySelector('[data-agent-brand-icon="antigravity"]')).not.toBeNull();
+		expect(multiTrigger?.textContent).toBe("2");
 	});
 
 	it("提醒消退后保留打开的面板并清除旧数据，关闭后隐藏入口", () => {
@@ -261,5 +294,40 @@ describe("SubscriptionQuotaAdvisoryIndicator", () => {
 		});
 		expect(fetchGatedForecastMock).toHaveBeenCalledTimes(1);
 		expect(container.querySelector('[data-testid="subscription-quota-advisory-pill"]')).not.toBeNull();
+	});
+
+	it("differentiates urgent vs urgent_reset_credit badges on mobile and refreshes countdown on hover/focus", () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(NOW);
+			const urgentSnapshot: SubscriptionQuotaForecastSnapshot = {
+				...surfacedSnapshot,
+				highestVisibilityState: "urgent",
+				accounts: [
+					{
+						...surfacedSnapshot.accounts[0]!,
+						visibilityState: "urgent",
+						pools: [{ ...baseSurfacedPool, visibilityState: "urgent" }],
+					},
+				],
+			};
+			act(() => {
+				observeSubscriptionQuotaForecastSnapshot(urgentSnapshot);
+				root.render(<SubscriptionQuotaAdvisoryIndicator isMobile />);
+			});
+			const trigger = container.querySelector<HTMLButtonElement>('[data-testid="subscription-quota-advisory-pill"]');
+			expect(trigger?.querySelector(".bg-status-orange")).not.toBeNull();
+			expect(trigger?.querySelector(".bg-status-red")).toBeNull();
+			expect(trigger?.getAttribute("aria-label")).toContain("Weekly Limit 余 65%");
+			expect(trigger?.getAttribute("aria-label")).toContain("重置 1d 16h");
+
+			vi.setSystemTime(NOW + 2 * 3_600_000);
+			act(() => {
+				trigger?.focus();
+			});
+			expect(trigger?.getAttribute("aria-label")).toContain("重置 1d 14h");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

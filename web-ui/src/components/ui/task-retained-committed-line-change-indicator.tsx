@@ -1,4 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
+import { GitCommitHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/components/ui/cn";
 import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
@@ -118,7 +119,7 @@ export function TaskRetainedCommittedLineChangeIndicator({
 					}
 				}}
 			>
-				<span>已提交</span>{" "}
+				<GitCommitHorizontal size={10} className="shrink-0 self-center" aria-hidden="true" />
 				{isComplete ? (
 					<>
 						<span className={additionsTextColorClassName}>

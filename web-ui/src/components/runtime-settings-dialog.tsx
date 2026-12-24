@@ -1,11 +1,13 @@
 // Settings dialog composition for Kanban.
 // Generic app settings live here, while Cline-specific provider state and
 // side effects should stay in use-runtime-settings-cline-controller.ts.
+
 import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import * as RadixPopover from "@radix-ui/react-popover";
 import * as RadixSelect from "@radix-ui/react-select";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
+import { macOSLoginSessionWarnings } from "@runtime-agent-session-pty-host-diagnostics-contract";
 import {
 	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
@@ -13,6 +15,7 @@ import {
 	DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT,
 	DEFAULT_CODEX_MODEL_CONTEXT_WINDOW,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
+	DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
@@ -65,6 +68,7 @@ import {
 import { SubscriptionQuotaSettingsSection } from "@/components/subscription-quota-settings-section";
 import { TaskCardCornerLayoutSettings } from "@/components/task-card-corner-layout-settings";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -105,6 +109,7 @@ import { useUnmount, useWindowEvent } from "@/utils/react-use";
 import { resolveProjectFilesystemAccessRouteForBrowser } from "@/utils/resolve-project-filesystem-access-route-for-browser";
 import { describeSaveRequestError } from "@/utils/trpc-input-validation-error-message";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
+import { VoiceUsage } from "@/voice/usage";
 
 interface RuntimeSettingsAgentRowModel {
 	id: RuntimeAgentId;
@@ -174,6 +179,7 @@ type SettingsNavId =
 	| "general"
 	| "git-prompts"
 	| "notifications"
+	| "voice"
 	| "task-analysis"
 	| "subscription-quota"
 	| "agent-reliability"
@@ -189,6 +195,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	{ id: "git-prompts", label: "Git Prompts", icon: <GitCommit size={16} /> },
 	{ id: "notifications", label: "Notifications", icon: <Bell size={16} /> },
 	{ id: "task-analysis", label: "AI 与播报", icon: <Bot size={16} /> },
+	{ id: "voice", label: "语音用量", icon: <Gauge size={16} /> },
 	{ id: "subscription-quota", label: "订阅配额", icon: <Gauge size={16} /> },
 	{ id: "agent-reliability", label: "可靠性", icon: <PlugZap size={16} /> },
 	{ id: "appearance", label: "Appearance", icon: <Palette size={16} /> },
@@ -491,6 +498,9 @@ function RuntimeSettingsDialogForm({
 	const [idleCompactionMinTokensDraft, setIdleCompactionMinTokensDraft] = useState<string>(
 		String(DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS),
 	);
+	const [conservativeTokens, setConservativeTokens] = useState(
+		String(DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS),
+	);
 	const [idleCompactionLeadMinutesDraft, setIdleCompactionLeadMinutesDraft] = useState<string>(
 		String(DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES),
 	);
@@ -776,6 +786,11 @@ function RuntimeSettingsDialogForm({
 			: "";
 	const isIdleCompactionDirty =
 		idleCompactionMode !== initialIdleCompactionConfig.mode ||
+		conservativeTokens.trim() !==
+			String(
+				initialIdleCompactionConfig.conservativeMinContextTokens ??
+					DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS,
+			) ||
 		idleCompactionMinTokensDraft.trim() !== String(initialIdleCompactionConfig.defaultMinContextTokens) ||
 		idleCompactionLeadMinutesDraft.trim() !== String(initialIdleCompactionConfig.leadTimeBeforeExpiryMinutes) ||
 		idleCompactionAwaitingReplyGuardMode !== initialIdleCompactionConfig.awaitingUserReplyGuardMode ||
@@ -943,6 +958,12 @@ function RuntimeSettingsDialogForm({
 		setClearClaudeAmbientEnvToNull(false);
 		const loadedIdleCompaction = config?.idleContextCompaction ?? createDefaultRuntimeIdleContextCompactionConfig();
 		setIdleCompactionMode(loadedIdleCompaction.mode);
+		setConservativeTokens(
+			String(
+				loadedIdleCompaction.conservativeMinContextTokens ??
+					DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS,
+			),
+		);
 		setIdleCompactionMinTokensDraft(String(loadedIdleCompaction.defaultMinContextTokens));
 		setIdleCompactionLeadMinutesDraft(String(loadedIdleCompaction.leadTimeBeforeExpiryMinutes));
 		setIdleCompactionAwaitingReplyGuardMode(loadedIdleCompaction.awaitingUserReplyGuardMode);
@@ -1294,13 +1315,14 @@ function RuntimeSettingsDialogForm({
 			const parsedIdle = runtimeIdleContextCompactionConfigSchema.safeParse({
 				mode: idleCompactionMode,
 				defaultMinContextTokens: minTokensNumeric,
+				conservativeMinContextTokens: Number(conservativeTokens.trim()),
 				leadTimeBeforeExpiryMinutes: leadMinutesNumeric,
 				awaitingUserReplyGuardMode: idleCompactionAwaitingReplyGuardMode,
 				harnessOverrides: nextHarnessOverrides,
 			});
 			if (!parsedIdle.success) {
 				setSaveError(
-					"Idle auto-compaction: min context tokens must be 10,000–2,000,000, lead time 1–60 minutes, and per-harness idle override 1–720 minutes.",
+					"Idle auto-compaction: minimum and conservative minimum context tokens must be 10,000–2,000,000, lead time 1–60 minutes, and per-harness idle override 1–720 minutes.",
 				);
 				return;
 			}
@@ -1572,7 +1594,10 @@ function RuntimeSettingsDialogForm({
 							>
 								<RadixSwitch.Thumb className="block h-4 w-4 rounded-full bg-white shadow-sm transition-transform translate-x-0.5 data-[state=checked]:translate-x-[18px]" />
 							</RadixSwitch.Root>
-							<span className="text-[13px] text-text-primary">Start new Oh My Pi tasks over ACP</span>
+							<span className="inline-flex items-center gap-1.5 text-[13px] text-text-primary">
+								<AgentBrandIcon agentId="omp" size={14} />
+								<span>Start new Oh My Pi tasks over ACP</span>
+							</span>
 						</div>
 						<p className="text-text-secondary text-[13px] ml-11 mt-0 mb-0">
 							Off (default) runs Oh My Pi as a terminal TUI, like Claude Code and Codex. ACP renders the session
@@ -1629,7 +1654,8 @@ function RuntimeSettingsDialogForm({
 							<div className="rounded-md border border-border/60 bg-surface-1/40 p-2.5">
 								<div className="flex flex-wrap items-center gap-2">
 									<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-										Antigravity auto-compact threshold
+										<AgentBrandIcon agentId="antigravity" size={14} />
+										<span>Antigravity auto-compact threshold</span>
 										<input
 											id="antigravity-auto-compact-override-input"
 											type="text"
@@ -1698,7 +1724,8 @@ function RuntimeSettingsDialogForm({
 								<div className="flex flex-wrap items-center gap-3">
 									<div className="flex flex-wrap items-center gap-2">
 										<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-											Codex context window
+											<AgentBrandIcon agentId="codex" size={14} />
+											<span>Codex context window</span>
 											<input
 												id="codex-model-context-window-input"
 												type="text"
@@ -1740,7 +1767,8 @@ function RuntimeSettingsDialogForm({
 									</div>
 									<div className="flex flex-wrap items-center gap-2">
 										<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-											Codex auto-compact threshold
+											<AgentBrandIcon agentId="codex" size={14} />
+											<span>Codex auto-compact threshold</span>
 											<input
 												id="codex-auto-compact-token-limit-input"
 												type="text"
@@ -1863,7 +1891,8 @@ function RuntimeSettingsDialogForm({
 							<div className="rounded-md border border-border/60 bg-surface-1/40 p-2.5">
 								<div className="flex flex-wrap items-center gap-2">
 									<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-										Claude auto-compact window
+										<AgentBrandIcon agentId="claude" size={14} />
+										<span>Claude auto-compact window</span>
 										<input
 											id="claude-auto-compact-window-input"
 											type="text"
@@ -1990,6 +2019,11 @@ function RuntimeSettingsDialogForm({
 								preserving TUI drafts. Claude Code is always skipped because it manages Idle Compaction
 								natively.
 							</p>
+							<p className="text-text-secondary text-[13px] mt-0 mb-2.5">
+								Without verified lossless recovery in the same session, Kanban uses the higher of the configured
+								minimum and the conservative minimum. Both the local checks and the AI classifier must confirm
+								completion. Deterministic-only mode skips these sessions.
+							</p>
 							<div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mb-2.5">
 								<label className="flex flex-col gap-1 text-[12px] text-text-secondary">
 									Min context tokens
@@ -2001,8 +2035,23 @@ function RuntimeSettingsDialogForm({
 										step={10_000}
 										aria-label="Idle auto-compaction minimum context tokens"
 										value={idleCompactionMinTokensDraft}
-										disabled={controlsDisabled || idleCompactionMode === "off"}
+										disabled={controlsDisabled}
 										onChange={(event) => setIdleCompactionMinTokensDraft(event.target.value)}
+										className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+									/>
+								</label>
+								<label className="flex flex-col gap-1 text-[12px] text-text-secondary">
+									Conservative minimum tokens
+									<input
+										id="idle-context-compaction-conservative-tokens-input"
+										type="number"
+										min={10_000}
+										max={2_000_000}
+										step={10_000}
+										aria-label="Idle auto-compaction conservative minimum tokens"
+										value={conservativeTokens}
+										disabled={controlsDisabled}
+										onChange={(event) => setConservativeTokens(event.target.value)}
 										className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
 									/>
 								</label>
@@ -2057,6 +2106,7 @@ function RuntimeSettingsDialogForm({
 												disabled={controlsDisabled || idleCompactionMode === "off"}
 												onChange={(event) => setIdleCompactionAntigravityEnabled(event.target.checked)}
 											/>
+											<AgentBrandIcon agentId="antigravity" size={13} />
 											<span>Antigravity CLI</span>
 										</label>
 										<span className="text-text-secondary">
@@ -2072,11 +2122,7 @@ function RuntimeSettingsDialogForm({
 											aria-label="Antigravity idle auto-compaction minimum context tokens"
 											placeholder={`Default (${idleCompactionMinTokensDraft || DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS})`}
 											value={idleCompactionAntigravityMinTokensDraft}
-											disabled={
-												controlsDisabled ||
-												idleCompactionMode === "off" ||
-												!idleCompactionAntigravityEnabled
-											}
+											disabled={controlsDisabled}
 											onChange={(event) => setIdleCompactionAntigravityMinTokensDraft(event.target.value)}
 											className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[12px] font-mono text-text-primary disabled:opacity-40"
 										/>
@@ -2107,6 +2153,7 @@ function RuntimeSettingsDialogForm({
 												disabled={controlsDisabled || idleCompactionMode === "off"}
 												onChange={(event) => setIdleCompactionCodexEnabled(event.target.checked)}
 											/>
+											<AgentBrandIcon agentId="codex" size={13} />
 											<span>Codex CLI</span>
 										</label>
 										<span className="text-text-secondary">
@@ -2122,9 +2169,7 @@ function RuntimeSettingsDialogForm({
 											aria-label="Codex idle auto-compaction minimum context tokens"
 											placeholder={`Default (${idleCompactionMinTokensDraft || DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS})`}
 											value={idleCompactionCodexMinTokensDraft}
-											disabled={
-												controlsDisabled || idleCompactionMode === "off" || !idleCompactionCodexEnabled
-											}
+											disabled={controlsDisabled}
 											onChange={(event) => setIdleCompactionCodexMinTokensDraft(event.target.value)}
 											className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[12px] font-mono text-text-primary disabled:opacity-40"
 										/>
@@ -2145,11 +2190,18 @@ function RuntimeSettingsDialogForm({
 									</div>
 								</div>
 								<div className="flex items-center justify-between gap-2 pt-1 border-t border-border/40 text-text-secondary">
-									<span>Claude Code</span>
+									<span className="inline-flex items-center gap-1.5">
+										<AgentBrandIcon agentId="claude" size={13} muted />
+										<span>Claude Code</span>
+									</span>
 									<span>Native Idle Compaction (skipped by Kanban)</span>
 								</div>
 								<div className="flex items-center justify-between gap-2 text-text-secondary">
-									<span>Kimi / OMP</span>
+									<span className="inline-flex items-center gap-1.5">
+										<AgentBrandIcon agentId="kimi" size={13} muted />
+										<AgentBrandIcon agentId="omp" size={13} muted />
+										<span>Kimi / OMP</span>
+									</span>
 									<span>Reserved (Tier 2)</span>
 								</div>
 							</div>
@@ -2318,6 +2370,8 @@ function RuntimeSettingsDialogForm({
 					<div data-settings-section="task-analysis" />
 					<NotificationIntelligenceSettingsSection draft={notificationSettings} disabled={controlsDisabled} />
 
+					<div data-settings-section="voice" />
+					<VoiceUsage />
 					<div data-settings-section="subscription-quota" />
 					<SubscriptionQuotaSettingsSection open={open} disabled={controlsDisabled} />
 
@@ -2372,7 +2426,11 @@ function RuntimeSettingsDialogForm({
 							保存后在下次 runtime 启动时生效。已托管的会话继续由原 host
 							保持；机器关机后恢复偏好，不能保留断电前的进程。
 						</p>
-						<div className="text-[13px] text-text-secondary mt-2" aria-live="polite">
+						<div
+							className="text-[13px] text-text-secondary mt-2"
+							aria-live="polite"
+							data-verification-anchor="runtime-settings-pty-host-diagnostics"
+						>
 							{agentSessionPtyHostDiagnostics.isError ? (
 								<p className="m-0 text-status-orange">实际托管状态暂时不可用，连接恢复后自动重查。</p>
 							) : !agentSessionPtyHostDiagnostics.data ? (
@@ -2400,6 +2458,23 @@ function RuntimeSettingsDialogForm({
 									return (
 										<>
 											<p className="m-0">当前实际模式：{modeLabels[status.newSessionHostingMode]}</p>
+											{status.macOSLoginSession && (
+												<p className="m-0">运行时的 macOS 会话类型为 {status.macOSLoginSession.manager}</p>
+											)}
+											{status.generations.map(
+												({ socketPath, hostStatus }) =>
+													hostStatus?.macOSLoginSession && (
+														<p key={socketPath} className="m-0">
+															PTY 宿主 PID {hostStatus.hostProcessId} 的 macOS 会话类型为{" "}
+															{hostStatus.macOSLoginSession.manager}
+														</p>
+													),
+											)}
+											{macOSLoginSessionWarnings(status).map((warning) => (
+												<p key={warning} className="mt-1 mb-0 text-status-orange">
+													{warning}
+												</p>
+											))}
 											<p className="m-0">
 												启动偏好来源：
 												{status.startupDecision?.enablementPreferenceSource === "environment_override"
@@ -2473,7 +2548,10 @@ function RuntimeSettingsDialogForm({
 							>
 								<RadixSwitch.Thumb className="block h-4 w-4 rounded-full bg-white shadow-sm transition-transform translate-x-0.5 data-[state=checked]:translate-x-[18px]" />
 							</RadixSwitch.Root>
-							<span className="text-[13px] text-text-primary">Codex 容量不足时自动恢复</span>
+							<span className="inline-flex items-center gap-1.5 text-[13px] text-text-primary">
+								<AgentBrandIcon agentId="codex" size={14} />
+								<span>Codex 容量不足时自动恢复</span>
+							</span>
 						</div>
 						<p className="text-text-secondary text-[13px] mt-2 mb-0">
 							保持原模型、模式和权限等待并重试，单次故障最多 30 分钟。关闭立即停止；开启只处理后续新故障。

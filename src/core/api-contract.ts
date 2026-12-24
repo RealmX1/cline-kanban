@@ -65,6 +65,7 @@ import {
 	peerKanbanInstanceReachabilityFailureReasonCodeSchema,
 	peerKanbanInstanceStateTransportSchema,
 	peerKanbanInstanceTransportSecurityModeSchema,
+	persistentKanbanInstanceIdSchema,
 } from "./peer-kanban-instance-access-contract";
 import { runtimeTaskPeerInstanceOwnershipTransferSchema } from "./peer-task-claim-contract";
 import {
@@ -1258,6 +1259,20 @@ export const runtimeAutomaticAgentFailureContinuationSchema: z.ZodType<RuntimeAu
 		blockingReason: z.string().nullable(),
 	});
 
+// harness 明确报告「这一回合因错误结束」（目前只有 Claude Code 的 StopFailure hook）。与 userTurnKind=error 同一次写入
+// 落定，开始新的 agent 回合即清除；随 sessions.json 与 PTY 接管记录跨看板重启。判据见 agent-turn-failure-reported-by-harness.ts。
+export const runtimeAgentTurnFailureReportedByHarnessSchema = z.object({
+	// harness 给出的错误类型原文（Claude：rate_limit / authentication_failed / billing_error / server_error …）。
+	// 存字符串而不是枚举：harness 会新增取值，枚举会让整份 summary 解析失败。
+	failureType: z.string().min(1).max(64),
+	observedAtMs: z.number(),
+	// 报告失败的那个活体与回合。Claude 等待限制解除只发生在这个活体里，换代后等待已经不存在。
+	runtimeSessionIncarnationId: z.string().nullable(),
+	turnSequence: z.number().int().nonnegative(),
+	// 刻意不记触限的恢复时刻：摘要会经推流、CLI 与跨实例读取带给别的 agent，而它是账号级配额信息（quota-blind 隔离）。
+});
+export type RuntimeAgentTurnFailureReportedByHarness = z.infer<typeof runtimeAgentTurnFailureReportedByHarnessSchema>;
+
 // 恢复一个落盘会话只负责重建上下文，绝不等价于开始新一轮生成。PTY agent 恢复期间用这条
 // 加性 sidecar 把「恢复历史」与「用户显式继续」分开：只有 UserPromptSubmit / BeforeAgent 这类
 // 货真价实的用户提交才能解除守卫。旧 sessions.json 缺字段时按 inactive 处理。
@@ -1714,7 +1729,35 @@ export const runtimeSetCurrentWorkPhaseGoalRequestSchema = z
 	.strict();
 export type RuntimeSetCurrentWorkPhaseGoalRequest = z.infer<typeof runtimeSetCurrentWorkPhaseGoalRequestSchema>;
 
+export const runtimeAntigravityObservedCycleModeValueSchema = z.enum([
+	"default",
+	"plan",
+	"accept-edits",
+	"auto",
+	"other",
+]);
+export type RuntimeAntigravityObservedCycleModeValue = z.infer<typeof runtimeAntigravityObservedCycleModeValueSchema>;
+
+export const runtimeAntigravityObservedCycleModeSchema = z.object({
+	nativeSessionId: z.string().min(1),
+	cycleMode: runtimeAntigravityObservedCycleModeValueSchema,
+	observedAtMs: z.number(),
+});
+export type RuntimeAntigravityObservedCycleMode = z.infer<typeof runtimeAntigravityObservedCycleModeSchema>;
+
+// 公开的单次主会话用量。不得包含转录位置、回复片段或累计计费数据。
+const runtimeConversationContextUsageSchema = z.object({
+	usedTokens: z.number().int().nonnegative(),
+	windowTokens: z.number().int().positive().nullable(),
+	observedAtMs: z.number().int().nonnegative(),
+	source: z.enum(["last_input", "acp_usage"]),
+	recovery: z.enum(["same_session", "fork_only", "lossy", "unknown"]),
+});
+export type RuntimeConversationContextUsage = z.infer<typeof runtimeConversationContextUsageSchema>;
+
 const runtimeTaskSessionSummaryObjectSchema = z.object({
+	antigravityCliVersionAtLaunch: z.string().optional(),
+	contextUsage: runtimeConversationContextUsageSchema.optional(),
 	lastAppliedHookReviewLifecycleEventDelivery: z
 		.object({
 			deliveryIdempotencyKey: z.string().min(1).max(128),
@@ -1771,6 +1814,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	previousTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
 	connectionRetry: runtimeTaskConnectionRetrySchema.nullable().optional(),
 	automaticAgentFailureContinuation: runtimeAutomaticAgentFailureContinuationSchema.nullable().optional(),
+	agentTurnFailureReportedByHarness: runtimeAgentTurnFailureReportedByHarnessSchema.nullable().optional(),
 	restorationContinuationGuardState: runtimeTaskSessionRestorationContinuationGuardStateSchema.optional(),
 	// 程序化投递被人类输入框占用而挂起时的可见性 sidecar（加性、nullable + optional，仅内存态）。
 	// present = 此刻确实有投递在等这个终端的输入框；null = 没有任何投递在等（绝大多数时刻）。
@@ -1812,6 +1856,8 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// 加性可选：Cline / ACP 会话与旧盘数据缺它 ⇒ undefined；同一活体内 harness 换了 session id
 	// （--fork-session / 续接）时整体替换，只保留最新观测。
 	agentNativeConversationSessionIdentity: runtimeAgentNativeConversationSessionIdentitySchema.nullable().optional(),
+	// Antigravity 实时 title 回调上报的最近一次 cycle_mode（绑定 nativeSessionId，随会话摘要持久化以便续跑恢复 Plan Mode）。
+	antigravityObservedCycleMode: runtimeAntigravityObservedCycleModeSchema.nullable().optional(),
 	// Codex 主会话与空侧会话的身份补证及等待恢复。预算跨重启保留；证据变化或可信 hook 后自动重验。
 	taskConversationSessionNativeIdentityRecovery: z
 		.object({
@@ -1907,7 +1953,16 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 // 护栏直接挂在 canonical schema 上，故持久化加载 / 保存请求 / 广播 / tRPC 响应所有校验边界自动硬化。
 const LIVENESS_FOR_AGENT_TURN: readonly RuntimeTaskSessionLiveness[] = ["starting", "live", "retrying"];
 const LIVENESS_FOR_USER_TURN: readonly RuntimeTaskSessionLiveness[] = ["live", "exited", "failed", "interrupted"];
-export const runtimeTaskSessionSummarySchema = runtimeTaskSessionSummaryObjectSchema
+// 输出类型写成具名接口：摘要在推流消息的类型里出现很多次，逐份展开会让 runtimeStateStreamMessageSchema 超出编译器能
+// 序列化的长度（TS7056），给摘要多加几个字段就会编译不过。
+export interface RuntimeTaskSessionSummary
+	extends Omit<z.output<typeof runtimeTaskSessionSummaryObjectSchema>, "state"> {
+	state: z.output<typeof runtimeTaskSessionStateSchema>;
+}
+export const runtimeTaskSessionSummarySchema: z.ZodType<
+	RuntimeTaskSessionSummary,
+	z.input<typeof runtimeTaskSessionSummaryObjectSchema>
+> = runtimeTaskSessionSummaryObjectSchema
 	.superRefine((summary, ctx) => {
 		const allFacetsPresent =
 			summary.turnOwner !== undefined && summary.liveness !== undefined && summary.userTurnKind !== undefined;
@@ -1984,7 +2039,6 @@ export const runtimeTaskSessionSummarySchema = runtimeTaskSessionSummaryObjectSc
 			});
 		return { ...summary, state };
 	});
-export type RuntimeTaskSessionSummary = z.infer<typeof runtimeTaskSessionSummarySchema>;
 
 export const runtimeWorkspaceStateResponseSchema = z.object({
 	repoPath: z.string(),
@@ -2291,10 +2345,8 @@ export const runtimeTaskEstimatedCostSessionRoleSchema = z.enum([
 ]);
 export type RuntimeTaskEstimatedCostSessionRole = z.infer<typeof runtimeTaskEstimatedCostSessionRoleSchema>;
 
-export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
-	conversationSessionId: z.string(),
-	role: runtimeTaskEstimatedCostSessionRoleSchema,
-	agentId: z.string(),
+/** 一组用量的成本与计数。费用为 null 表示该范围内没有可定价的用量。 */
+export const runtimeTaskEstimatedCostUsageSchema = z.object({
 	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
 	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
 	totalTokens: estimatedCostNonNegativeIntSchema,
@@ -2304,8 +2356,17 @@ export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
 	totalRequestCount: estimatedCostNonNegativeIntSchema,
 	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
 	lastUsageObservedAtEpochMs: z.number().nullable(),
-	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
 	unpricedModelIds: z.array(z.string()),
+});
+export type RuntimeTaskEstimatedCostUsage = z.infer<typeof runtimeTaskEstimatedCostUsageSchema>;
+
+export const runtimeTaskEstimatedCostSessionBreakdownSchema = runtimeTaskEstimatedCostUsageSchema.extend({
+	conversationSessionId: z.string(),
+	role: runtimeTaskEstimatedCostSessionRoleSchema,
+	agentId: z.string(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	/** 本会话自发子代理的用量，不含在同级字段内；缺失表示来自尚不提供该字段的旧版对端。 */
+	agentSpawnedSubagentUsage: runtimeTaskEstimatedCostUsageSchema.optional(),
 });
 export type RuntimeTaskEstimatedCostSessionBreakdown = z.infer<typeof runtimeTaskEstimatedCostSessionBreakdownSchema>;
 
@@ -2340,6 +2401,11 @@ export const runtimeTaskEstimatedCostSummarySchema = z.object({
 	lastUsageObservedAtEpochMs: z.number().nullable(),
 	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
 	coverage: runtimeTaskEstimatedCostCoverageSchema,
+	/**
+	 * Agent 自发子代理的用量小计。同级费用、请求数与 coverage 仍只统计直接管理会话，任务合计由读取方相加。
+	 * 新版运行时始终返回（无子代理时为零值）；缺失表示来自旧版对端。
+	 */
+	agentSpawnedSubagentUsage: runtimeTaskEstimatedCostUsageSchema.optional(),
 	sessions: z.array(runtimeTaskEstimatedCostSessionBreakdownSchema).optional(),
 });
 export type RuntimeTaskEstimatedCostSummary = z.infer<typeof runtimeTaskEstimatedCostSummarySchema>;
@@ -2799,6 +2865,7 @@ export type RuntimeProjectAvailability = z.infer<typeof runtimeProjectAvailabili
 // deriveLiveAgentTaskCount）；跨项目切换面板的条目是它的超集（下方 runtimeCrossProjectTaskSwitcherEntrySchema）。
 // 原消费者 Stage-First Overview 已退役（docs/context-board-scope-all-projects-and-single-project-scope.md）。
 export const runtimeInProgressTaskDetailSchema = z.object({
+	contextUsage: runtimeConversationContextUsageSchema.optional(),
 	automaticAgentFailureContinuation: runtimeAutomaticAgentFailureContinuationSchema.nullable().optional(),
 	taskClosureSummary: taskClosureRecordSchema.optional(),
 	taskClosureOperationProgress: taskClosureOperationProgressSchema.optional(),
@@ -2856,8 +2923,7 @@ export const runtimeOwnedBackgroundWorkWaitingStatusSchema = z.enum([
 export type RuntimeOwnedBackgroundWorkWaitingStatus = z.infer<typeof runtimeOwnedBackgroundWorkWaitingStatusSchema>;
 
 export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskDetailSchema.extend({
-	// 仅 Backlog 原卡声明。null 跟随所属设备默认，旧实例缺字段时不可借用会话 Agent 猜测。
-	backlogTaskAgentId: runtimeAgentIdSchema.nullable().optional(),
+	// 跨项目列表在打开编辑器、选择批量首启前排除已有主会话的卡。
 	backlogTaskHasLaunchHistory: z.boolean().optional(),
 	taskEditorCreationAgentStartupProgress: taskEditorCreationSubmissionStatusSchema.optional(),
 	// ACP 准备摘要的 startedAt 只是连接尝试时刻；没有进程、原生会话或语义活动时仍属启动准备。
@@ -2871,6 +2937,8 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	columnId: runtimeBoardColumnIdSchema,
 	// 第三个 facet。缓存倒计时区的判据 isNotifiableUserTurn 要用完整三元组。
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
+	// 上一轮因错误停下时 harness 报告的错误类型原文（agentTurnFailureReportedByHarness.failureType）。
+	agentTurnFailureType: z.string().optional(),
 	// 停止证明和所属执行处置齐备时，投影独立的后台等待分组。
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
 	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
@@ -3005,9 +3073,12 @@ export const runtimeProjectSummarySchema = z.object({
 			acceptsNewTasksFromPeerInstances: z.boolean().nullable().optional(),
 			// 是否允许本实例把它的任务认领过来（跨实例认领），与档位独立。
 			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
+			// 是否允许本实例向该对端推送文件（Task Inbox / Workspace Inbox），与档位独立。
+			acceptsPeerFileTransfers: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
 			supportsTaskVisualizationRead: z.boolean().optional(),
 			supportsTaskEvidenceSearch: z.boolean().optional(),
+			supportsTaskEvidenceFilter: z.boolean().optional(),
 			// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时为 null/undefined）。
 			defaultAgentId: runtimeAgentIdSchema.nullable().optional(),
 			installedAgentIds: z.array(runtimeAgentIdSchema).optional(),
@@ -3759,6 +3830,7 @@ export type ManagedTaskPromptDeliveryMessageType = z.infer<typeof managedTaskPro
 
 // 显示来源与 source 的后台让位语义独立，人工消息的标签不改变投递权限。
 export const managedTaskPromptDeliveryOriginSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	messageType: managedTaskPromptDeliveryMessageTypeSchema,
 	sourceLabel: z.string().optional(),
 });
@@ -3811,6 +3883,7 @@ export const taskConversationSessionReportDeliveryOriginSchema = z.object({
 });
 
 export const queuedTaskPromptDeliveryEntrySchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	taskConversationSessionReportOrigin: taskConversationSessionReportDeliveryOriginSchema.optional(),
 	// 旧条目缺省是等待队列，即时及启动消息不进入 idle 调度。
 	managedDelivery: managedTaskPromptDeliveryMetadataSchema.optional(),
@@ -3892,6 +3965,9 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 	// expiresAt 对它而言就是调用方给的「最多等 agent 空闲多久」的截止时刻。
 	requiredNativeIndependentUserTurnSessionId: z.string().min(1).optional(),
 	requiredNativeIndependentUserTurnSessionIncarnationId: z.string().min(1).optional(),
+	// 用户在触限、登录或账单错误暂扣期间明确要求「现在就发」的时刻。只对这一刻之前的失败有效：发出去之后再次触限，
+	// 剩下的条目照样暂扣。optional（加字段规约）：缺省即没有放行过。
+	agentTurnFailureHoldReleasedByUserAtEpochMs: z.number().nullable().optional(),
 	// 仅程序化条目：为投递它而唤醒「被看板空闲回收、记录干净」的会话的尝试。唤醒前先落盘一条 outcome=null 的
 	// 记录，结束后补写结果。同一个被回收的活体至多唤醒一次、每条至多两次，防止「唤醒 → 投不出 → 再被回收
 	// → 再唤醒」循环。optional（加字段规约）：旧条目缺省即没有尝试过。
@@ -3942,6 +4018,7 @@ export type WorkspaceQueuedTaskPromptDeliverySnapshot = z.infer<typeof workspace
 export const queuedTaskPromptDeliveryMutationSchema = z.discriminatedUnion("kind", [
 	z.object({
 		kind: z.literal("enqueue_prompt_for_delivery_after_current_turn"),
+		voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 		taskId: z.string(),
 		queueEntryId: z.string(),
 		text: z.string(),
@@ -3988,6 +4065,13 @@ export const queuedTaskPromptDeliveryMutationSchema = z.discriminatedUnion("kind
 		taskId: z.string(),
 		queueEntryIds: z.array(z.string()),
 	}),
+	// 用户明确要求不再等待恢复、现在就发。只写 agentTurnFailureHoldReleasedByUserAtEpochMs，不改顺序与正文；与它合并
+	// 投递的后续条目一并放行。
+	z.object({
+		kind: z.literal("release_queued_prompt_deliveries_held_after_agent_turn_failure"),
+		taskId: z.string(),
+		queueEntryIds: z.array(z.string()),
+	}),
 ]);
 export type QueuedTaskPromptDeliveryMutation = z.infer<typeof queuedTaskPromptDeliveryMutationSchema>;
 
@@ -4013,6 +4097,10 @@ export const runtimeQueuedTaskPromptDeliveryProjectionSchema = z.object({
 	deliverTogetherWithNextQueuedEntry: z.boolean(),
 	// 仅对 queued 条目有意义：此刻是什么挡着它。null = 此刻可以出队（下一个边沿就发）。
 	dispatchBlockReason: queuedTaskPromptDispatchBlockReasonSchema.nullable(),
+	// 非空 = 真正的原因是上一轮触限、登录或账单错误，消息暂扣；此时 dispatchBlockReason 给的是 agent_still_generating。
+	// 不为它新增枚举值：来访的旧版实例按严格枚举解析整个项目的队列推流，多一个值会丢掉整条更新，多一个字段则只是看不到。
+	// 只给错误类型，不给最迟放行的时刻：触限时它就是限额的恢复时刻，不能进共享推流。
+	agentTurnFailureDeliveryHold: z.object({ failureType: z.string() }).nullable().optional(),
 	// 前端靠它决定要不要播 5s 高亮、要不要发确认 mutation。
 	awaitsHumanReconfirmationAfterRuntimeRestart: z.boolean(),
 	deliveryAttemptCount: z.number().int().nonnegative(),
@@ -5277,8 +5365,15 @@ export const DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY = "worktrees_and_regis
 export const runtimeAgentWorkspaceTrustPolicySchema = z.enum(["worktrees_and_registered_projects", "allow_all"]);
 export type RuntimeAgentWorkspaceTrustPolicy = z.infer<typeof runtimeAgentWorkspaceTrustPolicySchema>;
 
+// 卡片和调度器使用同一套有效阈值与模型判定。
+export {
+	isMeasuredAntigravityModel,
+	resolveEffectiveIdleContextCompactionSettingsForAgent,
+} from "./agent-idle-context-compaction-policy";
+
 export const DEFAULT_IDLE_CONTEXT_COMPACTION_MODE = "off" as const;
 export const DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS = 250_000;
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS = 350_000;
 export const DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES = 6;
 export const DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE =
 	"deterministic_and_lightweight_classifier" as const;
@@ -5305,6 +5400,12 @@ export type RuntimeIdleContextCompactionHarnessOverride = z.infer<
 
 export const runtimeIdleContextCompactionConfigSchema = z.object({
 	mode: runtimeIdleContextCompactionModeSchema.default(DEFAULT_IDLE_CONTEXT_COMPACTION_MODE),
+	conservativeMinContextTokens: z
+		.number()
+		.int()
+		.min(10_000)
+		.max(2_000_000)
+		.default(DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS),
 	defaultMinContextTokens: z
 		.number()
 		.int()
@@ -5332,6 +5433,7 @@ export type RuntimeIdleContextCompactionConfig = z.infer<typeof runtimeIdleConte
 export function createDefaultRuntimeIdleContextCompactionConfig(): RuntimeIdleContextCompactionConfig {
 	return {
 		mode: DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
+		conservativeMinContextTokens: DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS,
 		defaultMinContextTokens: DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS,
 		leadTimeBeforeExpiryMinutes: DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES,
 		awaitingUserReplyGuardMode: DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
@@ -6849,6 +6951,7 @@ export type TaskMessageDraftKey = z.infer<typeof taskMessageDraftKeySchema>;
 // 用户已点发送、尚未确认送达的消息。deliveryRequestId 同时是投递标识：立即发送时是 deliveryRequestId，
 // 本轮结束后发时是 queueEntryId。重试沿用它，所属实例按它去重。
 export const taskMessageDraftOutgoingMessageSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	deliveryRequestId: z.string().min(1).max(200),
 	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
 	strategy: z.enum(["immediate", "after_agent_turn"]),
@@ -6868,6 +6971,7 @@ export const taskMessageDraftLastDispatchSchema = z.object({
 export type TaskMessageDraftLastDispatch = z.infer<typeof taskMessageDraftLastDispatchSchema>;
 
 export const taskMessageDraftContentSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	// 找回入口在卡片不在当前取景时仍要显示名称，所以随草稿留一份快照。
 	taskTitle: z.string().max(TASK_MESSAGE_DRAFT_TITLE_MAX_LENGTH),
 	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
@@ -7836,6 +7940,8 @@ export const runtimeHookIngestRequestSchema = z.object({
 	// 仅 PostToolUse / PostToolUseFailure(AskUserQuestion) 携带：问题已在终端里了结。
 	agentRaisedUserQuestionResolvedInAgentTerminal:
 		runtimeAgentRaisedUserQuestionResolvedInAgentTerminalPayloadSchema.optional(),
+	// 仅 Claude 的 StopFailure 携带：hook stdin 的 `error` 原文（见 runtimeAgentTurnFailureReportedByHarnessSchema）。
+	agentTurnFailureTypeReportedByHarness: runtimeAgentTurnFailureReportedByHarnessSchema.shape.failureType.optional(),
 	// UserPromptSubmit 的 prompt 只在同步 hook 请求内短暂流转，用于区分真人输入与 harness 在恢复时
 	// 自动塞入的任务通知；普通诊断日志与 session summary 均不得记录它。
 	submittedPromptText: z.string().optional(),
@@ -7985,6 +8091,25 @@ export const cockpitItemSchema = cockpitRowSchema.extend({
 });
 export type CockpitItem = z.infer<typeof cockpitItemSchema>;
 
+export const cockpitDeviceChangeSchema = z.strictObject({
+	owner: persistentKanbanInstanceIdSchema,
+	disabled: z.boolean(),
+});
+
+// 空串代表本机。各端只接收自己的失效号。
+export const cockpitSourcesWaitSchema = z.strictObject({
+	revision: z.number().int().nonnegative(),
+	sources: z
+		.array(
+			z.strictObject({
+				owner: z.union([z.literal(""), persistentKanbanInstanceIdSchema]),
+				generation: z.string().min(1).max(100),
+			}),
+		)
+		.min(1)
+		.refine((sources) => new Set(sources.map((s) => s.owner)).size === sources.length),
+});
+
 export interface CockpitService {
 	getInboxBadgeSummary(): Promise<Pick<CockpitList, "counts" | "complete" | "version">>;
 	listItems(request: CockpitRead): Promise<CockpitList>;
@@ -7993,7 +8118,7 @@ export interface CockpitService {
 	getEvidence(input: CockpitOriginalRequest): Promise<CockpitOriginal>;
 	listRecentHandlingRequests(): Promise<CockpitReceipt[]>;
 	listAnnotations?(input: CockpitAnnotationsQuery): Promise<CockpitAnnotations>;
-	handleItem(input: CockpitAction, sessionId: string): Promise<CockpitReceipt>;
+	handleItem(input: CockpitAction, sessionId: string, openedFromInstanceId?: string): Promise<CockpitReceipt>;
 	getHandlingResult(target: { itemId: string; requestId: string }): Promise<CockpitReceipt | null>;
 	saveDraft(input: CockpitDraft): Promise<boolean>;
 	waitForChange(version: string, signal?: AbortSignal): Promise<string>;
@@ -9164,6 +9289,12 @@ export type RuntimeRequestExplorationThreadGraphMaintenanceResponse = z.infer<
 // 今日进展是运行时的只读统计投影；Done 数量不表示部署后验证通过。
 export const runtimeDailyWorkProgressMetricSchema = z.enum(["entered_validation", "entered_done", "human_prompt"]);
 export type RuntimeDailyWorkProgressMetric = z.infer<typeof runtimeDailyWorkProgressMetricSchema>;
+export const runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema = z
+	.number()
+	.int()
+	.min(0)
+	.max(8 * 60)
+	.multipleOf(30);
 export const runtimeDailyWorkProgressRequestSchema = z.object({
 	workspaceId: z.string().min(1).nullable(),
 	dateKey: z.iso.date(),
@@ -9178,6 +9309,10 @@ export const runtimeDailyWorkProgressRequestSchema = z.object({
 				return false;
 			}
 		}, "需要有效的 IANA 时区"),
+	/** 可选工作日日界线覆盖（由跨机聚合扇出传入，按聚合方切日点统计，不改动本机持久化设置）。 */
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema.optional(),
+	/** 是否纳入已配对对端实例的 token 用量汇总（仅本机「全部项目」范围生效；省略默认 true）。 */
+	includePeerInstances: z.boolean().optional(),
 });
 export type RuntimeDailyWorkProgressRequest = z.infer<typeof runtimeDailyWorkProgressRequestSchema>;
 export const runtimeDailyWorkProgressAchievementSchema = z.object({
@@ -9189,12 +9324,6 @@ export const runtimeDailyWorkProgressAchievementSchema = z.object({
 	threshold: z.number().positive().nullable(),
 });
 export type RuntimeDailyWorkProgressAchievement = z.infer<typeof runtimeDailyWorkProgressAchievementSchema>;
-export const runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema = z
-	.number()
-	.int()
-	.min(0)
-	.max(8 * 60)
-	.multipleOf(30);
 export const runtimeSetDailyWorkProgressWorkDayStartRequestSchema = z.object({
 	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
 });
@@ -9266,6 +9395,37 @@ export const runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema =
 export type RuntimeDailyWorkProgressTokenUsageProviderBreakdown = z.infer<
 	typeof runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema
 >;
+export const runtimeDailyWorkProgressTokenUsagePeerStatusSchema = z.enum([
+	"live",
+	"cached_offline",
+	"unavailable",
+	"unsupported",
+	"disabled",
+]);
+export type RuntimeDailyWorkProgressTokenUsagePeerStatus = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsagePeerStatusSchema
+>;
+export const runtimeDailyWorkProgressTokenUsagePeerEntrySchema = z.object({
+	persistentKanbanInstanceId: z.string(),
+	displayName: z.string(),
+	status: runtimeDailyWorkProgressTokenUsagePeerStatusSchema,
+	capturedAtEpochMs: z.number().nullable(),
+	priceSnapshotAsOfDate: z.string().nullable(),
+	reason: z.string().nullable(),
+});
+export type RuntimeDailyWorkProgressTokenUsagePeerEntry = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsagePeerEntrySchema
+>;
+export const runtimeDailyWorkProgressTokenUsagePeerAggregationSchema = z.object({
+	scope: z.enum(["all_devices", "local_only", "single_peer"]),
+	localInstanceDisplayName: z.string(),
+	/** 本机统计状态（区分本机 ready 与本机已关闭/不可用，避免顶栏设备计数与设备条误标本机参与）。 */
+	localStatus: z.enum(["ready", "disabled", "unavailable"]).optional(),
+	peers: z.array(runtimeDailyWorkProgressTokenUsagePeerEntrySchema),
+});
+export type RuntimeDailyWorkProgressTokenUsagePeerAggregation = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsagePeerAggregationSchema
+>;
 export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
 	status: z.enum(["ready", "disabled", "unavailable"]),
 	unavailableReason: z.string().nullable(),
@@ -9309,6 +9469,7 @@ export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
 	}),
 	unpricedModelIds: z.array(z.string()),
 	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
+	peerAggregation: runtimeDailyWorkProgressTokenUsagePeerAggregationSchema.optional(),
 });
 export type RuntimeDailyWorkProgressTokenUsageSummary = z.infer<typeof runtimeDailyWorkProgressTokenUsageSummarySchema>;
 

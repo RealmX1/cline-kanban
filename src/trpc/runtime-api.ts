@@ -736,7 +736,7 @@ async function persistMostRecentlyLaunchedAgentSessionAgentIdOntoCard(options: {
 	}
 }
 
-export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrpcContext["runtimeApi"] {
+export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 	const sessionOperations = createTaskConversationSessionOperationStore();
 	const debugResetTargetPaths = [join(homedir(), ".cline", "kanban"), join(homedir(), ".cline", "worktrees")] as const;
 
@@ -3426,6 +3426,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					//   readOnlyQuestionSession），丢了就等于重启一次侧问会话它就能写文件了。
 					// 且这份重建请求会覆盖 entry.restartRequest，残缺一次就会被此后的崩溃自动重启永久继承。
 					workspaceTaskId,
+					// 主会话重启采用卡片的最新模式，侧会话与交接中已固定的接任会话保留自己的模式。
+					taskConversationMode:
+						body.taskId !== resolveMainTaskConversationSessionId(card) ||
+						(isTaskMainSessionHandoverSuspendingAutomaticActions(card) &&
+							handover?.existingTargetSessionBinding?.taskConversationSessionId === body.taskId)
+							? currentSummary?.taskConversationMode
+							: (card.taskConversationMode ?? "operational"),
 					...(currentSummary?.taskConversationSessionMetadata
 						? { taskConversationSessionMetadata: currentSummary.taskConversationSessionMetadata }
 						: {}),
@@ -6369,5 +6376,5 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			async () => await startShellSessionWithoutClosureLock(scope, input),
 			(error) => ({ ok: false, summary: null, shellBinary: null, error }),
 		);
-	return runtimeApi;
+	return Object.assign(runtimeApi, { buildTaskConversationSessionDurableResumeRequest });
 }

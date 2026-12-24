@@ -11,6 +11,8 @@ const isolatedProcesses = vi.hoisted(() => ({
 	directory: "",
 	identity: "Wed Oct 28 12:00:00 2026 original-owned-process",
 	producerCancelCalls: 0,
+	released: false,
+	nativeIdentityKnown: false,
 }));
 vi.mock("../../../src/task-command-execution/task-command-execution-store", () => ({
 	taskCommandExecutionArtifactDirectory: () => isolatedProcesses.directory,
@@ -24,12 +26,22 @@ vi.mock("node:child_process", () => ({
 		callback: (error: null, value: { stdout: string }) => void,
 	) => {
 		if (command === "producer-cancel") isolatedProcesses.producerCancelCalls++;
+		if (command === "native-probe") {
+			callback(null, {
+				stdout: JSON.stringify({
+					processes: isolatedProcesses.nativeIdentityKnown ? [{ pid: 123456, processUniqueIdentity: "1" }] : [],
+				}),
+			});
+			return;
+		}
 		callback(null, {
 			stdout:
 				command === "sysctl"
 					? "isolated-system-boot-identity"
 					: arguments_[0] === "-axo"
-						? [123455, 123456].map((pid) => `${pid} S ${isolatedProcesses.identity}`).join("\n")
+						? (isolatedProcesses.released ? [123455] : [123455, 123456])
+								.map((pid) => `${pid} S ${isolatedProcesses.identity}`)
+								.join("\n")
 						: isolatedProcesses.identity,
 		});
 	},
@@ -38,6 +50,8 @@ beforeEach(async () => {
 	isolatedProcesses.directory = await mkdtemp(join(tmpdir(), "owned-process-force-termination-"));
 	isolatedProcesses.identity = "Wed Oct 28 12:00:00 2026 original-owned-process";
 	isolatedProcesses.producerCancelCalls = 0;
+	isolatedProcesses.released = false;
+	isolatedProcesses.nativeIdentityKnown = false;
 	await writeFile(
 		join(isolatedProcesses.directory, "supervisor-progress-nonce.json"),
 		JSON.stringify({ ownedProcesses: [{ pid: 123456, startAndCommand: isolatedProcesses.identity }] }),
@@ -58,6 +72,25 @@ function cancellationRecord(previousLaunchNonces: string[] = []) {
 	};
 }
 describe("所属进程取消的强制终止与身份复核", () => {
+	it("历史 PID 被其他进程反复占用与释放不产生新证据，也不向其发送信号", async () => {
+		const record = cancellationRecord();
+		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+		isolatedProcesses.released = true;
+		const absent = await readOwnedCommandCancellationEvidenceFingerprint(record);
+		for (let round = 0; round < 6; round++) {
+			isolatedProcesses.released = round % 2 === 1;
+			isolatedProcesses.identity = `Wed Oct 28 12:01:0${round} 2026 unrelated`;
+			expect(await readOwnedCommandCancellationEvidenceFingerprint(record)).toBe(absent);
+			expect(await cancelOwnedCommandProcesses(record)).toMatchObject({
+				nativeCancellationStatus: "unknown",
+				localProcessObservations: [
+					{ pid: 123456, status: isolatedProcesses.released ? "exited" : "identity_changed_no_signal" },
+				],
+			});
+		}
+		expect(signal).not.toHaveBeenCalled();
+	});
+
 	it("原子重写相同进度及更新心跳不重置取消补证预算的证据指纹", async () => {
 		const record = cancellationRecord();
 		const fingerprint = await readOwnedCommandCancellationEvidenceFingerprint(record);
@@ -73,6 +106,57 @@ describe("所属进程取消的强制终止与身份复核", () => {
 			await rename(replacementPath, join(isolatedProcesses.directory, "supervisor-progress-nonce.json"));
 			expect(await readOwnedCommandCancellationEvidenceFingerprint(record)).toBe(fingerprint);
 		}
+	});
+
+	it.runIf(process.platform === "darwin")("原生探针从缺证恢复到匹配原代际时重新开放补查", async () => {
+		const record = cancellationRecord();
+		await writeFile(
+			join(isolatedProcesses.directory, "launch-materials-nonce.json"),
+			JSON.stringify({ darwinOriginalParentGenerationProbePath: "native-probe" }),
+		);
+		await writeFile(
+			join(isolatedProcesses.directory, "supervisor-progress-nonce.json"),
+			JSON.stringify({
+				ownedProcesses: [
+					{
+						pid: 123456,
+						startAndCommand: "native process observation",
+						nativeProcessGenerationIdentity: "darwin_unique_process_id:1",
+					},
+				],
+			}),
+		);
+		const missing = await readOwnedCommandCancellationEvidenceFingerprint(record);
+		isolatedProcesses.nativeIdentityKnown = true;
+		expect(await readOwnedCommandCancellationEvidenceFingerprint(record)).not.toBe(missing);
+	});
+
+	it("历史身份有精确代际，当前缺证的复用 PID 不重置预算也不被判定停止", async () => {
+		const record = cancellationRecord();
+		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+		await writeFile(
+			join(isolatedProcesses.directory, "supervisor-progress-nonce.json"),
+			JSON.stringify({
+				ownedProcesses: [
+					{
+						pid: 123456,
+						startAndCommand: "native process observation",
+						nativeProcessGenerationIdentity: "darwin_unique_process_id:1",
+					},
+				],
+			}),
+		);
+		isolatedProcesses.released = true;
+		const absent = await readOwnedCommandCancellationEvidenceFingerprint(record);
+		isolatedProcesses.released = false;
+		expect(await readOwnedCommandCancellationEvidenceFingerprint(record)).toBe(absent);
+		expect(await cancelOwnedCommandProcesses(record, { superviseProcessGroup: true })).toMatchObject({
+			nativeCancellationStatus: "unknown",
+			localProcessObservations: expect.arrayContaining([
+				{ pid: 123456, status: "precise_native_process_generation_unavailable_no_signal" },
+			]),
+		});
+		expect(signal).not.toHaveBeenCalled();
 	});
 
 	it("强监管取消重复写入相同补充身份不制造新的补证资格", async () => {

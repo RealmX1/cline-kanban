@@ -3,7 +3,7 @@
 // expected-but-absent 结构化日志兜底观测（见 logUserTurnKindCapture）。
 import type { RuntimeTaskHookActivity } from "./api-contract.js";
 
-// Claude（终端 agent）hook metadata → 更细人轴；gated source==="claude"。当前可采集三类：
+// Claude（终端 agent）hook metadata → 更细人轴；gated source==="claude"。除 StopFailure → error 外，可采集三类：
 //   - plan_review（Stage 5）：toolName==="ExitPlanMode"（Claude 原生「计划待批」工具）；
 //   - question（Stage 5）：toolName==="AskUserQuestion"（Claude 原生「澄清提问」工具）；
 //   - permission（B3）：hookEventName==="PermissionRequest" 或 notificationType==="permission_prompt"（无特定工具）。
@@ -32,9 +32,10 @@ export function classifyHookUserTurnKind(
 		return null;
 	}
 	const hookEventName = metadata.hookEventName?.trim().toLowerCase() ?? null;
+	// 两家都用 StopFailure 表示「这一轮因 API 错误结束」，此时不会再有 Stop。
+	if (hookEventName === "stopfailure") return "error";
 	if (source === "kimi") {
 		if (hookEventName === "interrupt") return "interrupted";
-		if (hookEventName === "stopfailure") return "error";
 		if (hookEventName !== "pretooluse" && hookEventName !== "permissionrequest") return null;
 	}
 	const toolName = metadata.toolName?.trim().toLowerCase() ?? null;

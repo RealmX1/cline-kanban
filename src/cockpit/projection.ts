@@ -91,6 +91,7 @@ export function row(item: CockpitItem): CockpitRow {
 		missingInstanceId: item.missingInstanceId,
 		conflictId: item.conflictId,
 		eventAt: item.eventAt,
+		askedAt: item.askedAt,
 		headline: headline.slice(0, 160),
 		waitingOn,
 		deliveryOutcome,
@@ -125,7 +126,7 @@ const statuses = {
 	closed: "已关闭",
 	unknown: "未知",
 };
-const parties = { user: "你", chief_of_staff: "助理", task_agent: "任务 agent" };
+const parties = { user: "你", chief_of_staff: "全局 Agent", task_agent: "任务 agent" };
 
 export function monitoringItem(p: PendingItem, instanceId: string | null, now: number): CockpitItem {
 	const { workspaceId, taskId, conversationSessionId, taskCreatedAt } = p.subject;

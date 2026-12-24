@@ -155,6 +155,7 @@ export class TaskMessageDraftDelivery {
 			key,
 			deliveryRequestId: message.deliveryRequestId,
 			text: message.text,
+			...(message.voiceInput ? { voiceInput: message.voiceInput } : {}),
 			submittedAtEpochMs: message.submittedAtEpochMs,
 			wasAccepted: message.phase !== "submitting",
 		};

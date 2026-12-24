@@ -465,9 +465,9 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	await page.goto("/studio?view=cockpit");
 	const field = page.getByRole("textbox", { name: "第 2 问回答" });
 	await field.fill("手工样张");
-	const trigger = page.getByRole("button", { name: "助理对话" });
+	const trigger = page.getByRole("button", { name: "全局 Agent 对话" });
 	await trigger.click();
-	const panel = page.getByRole("dialog", { name: "助理对话" });
+	const panel = page.getByRole("dialog", { name: "全局 Agent 对话" });
 	await expect(panel).toBeVisible();
 	await expect(page.getByRole("banner")).toHaveCount(0);
 	await page.keyboard.press("Tab");
@@ -487,7 +487,7 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	await expect(field).toHaveValue("手工样张");
 	await trigger.click();
 	await page.setViewportSize({ width: 1280, height: 810 });
-	await expect(page.getByRole("complementary", { name: "助理对话" })).toBeVisible();
+	await expect(page.getByRole("complementary", { name: "全局 Agent 对话" })).toBeVisible();
 	await expect(shell).toHaveAttribute("data-mounted", "once");
 	await expect(shell).toHaveCount(1);
 	await expect(field).toHaveValue("手工样张");
@@ -524,8 +524,8 @@ test("从详情返回原消息后，首个按键和整段替换都保留", async
 	// 本例只有一条已完成的对话。模拟保持长请求，页面关闭时随浏览器上下文释放。
 	await page.route("**/api/trpc/chiefConversation.waitForChange**", () => {});
 	await page.goto(item.href);
-	await page.getByRole("button", { name: "助理对话" }).click();
-	const panel = page.getByRole("dialog", { name: "助理对话" });
+	await page.getByRole("button", { name: "全局 Agent 对话" }).click();
+	const panel = page.getByRole("dialog", { name: "全局 Agent 对话" });
 	const message = panel.getByRole("article").filter({ hasText: "核对画册用纸" });
 	const field = panel.getByRole("textbox", { name: "消息" });
 	async function openAndReturn() {
@@ -700,4 +700,206 @@ test("给未选择的选项写评论，不当答案；输入标注只退回问�
 	expect(sent).toMatchObject([
 		{ kind: "returnQuestion", text: "没有单价信息，暂时无法判断。", decisionQuestionId: "book" },
 	]);
+});
+
+for (const outcome of ["offline", "conflict"] as const) {
+	test(`同号事项所属端隔离与${outcome === "offline" ? "整端断线后核对" : "异地已处理"}`, async ({ page }) => {
+		const calls = await isolated(page);
+		const owner = "illustration";
+		const headline = "样张装订方式？";
+		const remote = {
+			...item,
+			headline,
+			questionId: "paper",
+			comments: [],
+			capabilities: ["answer"],
+			orderedQuestions: [
+				{
+					decisionQuestionId: "paper",
+					questionMarkdown: headline,
+					selectionMode: "single",
+					allowsFreeformAnswer: true,
+					options: [],
+				},
+			],
+		};
+		let directories = 0,
+			lists = 0,
+			submits = 0,
+			checks = 0;
+		let offline = false,
+			handled = false;
+		let sent: string | undefined;
+		await page.route("**/api/trpc/cockpit.devices**", async (route) => {
+			if (!directories++) {
+				await route.fulfill({ status: 403, json: { error: "expired" } });
+				return;
+			}
+			await route.fulfill({ json: { result: { data: { local: "画室", peers: [{ id: owner, label: "印厂" }] } } } });
+		});
+		await page.route("**/api/trpc/cockpit.forward**", async (route) => {
+			const { request, owner: id } = route.request().postDataJSON();
+			expect(id).toBe(owner);
+			const reply = (data: unknown, status = "ok") =>
+				route.fulfill({ json: { result: { data: { status, data } } } });
+			if (offline) return reply(null, "offline");
+			switch (request.name) {
+				case "listItems":
+					lists++;
+					return reply({
+						rows: [handled ? { ...remote, section: "handled" } : remote],
+						projects: ["studio"],
+						section: handled ? "handled" : "pending",
+						offset: 0,
+						nextOffset: null,
+						counts: {
+							pending: 1,
+							held: 0,
+							notice: 0,
+							handled: 0,
+							review: 0,
+							decisions: 0,
+							materials: 0,
+							conflicts: 0,
+						},
+						generation: "first",
+						complete: true,
+						sources: [],
+						version: "initial",
+					});
+				case "waitForChange":
+					return;
+				case "getItem":
+					return reply(handled ? { ...remote, section: "handled", capabilities: [] } : remote);
+				case "handleItem":
+					submits++;
+					sent = request.input.requestId;
+					if (outcome === "offline") offline = true;
+					else handled = true;
+					return reply(null, handled ? "conflict" : "unknown");
+				case "getHandlingResult":
+					checks++;
+					expect(request.input.requestId).toBe(sent);
+					if (checks === 1) return reply(null);
+					return reply({
+						requestId: sent,
+						itemId: item.itemId,
+						kind: "answer",
+						result: "recorded",
+						deliveryOutcome: "delivered",
+					});
+				default:
+					return reply(true);
+			}
+		});
+		await page.goto(outcome === "conflict" ? item.href : "/?view=cockpit");
+		const local = page.getByRole("button", { name: /这本画册/ });
+		const peer = page.getByRole("button", { name: /样张装订/ });
+		await expect(peer).toBeVisible();
+		const before = lists;
+		await peer.click();
+		await expect(page.getByRole("heading", { name: headline })).toBeVisible();
+		if (outcome === "offline") expect(lists).toBe(before);
+		expect(directories).toBeGreaterThan(1);
+		await page.locator("article textarea").first().fill("锁线");
+		await page.getByRole("button", { name: "提交回答" }).click();
+		if (outcome === "offline") {
+			await expect(page.getByText(/提交结果未知/)).toBeVisible();
+			await page.getByRole("button", { name: "刷新", exact: true }).click();
+			await expect(page.getByText(/印厂.*连接中断/)).toBeVisible();
+			await expect(page.getByText(/印厂.*结果未知/)).toBeVisible();
+			await local.click();
+			await expect(page.getByRole("heading", { name: item.headline })).toBeVisible();
+			offline = false;
+			await page.evaluate(() => window.dispatchEvent(new Event("online")));
+			await expect(page.getByText(/未查到，查看原事项/)).toBeVisible();
+			await page.getByRole("button", { name: "核对处理结果" }).click();
+			await expect(page.getByText(/已核对回执/)).toBeVisible();
+			expect(checks).toBe(2);
+		} else {
+			await expect(page.getByText("已在别处处理")).toBeVisible();
+			await expect(page.getByRole("button", { name: /已处理/ }).first()).toHaveAttribute("aria-expanded", "true");
+			await expect(peer).toBeVisible();
+		}
+		expect(submits).toBe(1);
+		expect(calls).not.toContain("cockpit.handleItem");
+	});
+}
+
+test.describe("全局 Agent 语音", () => {
+	for (const width of [390, 1440]) {
+		test(`全局语音只填草稿，点击后才提交 ${width}`, async ({ page }) => {
+			await page.setViewportSize({ width, height: 844 });
+			const snapshot = {
+				generation: "one",
+				gaps: [],
+				inputStatus: "not_found",
+				asOf: "now",
+				opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+				cursor: 1,
+				writable: true,
+				messages: [
+					{
+						inputId: "00000000-0000-4000-8000-000000000001",
+						text: "合成查询",
+						recordedAt: 10,
+						composed: false,
+						inputStatus: "completed",
+						lookup: true,
+						reply: "简短回答。\n出处 · W1 ｜ C1\n\n本次查询（合成材料）",
+					},
+				],
+			};
+			await isolated(page, { snapshot });
+			await page.route("**/api/trpc/chiefConversation.waitForChange**", () => {});
+			await page.route("**/api/trpc/voice.transcribe**", async (route) => {
+				const request = readIsolatedRuntimeTrpcRequest(route);
+				expect(request.calls[0]?.input.purpose).toBe("chief_conversation");
+				await fulfillIsolatedRuntimeTrpcRequest(route, request.isBatch, [
+					{ result: { data: { ok: true, text: "语音校对", accounted: true, corrections: [] } } },
+				]);
+			});
+			let sent: Record<string, unknown> | undefined;
+			await page.route("**/api/trpc/chiefConversation.send**", async (route) => {
+				const request = readIsolatedRuntimeTrpcRequest(route);
+				sent = request.calls[0]?.input;
+				await fulfillIsolatedRuntimeTrpcRequest(route, request.isBatch, [
+					{ result: { data: { ...snapshot, messages: [{ ...snapshot.messages[0], inputId: sent?.inputId }] } } },
+				]);
+			});
+			await page.addInitScript(() => {
+				navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream;
+				Object.defineProperty(window, "speechSynthesis", {
+					configurable: true,
+					value: {
+						getVoices: () => [],
+						speak: (u: SpeechSynthesisUtterance) => {
+							document.body.dataset.played = u.text;
+							u.onend?.call(u, {} as SpeechSynthesisEvent);
+						},
+						cancel: () => {},
+					},
+				});
+			});
+			await page.goto(item.href);
+			if (width === 390) await page.getByRole("button", { name: "全局 Agent 对话" }).click();
+			const panel = page.getByRole(width === 390 ? "dialog" : "complementary", { name: "全局 Agent 对话" });
+			const box = panel.getByRole("textbox", { name: "消息" });
+			await panel.getByRole("button", { name: "念给我听" }).click();
+			await expect(page.locator("body")).toHaveAttribute("data-played", "简短回答。");
+			await box.pressSequentially("Hi ");
+			await panel.getByRole("button", { name: "开始录音" }).click();
+			await expect(panel.getByText("保留本次 WAV 供下载")).toBeVisible();
+			await panel.getByRole("button", { name: "停止录音" }).click();
+			await expect(box).toHaveValue("Hi 语音校对");
+			await box.press("Enter");
+			expect(sent).toBeUndefined();
+			await box.press("End");
+			await box.press("!");
+			await panel.getByRole("button", { name: "发送", exact: true }).click();
+			await expect
+				.poll(() => sent)
+				.toMatchObject({ text: "Hi 语音校对!", voiceInput: { original: "语音校对", composed: false } });
+		});
+	}
 });

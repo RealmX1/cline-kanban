@@ -1,3 +1,4 @@
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -47,9 +48,11 @@ import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutatio
 
 const model = vi.hoisted(() => ({
 	respond: vi.fn(),
+	availability: vi.fn(async () => ({ status: "available" })),
 	preferredRecovery: vi.fn(async () => null as { cooldownUntilEpochMs: number } | null),
 }));
 vi.mock("../../src/model-provider-access/task-assistance-model-provider-routing", () => ({
+	readAuxiliaryAiPurposeAvailability: model.availability,
 	readTaskAssistancePreferredProviderRecovery: model.preferredRecovery,
 	requestTaskAssistanceJsonObject: async (input: { userPrompt: string }) => {
 		const decision = await model.respond(JSON.parse(input.userPrompt));
@@ -67,6 +70,7 @@ afterEach(() => {
 	vi.clearAllMocks();
 	vi.restoreAllMocks();
 	model.preferredRecovery.mockResolvedValue(null);
+	model.availability.mockResolvedValue({ status: "available" });
 });
 const launchReceiptTranscriptPagePadding = Array.from({ length: 4 }, () => ({
 	type: "noise",
@@ -248,7 +252,8 @@ async function createHarness() {
 	};
 }
 
-describe("Backlog 开启复核的持久运行时链路", () => {
+// 真实 Git 和工作区快照可能在并行集成测试中排队，外层预算须覆盖准备、恢复与清理。
+describe("Backlog 开启复核的持久运行时链路", { timeout: 45_000 }, () => {
 	it("按原受理时间区分不足 24 小时和达到 24 小时，直接启动跳过仓库和辅助 AI 复核", async () => {
 		const h = await createHarness();
 		const acceptedAtEpochMs = Date.now();
@@ -266,6 +271,7 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 			expect(recentStart.taskCardSnapshotAfterAction.taskCard.backlogTaskStartReadinessReview).toBeUndefined();
 			expect(model.respond).not.toHaveBeenCalled();
 			expect(model.preferredRecovery).not.toHaveBeenCalled();
+			expect(model.availability).not.toHaveBeenCalled();
 			const agedStart = await h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({
 				taskId: aged.id,
 			});
@@ -275,6 +281,105 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 			clock.mockRestore();
 		}
 		expect(h.launches).toHaveLength(1);
+	});
+
+	it("主备都未配置时满一天直接启动，有条件仍须复核", async () => {
+		const h = await createHarness();
+		const created = Date.now() - BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS;
+		const plain = await h.add("旧卡", undefined, "inplace", created);
+		const gated = await h.add("条件卡", "需确认", "inplace", created);
+		model.availability.mockResolvedValue({ status: "unconfigured" });
+		model.respond.mockResolvedValue(null);
+		const start = (taskId: string) =>
+			h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({ taskId });
+		expect((await start(plain.id)).agentSessionStartOutcome).toBe("agent_session_started");
+		expect(model.availability).toHaveBeenCalledWith("backlog_task_start_readiness_assessment");
+		expect(model.respond).not.toHaveBeenCalled();
+		expect(model.preferredRecovery).not.toHaveBeenCalled();
+		expect((await start(gated.id)).agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
+		expect(model.respond).toHaveBeenCalledTimes(1);
+		expect(h.launches).toHaveLength(1);
+	});
+
+	it.each(["human_decision_required", "no_remaining_work"] as const)(
+		"辅助 AI 移除后保留 %s 结论",
+		async (conclusion) => {
+			const h = await createHarness();
+			const card = await h.add(
+				"待决策",
+				undefined,
+				"inplace",
+				Date.now() - 2 * BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS,
+			);
+			model.respond.mockResolvedValue({
+				...ready(),
+				conclusion,
+				summary: "旧复核结论",
+			});
+			const start = () =>
+				h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({ taskId: card.id });
+			await start();
+			const original = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+			const prior = original?.reports.at(-1);
+			if (!original || !prior) throw new Error("缺少原复核结论");
+			await writeBacklogTaskStartReadinessOperation({
+				...original,
+				review: { ...original.review, phase: "waiting_for_evidence" },
+				unconditionedStartWithoutReadinessReviewTaskFingerprint: "stale",
+				reports: [
+					...original.reports,
+					{ ...prior, decision: { ...prior.decision, conclusion: "waiting_for_evidence", summary: "后续补证" } },
+				],
+			});
+			model.availability.mockResolvedValue({ status: "unconfigured" });
+			model.respond.mockResolvedValue(null);
+			for (let i = 0; i < 2; i++) {
+				expect((await start()).agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
+			}
+			const held = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+			expect(held?.review.phase).toBe(conclusion);
+			expect(held?.unconditionedStartWithoutReadinessReviewTaskFingerprint).toBeUndefined();
+			expect(
+				(await h.caller.taskCardAction.readBacklogTaskStartReadinessReport({ taskId: card.id })).report?.decision
+					.conclusion,
+			).toBe(conclusion);
+			expect(h.launches).toHaveLength(0);
+		},
+	);
+
+	it("配置未知仍等待，确认未配置后接续已耗尽重试的旧请求", async () => {
+		const h = await createHarness();
+		const card = await h.add(
+			"待核验",
+			undefined,
+			"inplace",
+			Date.now() - 2 * BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS,
+		);
+		model.availability.mockResolvedValue({ status: "unknown" });
+		model.respond.mockResolvedValue(null);
+		await h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({ taskId: card.id });
+		const original = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		if (!original) throw new Error("缺少旧请求");
+		expect(original.review.phase).toBe("waiting_for_evidence");
+		await writeBacklogTaskStartReadinessOperation({
+			...original,
+			sameDependencyAttemptCount: 3,
+			nextAttemptAtEpochMs: 0,
+		});
+		model.availability.mockResolvedValue({ status: "unconfigured" });
+		await h.api.startTaskCardAgentSessionMovingItIntoInProgress(
+			h.scope,
+			{ ...original.acceptedStartRequest, resumeBacklogTaskStartReadinessOperationId: original.review.operationId },
+			original.acceptedRequestOriginEvidence,
+			async () => {},
+		);
+		expect(h.launches).toHaveLength(1);
+		expect(model.respond).toHaveBeenCalledTimes(1);
+		expect(await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt)).toMatchObject({
+			startRequested: false,
+			reports: original.reports,
+			review: { phase: "started" },
+		});
 	});
 
 	it("创建时受理的启动在建卡时间较旧且仓库有改动时仍直接开始", async () => {
@@ -326,10 +431,13 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		const acceptedAtEpochMs = card.createdAt + 1000;
 		await writeBacklogTaskStartReadinessOperation({ ...original, acceptedAtEpochMs, nextAttemptAtEpochMs: 0 });
 		model.respond.mockClear().mockResolvedValue(null);
+		// 等首次接续返回，避免把默认轮询期限内尚未启动误判为恢复失败。
+		const events = new EventEmitter();
+		const settled = once(events, "settled", { signal: AbortSignal.timeout(20_000) });
 		const recovery = createBacklogTaskStartReadinessRecovery({
 			resolveScope: async () => h.scope,
-			resume: (scope, record, assertStillOpen) =>
-				h.api.startTaskCardAgentSessionMovingItIntoInProgress(
+			resume: async (scope, record, assertStillOpen) => {
+				await h.api.startTaskCardAgentSessionMovingItIntoInProgress(
 					scope,
 					{
 						...record.acceptedStartRequest,
@@ -337,12 +445,18 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 					},
 					record.acceptedRequestOriginEvidence,
 					assertStillOpen,
-				),
-			warn: (message) => process.stderr.write(`${message}\n`),
+				);
+				events.emit("settled");
+			},
+			warn: (message) => events.emit("settled", message),
 		});
 		recovery.start();
 		try {
-			await expect.poll(() => h.launches.length).toBe(1);
+			const [warning] = await settled.catch((cause) => {
+				throw new Error(`等待旧启动请求接续超时，已启动 ${h.launches.length} 次`, { cause });
+			});
+			if (warning) throw new Error(warning);
+			expect(h.launches).toHaveLength(1);
 		} finally {
 			await recovery.close();
 		}

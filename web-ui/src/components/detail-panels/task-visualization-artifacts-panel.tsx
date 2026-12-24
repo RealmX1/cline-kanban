@@ -444,7 +444,7 @@ export function TaskVisualizationArtifactsPanel({
 			title="任务可视化"
 			className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface-1"
 		>
-			<div className="@container/visualization-panel flex h-8 min-w-0 shrink-0 items-center gap-1 border-b border-border px-2">
+			<div className="@container/visualization-panel flex min-h-8 min-w-0 shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b border-border px-2">
 				{headerNavigationContent}
 				{isExpanded || detachedForeground ? (
 					<div

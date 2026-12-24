@@ -225,6 +225,35 @@ it("悬停卡片后以指针打开模态框，移出卡片仍保留原按钮并�
 	expect(openTask).not.toHaveBeenCalled();
 });
 
+it.each(["textarea", "button"] as const)("悬停预览不拦截工作台外 %s 的 Escape 或抢走焦点", async (tag) => {
+	const input = document.body.appendChild(document.createElement(tag));
+	try {
+		input.focus();
+		await act(async () => first().dispatchEvent(new MouseEvent("pointerover", { bubbles: true })));
+		await act(async () => vi.advanceTimersByTime(250));
+		expect(fullCard()).not.toBeNull();
+		const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+		await act(async () => input.dispatchEvent(event));
+		expect(event.defaultPrevented).toBe(false);
+		expect(document.activeElement).toBe(input);
+		expect(fullCard()).toBeNull();
+	} finally {
+		input.remove();
+	}
+});
+
+it("同一填写窗的输入框按 Escape 先关闭已固定的预览", async () => {
+	container.setAttribute("data-non-modal-floating-form-window", "");
+	const editor = container.appendChild(document.createElement("textarea"));
+	await click(first());
+	expect(fullCard()).not.toBeNull();
+	editor.focus();
+	const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+	await act(async () => editor.dispatchEvent(event));
+	expect(event.defaultPrevented).toBe(true);
+	expect(fullCard()).toBeNull();
+});
+
 it("快速切换时忽略旧任务迟到的快照", async () => {
 	let resolveFirst: (value: ReturnType<typeof snapshot>) => void = () => {};
 	readSnapshot.mockImplementationOnce(
@@ -266,4 +295,197 @@ it("虚拟根显示创建说明且不读取卡片；打开任务使用创建时�
 	await click(button("打开任务"));
 	expect(openTask).toHaveBeenCalledWith("other", "first", 1_000);
 	expect(fullCard()).toBeNull();
+});
+
+it("右侧窄栏左侧空间充足时启用向左悬浮预览卡，列表不挤压且点击外部可收起", async () => {
+	const floatingContainer = document.body.appendChild(document.createElement("div"));
+	const floatingRoot = createRoot(floatingContainer);
+	const originalInnerWidth = window.innerWidth;
+	const originalInnerHeight = window.innerHeight;
+	Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+	Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
+
+	function FloatingHarness() {
+		const controller = useRelationTaskCardPreview();
+		return (
+			<TooltipProvider>
+				<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
+					value={{
+						projects: [
+							{
+								id: "other",
+								name: "另一个项目",
+								path: "/repos/other",
+								availability: { status: "available" },
+								taskCounts: { backlog: 0, in_progress: 0, review: 2, validation: 0, trash: 0 },
+								inProgressTaskDetails: [],
+								crossProjectTaskSwitcherEntries: [],
+							},
+						],
+						currentProjectId: "current",
+						notificationLogByWorkspaceId: {},
+						isBoardScopeAllProjectsSelected: false,
+						focusedTaskInProject: null,
+						onOpenTaskInProject: openTask,
+						onRequestPinCurrentProjectTaskToTaskPinboard: vi.fn(),
+						onUnpinCurrentProjectTaskFromTaskPinboard: vi.fn(),
+						onEditCurrentProjectTaskPinboardPinReason: vi.fn(),
+					}}
+				>
+					<RelationTaskCardPreviewLayout
+						controller={controller}
+						narrowLayoutMode="floating_left_when_space_available"
+					>
+						<RelationNeighborWorkUnitReference
+							neighbor={neighbor(0)}
+							openNeighborKanbanBoardCardInItsProject={openTask}
+						/>
+					</RelationTaskCardPreviewLayout>
+				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+			</TooltipProvider>
+		);
+	}
+
+	try {
+		act(() => floatingRoot.render(<FloatingHarness />));
+		const layoutRoot = floatingContainer.querySelector<HTMLElement>(".\\@container\\/relations-preview")!;
+		vi.spyOn(layoutRoot, "getBoundingClientRect").mockReturnValue({
+			left: 880,
+			right: 1260,
+			top: 100,
+			bottom: 500,
+			width: 380,
+			height: 400,
+			x: 880,
+			y: 100,
+			toJSON: () => ({}),
+		});
+		const trigger = floatingContainer.querySelector<HTMLButtonElement>(
+			'button[aria-label="预览 task first [other]"]',
+		)!;
+		await act(async () => trigger.click());
+		const floatingPreview = document.body.querySelector<HTMLElement>('[data-floating-left-preview="true"]');
+		expect(floatingPreview).not.toBeNull();
+		expect(floatingPreview?.style.position).toBe("fixed");
+		expect(floatingPreview?.textContent).toContain("完整任务 first");
+		// 点击外部工作区收起悬浮预览，且不把焦点抢回触发按钮。
+		const outsideButton = document.body.appendChild(document.createElement("button"));
+		outsideButton.textContent = "外部按钮";
+		outsideButton.focus();
+		await act(async () =>
+			outsideButton.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true })),
+		);
+		expect(document.body.querySelector('[data-floating-left-preview="true"]')).toBeNull();
+		expect(document.activeElement).toBe(outsideButton);
+		outsideButton.remove();
+
+		// 宿主被移出视口右侧（如隐藏右侧栏）时不得渲染向左悬浮预览卡。
+		vi.spyOn(layoutRoot, "getBoundingClientRect").mockReturnValue({
+			left: 1280,
+			right: 1660,
+			top: 100,
+			bottom: 500,
+			width: 380,
+			height: 400,
+			x: 1280,
+			y: 100,
+			toJSON: () => ({}),
+		});
+		await act(async () => trigger.click());
+		expect(document.body.querySelector('[data-floating-left-preview="true"]')).toBeNull();
+	} finally {
+		await act(async () => floatingRoot.unmount());
+		floatingContainer.remove();
+		Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+		Object.defineProperty(window, "innerHeight", { configurable: true, value: originalInnerHeight });
+	}
+});
+
+it("隐藏实例停用预览后不拦截当前可见预览的 Escape 快捷键", async () => {
+	const testContainer = document.body.appendChild(document.createElement("div"));
+	const testRoot = createRoot(testContainer);
+	function DualPreviewHarness({ hiddenFirst }: { hiddenFirst: boolean }) {
+		const firstController = useRelationTaskCardPreview(!hiddenFirst);
+		const secondController = useRelationTaskCardPreview(true);
+		return (
+			<TooltipProvider>
+				<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
+					value={{
+						projects: [
+							{
+								id: "other",
+								name: "另一个项目",
+								path: "/repos/other",
+								availability: { status: "available" },
+								taskCounts: { backlog: 0, in_progress: 0, review: 2, validation: 0, trash: 0 },
+								inProgressTaskDetails: [],
+								crossProjectTaskSwitcherEntries: [],
+							},
+						],
+						currentProjectId: "current",
+						notificationLogByWorkspaceId: {},
+						isBoardScopeAllProjectsSelected: false,
+						focusedTaskInProject: null,
+						onOpenTaskInProject: openTask,
+						onRequestPinCurrentProjectTaskToTaskPinboard: vi.fn(),
+						onUnpinCurrentProjectTaskFromTaskPinboard: vi.fn(),
+						onEditCurrentProjectTaskPinboardPinReason: vi.fn(),
+					}}
+				>
+					<div hidden={hiddenFirst}>
+						<RelationTaskCardPreviewLayout controller={firstController}>
+							<button
+								type="button"
+								data-pin-first=""
+								onClick={(event) =>
+									firstController.pinPreview(
+										buildRelationTaskCardPreviewTargetFromDisplayEntry(entries[0], "first", "任务 first"),
+										event.currentTarget,
+									)
+								}
+							>
+								固定第一个
+							</button>
+						</RelationTaskCardPreviewLayout>
+					</div>
+					<RelationTaskCardPreviewLayout controller={secondController}>
+						<button
+							type="button"
+							data-pin-second=""
+							onClick={(event) =>
+								secondController.pinPreview(
+									buildRelationTaskCardPreviewTargetFromDisplayEntry(entries[1], "second", "任务 second"),
+									event.currentTarget,
+								)
+							}
+						>
+							固定第二个
+						</button>
+					</RelationTaskCardPreviewLayout>
+				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+			</TooltipProvider>
+		);
+	}
+	try {
+		act(() => testRoot.render(<DualPreviewHarness hiddenFirst={false} />));
+		await act(async () => testContainer.querySelector<HTMLButtonElement>("[data-pin-first]")!.click());
+		expect(
+			testContainer.querySelectorAll('[data-task-card-render-role="task_card_copy_in_related_task_preview"]'),
+		).toHaveLength(1);
+		act(() => testRoot.render(<DualPreviewHarness hiddenFirst={true} />));
+		await act(async () => testContainer.querySelector<HTMLButtonElement>("[data-pin-second]")!.click());
+		expect(
+			testContainer.querySelectorAll('[data-task-card-render-role="task_card_copy_in_related_task_preview"]'),
+		).toHaveLength(1);
+		// 仅按一次 Escape 即可直接关闭可见的第二个预览，不会被隐藏的第一个实例抢先拦截。
+		await act(async () => {
+			window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+		});
+		expect(
+			testContainer.querySelectorAll('[data-task-card-render-role="task_card_copy_in_related_task_preview"]'),
+		).toHaveLength(0);
+	} finally {
+		await act(async () => testRoot.unmount());
+		testContainer.remove();
+	}
 });

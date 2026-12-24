@@ -4,7 +4,6 @@ import {
 	CLI_TASK_GROUP_WATCH_INTERRUPTED_SHUTDOWN_TIMEOUT_MS,
 	installCliHardTimeoutIfNeeded,
 	installCliTaskGroupWatchInterruptionGuard,
-	registerCliFatalErrorReporter,
 	registerCliProcessExit,
 	resolveCliHardTimeoutMs,
 	resolveCliTrpcTimeoutMs,
@@ -13,6 +12,22 @@ import {
 } from "../../../src/core/cli-process-guards";
 
 describe("cli-process-guards", () => {
+	it("文件传输使用长预算，列表及恰好同名的参数不延长", () => {
+		vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
+		vi.stubEnv("KANBAN_CLI_TRPC_TIMEOUT_MS", "");
+		try {
+			for (const operation of ["send", "pull", "publish"]) {
+				const args = ["node", "kanban", "task", "--instance", "other", "--project", "repo", "file", operation];
+				expect(resolveCliTrpcTimeoutMs(args)).toBe(600_000);
+				expect(resolveCliHardTimeoutMs(args)).toBe(615_000);
+			}
+			expect(resolveCliHardTimeoutMs(["task", "file", "list"])).toBe(35_000);
+			expect(resolveCliHardTimeoutMs(["task", "list", "--query", "file", "send"])).toBe(35_000);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("查卡使用长预算，其他命令里的同名条件不延长等待", () => {
 		vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
 		try {
@@ -221,14 +236,6 @@ describe("cli-process-guards", () => {
 			const cancel = installCliHardTimeoutIfNeeded([], true);
 			expect(() => {
 				cancel();
-			}).not.toThrow();
-		});
-	});
-
-	describe("registerCliFatalErrorReporter", () => {
-		it("accepts a reporter without throwing", () => {
-			expect(() => {
-				registerCliFatalErrorReporter(() => {});
 			}).not.toThrow();
 		});
 	});

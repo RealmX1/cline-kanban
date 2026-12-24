@@ -223,6 +223,7 @@ export interface AntigravityTranscriptTailStepObservation {
 export interface AntigravityTranscriptTailStepTrackerObserveOptions {
 	// 反向补读（>256 KiB 基线后缀扫描）必须显式传 "reverse_backfill"，严禁把逆序历史记录误判为 rewind。
 	order?: "chronological" | "reverse_backfill";
+	onStepIndexRewind?: () => void;
 }
 
 export interface AntigravityTranscriptTailStepTracker {
@@ -305,6 +306,7 @@ export function createAntigravityTranscriptTailStepTracker(
 					observedAtMs >= highestTurnProgressionObservedAtMs)
 			) {
 				observedStepIndexRewind = true;
+				options?.onStepIndexRewind?.();
 				for (const existing of [...observedStepIndices]) {
 					if (existing >= stepIndex) observedStepIndices.delete(existing);
 				}

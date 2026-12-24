@@ -12,6 +12,7 @@ import {
 } from "@/components/task-agent-selection-summary-label";
 import { TaskAgentSessionInitializationControl } from "@/components/task-agent-session-initialization-control";
 import { type TaskEditorSetting, TaskEditorSettingGroup } from "@/components/task-editor-setting-groups";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { NativeSelect } from "@/components/ui/native-select";
 import { resolveCodexTaskReasoningEffortSelection } from "@/hooks/codex-task-reasoning-effort-selection";
 import type { RuntimeTaskAgentPermissionMode } from "@/runtime/types";
@@ -147,7 +148,14 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 												{
 													key: "agent",
 													label: "Agent",
-													summary: agentSummaryLabel,
+													summary: agentId ? (
+														<>
+															<AgentBrandIcon agentId={agentId} size={12} />
+															<span>{agentSummaryLabel}</span>
+														</>
+													) : (
+														agentSummaryLabel
+													),
 													content: agentSelection,
 												},
 											]),
@@ -222,7 +230,7 @@ export function CreationWorkbenchContextControl(props: {
 			)}
 			{props.sideSessionContext.value === "extracted_from_main" && (
 				<p className="mt-1 text-xs text-text-secondary">
-					将冻结当前主会话为脱敏 3 级只读分层包，支持跨 Agent 与零 Bash 逐级下探。
+					创建时提取主会话的脱敏快照，后续不自动更新。部分 Agent 会在首条消息中显示读取指引。
 				</p>
 			)}
 			{props.children}

@@ -35,10 +35,18 @@ for (const cardWidth of [180, 280, 420, 640]) {
 				await expect(group).toBeVisible();
 				const text = (await group.innerText()).replace(/\s+/g, " ");
 				if (["both", "dirty"].includes(caseId)) expect(text).toContain("2 files");
-				if (["both", "committed"].includes(caseId)) expect(text.replace(/\s+/g, " ")).toContain("已提交 +10 −10");
-				if (caseId === "both") expect(text.indexOf("2 files")).toBeLessThan(text.indexOf("已提交"));
-				if (caseId === "dirty") expect(text).not.toContain("已提交");
-				if (caseId === "unavailable") expect(text).toContain("已提交 —");
+				if (["both", "committed"].includes(caseId)) {
+					expect(text.replace(/\s+/g, " ")).toContain("+10 −10");
+					await expect(fixture.getByRole("button", { name: "已提交 +10 −10", exact: true })).toBeVisible();
+				}
+				if (caseId === "both") expect(text.indexOf("2 files")).toBeLessThan(text.indexOf("+10 −10"));
+				if (caseId === "dirty") {
+					await expect(fixture.locator("[data-task-retained-committed-line-change-indicator]")).toHaveCount(0);
+				}
+				if (caseId === "unavailable") {
+					expect(text).toContain("—");
+					await expect(fixture.getByRole("button", { name: "已提交 —", exact: true })).toBeVisible();
+				}
 				if (caseId === "large") {
 					expect(text).toContain("123456789");
 					expect(text).toContain("987654321");

@@ -34,9 +34,11 @@ export const peerKanbanInstanceOwningAdvertisedAccessSchema = z.object({
 	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 	acceptsNewTasksFromPeerInstances: z.boolean(),
 	releasesTasksToPeerInstances: z.boolean().default(false),
+	acceptsPeerFileTransfers: z.boolean().default(false),
 	peerProtocolVersionCompatible: z.boolean().default(true),
 	supportsTaskVisualizationRead: z.boolean().optional(),
 	supportsTaskEvidenceSearch: z.boolean().optional(),
+	supportsTaskEvidenceFilter: z.boolean().optional(),
 	// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时按未知处理；未知新 Agent ID 向前兼容降级）。
 	defaultAgentId: peerAdvertisedDefaultAgentIdWireSchema,
 	installedAgentIds: peerAdvertisedInstalledAgentIdsWireSchema,

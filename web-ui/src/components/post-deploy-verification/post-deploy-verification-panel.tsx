@@ -67,7 +67,9 @@ function summarizeHistoryGroupProgress(tasks: RuntimePostDeployVerificationTask[
 } {
 	const tasksRequiringVerification = tasks.filter(
 		(task) =>
-			task.droppedReason === null && !isPostDeployVerificationTaskIncludedAsReadOnlyBecauseAlreadyInDoneColumn(task),
+			task.checklist.length > 0 &&
+			task.droppedReason === null &&
+			!isPostDeployVerificationTaskIncludedAsReadOnlyBecauseAlreadyInDoneColumn(task),
 	);
 	return {
 		closedTaskCount: tasksRequiringVerification.filter(isPostDeployVerificationTaskClosed).length,

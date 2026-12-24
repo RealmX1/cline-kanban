@@ -1149,6 +1149,13 @@ export async function readOwnedCommandCancellationEvidenceFingerprint(
 		}
 	}
 	const observations = await observeOwnedProcessGenerations(identities, nativeProbePath);
+	// 预算只观察是否重新取得原代际。无关 PID、精确代际缺证均不给新信号资格；
+	// null 只表示没有匹配证据，绝不写回取消观察或用作退出证明。整表不可读仍保留 unreadable。
+	for (const observation of observations) {
+		const { expected, current } = observation;
+		if (!current || current === "unreadable") continue;
+		if (!hasSameProcessGeneration(current, expected)) observation.current = null;
+	}
 	return createHash("sha256")
 		.update(JSON.stringify({ files, boot: await readSystemBootIdentity(), observations }))
 		.digest("hex");

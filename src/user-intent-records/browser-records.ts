@@ -16,7 +16,7 @@ import {
 } from "./records-storage";
 import type { UtteranceRecord } from "./utterance-index";
 
-export const BROWSER_UTTERANCE_SCHEMA_VERSION = 3;
+export const BROWSER_UTTERANCE_SCHEMA_VERSION = 6;
 const id = z
 	.string()
 	.max(256)
@@ -38,7 +38,7 @@ const question = z
 	.refine((q) => q.selected.every((label) => !!label.trim() && q.options.includes(label)));
 const browserRecordSchema = z
 	.object({
-		v: z.union([z.literal(2), z.literal(BROWSER_UTTERANCE_SCHEMA_VERSION)]),
+		v: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(BROWSER_UTTERANCE_SCHEMA_VERSION)]),
 		answerPrompt: z.string().nullable().optional(),
 		commentTarget: z
 			.strictObject({
@@ -52,6 +52,7 @@ const browserRecordSchema = z
 			})
 			.optional(),
 		instanceId: id,
+		openedFromInstanceId: id.optional(),
 		recordId: id,
 		browserSessionId: id,
 		recordedAt: z.number().int().nonnegative().max(8640000000000000),
@@ -61,13 +62,25 @@ const browserRecordSchema = z
 		entries: z
 			.array(
 				z
-					.object({ text: z.string(), composed: z.boolean(), question: question.optional() })
+					.object({
+						text: z.string(),
+						voice: z.literal(true).optional(),
+						composed: z.boolean(),
+						question: question.optional(),
+					})
 					.strict()
 					.refine((e) => e.text.trim() !== "" || !!e.question?.selected.length),
 			)
 			.min(1),
 	})
 	.strict()
+	.refine(
+		(r) =>
+			!r.entries.some((entry) => entry.voice) ||
+			(r.v >= 5 && r.kind === "comment") ||
+			(r.v === 6 && r.kind === "message" && r.channel === "conversation"),
+	)
+	.refine((r) => r.v >= 4 || r.openedFromInstanceId === undefined)
 	.refine((r) => (r.v === 2 ? !r.commentTarget : (r.kind === "comment") === !!r.commentTarget))
 	.refine((r) =>
 		r.kind === "answer"
@@ -86,6 +99,7 @@ function digest(value: string) {
 // v2 未保留选项编号、组题面或评论位置。跨版本只比较当时实际保存过的字段。
 function sameSubmission(a: BrowserRecord, b: BrowserRecord) {
 	if (a.v === b.v) return JSON.stringify(a) === JSON.stringify(b);
+	if (a.v !== 2 && b.v !== 2) return JSON.stringify({ ...a, v: 4 }) === JSON.stringify({ ...b, v: 4 });
 	const earlier = (r: BrowserRecord) =>
 		JSON.stringify(r, (key, value) =>
 			["v", "commentTarget", "answerPrompt", "optionIds", "selectedOptionIds"].includes(key) ? undefined : value,
@@ -130,7 +144,11 @@ export async function collectBrowserRecord(
 ) {
 	const validated = browserRecordSchema.safeParse(input);
 	if (!validated.success) throw new BrowserRecordError("invalid", "本人证据格式不符");
+	// 未携带打开设备的本机记录继续使用第三版，避免仅因本机使用就阻断旧版回读。
 	const record = validated.data;
+	if (record.v === 6 && !(record.kind === "message" && record.entries.some((e) => e.voice))) record.v = 5;
+	if (record.v === 5 && !record.entries.some((e) => e.voice)) record.v = 4;
+	if (record.v === 4 && !record.openedFromInstanceId) record.v = 3;
 	if (evidence.actor !== "verified_browser" || record.browserSessionId !== evidence.sessionId)
 		throw new BrowserRecordError("invalid", "缺少本人操作证据");
 	const parts = contentParts(record);
@@ -206,6 +224,7 @@ export async function readBrowserUtterances(storage: RecordsStorage) {
 				v: 1,
 				recordType: "utterance",
 				device: r.instanceId,
+				...(r.openedFromInstanceId ? { openedFromInstanceId: r.openedFromInstanceId } : {}),
 				agent: "browser",
 				nativeSessionId: session,
 				messageId,
@@ -213,6 +232,7 @@ export async function readBrowserUtterances(storage: RecordsStorage) {
 				dedupKey: `browser#${messageId}`,
 				kind: q?.selected.length ? "option_answer" : "typed",
 				channel: q ? "structured_question" : "kanban_page_message",
+				...(entry.voice ? { inputMethod: "voice" as const } : {}),
 				utteredAt: at,
 				text,
 				textSha256: digest(text),

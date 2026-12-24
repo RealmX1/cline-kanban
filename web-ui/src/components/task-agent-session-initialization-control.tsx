@@ -2,6 +2,7 @@ import * as Popover from "@radix-ui/react-popover";
 import { AlertTriangle, Check, GitFork, History, LoaderCircle, Play, RefreshCw, Search } from "lucide-react";
 import { type KeyboardEvent, type ReactElement, useCallback, useEffect, useId, useRef, useState } from "react";
 
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogDescription, DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -605,8 +606,9 @@ export function TaskAgentSessionInitializationControl({
 													className="block w-full border-b border-border px-3 py-2 text-left last:border-b-0 hover:bg-surface-3 focus:bg-surface-3 focus:outline-none"
 												>
 													<div className="flex items-center justify-between gap-3">
-														<span className="truncate text-[12px] font-medium text-text-primary">
-															{session.sessionTitle}
+														<span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[12px] font-medium text-text-primary">
+															<AgentBrandIcon agentId={session.sourceAgentId} size={12} />
+															<span className="truncate">{session.sessionTitle}</span>
 														</span>
 														<span className="shrink-0 text-[10px] text-text-tertiary">
 															{new Date(session.lastUpdatedAt).toLocaleString()}
@@ -739,7 +741,8 @@ export function TaskAgentSessionInitializationControl({
 									) : null}
 								</span>
 								<span className="min-w-0 flex-1">
-									<span className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium leading-4 text-text-primary">
+									<span className="flex flex-wrap items-center gap-1 text-[12px] font-medium leading-4 text-text-primary">
+										<Play size={12} className="shrink-0" />
 										<span>Resume existing session</span>
 									</span>
 									<span className="mt-0.5 block text-[11px] leading-4 text-text-secondary">
@@ -848,8 +851,9 @@ export function TaskAgentSessionInitializationControl({
 					{activeSessionSummaryForDialog ? (
 						<div className="rounded-md border border-border bg-surface-2 px-3 py-2 text-[12px]">
 							<div className="flex flex-wrap items-center gap-2">
-								<span className="rounded bg-surface-3 px-1.5 py-0.5 text-[11px] font-medium text-text-primary">
-									{agentDisplayLabel}
+								<span className="inline-flex items-center gap-1 rounded bg-surface-3 px-1.5 py-0.5 text-[11px] font-medium text-text-primary">
+									<AgentBrandIcon agentId={initializableAgentId} size={12} />
+									<span>{agentDisplayLabel}</span>
 								</span>
 								<code className="break-all font-mono text-[11px] text-text-primary">
 									{activeSessionSummaryForDialog.sourceSessionId}

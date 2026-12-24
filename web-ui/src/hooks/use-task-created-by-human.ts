@@ -1,7 +1,7 @@
 import {
 	type GetTaskCreatorCategoriesRequest,
-	getTaskCreatorCategoriesResponseSchema,
 	TASK_CREATOR_CATEGORY_BATCH_LIMIT,
+	taskCreatorCategoriesSchema,
 } from "@runtime-task-creation-origin-contract";
 import { TRPCClientError } from "@trpc/client";
 import { useEffect, useState } from "react";
@@ -34,7 +34,7 @@ async function readBatch(workspaceId: string, workspace: Workspace, batch: Pendi
 			{ tasks: batch.map(({ card }) => card) },
 			{ context: { sendAsIndependentHttpRequest: true } },
 		);
-		const categories = getTaskCreatorCategoriesResponseSchema.parse(response);
+		const categories = taskCreatorCategoriesSchema.parse(response);
 		if (categories.length !== batch.length) throw new Error("创建者类别数量不匹配");
 		cooldowns.delete(workspaceId);
 		batch.forEach((item, index) => {

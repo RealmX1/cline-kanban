@@ -9,11 +9,13 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
+import { VoiceInput } from "@/voice/input";
+import { editVoice, keyboardEdit, type VoiceSource } from "@/voice/source";
 import { cockpitClient } from "./entry";
 import { QuestionNote, QuestionOptions } from "./question";
 import { accessLost, confirmAccess, hasPendingSubmission, type OnChange, requestKey, useRequest } from "./request";
 
-type ItemProps = { item: CockpitItem; onChange: OnChange };
+type ItemProps = { item: CockpitItem & { owner?: string }; onChange: OnChange };
 function answerTarget(item: CockpitItem) {
 	return {
 		itemId: item.itemId,
@@ -159,7 +161,7 @@ function Answers({
 			group.saving = current;
 			const valid = () => drafts.get(draftKey) === group && group.latest === current;
 			try {
-				const client = await cockpitClient();
+				const client = await cockpitClient(false, item.owner);
 				if (!valid() || !writable.current || hasPendingSubmission(draftKey)) return;
 				const saved = await client.saveDraft.mutate({
 					...answerTarget(latest.current),
@@ -185,7 +187,7 @@ function Answers({
 			window.removeEventListener("pagehide", flush);
 			flush();
 		};
-	}, [version, disabled, refreshing, draftKey, onChange]);
+	}, [version, disabled, refreshing, draftKey, onChange, item.owner]);
 
 	function change(id: string, update: (answer: Answer) => Answer) {
 		const group = drafts.get(draftKey);
@@ -237,8 +239,9 @@ function Answers({
 	);
 }
 
-function commentLink(item: CockpitItem, comment: CockpitItem["comments"][number]) {
+function commentLink(item: CockpitItem & { owner?: string }, comment: CockpitItem["comments"][number]) {
 	const params = new URLSearchParams({ view: "cockpit", rev: comment.revision });
+	if (item.owner) params.set("owner", item.owner);
 	if (item.conflictId) params.set("conflict", item.conflictId);
 	else {
 		params.set("item", item.itemId);
@@ -293,7 +296,10 @@ export function CockpitActions({
 	closePart: () => void;
 }) {
 	const [mode, setMode] = useState<"hold" | "comment" | null>(null);
-	const [text, setText] = useState("");
+	const commentField = useRef<HTMLTextAreaElement>(null);
+	const [comments, setComments] = useState<
+		Record<string, { text: string; voiceInput?: VoiceSource; keyboardOnly?: boolean }>
+	>({});
 	const [time, setTime] = useState("");
 	const editing = mode ?? (part ? "comment" : null);
 	const compact = channel === "conversation";
@@ -303,6 +309,30 @@ export function CockpitActions({
 	const { busy, notice } = request;
 	const capabilities = item.capabilities ?? [];
 	const [reply, setReply] = useState<CockpitItem["comments"][number]>();
+	const commentKey = JSON.stringify([requestKey(item), reply?.recordId, part, point?.x, point?.y]);
+	const { text, voiceInput } = comments[commentKey] ?? { text: "" };
+	function editComment(next: string, original?: string, typed = true) {
+		setComments((current) => {
+			const previous = current[commentKey];
+			return {
+				...current,
+				[commentKey]: {
+					text: next,
+					keyboardOnly:
+						typed && !original && !previous?.voiceInput && (!previous?.text.trim() || previous.keyboardOnly),
+					voiceInput: editVoice(
+						previous?.voiceInput,
+						previous?.text ?? "",
+						next,
+						original,
+						typed,
+						48000,
+						previous?.keyboardOnly,
+					),
+				},
+			};
+		});
+	}
 	const selectedPart = item.evidence.find((e) => e.partId === (reply?.partId ?? part));
 	const disabled = readonly || answerRequest.busy || !!answerRequest.pending;
 	const commentDisabled = readonly || commentRequest.busy || !!commentRequest.pending;
@@ -314,17 +344,29 @@ export function CockpitActions({
 		expectedHandlingVersion: item.handlingVersion,
 		channel,
 	};
+	const submittedComment = useRef<{ requestId: string; key: string; draft: (typeof comments)[string] | undefined }>(
+		undefined,
+	);
 	function finish(receipt?: CockpitReceipt) {
+		const sent = submittedComment.current;
 		if (!receipt) return;
 		if (receipt.result !== "cancelled") {
 			setMode(null);
 			setReply(undefined);
 			closePart();
-			setText("");
+			if (receipt.kind === "comment" && sent && sent.requestId === receipt.requestId)
+				setComments((current) => {
+					if (current[sent.key] !== sent.draft) return current;
+					const next = { ...current };
+					delete next[sent.key];
+					return next;
+				});
 		}
 		onChange();
 	}
 	async function submit(action: CockpitAction) {
+		if (!readonly && action.kind === "comment")
+			submittedComment.current = { requestId: action.requestId, key: commentKey, draft: comments[commentKey] };
 		if (!readonly) finish(await (action.kind === "comment" ? commentRequest : answerRequest).send(action));
 	}
 	const held = item.section === "held";
@@ -526,7 +568,7 @@ export function CockpitActions({
 							: c.partId
 								? (item.evidence.find((e) => e.partId === c.partId)?.label ?? "原位置不可用")
 								: "整件事"}{" "}
-						· 仅本机
+						· {item.owner ? "仅所属设备" : "仅本机"}
 					</p>
 					{c.parentId && (
 						<blockquote className="mb-1 line-clamp-2 border-l border-border-bright pl-2 text-xs text-text-secondary">
@@ -604,12 +646,25 @@ export function CockpitActions({
 								</p>
 							)}
 							<textarea
+								key={commentKey}
+								ref={commentField}
 								aria-label="评论内容"
 								className="w-full rounded border border-border-bright bg-surface-0 p-3 text-base"
 								rows={4}
 								value={text}
 								maxLength={12000}
-								onChange={(e) => setText(e.currentTarget.value)}
+								onChange={(e) => editComment(e.currentTarget.value, undefined, keyboardEdit(e.nativeEvent))}
+							/>
+							<VoiceInput
+								target={commentKey}
+								value={text}
+								originalLength={voiceInput?.original.length}
+								workspaceId={item.owner ? null : item.workspaceId}
+								taskId={item.taskId}
+								purpose="cockpit_comment"
+								textarea={commentField}
+								disabled={commentDisabled}
+								onChange={editComment}
 							/>
 							<Button
 								variant="primary"
@@ -618,6 +673,7 @@ export function CockpitActions({
 									void submit({
 										...body,
 										kind: "comment",
+										...(voiceInput && !item.owner ? { voiceInput } : {}),
 										requestId: crypto.randomUUID(),
 										text,
 										partId: reply?.partId ?? part ?? undefined,
@@ -627,7 +683,7 @@ export function CockpitActions({
 									})
 								}
 							>
-								保存评论 · 仅本机
+								保存评论 · {item.owner ? "仅所属设备" : "仅本机"}
 							</Button>
 						</>
 					)}

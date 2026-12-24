@@ -16,6 +16,19 @@ function taskInZone(
 ): RuntimePostDeployVerificationTask {
 	return createPostDeployVerificationTaskReadModelTestFixture({
 		taskId,
+		checklist: [
+			{
+				id: "check",
+				label: "核对",
+				source: "custom",
+				checked: false,
+				kind: "guided_manual",
+				guidance: null,
+				script: null,
+				run: null,
+				cleanup: null,
+			},
+		],
 		taskDeploymentAttribution: {
 			taskDeploymentAttributionZone: zone,
 			matchedDeployedCommitsInThisDeploymentDelta: [],
@@ -114,6 +127,7 @@ describe("PDV 活跃组按部署归属分区", () => {
 		expect(resolvePanelSectionDeploymentAttributionZoneOfPostDeployVerificationTask(legacyTaskWithoutNewFields)).toBe(
 			"task_commits_not_yet_deployed_or_task_unattributable",
 		);
-		expect(countPostDeployVerificationTasksAwaitingVerification([legacyTaskWithoutNewFields])).toBe(1);
+		expect(isPostDeployVerificationTaskAwaitingVerification(legacyTaskWithoutNewFields)).toBe(true);
+		expect(countPostDeployVerificationTasksAwaitingVerification([legacyTaskWithoutNewFields])).toBe(0);
 	});
 });

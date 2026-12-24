@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, copyFile, cp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -54,6 +53,7 @@ const shared = {
 const hookBuildOptions = {
 	...shared,
 	entryPoints: ["src/kanban-agent-hook-cli.ts"],
+	charset: "utf8",
 	outfile: join(distributionDirectoryPath, "kanban-agent-hook-cli.js"),
 	metafile: true,
 	banner: { js: `#!/usr/bin/env node\n${cjsShimBanner}` },
@@ -61,7 +61,6 @@ const hookBuildOptions = {
 
 function verifyHookBundle(result) {
 	const forbidden = Object.keys(result.metafile.inputs).filter((path) =>
-		path.includes("node_modules/@sentry/") ||
 		path.startsWith("src/server/") ||
 		path.startsWith("src/trpc/") ||
 		path === "src/core/api-contract.ts" ||
@@ -83,7 +82,7 @@ if (process.argv[2] === "--check-agent-hook") {
 }
 
 // 全部产物先写进 dist 内的暂存目录（同一文件系统，换入时 rename 才是原子的），再逐文件换入。
-// 构建或上传失败时 dist 保持原样。
+// 构建失败时 dist 保持原样。
 if (!existsSync(join(builtWebUiDirectoryPath, "index.html"))) {
 	console.error(`${builtWebUiDirectoryPath}/index.html is missing; run \`npm run web:build\` first.`);
 	process.exit(1);
@@ -209,15 +208,6 @@ try {
 	await cp("docs/agent-guidance", join(stagingDirectoryPath, "agent-guidance"), { recursive: true });
 	await chmod(join(stagingDirectoryPath, "cli.js"), 0o755);
 	await chmod(join(stagingDirectoryPath, "kanban-agent-hook-cli.js"), 0o755);
-
-	// sentry-cli 的 inject 会改写产物本身，必须在换入前对暂存目录做。
-	const sentryUpload = spawnSync(process.execPath, ["scripts/upload-sentry-sourcemaps.mjs"], {
-		env: { ...process.env, KANBAN_SENTRY_SOURCEMAP_UPLOAD_DISTRIBUTION_DIRECTORY: stagingDirectoryPath },
-		stdio: "inherit",
-	});
-	if (sentryUpload.status !== 0) {
-		throw new Error(`upload-sentry-sourcemaps exited with ${sentryUpload.status ?? sentryUpload.signal}`);
-	}
 
 	const { promotedRelativeFilePathsInPromotionOrder, removedStaleRelativeFilePaths } =
 		await promoteStagedKanbanBuildOutputIntoDistributionDirectory({ stagingDirectoryPath, distributionDirectoryPath });

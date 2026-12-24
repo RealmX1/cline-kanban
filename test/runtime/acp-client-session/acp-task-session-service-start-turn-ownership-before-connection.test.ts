@@ -313,6 +313,38 @@ function createIdentityTestConnection(sessionId: string) {
 	};
 }
 describe("ACP 原生身份恢复", () => {
+	it("所属结果唤醒时冷水合的旧主会话不会被临时摘要遮蔽，启动前撤销仍可阻止拉起", async () => {
+		const { service, emittedSummaries } = startServiceWithSummaryRecorder();
+		const persisted = createDefaultAcpSummary(TASK_ID, "omp");
+		const identity = { sourceAgentId: "omp" as const, nativeSessionId: "old", transcriptPath: null, observedAt: 1 };
+		persisted.agentNativeConversationSessionIdentity = identity;
+		persisted.runtimeSessionIncarnationId = "old-incarnation";
+		const pending = createPendingTaskConnection();
+		const started = service.startTaskSession(
+			buildStartRequest({
+				workspaceTaskId: TASK_ID,
+				prompt: "",
+				persistedTaskSessionSummaryForProgressRestoration: persisted,
+				observedAgentNativeConversationSessionIdentity: identity,
+				priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
+				beforeAgentProcessLaunch: async () => {
+					expect(service.getSummary(TASK_ID)).toMatchObject({
+						agentNativeConversationSessionIdentity: identity,
+						startedAt: null,
+						runtimeSessionIncarnationId: "old-incarnation",
+					});
+					throw new Error("所属执行已撤销");
+				},
+			}),
+		);
+		await vi.waitFor(() => expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledOnce());
+		const gate = acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0].beforeAgentProcessLaunch;
+		pending.settleAsFailed(await gate().catch((error: unknown) => error));
+		await expect(started).rejects.toThrow("所属执行已撤销");
+		expect(service.getSummary(TASK_ID)).toBeNull();
+		expect(emittedSummaries).toHaveLength(0);
+	});
+
 	it.each(["matches", "wrong_task", "wrong_identity", "rejected", "handover_rejected"])(
 		"冷恢复接任者只在同一身份与归属下向启动门禁提供旧身份 %s",
 		async (mode) => {

@@ -6,8 +6,10 @@ import {
 	isCrossProjectTaskSwitcherEntryCountedAsLiveRunning,
 	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
 	isTaskCardWithinCrossProjectTaskSwitcherActivityScope,
+	partitionCrossProjectTaskSwitcherEntriesShownOnlyAsMovedOutToPeerInstance,
 	resolveRunningTaskEntryQuietState,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import { isSessionReadyForUserOrOrchestratorReview } from "@runtime-session-activity";
 import {
 	groupViewingSystemEntries,
 	resolveViewingSystemActivityWindowHorizonMs,
@@ -26,12 +28,15 @@ import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-secti
 import { useRecentTaskWorktreeChangesFilter } from "@/hooks/use-recent-task-worktree-changes-filter";
 import type { SameRepositoryMemberBoardReadStatus } from "@/hooks/use-same-repository-member-boards-read-from-runtime";
 import type { SelectedBoardOrSingleProjectScope } from "@/hooks/use-selected-board-or-single-project-scope";
+import { useTaskCreationSourceFilter } from "@/hooks/use-task-creation-source-filter";
 import { type TopicMapModel, useTopicMap } from "@/hooks/use-topic-map";
 import {
 	useViewingSystemActivityWindow,
+	useViewingSystemCreationFilter,
 	useViewingSystemExcludedWorkspaceIds,
 	useViewingSystemGroupingMode,
 	useViewingSystemTimeOrderedSectionOrderingMode,
+	type ViewingSystemCreationFilter,
 } from "@/hooks/use-viewing-system-view-preferences";
 import { fetchCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon } from "@/runtime/cross-project-recently-active-task-switcher-query";
 import type {
@@ -134,6 +139,13 @@ export interface ViewingSystemModel {
 	scopeIdentity: string;
 	groupingMode: ViewingSystemGroupingMode;
 	setGroupingMode: (groupingMode: ViewingSystemGroupingMode) => void;
+	creationFilter: ViewingSystemCreationFilter;
+	setCreationFilter: (value: ViewingSystemCreationFilter) => void;
+	filteredAwaitingUserTaskCount: number | null;
+	creationFilterLoading: boolean;
+	creationFilterDisconnected: boolean;
+	creationFilterFailed: boolean;
+	retryCreationFilter: () => void;
 	activityWindow: ViewingSystemActivityWindow;
 	setActivityWindow: (activityWindow: ViewingSystemActivityWindow) => void;
 	timeOrderedSectionOrderingMode: ViewingSystemTimeOrderedSectionOrderingMode;
@@ -450,6 +462,7 @@ export function useViewingSystemModel({
 }): ViewingSystemModel {
 	const { groupingMode, setGroupingMode } = useViewingSystemGroupingMode(selectedScope);
 	const topicMap = useTopicMap(isActive && groupingMode === "topic_grouping");
+	const [creationFilter, setCreationFilter] = useViewingSystemCreationFilter();
 	const { activityWindow, setActivityWindow } = useViewingSystemActivityWindow();
 	const { timeOrderedSectionOrderingMode, setTimeOrderedSectionOrderingMode } =
 		useViewingSystemTimeOrderedSectionOrderingMode();
@@ -629,17 +642,50 @@ export function useViewingSystemModel({
 		[projects],
 	);
 	const activityHorizonMs = resolveViewingSystemActivityWindowHorizonMs(activityWindow);
+	const candidates = useMemo(
+		() =>
+			selectViewingSystemEntriesWithinScopeAndActivityWindow({
+				entriesInProjects,
+				scopeWorkspaceIds,
+				excludedWorkspaceIds,
+				activityHorizonStartAt: activityHorizonMs === null ? null : nowMs - activityHorizonMs,
+			}),
+		[entriesInProjects, scopeWorkspaceIds, excludedWorkspaceIds, activityHorizonMs, nowMs],
+	);
+	const {
+		filtered,
+		loading: creationFilterLoading,
+		disconnected: creationFilterDisconnected,
+		failed: creationFilterFailed,
+		retry: retryCreationFilter,
+	} = useTaskCreationSourceFilter(candidates, creationFilter, isActive, projects);
+	// 首页摘要不随分组或 Recent 局部筛选变化。与服务端项目计数一致，将已交还用户的 in_progress 计入待审。
+	const filteredAwaitingUserTaskCount = useMemo(() => {
+		if (creationFilter === "all") return null;
+		const { otherEntries } = partitionCrossProjectTaskSwitcherEntriesShownOnlyAsMovedOutToPeerInstance(filtered, {
+			localPersistentKanbanInstanceId,
+			displayNameByPeerKanbanInstanceId,
+			peerClaimSuccessorEvidenceEntriesInProjects: entriesInProjects,
+		});
+		return otherEntries.filter(
+			({ entry }) =>
+				!entry.taskShelvingState?.isShelved &&
+				(entry.columnId === "review" ||
+					(entry.columnId === "in_progress" && isSessionReadyForUserOrOrchestratorReview(entry))),
+		).length;
+	}, [
+		creationFilter,
+		filtered,
+		entriesInProjects,
+		localPersistentKanbanInstanceId,
+		displayNameByPeerKanbanInstanceId,
+	]);
 	const sectionsBeforeRecentWorktreeChangesFilter = useMemo(
 		() =>
 			groupViewingSystemEntries({
 				topicForEntry: topicMap.topicForEntry,
 				groupingMode,
-				entriesInProjects: selectViewingSystemEntriesWithinScopeAndActivityWindow({
-					entriesInProjects,
-					scopeWorkspaceIds,
-					excludedWorkspaceIds,
-					activityHorizonStartAt: activityHorizonMs === null ? null : nowMs - activityHorizonMs,
-				}),
+				entriesInProjects: filtered,
 				// 接续卡可能被范围、筛选或时间窗排除：认出已被取代的来源卡要看取景前的全部条目。
 				peerClaimSuccessorEvidenceEntriesInProjects: entriesInProjects,
 				nowMs,
@@ -653,12 +699,11 @@ export function useViewingSystemModel({
 			activityHorizonMs,
 			displayNameByPeerKanbanInstanceId,
 			entriesInProjects,
-			excludedWorkspaceIds,
 			topicMap.topicForEntry,
+			filtered,
 			groupingMode,
 			localPersistentKanbanInstanceId,
 			nowMs,
-			scopeWorkspaceIds,
 			selectedRecentTaskStageFilters,
 			timeOrderedSectionOrderingMode,
 		],
@@ -709,6 +754,7 @@ export function useViewingSystemModel({
 		groupingMode,
 		timeOrderedSectionOrderingMode,
 		activityWindow,
+		creationFilter,
 		scopeIdentity,
 		excludedWorkspaceIds,
 		selectedRecentTaskStageFilters,
@@ -814,6 +860,7 @@ export function useViewingSystemModel({
 	}, [captureDisplayOrderLock, displayOrderLock, displayOrderConfigurationKey, sections]);
 
 	const legacyOnlyFallbackLiveCount = useMemo(() => {
+		if (creationFilter !== "all") return 0;
 		const scopeWorkspaceIdSet = new Set(scopeWorkspaceIds);
 		let count = 0;
 		for (const project of projects) {
@@ -826,6 +873,7 @@ export function useViewingSystemModel({
 		}
 		return count;
 	}, [
+		creationFilter,
 		effectiveExcludedWorkspaceIds,
 		entriesOverridingProjectSummaryByWorkspaceId,
 		nowMs,
@@ -853,6 +901,13 @@ export function useViewingSystemModel({
 		entriesInProjects,
 		groupingMode,
 		setGroupingMode,
+		creationFilter,
+		setCreationFilter,
+		filteredAwaitingUserTaskCount,
+		creationFilterLoading,
+		creationFilterDisconnected,
+		creationFilterFailed,
+		retryCreationFilter,
 		activityWindow,
 		setActivityWindow,
 		timeOrderedSectionOrderingMode,

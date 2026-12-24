@@ -48,13 +48,13 @@ export async function runTaskRetainedCommittedLineChangeRealBrowserCheck(input: 
 	// 单项目首页的精简行就带目录 / git 摘要与已提交累计。
 	const card = viewingSystemMainTaskRow(page, workspaceId, taskId);
 	const indicator = card.locator("[data-task-retained-committed-line-change-indicator]").getByRole("button").first();
-	await observeUntil(async () => (await indicator.textContent()) === "已提交 —", "缺少提交证据时仍显示未知");
+	await observeUntil(async () => (await indicator.textContent()) === "—", "缺少提交证据时仍显示未知");
 	writeFileSync(reflogPath, reflog);
 	await observeUntil(
 		async () => (await input.readHistory()).summary.additions === 4,
 		"真实探针恢复已合入 base 的提交",
 	);
-	await observeUntil(async () => (await indicator.textContent()) === "已提交 +4 −1", "首页行常驻累计");
+	await observeUntil(async () => (await indicator.textContent()) === "+4 −1", "首页行常驻累计");
 	await indicator.hover();
 	const details = page.getByRole("dialog", { name: "任务已提交增删行明细" });
 	await details.getByText("浏览器：删除一行", { exact: true }).waitFor();
@@ -73,18 +73,18 @@ export async function runTaskRetainedCommittedLineChangeRealBrowserCheck(input: 
 	repository.runGit(["add", "committed-lines.txt"], { workingDirectoryPath: worktreePath });
 	const dirtyCell = card.locator('[data-task-card-summary-cell="dirty"]').first();
 	await observeUntil(async () => /1 file.*\+30.*-3/.test((await dirtyCell.textContent()) ?? ""), "dirty 编辑实时更新");
-	expect(await indicator.textContent()).toBe("已提交 +4 −1");
+	expect(await indicator.textContent()).toBe("+4 −1");
 	await page.goto(`${webUiOrigin}/${workspaceId}?task=${taskId}`);
 	const focusIndicators = page.locator("[data-task-retained-committed-line-change-indicator]");
 	await observeUntil(
-		async () => (await focusIndicators.allTextContents()).filter((text) => text === "已提交 +4 −1").length >= 2,
+		async () => (await focusIndicators.allTextContents()).filter((text) => text === "+4 −1").length >= 2,
 		"Focus 卡片与顶栏累计一致",
 	);
 	await input.restartRuntime();
 	await page.reload();
 	await observeUntil(async () => (await input.readHistory()).summary.additions === 4, "新 runtime 读取持久统计");
 	await observeUntil(
-		async () => (await focusIndicators.allTextContents()).includes("已提交 +4 −1"),
+		async () => (await focusIndicators.allTextContents()).includes("+4 −1"),
 		"重启后 WebSocket 恢复累计",
 	);
 	await presetViewingSystemPreferencesForThisBrowserTab(page, {

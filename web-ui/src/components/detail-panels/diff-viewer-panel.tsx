@@ -1,7 +1,8 @@
-import { ChevronDown, ChevronRight, Command, CornerDownLeft, MessageSquare, X } from "lucide-react";
+import { Binary, ChevronDown, ChevronRight, Command, CornerDownLeft, MessageSquare, X } from "lucide-react";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
+import { FileChangeStatusIcon } from "@/components/detail-panels/file-tree-panel";
 import {
 	buildDisplayItems,
 	buildHighlightedRowMap,
@@ -15,6 +16,7 @@ import {
 	useIncrementalExpand,
 } from "@/components/shared/diff-renderer";
 import { Button } from "@/components/ui/button";
+import { Tooltip } from "@/components/ui/tooltip";
 import type { RuntimeWorkspaceFileChange } from "@/runtime/types";
 import { buildFileTree } from "@/utils/file-tree";
 import { isBinaryFilePath } from "@/utils/is-binary-file-path";
@@ -22,6 +24,7 @@ import { isMacPlatform } from "@/utils/platform";
 
 interface FileDiffGroup {
 	path: string;
+	status?: string;
 	entries: Array<{
 		id: string;
 		isBinary: boolean;
@@ -536,6 +539,7 @@ export function DiffViewerPanel({
 		return (workspaceFiles ?? []).map((file, index) => ({
 			id: `workspace-${file.path}-${index}`,
 			path: file.path,
+			status: file.status,
 			isBinary: isBinaryFilePath(file.path),
 			contentOmittedForSize: file.contentOmittedForSize ?? false,
 			oldText: file.oldText,
@@ -557,6 +561,7 @@ export function DiffViewerPanel({
 			if (!group) {
 				group = {
 					path: entry.path,
+					status: entry.status,
 					entries: [],
 					added: 0,
 					removed: 0,
@@ -886,14 +891,23 @@ export function DiffViewerPanel({
 										}}
 									>
 										{isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+										<FileChangeStatusIcon status={group.status} size={13} />
 										<span className="truncate" title={group.path} style={{ flex: "1 1 auto", minWidth: 0 }}>
 											{truncatePathMiddle(group.path)}
 										</span>
-										<span style={{ flexShrink: 0 }}>
+										<span className="inline-flex items-center gap-1" style={{ flexShrink: 0 }}>
 											<span className="text-status-green">+{group.added}</span>{" "}
 											<span className="text-status-red">-{group.removed}</span>
 											{group.added === 0 && group.removed === 0 && hasBinaryEntry ? (
-												<span className="ml-2 text-text-tertiary">Binary</span>
+												<Tooltip content="Binary file" side="top">
+													<span
+														role="img"
+														aria-label="Binary"
+														className="ml-1 inline-flex items-center text-text-tertiary"
+													>
+														<Binary size={12} aria-hidden="true" />
+													</span>
+												</Tooltip>
 											) : null}
 										</span>
 									</button>

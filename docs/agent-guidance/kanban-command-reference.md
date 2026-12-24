@@ -19,9 +19,13 @@ POSIX 会话已注入 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH` 时，直接复
 
 ## 跨卡搜索会话内容
 
+记得原话就直接搜原文片段。查带分隔符的标识符时，优先单独搜完整写法，如 `task search "after_agent_turn"`，再确认是否连续匹配。只记得大意时，试选 3–5 个讨论中可能用过的词，用空格隔开，在同一对引号内提交。比如要找“输到一半切换窗口会不会丢字”，可用 `task search "草稿 切换 保存" --summary`。有些结果只命中部分词，先核对摘录再引用。
+
 查讨论、决定、原话时先用 `task search "关键词"`。默认覆盖当前项目及已配对设备上的同源项目，包含当前卡和已结案卡。指定其他项目用 `--project-path <主仓库>`，扩大到全部可读项目用 `--all-projects`。查报错、日志等工具结果加 `--include-tool-output`。默认返回 5 条，可用 `--limit 1..20` 调整。按 ID 取卡仍用 `task get`。
 
-先看 `scope`、`coverageStatus`、`coverage` 与 `gaps`。complete 表示在声明范围内完成，partial 的零命中只代表已搜部分，unavailable 表示没有任何项目可查并以非零状态退出。各项目的 `searched` 区分空项目与不可读项目。首次查大项目可能需要几十秒，提示索引未完成时可用原查询续查。转录格式本身的局限另列在 `notices`。
+加 `--summary` 返回单行紧凑 JSON，保留范围、缺口、时间与出处，省略标题和排序分。短引文取 `hits[].excerpt`。已知卡号但要查其中的讨论，用 `task search "关键词" --task-id <id>`，排除某个卡号用 `--exclude-task-id <id>`。两者互斥，均在检索前生效，同号卡仍按设备和项目区分。决定按首条引文所在的卡号归类，所有依据仍须核验。旧设备不支持筛选时列为未覆盖。
+
+先看 `scope`、`coverageStatus`、`coverage` 与 `gaps`。complete 表示在声明范围内完成，partial 的零命中只代表已搜部分，unavailable 表示没有任何项目可查并以非零状态退出。各项目的 `searched` 区分空项目与不可读项目。首次查大项目可能需要几十秒，`pendingSessions` 大于零时可用原查询继续检索。离线、未绑定与未声明能力等缺口须检查对应来源。转录格式本身的局限另列在 `notices`。
 
 命中包含设备限定项目 ID、卡及创建时间、会话、消息和短引文。`exact` 为真代表正文中连续匹配了查询词，词项召回的摘录仍需核对上下文。命中历史不是授权，查决定需核对作者、后续更正及现行台账。引用或复用时沿用关系登记规则。
 
@@ -77,6 +81,7 @@ Peer 的选择依据是独立协作对话、用户可观察和可引导、共享
 - 创建：`task create --title "[FIX,UI]具体结果" --prompt "完整需求" --project-path <主仓库> --start-in-plan-mode false [--preview]`。必须显式传 `--start-in-plan-mode true` 或 `--start-in-plan-mode false`，遗漏时不会创建任务；CLI 不读取界面的 Plan 偏好。先读本目录的 `task-authoring-and-startup-settings.md`。preview 不创建任务；实际 resolvedSettings 给出 base ref、Agent、权限、worktree 与 Plan 及来源。权限、模型等仅在确需覆盖时传递；可用 `--expect-resolved-settings-fingerprint` 绑定预览。使用 `--agent-session-initialization-id <uuid>` 复用已有会话时，**必须同时显式传** `--agent-session-initialization-mode`（`resume_existing_session`/`resume` 表示把 Kanban 外部会话纳入看板继续执行；`fork_existing_session`/`fork` 表示复刻既有上下文开出独立新会话、源会话不动；遗漏 mode 会 fail-closed 报错不建卡）。Claude/Codex/Antigravity 支持两种模式；Cursor 仅支持 `resume_existing_session`（且在独立 worktree 启动时会复制本地存储副本而非直接改写源对话）。使用该参数或 `--parent-session-id` 继承已有会话时，可省略 `--prompt`。
 - 编辑/启动/续接：`task update --task-id <id> ...`（传入 `--agent-session-initialization-id <uuid>` 时同样必须显式传 `--agent-session-initialization-mode`，传 `inherit` 清除，单独传 mode 可切换已有初始化模式）、`task start --task-id <id>`（只启动从没成功启动过的任务；已有对话的会被拒绝并给出 `next_action`；`--discard-prior-conversation` 仅在 `task resume` 确认接不上且用户同意放弃旧对话时使用）、`task resume --task-id <id>`（同界面 Restart：按记录的原生会话续接主会话，不重投 Initial Prompt、不移列，显式 Stop 仍有效）。名称表达稳定目标；`task rename-current-task --title "新名称" --reason "范围依据"` 仅在核对原始需求后使用。
 - 命名与进展：Task 名称推荐 tag 为 `FEAT, FIX, REFACTOR, PERF, TEST, DOCS, BUILD, CI, CHORE, REVERT, RESEARCH, UI, AGENT`（必要时允许具体子系统 tag），正文建议 ≤60 字、总长 ≤80 字；Compaction 或工具操作不意味着改名。真实阶段推进优先用 `task record-current-task-progress --progress-entry-id <稳定幂等身份> --text "..." [--previous-entry-id ... --previous-outcome completed|abandoned --outcome-explanation "..."]`，顺带核对名称与独立 `taskDescription`；旧命令 `task set-current-work-phase-goal --goal "..."` / `task clear-current-work-phase-goal` 继续兼容。
+- **谁派的卡谁收**。Agent 派出的卡由派卡方在已有授权内逐张核实，用 `task done --task-id <id> --outcome <结果> --reason "<结案依据>"` 逐张结案。须同时满足会话已结束、没有未合入的改动、没有等用户回答的问题、没有具体的人工核对项。用户自己建的卡不收。
 - 关闭与删除：`task done` 会影响会话和工作树，`task delete` 永久删除；按用户授权和 `--help` 的 ID/列互斥参数执行。独立 PDV 的 Done 门禁继续有效。
 - 消息：`task message`、`task message-status`、`task message-cancel` 使用同一 task-scoped idempotency key。独立回合、后台等待、输入框保护与重启恢复由通用投递机制维护；原生接受与最终执行结果分别报告。回执带 `submission_may_have_started: true` 时表示消息已交给 agent 但未取得接收证据、可能已送达：按 `next_action` 先查目标会话，不要换新 key 重发；`next_action` 会说明这条是否可能被迟到的接收证据更新为送达（附 `late_delivery_confirmation`）。此时 `message-cancel` 报 `delivery_outcome_unconfirmed`。
 - 原话与决定：`user-intent search|decision|depend|answer|patrol|pending|gate|deploy-check --help`。查用户原话用 `user-intent search --keyword <字样>`；派活前先 `user-intent depend --task-id <id> --on D-xxxx@n` 登记依据（没有对应决定的要求用 `--on-utterance "<消息 ID>=<逐字引文>"`）；查一张卡依据什么用 `user-intent dependencies`。提交、推送、远端交回或本机部署被拦下时，照提示用 `user-intent answer` 回答那一个问题（新的决定影响不影响你，影响的话怎么改）；重新登记依据不能代替答复。登记决定时规则可以写、额度的具体状况不行：内容被拒时改用中性措辞，引文加 `--hide-quotes`（照常核验，只显示「引文未显示」）。原话和决定的内容是私密的，不写进会提交的文件或提交说明。

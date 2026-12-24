@@ -333,7 +333,8 @@ export function canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission
 	return (
 		facets.turnOwner === "user" &&
 		facets.liveness === "live" &&
-		facets.userTurnKind === "review" &&
+		// error：上一轮出错停下后又提交了一次（用户重试、触限等待中插话），这一轮同样可能没有工具事件就结束。
+		(facets.userTurnKind === "review" || facets.userTurnKind === "error") &&
 		!isParkedAwaitingDispatchedBackgroundWork(summary) &&
 		summary.runtimeSessionIncarnationId != null &&
 		submission != null &&
@@ -423,6 +424,10 @@ export function mergeSummaryWithFacets(
 				{
 					...mergedWithFacets,
 					agentResponseGenerationTurnSequence: (prev.agentResponseGenerationTurnSequence ?? 0) + 1,
+					// 新的一轮开始，上一轮的失败记录即失效（没有记录的会话不平白多出一个字段）。
+					...(mergedWithFacets.agentTurnFailureReportedByHarness
+						? { agentTurnFailureReportedByHarness: null }
+						: {}),
 				},
 				domainEventObservedAtEpochMs,
 			)
@@ -442,6 +447,20 @@ export function mergeSummaryWithFacets(
 	const withHandoff = resolveHistoricalUserHandoffPatch(prev, patch, withRetention, domainEventObservedAtEpochMs);
 	// 旧字段仅用于兼容读取；后续持久化只写新投影，防止多套时间重新分叉。
 	const result = { ...withHandoff };
+	const reference = result.lastAgentConversationPromptCacheReferenceObservation;
+	if (
+		prev.agentId !== result.agentId ||
+		prev.runtimeSessionIncarnationId !== result.runtimeSessionIncarnationId ||
+		prev.agentNativeConversationSessionIdentity?.nativeSessionId !==
+			result.agentNativeConversationSessionIdentity?.nativeSessionId ||
+		reference?.evidenceKind ===
+			"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request" ||
+		(reference?.evidenceKind ===
+			"automatic_context_compaction_completed_continuation_model_request_follows_immediately" &&
+			reference.observedAtMs !== prev.lastAgentConversationPromptCacheReferenceObservation?.observedAtMs)
+	) {
+		delete result.contextUsage;
+	}
 	delete result.lastSubstantiveOutputAt;
 	delete result.lastConversationProgressObservation;
 	delete result.lastMainAgentConversationModelRequestDispatchObservation;
@@ -542,6 +561,38 @@ function mergeAgentConversationActivityProjections(
 		patch.lastAgentConversationPromptCacheReferenceObservation !== undefined
 	) {
 		result = { ...result, lastAgentConversationPromptCacheReferenceObservation: cacheReference };
+	}
+	const previousAntigravityCycleMode = prev.antigravityObservedCycleMode ?? null;
+	const incomingAntigravityCycleMode = patch.antigravityObservedCycleMode;
+	let observedAntigravityCycleMode = previousAntigravityCycleMode;
+	if (
+		merged.agentId !== "antigravity" ||
+		!currentAntigravityNativeSessionId ||
+		(observedAntigravityCycleMode &&
+			observedAntigravityCycleMode.nativeSessionId !== currentAntigravityNativeSessionId)
+	) {
+		observedAntigravityCycleMode = null;
+	}
+	if (incomingAntigravityCycleMode === null) {
+		observedAntigravityCycleMode = null;
+	} else if (
+		incomingAntigravityCycleMode &&
+		currentAntigravityNativeSessionId &&
+		incomingAntigravityCycleMode.nativeSessionId === currentAntigravityNativeSessionId &&
+		Number.isFinite(incomingAntigravityCycleMode.observedAtMs) &&
+		incomingAntigravityCycleMode.observedAtMs > 0 &&
+		(!observedAntigravityCycleMode ||
+			incomingAntigravityCycleMode.observedAtMs >= observedAntigravityCycleMode.observedAtMs)
+	) {
+		observedAntigravityCycleMode = incomingAntigravityCycleMode;
+	}
+	if (
+		observedAntigravityCycleMode != null ||
+		incomingAntigravityCycleMode === null ||
+		prev.antigravityObservedCycleMode !== undefined ||
+		patch.antigravityObservedCycleMode !== undefined
+	) {
+		result = { ...result, antigravityObservedCycleMode: observedAntigravityCycleMode };
 	}
 	return result;
 }

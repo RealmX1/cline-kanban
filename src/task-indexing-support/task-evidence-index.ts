@@ -285,6 +285,11 @@ export class TaskEvidenceIndex {
 	close() {
 		this.db.close();
 	}
+	get sizeBytes(): number {
+		return (
+			Number(this.db.pragma("page_count", { simple: true })) * Number(this.db.pragma("page_size", { simple: true }))
+		);
+	}
 	remove(owner: string) {
 		this.db.prepare("DELETE FROM passages WHERE owner=?").run(owner);
 		this.revisions.delete(owner);
@@ -316,7 +321,12 @@ export class TaskEvidenceIndex {
 		})();
 		this.revisions.set(owner, revision);
 	}
-	find({ query, limit, includeToolOutput }: EvidenceQuery, allowed: ReadonlySet<string>): EvidenceHit[] {
+	find({ query, limit, includeToolOutput, taskFilter }: EvidenceQuery, allowed: ReadonlySet<string>): EvidenceHit[] {
+		if (!allowed.size) return [];
+		// 热库可包含其他卡。单卡检索先在 SQLite 限定来源，尤其不要把短符号查询退化成全库正文回读。
+		const filterByOwner = taskFilter?.mode === "only";
+		const scope = filterByOwner ? " AND owner IN (SELECT value FROM json_each(?))" : "";
+		const params = filterByOwner ? [JSON.stringify([...allowed])] : [];
 		const keys = queryTerms(query);
 		const pattern = Array.from(keys)
 			.map((k) => `"${k}"`)
@@ -328,7 +338,7 @@ export class TaskEvidenceIndex {
 		const pool = Math.max(48, limit * 8);
 		const search = (exact: boolean) =>
 			this.db.prepare(`SELECT owner,source,body,${exact ? "-1.0 AS rank" : "rank"} FROM evidence
-			JOIN passages ON passages.rowid=evidence.rowid WHERE evidence MATCH ? ORDER BY overview, ${exact ? "occurred DESC" : "rank"}`);
+			JOIN passages ON passages.rowid=evidence.rowid WHERE evidence MATCH ? ${scope} ORDER BY overview, ${exact ? "occurred DESC" : "rank"}`);
 		const collect = (results: Iterable<unknown>, exact: boolean) => {
 			const rows = results as Iterable<{
 				owner: string;
@@ -377,15 +387,15 @@ export class TaskEvidenceIndex {
 		const literal = literalPattern(needle);
 		if (shortWord || /^\p{Script=Han}{1,2}$/u.test(needle)) {
 			// 短英文与数字必须是独立词，避免查询 AI 却被 main 淹没。汉字单字和双字也走倒排。
-			collect(search(true).iterate(pattern), true);
+			collect(search(true).iterate(pattern, ...params), true);
 		} else {
-			const match = literal ? "WHERE rowid IN (SELECT rowid FROM literals WHERE literals MATCH ?)" : "";
+			const match = literal ? "rowid IN (SELECT rowid FROM literals WHERE literals MATCH ?)" : "1";
 			const select = this.db.prepare(
-				`SELECT owner,source,body,-1.0 AS rank FROM passages ${match} ORDER BY overview, occurred DESC`,
+				`SELECT owner,source,body,-1.0 AS rank FROM passages WHERE ${match}${scope} ORDER BY overview, occurred DESC`,
 			);
-			const rows = literal ? select.iterate(literal) : select.iterate();
+			const rows = literal ? select.iterate(literal, ...params) : select.iterate(...params);
 			collect(rows, true);
-			if (pattern && candidates.size < limit) collect(search(false).iterate(pattern), false);
+			if (pattern && candidates.size < limit) collect(search(false).iterate(pattern, ...params), false);
 		}
 		const hits: EvidenceHit[] = [];
 		const seen = new Set<string>();

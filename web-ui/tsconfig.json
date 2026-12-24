@@ -22,6 +22,7 @@
       "@runtime-agent-catalog": ["../src/core/agent-catalog.ts"],
       "@runtime-agent-session-transport-selection": ["../src/core/agent-session-transport-selection.ts"],
       "@runtime-agent-conversation-tool-call-display": ["../src/agent-conversation/agent-conversation-tool-call-display.ts"],
+      "@runtime-spoken-form": ["../src/notifications/notification-speech-technical-text-to-spoken-form.ts"],
       "@runtime-agent-conversation-timeline-grouping": ["../src/agent-conversation/agent-conversation-timeline-grouping.ts"],
       "@runtime-task-editor-creation-submission-contract": ["../src/core/task-editor-creation-submission-contract.ts"],
       "@runtime-agent-session-pty-host-diagnostics-contract": ["../src/core/agent-session-pty-host-diagnostics-contract.ts"],

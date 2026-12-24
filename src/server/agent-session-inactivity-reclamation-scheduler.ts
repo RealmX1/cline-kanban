@@ -10,6 +10,7 @@
 //     该会话此刻是否仍处于计时态。任一不匹配一律置 superseded 并放弃回收——宁可漏回收，绝不误杀一个
 //     已经继续跑起来的会话。
 import { readAgentSessionUserTurnIdleProcessRetentionDurationMinutes } from "../config/runtime-config";
+import { isAgentWaitingToSelfResumeAfterUsageLimit } from "../core/agent-turn-failure-reported-by-harness";
 import type { RuntimeAgentSessionReclamationOutcome, RuntimeTaskSessionSummary } from "../core/api-contract";
 import {
 	isAgentSessionRuntimeReclamationDue,
@@ -151,6 +152,7 @@ export function createAgentSessionInactivityReclamationScheduler(
 	// 单次扫描可能跨越多个 await（读账本、执行回收），必须防止 tick 重入把同一条记录回收两次。
 	let inFlightSweep: Promise<AgentSessionReclamationSweepResult> | null = null;
 	const nativeTurnRecheckDeferredLastLoggedAtByRecordKey = new Map<string, number>();
+	const usageLimitDeferredLoggedAtMsByRecordId = new Map<string, number>();
 
 	const supersedeStaleRecord = async (
 		workspaceId: string,
@@ -195,6 +197,11 @@ export function createAgentSessionInactivityReclamationScheduler(
 				}`,
 			);
 		}
+	};
+
+	const isWaitingToSelfResumeAfterUsageLimit = (workspaceId: string, taskId: string): boolean => {
+		const summary = options.getTaskSessionSummary(workspaceId, taskId);
+		return summary !== null && isAgentWaitingToSelfResumeAfterUsageLimit(summary, now());
 	};
 
 	const readReanchoredSameTurnStoppedAt = (
@@ -275,6 +282,18 @@ export function createAgentSessionInactivityReclamationScheduler(
 			);
 			return;
 		}
+		// Claude 触限后留在原会话里等限制解除，杀掉它就没人继续了。只跳过、不改期限：每轮扫描都会按保留时长把期限算回去。
+		if (isWaitingToSelfResumeAfterUsageLimit(workspaceId, record.taskId)) {
+			const lastLoggedAt = usageLimitDeferredLoggedAtMsByRecordId.get(record.recordId);
+			if (lastLoggedAt === undefined || nowMs - lastLoggedAt >= NATIVE_TURN_RECHECK_DEFERRED_LOG_INTERVAL_MS) {
+				usageLimitDeferredLoggedAtMsByRecordId.set(record.recordId, nowMs);
+				logAgentSessionRetentionInfo(
+					`usage-limit-self-resume-reclamation-deferred workspaceId=${workspaceId} taskId=${record.taskId} recoveryCondition=next_agent_turn_or_maximum_wait_elapsed`,
+				);
+			}
+			return;
+		}
+		usageLimitDeferredLoggedAtMsByRecordId.delete(record.recordId);
 		const requiresRetention = await (
 			options.hasBackgroundAgentExecutionRequiringRetention ??
 			hasSessionOwnedBackgroundAgentExecutionRequiringRetention
@@ -373,6 +392,7 @@ export function createAgentSessionInactivityReclamationScheduler(
 			const deferredSynchronously =
 				!stale &&
 				(options.isIdleContextCompactionInFlight?.(workspaceId, record.taskId) === true ||
+					isWaitingToSelfResumeAfterUsageLimit(workspaceId, record.taskId) ||
 					options.isSessionStillEligibleForScheduledReclamationSynchronously?.(workspaceId, record) === false);
 			if (!stale && !deferredSynchronously) return false;
 			await revertOrSupersedeRecordForAbortedAttempt(reason, undoPendingUserDecisionMarking);
@@ -459,6 +479,15 @@ export function createAgentSessionInactivityReclamationScheduler(
 				`idle-retention-policy-read-failed recoveryCondition=next_sweep reason=${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
+		// 保护期内就恢复或结束的会话不会再走到回收那一步，它们的限频记录在这里清掉。
+		const liveRecordIds = new Set(
+			Object.values(recordsByWorkspaceId)
+				.flat()
+				.filter((record) => isLiveAgentSessionReclamationState(record.reclamationState))
+				.map((record) => record.recordId),
+		);
+		for (const recordId of usageLimitDeferredLoggedAtMsByRecordId.keys())
+			if (!liveRecordIds.has(recordId)) usageLimitDeferredLoggedAtMsByRecordId.delete(recordId);
 		for (const [workspaceId, records] of Object.entries(recordsByWorkspaceId)) {
 			for (const observedRecord of records) {
 				let record = observedRecord;

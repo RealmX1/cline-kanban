@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { createTRPCProxyClient, httpBatchLink } from "@trpc/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { type CockpitAction, cockpitItemSchema, cockpitListSchema } from "../../src/core/api-contract";
 import {
 	collectKanbanCliInvocationEnvironmentActorClaims,
 	encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
@@ -25,10 +26,18 @@ import {
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
 } from "../../src/core/peer-kanban-instance-access-contract";
 import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../../src/core/peer-kanban-instance-state-stream-contract";
+import {
+	AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION,
+	buildAgentRaisedPendingUserDecisionAnswerDeliveryIdempotencyKey,
+	type PersistedAgentRaisedPendingUserDecision,
+} from "../../src/state/agent-raised-pending-user-decision-store";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
-import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
+import {
+	judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline,
+	waitForConditionWithinLoadSensitiveTwoTierDeadline,
+} from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { startLoopbackTunnel } from "../utilities/loopback-tunnel";
 import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
@@ -75,6 +84,7 @@ async function findFreeLoopbackPort(): Promise<number> {
 interface CliResult {
 	exitCode: number | null;
 	json: Record<string, unknown>;
+	lineCount: number;
 }
 
 interface IsolatedInstance {
@@ -90,7 +100,7 @@ interface IsolatedInstance {
 	restartRuntime: () => Promise<void>;
 }
 
-async function startIsolatedInstance(packagedCli?: string): Promise<IsolatedInstance> {
+async function startIsolatedInstance(packagedCli?: string, captureInput = false): Promise<IsolatedInstance> {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	const repository = fixture.createNonBareRepository({
 		repositoryDirectoryName: SHARED_PROJECT_DIRECTORY_NAME,
@@ -107,7 +117,13 @@ async function startIsolatedInstance(packagedCli?: string): Promise<IsolatedInst
 	await mkdir(fakeAgentDirectory);
 	await writeFile(
 		join(fakeAgentDirectory, "claude"),
-		`${nodeScriptHeader()}\nif(process.argv.includes('--version')){process.stdout.write('2.1.20 (Claude Code)\\n');process.exit(0)}process.stdout.write('隔离 Agent 已就绪\\n');process.stdin.resume();setInterval(()=>{},1000)\n`,
+		`${nodeScriptHeader()}\nif(process.argv.includes('--version')){process.stdout.write('2.1.20 (Claude Code)\\n');process.exit(0)}${
+			captureInput
+				? String.raw`process.stdin.setRawMode(true);
+ process.stdout.write('Claude Code\r\n────────────────────────────────────────\r\n❯\u00a0\x1b[7mT\x1b[27;2mry "explain this code"\x1b[22m\r\n────────────────────────────────────────\x1b[1A\r\x1b[2C');
+ process.stdin.on("data",data=>require("node:fs").appendFileSync(require("node:path").join(process.env.HOME,"fixture-input"),data));`
+				: "process.stdout.write('隔离 Agent 已就绪\\n');"
+		}process.stdin.resume();setInterval(()=>{},1000)\n`,
 	);
 	await chmod(join(fakeAgentDirectory, "claude"), 0o755);
 	const environment = fixture.createIsolatedChildProcessEnvironment();
@@ -168,7 +184,11 @@ async function startIsolatedInstance(packagedCli?: string): Promise<IsolatedInst
 	): Promise<CliResult> => {
 		const { exitCode, stdout, stderr } = await runCli(args, extraEnvironment);
 		try {
-			return { exitCode, json: JSON.parse(stdout) as Record<string, unknown> };
+			return {
+				exitCode,
+				json: JSON.parse(stdout) as Record<string, unknown>,
+				lineCount: stdout.trim().split("\n").length,
+			};
 		} catch {
 			throw new Error(`CLI 输出不是 JSON：kanban ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
 		}
@@ -265,6 +285,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	const droppedResponses: string[] = [];
 	const calls: string[] = [];
 	const interrupt = new Set<string>();
+	const faults = { legacy: false, offline: false, holdNextWait: false };
 	const server = createHttpServer((request, response) => {
 		const chunks: Buffer[] = [];
 		request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -272,7 +293,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 			void (async () => {
 				const procedurePath = new URL(request.url ?? "/", "http://proxy").pathname.replace("/api/trpc/", "");
 				calls.push(procedurePath);
-				if (interrupt.delete(procedurePath)) {
+				if (faults.offline || interrupt.delete(procedurePath)) {
 					request.socket.destroy();
 					return;
 				}
@@ -281,12 +302,29 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 					if (value === undefined || ["host", "connection", "content-length"].includes(name)) continue;
 					headers[name] = Array.isArray(value) ? value.join(", ") : value;
 				}
+				const operation =
+					procedurePath === "cockpit.serve" ? JSON.parse(Buffer.concat(chunks).toString()).name : null;
+				// 暂挂下一次等待，排除所属端文件变化先唤醒的竞态。停用后由来访端中止连接。
+				if (faults.holdNextWait && operation === "waitForChange") {
+					faults.holdNextWait = false;
+					return;
+				}
+				const dropCockpit = operation && proceduresWhoseNextResponseIsDropped.delete(`cockpit.serve.${operation}`);
 				const upstream = await fetch(`${ingressBaseUrl}${request.url ?? "/"}`, {
 					method: request.method,
 					headers,
 					body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
 				});
-				const body = Buffer.from(await upstream.arrayBuffer());
+				let body = Buffer.from(await upstream.arrayBuffer());
+				if (faults.legacy && procedurePath === "peerInstanceAccess.handshakeWithOwningInstance") {
+					const envelope = JSON.parse(body.toString());
+					delete envelope.result.data.supportsCockpit;
+					body = Buffer.from(JSON.stringify(envelope));
+				}
+				if (dropCockpit) {
+					request.socket.destroy();
+					return;
+				}
 				if (proceduresWhoseNextResponseIsDropped.delete(procedurePath)) {
 					droppedResponses.push(procedurePath);
 					request.socket.destroy();
@@ -307,6 +345,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 		url: `http://127.0.0.1:${address.port}`,
 		calls,
 		interrupt,
+		faults,
 		dropNextResponseOf: (procedurePath: string) => proceduresWhoseNextResponseIsDropped.add(procedurePath),
 		droppedResponses,
 	};
@@ -319,7 +358,7 @@ async function pairForScenario(
 	visitor: IsolatedInstance,
 	options: {
 		accessorDisplayName: string;
-		permissionLevel: "read" | "operate";
+		permissionLevel: "read" | "operate" | "act_as_user";
 		acceptsNewTasks?: boolean;
 		dropReceipts?: boolean;
 	},
@@ -374,6 +413,531 @@ describe(
 		}),
 	},
 	() => {
+		it("驾驶舱真实配对：只在所属端回答、查回执与收录，缺端不影响本机", async (context) => {
+			const packaged = process.env.KANBAN_COCKPIT_PACKAGED_CLI_PATH;
+			const [a, b] = await Promise.all([
+				startIsolatedInstance(packaged, true),
+				startIsolatedInstance(packaged, true),
+			]);
+			const origin = (instance: IsolatedInstance) => `http://127.0.0.1:${instance.runtimePort}`;
+			const runtime = (instance: IsolatedInstance) => join(instance.isolatedHomeDirectoryPath, ".cline", "kanban");
+			const workspaceId = SHARED_PROJECT_DIRECTORY_NAME;
+			const port = async (instance: IsolatedInstance) => {
+				const url = origin(instance);
+				const headers = { origin: url, referer: `${url}/` };
+				const status = await fetch(`${url}/api/passcode/status`, { headers });
+				const cookie = status.headers.get("set-cookie")?.split(";")[0];
+				assert(cookie);
+				const session = { ...headers, cookie, "content-type": "application/json" };
+				const nonce = await fetch(`${url}/api/trpc/runtime.issueKanbanWebUiPageLoadRequestOriginNonce`, {
+					method: "POST",
+					headers: session,
+				});
+				const token = (
+					(await nonce.json()) as { result: { data: { kanbanWebUiPageLoadIssuedRequestOriginNonce: string } } }
+				).result.data.kanbanWebUiPageLoadIssuedRequestOriginNonce;
+				return createTRPCProxyClient<RuntimeAppRouter>({
+					links: [
+						httpBatchLink({
+							url: `${url}/api/trpc`,
+							headers: { ...session, [KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]: token },
+						}),
+					],
+				});
+			};
+			const seed = async (instance: IsolatedInstance, questionMarkdown: string) => {
+				const args = ["--project-path", instance.repositoryPath];
+				const created = await instance.cli(
+					"task",
+					"create",
+					...args,
+					"--title",
+					questionMarkdown,
+					"--prompt",
+					"合成问题",
+					"--start-in-plan-mode",
+					"false",
+					"--agent-id",
+					"claude",
+				);
+				expect(created.json.ok).toBe(true);
+				const taskId = String((created.json.task as { id: string }).id);
+				expect((await instance.cli("task", "start", ...args, "--task-id", taskId)).json.ok).toBe(true);
+				const client = createTRPCProxyClient<RuntimeAppRouter>({
+					links: [
+						httpBatchLink({
+							url: `${origin(instance)}/api/trpc`,
+							headers: { "x-kanban-workspace-id": workspaceId },
+						}),
+					],
+				});
+				const state = await client.workspace.getState.query();
+				const card = state.board.columns.flatMap((c) => c.cards).find((c) => c.id === taskId);
+				const incarnation = state.sessions[taskId]?.runtimeSessionIncarnationId;
+				assert(card && incarnation);
+				const decisionId = randomUUID(),
+					now = Date.now();
+				const record: PersistedAgentRaisedPendingUserDecision = {
+					binding: { workspaceTaskId: taskId, taskCreatedAt: card.createdAt, conversationSessionId: taskId },
+					workspaceId,
+					taskId,
+					decisionId,
+					agentId: "claude",
+					sessionTransport: "pty_terminal",
+					decisionKind: "ordinary_user_question",
+					questionMarkdown,
+					options: [],
+					allowsFreeformAnswer: true,
+					askedAt: now,
+					graceDeadlineAt: null,
+					reclaimedAt: null,
+					originRuntimeSessionIncarnationId: incarnation,
+					originTurnSequence: 1,
+					sourceHarnessSignal: "fixture",
+					status: "pending",
+					supersededByDecisionId: null,
+					answer: null,
+					pendingAnswerDraft: null,
+					answerDeliveryState: "not_answered",
+					answerDeliveryIdempotencyKey:
+						buildAgentRaisedPendingUserDecisionAnswerDeliveryIdempotencyKey(decisionId),
+					lastAnswerDeliveryFailureReason: null,
+					createdAt: now,
+					updatedAt: now,
+					payloadSchemaVersion: AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION,
+				};
+				const path = join(runtime(instance), "workspaces", workspaceId, "agent-raised-pending-user-decisions.json");
+				const previous = JSON.parse(await readFile(path, "utf8").catch(() => "[]"));
+				const publish = async () => {
+					await writeFile(`${path}.tmp`, JSON.stringify([...previous, record]));
+					await rename(`${path}.tmp`, path);
+				};
+				return { record, publish };
+			};
+			const left = await port(a),
+				right = await port(b);
+			await left.peerInstanceAccess.setLocalInstanceDisplayName.mutate({ displayName: "画室" });
+			await right.peerInstanceAccess.setLocalInstanceDisplayName.mutate({ displayName: "印厂" });
+			const [first, second] = await Promise.all([seed(a, "封面用哪种颜色？"), seed(b, "内页用哪种纸？")]);
+			const {
+				owningInstanceId: owner,
+				proxy,
+				grantId,
+			} = await pairForScenario(b, a, {
+				accessorDisplayName: "画室",
+				permissionLevel: "act_as_user",
+				dropReceipts: true,
+			});
+			assert(proxy);
+			const { owningInstanceId: visitor } = await pairForScenario(a, b, {
+				accessorDisplayName: "印厂",
+				permissionLevel: "act_as_user",
+			});
+
+			const list = () =>
+				left.cockpit.forward.mutate({ owner, request: { name: "listItems", input: { refresh: true } } });
+			const remote = async () => {
+				const result = await list();
+				expect(result.status).toBe("ok");
+				assert(result.status === "ok");
+				return cockpitListSchema.parse(result.data);
+			};
+			await first.publish();
+			const initial = await remote();
+
+			const browser = packaged
+				? await (
+						createRequire(resolve("web-ui/package.json"))("playwright-core") as { chromium: BrowserType }
+					).chromium.launch({ headless: true })
+				: null;
+			try {
+				const desktop = await browser?.newContext({ viewport: { width: 1340, height: 800 } });
+				const page = await desktop?.newPage();
+				const shot = async (name: string) => {
+					const dir = process.env.KANBAN_COCKPIT_SCREENSHOTS;
+					if (dir && page) await page.screenshot({ path: join(dir, `${name}.png`) });
+				};
+				if (page) {
+					await page.goto(`${origin(a)}/?view=cockpit`);
+					await page.getByRole("heading", { name: first.record.questionMarkdown }).waitFor();
+				}
+				const waiting = left.cockpit.forward.mutate({
+					owner,
+					request: { name: "waitForChange", input: { generation: initial.generation } },
+				});
+				const start = Date.now();
+				await second.publish();
+				const notice = await waiting;
+				expect(notice.status).toBe("ok");
+				if (notice.status === "ok") expect(notice.data).not.toEqual(initial.generation);
+				if (page) {
+					await page.getByRole("button", { name: /内页用哪种纸/ }).waitFor();
+					await page.getByRole("button", { name: /等你决定.*2/ }).waitFor();
+				}
+				const addedMs = Date.now() - start;
+				await context.annotate(`新题可见耗时 ${addedMs} ms`);
+				await shot("inbox");
+				const local = await left.cockpit.listItems.mutate({ refresh: true });
+				const other = await remote();
+				expect(local.counts.pending).toBe(1);
+				expect(other.counts.pending).toBe(1);
+				const row = other.rows[0];
+				assert(row);
+				const detail = async () => {
+					const result = await left.cockpit.forward.mutate({
+						owner,
+						request: { name: "getItem", input: { itemId: row.itemId } },
+					});
+					assert(result.status === "ok");
+					return cockpitItemSchema.parse(result.data);
+				};
+				let item = await detail();
+				expect(item.capabilities).toContain("answer");
+				const action = (text: string): Extract<CockpitAction, { kind: "answer" }> => ({
+					kind: "answer",
+					itemId: item.itemId,
+					requestId: randomUUID(),
+					occurrenceId: item.occurrenceId,
+					questionId: item.questionId ?? "",
+					expectedRevision: item.revision,
+					expectedHandlingVersion: item.handlingVersion,
+					channel: "cockpit",
+					orderedQuestionAnswers: [
+						{
+							decisionQuestionId: item.orderedQuestions[0]?.decisionQuestionId ?? "",
+							selectedOptionIds: [],
+							freeformText: text,
+						},
+					],
+				});
+				const post = (input: CockpitAction) =>
+					left.cockpit.forward.mutate({ owner, request: { name: "handleItem", input } });
+				const check = (input: CockpitAction) =>
+					left.cockpit.forward.mutate({
+						owner,
+						request: { name: "getHandlingResult", input: { itemId: item.itemId, requestId: input.requestId } },
+					});
+				expect((await post({ ...action("试写"), expectedRevision: "old" })).status).toBe("conflict");
+				expect(await left.cockpit.listRecentHandlingRequests.mutate()).toEqual([]);
+				let answer = action("cotton-paper");
+				if (page) {
+					await page.getByRole("button", { name: /内页用哪种纸/ }).click();
+					await page.getByRole("heading", { name: second.record.questionMarkdown }).waitFor();
+					await page.locator("article textarea").first().fill("previous-answer");
+					let edited = false;
+					await page.route("**/api/trpc/cockpit.forward**", async (route) => {
+						if (!edited && route.request().postDataJSON()?.request?.name === "handleItem") {
+							edited = true;
+							second.record.questionMarkdown = "新版内页用哪种纸？";
+							await second.publish();
+						}
+						await route.continue();
+					});
+					await page.getByRole("button", { name: "提交回答", exact: true }).click();
+					await page.getByText("问题已更新，请核对新问题。").first().waitFor();
+					await page.getByRole("heading", { name: "新版内页用哪种纸？" }).waitFor();
+					expect(await page.locator("article textarea").first().inputValue()).toBe("");
+					expect(await right.cockpit.listRecentHandlingRequests.mutate()).toEqual([]);
+					await shot("revised");
+					item = await detail();
+					await page.locator("article textarea").first().fill("cotton-paper");
+					await shot("answer");
+				}
+				proxy.dropNextResponseOf("cockpit.serve.handleItem");
+				const time = Date.now();
+				const submitted = page
+					? (async () => {
+							const response = page.waitForResponse(
+								(r) =>
+									r.url().includes("cockpit.forward") &&
+									r.request().postDataJSON()?.request?.name === "handleItem",
+							);
+							await page.getByRole("button", { name: "提交回答", exact: true }).click();
+							const reply = await response;
+							answer = reply.request().postDataJSON().request.input;
+							return (await reply.json()).result.data;
+						})()
+					: post(answer);
+				if (page) await page.getByRole("button", { name: /等你决定.*1/ }).waitFor();
+				const handledMs = Date.now() - time;
+				if (page)
+					for (const [description, elapsed] of Object.entries({ 新题: addedMs, 回答: handledMs }))
+						await judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline(
+							context,
+							{
+								waitedForDescription: `驾驶舱收到对端${description}`,
+								softDeadlineMsExpectedOnUncontendedHost: 3000,
+								hardDeadlineMsOnlyExplainedByRealHangOrRegression: 12000,
+							},
+							elapsed,
+						);
+				await context.annotate(`处理后更新耗时 ${handledMs} ms`);
+				const artifacts = process.env.KANBAN_COCKPIT_SCREENSHOTS;
+				if (page && artifacts)
+					await writeFile(join(artifacts, "latency.json"), JSON.stringify({ addedMs, handledMs }));
+				expect((await submitted).status).toBe("unknown");
+				if (page) {
+					await page
+						.getByText(/提交结果未知/)
+						.first()
+						.waitFor();
+					await shot("unknown");
+					proxy.faults.offline = true;
+					await page.getByRole("button", { name: "刷新", exact: true }).click();
+					await page.getByRole("alert").filter({ hasText: "连接中断" }).waitFor();
+					await page
+						.getByText(/印厂.*结果未知/)
+						.first()
+						.waitFor();
+					await shot("disconnected");
+					await page.getByRole("alert").getByRole("button", { name: "先不看这台" }).click();
+					await page.getByRole("alert").filter({ hasText: "连接中断" }).waitFor({ state: "hidden" });
+					expect((await left.cockpit.devices.mutate()).peers[0]?.disabled).toBe(true);
+					expect((await list()).status).toBe("disabled");
+					await shot("disabled-unknown");
+					await page.getByRole("button", { name: /等你决定/ }).click();
+					await page.getByRole("heading", { name: first.record.questionMarkdown }).waitFor();
+					proxy.faults.offline = false;
+					await page.getByRole("button", { name: "核对处理结果" }).click();
+					await page
+						.getByText(/已核对回执/)
+						.first()
+						.waitFor();
+				}
+				if (!page) {
+					const previous = await remote();
+					proxy.faults.holdNextWait = true;
+					const { revision } = await left.cockpit.devices.mutate();
+					const wait = left.cockpit.waitForSources.mutate({
+						revision,
+						sources: [{ owner, generation: previous.generation }],
+					});
+					await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+						context,
+						{
+							waitedForDescription: "配对链路已收到只含对端的长等待",
+							softDeadlineMsExpectedOnUncontendedHost: 3000,
+							hardDeadlineMsOnlyExplainedByRealHangOrRegression: 12000,
+						},
+						() => !proxy.faults.holdNextWait,
+					);
+					await left.cockpit.setDevice.mutate({ owner, disabled: true });
+					expect(await wait).toMatchObject({ kind: "devices", directory: { peers: [{ disabled: true }] } });
+				}
+				expect((await list()).status).toBe("disabled");
+				const receipt = await check(answer);
+				expect(receipt).toMatchObject({
+					status: "ok",
+					data: { kind: "answer", result: "recorded", requestId: answer.requestId },
+				});
+				expect(await check(answer)).toMatchObject({
+					status: "ok",
+					data: { requestId: answer.requestId, result: "recorded" },
+				});
+				await left.cockpit.setDevice.mutate({ owner, disabled: false });
+				expect((await detail()).section).toBe("handled");
+				expect(
+					(await right.cockpit.listItems.mutate({ section: "handled", refresh: true })).rows.some(
+						(r) => r.itemId === item.itemId,
+					),
+				).toBe(true);
+				expect(await left.cockpit.listRecentHandlingRequests.mutate()).toEqual([]);
+				const utterances = (instance: IsolatedInstance) =>
+					readFile(
+						join(
+							instance.isolatedHomeDirectoryPath,
+							".cline",
+							"user-intent-records",
+							"browser-submissions.jsonl",
+						),
+						"utf8",
+					).catch(() => "");
+				const delivered = () =>
+					readFile(join(b.isolatedHomeDirectoryPath, "fixture-input"), "utf8").catch(() => "");
+
+				await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+					context,
+					{
+						waitedForDescription: "所属端接收答案和原话",
+						softDeadlineMsExpectedOnUncontendedHost: 5000,
+						hardDeadlineMsOnlyExplainedByRealHangOrRegression: 30000,
+					},
+					async () =>
+						(await delivered()).includes("cotton-paper") && (await utterances(b)).includes("cotton-paper"),
+				);
+				expect((await delivered()).split("cotton-paper")).toHaveLength(2);
+				expect(await utterances(a)).toBe("");
+				expect(JSON.parse((await utterances(b)).trim())).toMatchObject({
+					instanceId: owner,
+					openedFromInstanceId: visitor,
+				});
+				expect((await post(action("other"))).status).toBe("conflict");
+				const standalone = createTRPCProxyClient<RuntimeAppRouter>({
+					links: [httpBatchLink({ url: `${origin(a)}/api/trpc` })],
+				});
+				await expect(
+					standalone.cockpit.forward.mutate({ owner, request: { name: "listItems", input: {} } }),
+				).rejects.toMatchObject({ data: { code: "FORBIDDEN" } });
+				const race = await seed(b, "书脊需要留白吗？");
+				await race.publish();
+				const question = (await remote()).rows.find((r) => r.headline === race.record.questionMarkdown);
+				assert(question);
+				const target = await right.cockpit.getItem.mutate({ itemId: question.itemId });
+				assert(target?.questionId);
+				const reply = (text: string): CockpitAction => ({
+					...action(text),
+					itemId: target.itemId,
+					occurrenceId: target.occurrenceId,
+					questionId: target.questionId ?? "",
+					expectedHandlingVersion: target.handlingVersion,
+					expectedRevision: target.revision,
+				});
+				const [one, two] = await Promise.all([
+					post(reply("wide-margin")),
+					right.cockpit.handleItem.mutate(reply("narrow-margin")).then(
+						() => "ok",
+						(e) => e.data?.code,
+					),
+				]);
+				expect([one.status, two].filter((s) => s === "ok")).toHaveLength(1);
+				expect([one.status, two].some((s) => s === "conflict" || s === "CONFLICT")).toBe(true);
+				expect(
+					(await right.cockpit.listRecentHandlingRequests.mutate()).filter((r) => r.itemId === target.itemId),
+				).toHaveLength(1);
+				proxy.faults.legacy = true;
+				expect((await list()).status).toBe("old");
+				if (page) {
+					await page.goto(`${origin(a)}/?view=cockpit`);
+					await page
+						.getByText(/版本过旧/)
+						.first()
+						.waitFor();
+					await shot("old");
+					assert(browser);
+					const phone = await browser.newPage({ viewport: { width: 360, height: 740 } });
+					try {
+						await phone.goto(`${origin(a)}/?view=cockpit`);
+						await phone.getByRole("alert").filter({ hasText: "版本过旧" }).waitFor();
+						const board = await page.context().newPage();
+						await board.goto(origin(a));
+						await board
+							.getByRole("link", { name: /驾驶舱 ≥1/ })
+							.first()
+							.waitFor();
+						await page.getByRole("alert").getByRole("button", { name: "先不看这台" }).click();
+						await board.getByRole("link", { name: "驾驶舱 1", exact: true }).first().waitFor();
+						await board.close();
+						await phone.getByRole("alert").filter({ hasText: "版本过旧" }).waitFor({ state: "hidden" });
+						await phone.getByRole("button", { name: "清单", exact: true }).click();
+						await phone.getByRole("button", { name: /等你决定\s*1$/ }).waitFor();
+						await phone.getByRole("button", { name: "数据来源、回执与标注" }).last().click();
+						await phone.getByText("已停用").waitFor();
+						await phone.getByRole("button", { name: "恢复", exact: true }).scrollIntoViewIfNeeded();
+						if (artifacts)
+							await phone.screenshot({ path: join(artifacts, "disabled-mobile.png"), animations: "disabled" });
+						await phone.getByRole("button", { name: "恢复", exact: true }).click();
+						await page.getByRole("alert").filter({ hasText: "版本过旧" }).waitFor();
+					} finally {
+						await phone.close();
+					}
+				}
+				proxy.faults.legacy = false;
+				await right.peerInstanceAccess.setGrantPermissionLevel.mutate({
+					grantId,
+					permissionLevel: "read",
+					requireVerifiedWebUiPageLoadNonce: true,
+				});
+				expect((await list()).status).toBe("denied");
+				if (page) {
+					await page.reload();
+					await page
+						.getByText(/权限不足/)
+						.first()
+						.waitFor();
+					await shot("denied");
+				}
+				await right.peerInstanceAccess.setGrantPermissionLevel.mutate({
+					grantId,
+					permissionLevel: "act_as_user",
+					requireVerifiedWebUiPageLoadNonce: true,
+				});
+				proxy.faults.offline = true;
+				expect((await list()).status).toBe("offline");
+				expect((await left.cockpit.listItems.mutate({})).counts.pending).toBe(1);
+				if (page) {
+					await page.setViewportSize({ width: 360, height: 740 });
+					await page.goto(`${origin(a)}/?view=cockpit`);
+					await page.getByRole("alert").filter({ hasText: "连接中断" }).waitFor();
+					await page.getByRole("button", { name: "清单", exact: true }).click();
+					await page.getByRole("button", { name: /封面用哪种颜色/ }).waitFor();
+					expect(await page.locator("body").evaluate((body) => body.scrollWidth)).toBeLessThanOrEqual(360);
+					await shot("mobile");
+					proxy.faults.offline = false;
+					const restored = Date.now();
+					await page
+						.getByRole("alert")
+						.filter({ hasText: "连接中断" })
+						.waitFor({ state: "hidden", timeout: 60000 });
+					await page.getByRole("button", { name: /已处理.*2/ }).waitFor();
+					if (artifacts)
+						await writeFile(
+							join(artifacts, "latency.json"),
+							JSON.stringify({ addedMs, handledMs, reconnectedMs: Date.now() - restored }),
+						);
+					await shot("restored");
+					const oldCli = process.env.KANBAN_COCKPIT_PREVIOUS_CLI_PATH;
+					if (oldCli) {
+						const previous = await startIsolatedInstance(oldCli);
+						try {
+							await (await port(previous)).peerInstanceAccess.setLocalInstanceDisplayName.mutate({
+								displayName: "旧印厂",
+							});
+							const oldPair = await pairForScenario(previous, a, {
+								accessorDisplayName: "画室",
+								permissionLevel: "act_as_user",
+							});
+							expect(
+								(
+									await left.cockpit.forward.mutate({
+										owner: oldPair.owningInstanceId,
+										request: { name: "listItems", input: {} },
+									})
+								).status,
+							).toBe("old");
+							await page.reload();
+							await page
+								.getByText(/旧印厂.*版本过旧/)
+								.first()
+								.waitFor();
+							await shot("mixed");
+							await page
+								.getByRole("alert")
+								.filter({ hasText: "旧印厂" })
+								.getByRole("button", { name: "先不看这台" })
+								.click();
+							await page.getByRole("alert").filter({ hasText: "旧印厂" }).waitFor({ state: "hidden" });
+							await page.getByRole("button", { name: "清单", exact: true }).click();
+							await page.getByRole("button", { name: /等你决定\s*1$/ }).waitFor();
+							await page.getByRole("button", { name: /已处理.*2/ }).waitFor();
+							await shot("mixed-disabled");
+							await page.close();
+							await a.stopRuntimeTerminatingHostedSessions();
+							await a.restartRuntime();
+							const restarted = await port(a);
+							const visible = await restarted.cockpit.devices.mutate();
+							expect(visible.peers.find((p) => p.id === oldPair.owningInstanceId)?.disabled).toBe(true);
+							expect(visible.peers.find((p) => p.id === owner)?.disabled).toBe(false);
+						} finally {
+							await previous.stopRuntimeTerminatingHostedSessions();
+						}
+					}
+				}
+			} finally {
+				await browser?.close();
+				await Promise.all([a.stopRuntimeTerminatingHostedSessions(), b.stopRuntimeTerminatingHostedSessions()]);
+			}
+		});
+
 		it("跨实例原生可视化：双向只读、历史、关联资源、断连恢复和撤权", async () => {
 			const packaged = process.env.KANBAN_TASK_VISUALIZATION_PACKAGED_CLI_PATH;
 			const [left, right] = await Promise.all([startIsolatedInstance(packaged), startIsolatedInstance(packaged)]);
@@ -877,6 +1441,7 @@ describe(
 					owningInstanceAdvertisedAccess: {
 						grantedPermissionLevel: string;
 						acceptsNewTasksFromPeerInstances: boolean;
+						acceptsPeerFileTransfers: boolean;
 					} | null;
 				}>;
 			};
@@ -885,10 +1450,12 @@ describe(
 			expect(advertisedBeforeWebCreate.instances[0]?.owningInstanceAdvertisedAccess).toEqual({
 				grantedPermissionLevel: "operate",
 				acceptsNewTasksFromPeerInstances: true,
+				acceptsPeerFileTransfers: false,
 				releasesTasksToPeerInstances: false,
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
 				supportsTaskEvidenceSearch: true,
+				supportsTaskEvidenceFilter: true,
 				defaultAgentId: "claude",
 				installedAgentIds: expect.arrayContaining(["claude"]),
 			});
@@ -905,6 +1472,54 @@ describe(
 					}),
 				]),
 			});
+			const filtered = await accessor.cli(
+				"task",
+				"search",
+				"来访实例改的标题",
+				"--all-projects",
+				"--task-id",
+				owningTaskId,
+				"--summary",
+			);
+			expect(filtered.exitCode).toBe(0);
+			expect(filtered.lineCount).toBe(1);
+			expect(filtered.json).toMatchObject({
+				ok: true,
+				scope: "all_projects",
+				taskFilter: { mode: "only", taskId: owningTaskId },
+				hits: expect.arrayContaining([
+					expect.objectContaining({ taskId: owningTaskId, excerpt: expect.stringContaining("来访实例改的标题") }),
+				]),
+			});
+			const filteredHits = (filtered.json as { hits: Array<Record<string, unknown>> }).hits;
+			expect(
+				filteredHits.every((hit) => hit.taskId === owningTaskId && !("title" in hit) && !("score" in hit)),
+			).toBe(true);
+			const excluded = await accessor.cli(
+				"task",
+				"search",
+				"来访实例改的标题",
+				"--all-projects",
+				"--exclude-task-id",
+				owningTaskId,
+			);
+			expect(excluded.json).toMatchObject({ ok: true, taskFilter: { mode: "exclude", taskId: owningTaskId } });
+			expect(
+				(excluded.json as { hits: Array<{ taskId: string }> }).hits.some((hit) => hit.taskId === owningTaskId),
+			).toBe(false);
+			const conflict = await accessor.cli(
+				"task",
+				"search",
+				"证据",
+				"--task-id",
+				"abc12",
+				"--exclude-task-id",
+				"bcd23",
+				"--summary",
+			);
+			expect(conflict.exitCode).toBe(1);
+			expect(conflict.lineCount).toBe(1);
+			expect(conflict.json).toMatchObject({ ok: false, error: expect.stringContaining("互斥") });
 			const createFromWebUi = async (idempotencyKey: string) =>
 				(
 					(await (

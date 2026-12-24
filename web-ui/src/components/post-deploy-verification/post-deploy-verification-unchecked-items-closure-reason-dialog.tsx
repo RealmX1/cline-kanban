@@ -240,9 +240,12 @@ function ClosureDialogTaskEntrySection({
 				<span className="shrink-0 text-[11px] text-text-tertiary">
 					{uncheckedItemCount > 0
 						? `${uncheckedItemCount} 个未勾项`
-						: verificationStateUnavailableNotice
+						: verificationStateUnavailableNotice ||
+								taskEntry.runtimeReportedUncheckedChecklistItemsInvisibleToLocalReadModel
 							? "验证状态未知"
-							: "已全勾"}
+							: taskEntry.hasEmptyChecklist
+								? "无核对项"
+								: "已全勾"}
 				</span>
 			</div>
 			{isSelected ? (
@@ -261,7 +264,8 @@ function ClosureDialogTaskEntrySection({
 					) : null}
 					{uncheckedItemCount === 0 &&
 					!taskEntry.runtimeReportedUncheckedChecklistItemsInvisibleToLocalReadModel &&
-					!verificationStateUnavailableNotice ? (
+					!verificationStateUnavailableNotice &&
+					!taskEntry.hasEmptyChecklist ? (
 						<p className="m-0 text-[11px] text-status-green">全部核对项已勾选，将按「通过」结案。</p>
 					) : null}
 					{taskEntry.uncheckedChecklistItemsRequiringClosureReason.map((item) => (

@@ -13,19 +13,19 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
 import { runtimePostDeployVerificationAcknowledgementSchema } from "../core/api-contract";
+import {
+	hasPendingPostDeployVerificationItems,
+	isPostDeployVerificationTaskClosed,
+} from "../core/post-deploy-verification-task-closed-and-awaiting-verification-predicates";
 import { getKanbanRuntimeOrigin } from "../core/runtime-endpoint";
 import { getTaskColumnId } from "../core/task-board-mutations";
 import { resolveMainTaskConversationSessionSummaryForTaskId } from "../core/task-main-conversation-session-binding";
 import { analyzeLocalDeploymentExecutions } from "../deployment/local-deployment-execution";
 import {
-	isChecklistOfPostDeployVerificationTaskFullyChecked,
+	resolvePostDeployVerificationClosureProvableFromCurrentChecklist,
 	resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask,
 } from "../deployment/post-deploy-verification-closure-application";
 import { listPostDeployVerificationDeferredNaturalUsageObservationRecords } from "../deployment/post-deploy-verification-deferred-natural-usage-observation-records";
-import {
-	isPostDeployVerificationTaskAwaitingVerification,
-	isPostDeployVerificationTaskClosed,
-} from "../deployment/post-deploy-verification-deployment-group-task-assembly";
 import {
 	computeRequiredAcknowledgementsForColumn,
 	findActiveDeploymentGroupOfWorkspace,
@@ -92,11 +92,8 @@ function describeUncheckedChecklistItemsLackingClosureReason(
 	task: RuntimePostDeployVerificationTask,
 	closure: RuntimePostDeployVerificationDoneEntryClosureRequest | undefined,
 ): string | null {
-	if (isChecklistOfPostDeployVerificationTaskFullyChecked(task)) {
-		return null;
-	}
-	const resolution = resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask(task, closure);
-	if (resolution.uncheckedChecklistItemClosureReasonsCoverAllUncheckedItems) {
+	const resolution = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(task, closure);
+	if (resolution.postDeployVerificationClosureProvableFromCurrentChecklist) {
 		return null;
 	}
 	return `Checklist is not fully checked. Give a closure reason for each unchecked item (--closure-reason-for-all-unchecked-items <code> [--closure-reason-text <text>] or --closure-reasons-file <path>): ${resolution.uncheckedChecklistItemsMissingClosureReason
@@ -446,7 +443,7 @@ async function verificationSummary(input: { cwd: string; projectPath?: string })
 	);
 	// 没有活跃组时按空任务列表计数：输出形状与有组时完全一致（部署字段为 null、计数为 0），不另起一套字段名。
 	const activeGroupTasks = activeGroup?.tasks ?? [];
-	const tasksAwaitingVerification = activeGroupTasks.filter(isPostDeployVerificationTaskAwaitingVerification);
+	const tasksAwaitingVerification = activeGroupTasks.filter(hasPendingPostDeployVerificationItems);
 	const countAwaitingInZone = (zone: string): number =>
 		tasksAwaitingVerification.filter(
 			(task) =>
@@ -478,10 +475,16 @@ async function verificationSummary(input: { cwd: string; projectPath?: string })
 		pendingTasksNotYetDeployedOrUnattributableCount: countAwaitingInZone(
 			"task_commits_not_yet_deployed_or_task_unattributable",
 		),
-		// 结案（全勾通过 + 带原因结案）计数；passed 单列，带原因的不算「通过」。
+		// 结案总数包含无核对项，只有非空且全勾才算通过。
 		doneCount: closedTasks.length,
-		passedCount: closedTasks.filter((task) => task.verifiedAt !== null).length,
-		closedWithUncheckedItemsReasonedCount: closedTasks.filter((task) => task.verifiedAt === null).length,
+		closedWithoutChecklistItemsCount: closedTasks.filter((task) => task.checklist.length === 0).length,
+		passedCount: closedTasks.filter((task) => task.checklist.length > 0 && task.verifiedAt !== null).length,
+		closedWithUncheckedItemsReasonedCount: closedTasks.filter(
+			(task) =>
+				task.checklist.length > 0 &&
+				task.postDeployVerificationClosure?.postDeployVerificationClosureOutcome ===
+					"closed_into_done_with_unchecked_items_reasoned",
+		).length,
 		droppedCount,
 		tasksShippedInThisDeploymentCount,
 		noTasksShippedInThisDeployment: tasksShippedInThisDeploymentCount === 0,

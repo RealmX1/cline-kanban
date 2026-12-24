@@ -5,7 +5,7 @@ import {
 	type CrossProjectTaskSwitcherRecentTaskStageFilter,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import type { ViewingSystemSection, ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
-import { ChevronDown, ChevronUp, SlidersHorizontal, UnfoldHorizontal } from "lucide-react";
+import { BellRing, ChevronDown, ChevronUp, Network, SlidersHorizontal, UnfoldHorizontal } from "lucide-react";
 import {
 	type MutableRefObject,
 	type ReactElement,
@@ -493,9 +493,16 @@ export function ViewingSystemSectionBlock({
 			onJumpToSection={headerNavigation?.onJumpToSection}
 			actions={
 				section.id === "topics" && model.topicMap ? (
-					<button type="button" className="text-accent hover:underline" onClick={() => model.topicMap?.show()}>
-						话题地图
-					</button>
+					<Tooltip content="话题地图" side="top">
+						<button
+							type="button"
+							aria-label="话题地图"
+							className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-accent hover:bg-surface-3"
+							onClick={() => model.topicMap?.show()}
+						>
+							<Network size={13} aria-hidden="true" />
+						</button>
+					</Tooltip>
 				) : (
 					recentFilterPopover
 				)
@@ -577,7 +584,15 @@ export function ViewingSystemSectionBlock({
 							</span>
 							<span className="shrink-0 tabular-nums">{group.pinnedEntryCount}</span>
 							{group.dueEntryCount > 0 ? (
-								<span className="shrink-0 text-status-orange">需 revisit {group.dueEntryCount}</span>
+								<span
+									role="img"
+									className="inline-flex shrink-0 items-center gap-0.5 text-status-orange"
+									aria-label={`需 revisit ${group.dueEntryCount}`}
+									title={`需 revisit ${group.dueEntryCount} 项`}
+								>
+									<BellRing size={10} aria-hidden="true" />
+									<span>{group.dueEntryCount}</span>
+								</span>
 							) : null}
 						</div>
 					)}

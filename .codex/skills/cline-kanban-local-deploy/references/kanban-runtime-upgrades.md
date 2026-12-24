@@ -171,6 +171,8 @@ curl -sS 'http://127.0.0.1:3484/api/trpc/runtime.getConfig' | jq '.result.data.d
 
 Confirm the listener PID from `lsof` appears under tmux session `cline-kanban` or `cline-kanban-*`. If it is in another tmux session, or not in tmux, treat the listener as foreign even when the command is `kanban`.
 
+macOS 的会话类型仅供展示。桌面终端新建的 tmux 也可能显示 Background。只有登录钥匙串明确拒绝交互时告警，不阻断启动、切版或交接。参见[在实际 agent 会话中核对登录](../../../../docs/local-redeployment-standard-entry-and-offline-recovery.md#macos-启动与登录钥匙串)。
+
 If this machine exposes Kanban over Tailscale Serve (see `docs/remote-access-via-tailscale-serve.md`):
 
 - Confirm the canonical runner (not an ad-hoc shell invocation) includes `--additional-trusted-browser-origin https://<machine>.<tailnet>.ts.net:<public-port>` and uses `exec "$0" "$@"` on exit 75 so script updates take effect across `handover-restart`.

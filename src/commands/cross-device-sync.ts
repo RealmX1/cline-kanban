@@ -75,7 +75,10 @@ import {
 } from "../mainline-test-train/task-validation-reuse";
 import { listWorkspaceIndexEntries, loadWorkspaceContext } from "../state/workspace-state";
 import { KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
-import { resolvePublicationRefusalForTask } from "../user-intent-records/tool-call-gate-hook";
+import {
+	type PublicationCandidate,
+	resolvePublicationRefusalForTask,
+} from "../user-intent-records/tool-call-gate-hook";
 import {
 	assertGitBackupTargetVisibilityAllowed,
 	inspectGitBackupRemoteVisibility,
@@ -263,7 +266,9 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							{ mode },
 							undefined,
 							// 锁里只跑这一道带时限的只读检查。
-							preparingTask ? () => refusePublicationWhileDependedDecisionChanged(preparingTask) : undefined,
+							preparingTask
+								? (target) => refusePublicationWhileDependedDecisionChanged(preparingTask, target)
+								: undefined,
 						);
 						const result =
 							prepared.outcome !== "integrated" && prepared.outcome !== "absorbed"
@@ -338,7 +343,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							}
 							return false;
 						},
-						() => refusePublicationWhileDependedDecisionChanged(task),
+						(target) => refusePublicationWhileDependedDecisionChanged(task, target),
 					);
 					return result.outcome === "integrated" ? refreshPublicationNotice(path, result, task) : result;
 				}),
@@ -890,8 +895,11 @@ async function refreshPublicationNotice<T extends { noticeRecorded?: boolean }>(
 }
 
 /** 这张卡依据的决定变了、还没答复时，阻止推送它的提交（见 docs/user-utterances-and-decision-ledger.md）。 */
-function refusePublicationWhileDependedDecisionChanged(task: { taskId: string; workspaceId: string }) {
-	return resolvePublicationRefusalForTask({ ...task, environment: process.env });
+function refusePublicationWhileDependedDecisionChanged(
+	task: { taskId: string; workspaceId: string },
+	target: PublicationCandidate,
+) {
+	return resolvePublicationRefusalForTask({ ...task, target, environment: process.env });
 }
 
 async function checkPublicationTask(path: string, refresh = false, task?: { taskId: string; workspaceId: string }) {

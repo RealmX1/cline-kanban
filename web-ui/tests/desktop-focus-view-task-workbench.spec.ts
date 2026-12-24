@@ -79,6 +79,116 @@ test("手机分屏长消息让出滚动目标按钮，切到仅摘要再返回�
 	);
 });
 
+test("草稿栏分布局记忆高度，支持微调、双击、Home 和重置布局", async ({ page }) => {
+	await openWorkbench(page, 1440, 950, "compact&column=review");
+	const handle = page.getByRole("separator", { name: "调整草稿栏高度" });
+	const editor = page.getByRole("textbox", { name: "给这个会话写消息" });
+	await handle.press("ArrowUp");
+	await expect(editor).toHaveCSS("height", "104px");
+	await page.setViewportSize({ width: 390, height: 850 });
+	await expect(editor).toHaveCSS("height", "120px");
+	await handle.press("ArrowDown");
+	await expect(editor).toHaveCSS("height", "112px");
+	await openWorkbench(page, 1440, 950, "compact&column=review");
+	await expect(editor).toHaveCSS("height", "104px");
+	await handle.dblclick();
+	await expect(editor).toHaveCSS("height", "96px");
+	await handle.press("ArrowUp");
+	await handle.press("Home");
+	await expect(editor).toHaveCSS("height", "96px");
+	await handle.press("ArrowUp");
+	await page.setViewportSize({ width: 390, height: 850 });
+	await expect(editor).toHaveCSS("height", "112px");
+	await page.getByRole("button", { name: "重置布局" }).click();
+	await expect(editor).toHaveCSS("height", "120px");
+	await page.setViewportSize({ width: 1440, height: 950 });
+	await expect(editor).toHaveCSS("height", "96px");
+});
+
+test("草稿栏在矮屏触顶不会覆盖高度偏好，放大后仍能缩小", async ({ page }) => {
+	await openWorkbench(page, 390, 850, "compact&column=review");
+	const handle = page.getByRole("separator", { name: "调整草稿栏高度" });
+	const editor = page.getByRole("textbox", { name: "给这个会话写消息" });
+	const dragUp = async () => {
+		const box = (await handle.boundingBox())!;
+		await page.mouse.move(box.x + 12, box.y + 8);
+		await page.mouse.down();
+		await page.mouse.move(box.x + 12, 2, { steps: 4 });
+		await page.mouse.up();
+	};
+	await dragUp();
+	await expect(editor).toHaveCSS("height", "467px");
+	await page.setViewportSize({ width: 390, height: 400 });
+	await expect.poll(async () => (await editor.boundingBox())!.height).toBeLessThanOrEqual(220);
+	await handle.press("ArrowUp");
+	await dragUp();
+	await page.setViewportSize({ width: 390, height: 850 });
+	await expect(editor).toHaveCSS("height", "467px");
+	await handle.press("Home");
+	await handle.press("ArrowUp");
+	await page.getByRole("button", { name: "放大输入区" }).click();
+	await handle.press("ArrowUp");
+	await dragUp();
+	await page.getByRole("button", { name: "缩小输入区" }).click();
+	await expect(editor).toHaveCSS("height", "128px");
+});
+
+test("分屏调高草稿栏只保存可见高度，状态提示与收起按钮可见", async ({ page }) => {
+	await openWorkbench(page, 390, 850, "compact&column=review");
+	const composer = page.getByTestId("task-message-composer");
+	const handle = composer.getByRole("separator");
+	const editor = composer.getByRole("textbox");
+	await page.locator("[data-terminal-context-split-toggle]").click();
+	await expect(page.locator("[data-mobile-split-scroll-target-toggle]")).toBeVisible();
+	const box = (await handle.boundingBox())!;
+	await page.mouse.move(box.x + 12, box.y + 8);
+	await page.mouse.down();
+	await page.mouse.move(box.x + 12, 1, { steps: 6 });
+	await page.mouse.up();
+	const visibleHeight = Math.round((await editor.boundingBox())!.height);
+	expect(visibleHeight).toBeLessThan(467);
+	await expect(handle).toHaveAttribute("aria-valuenow", String(visibleHeight));
+	await page.evaluate(() => {
+		const setItem = Storage.prototype.setItem;
+		Storage.prototype.setItem = function (key, value) {
+			if (key.startsWith("kanban.task-message-draft.v1.")) throw new DOMException("quota", "QuotaExceededError");
+			setItem.call(this, key, value);
+		};
+	});
+	await editor.fill("保留草稿");
+	await composer.getByRole("button", { name: "放大输入区" }).click();
+	await expect(composer.getByText(/浏览器存储已满/)).toBeInViewport({ ratio: 1 });
+	await expect(composer.getByRole("button", { name: "收起输入栏" })).toBeInViewport({ ratio: 1 });
+	await composer.getByRole("button", { name: "缩小输入区" }).click();
+	await page.setViewportSize({ width: 390, height: 1450 });
+	await expect(editor).toHaveCSS("height", `${String(visibleHeight)}px`);
+});
+
+test.describe("触屏", () => {
+	test.use({ hasTouch: true });
+	test("轻触终端不收起，触摸拖动草稿栏遵守上下限", async ({ page }) => {
+		await openWorkbench(page, 390, 850, "compact&column=review");
+		const handle = page.getByRole("separator", { name: "调整草稿栏高度" });
+		const editor = page.getByRole("textbox", { name: "给这个会话写消息" });
+		await editor.fill("触摸草稿");
+		await page.locator(".kb-terminal-container").tap({ position: { x: 10, y: 10 } });
+		await expect(editor).toHaveValue("触摸草稿");
+		const client = await page.context().newCDPSession(page);
+		const drag = async (end: number) => {
+			const box = (await handle.boundingBox())!;
+			const x = box.x + box.width / 2;
+			await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: box.y + 8 }] });
+			await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: end }] });
+			await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+		};
+		await drag(5);
+		await expect(editor).toHaveCSS("height", "467px");
+		await drag(849);
+		await expect(editor).toHaveCSS("height", "88px");
+		await expect(editor).toHaveValue("触摸草稿");
+	});
+});
+
 for (const width of [320, 390, 1440]) {
 	test(`${width}px 长消息覆盖实时终端且不改变终端行列和尺寸`, async ({ page }) => {
 		const connections = await openWorkbench(page, width, 850, "compact&column=review");
@@ -99,7 +209,7 @@ for (const width of [320, 390, 1440]) {
 		expect(before.grid[1]).toBeGreaterThan(0);
 		const box = (await composer.boundingBox())!;
 		const textBox = (await editor.boundingBox())!;
-		expect(box.height).toBeLessThanOrEqual(width < 769 ? 96 : 64);
+		expect(textBox.height).toBe(width < 769 ? 120 : 96);
 		expect(box.y).toBeGreaterThanOrEqual(before.rect!.y);
 		expect(box.y + box.height).toBeLessThanOrEqual(before.rect!.y + before.rect!.height + 1);
 		for (const name of ["收起输入栏", "放大输入区", "本轮结束后发", "发送"]) {
@@ -126,6 +236,19 @@ for (const width of [320, 390, 1440]) {
 		await composer.getByRole("button", { name: "放大输入区" }).click();
 		expect((await editor.boundingBox())!.height).toBeGreaterThan(textBox.height);
 		expect(await geometry()).toEqual(before);
+		await composer.getByRole("button", { name: "缩小输入区" }).click();
+		const dragHandle = composer.getByRole("separator", { name: "调整草稿栏高度" });
+		const handleBox = (await dragHandle.boundingBox())!;
+		expect(handleBox.height).toBeGreaterThanOrEqual(12);
+		await page.mouse.move(handleBox.x + 10, handleBox.y + 4);
+		await page.mouse.down();
+		await page.mouse.move(handleBox.x + 10, handleBox.y - 36, { steps: 5 });
+		await page.mouse.up();
+		await expect(editor).toHaveCSS("height", `${textBox.height + 40}px`);
+		expect(await geometry()).toEqual(before);
+		await composer.getByRole("button", { name: "放大输入区" }).click();
+		await composer.getByRole("button", { name: "缩小输入区" }).click();
+		await expect(editor).toHaveCSS("height", `${textBox.height + 40}px`);
 		await editor.press("Escape");
 		await expect(editor).toHaveCount(0);
 		expect(await geometry()).toEqual(before);
@@ -133,12 +256,53 @@ for (const width of [320, 390, 1440]) {
 		await expect(editor).toBeFocused();
 		await expect(editor).toHaveValue("保留未发送的草稿");
 		await terminal.click({ position: { x: 15, y: 15 } });
-		await expect(editor).toHaveCount(0);
-		await composer.getByRole("button", { name: "写长消息" }).click();
+		await expect(editor).toHaveValue("保留未发送的草稿");
+		const screen = (await terminal.locator(".xterm-screen").boundingBox())!;
+		await page.mouse.move(screen.x + 5, screen.y + 8);
+		await page.mouse.down();
+		await page.mouse.move(screen.x + 80, screen.y + 8, { steps: 5 });
+		await page.mouse.up();
+		await expect(editor).toHaveValue("保留未发送的草稿");
 		await terminal.locator(".xterm-helper-textarea").press("a");
 		await expect(editor).toHaveCount(0);
 		expect(await geometry()).toEqual(before);
 		expect(connections()).toBe(beforeConnections);
+	});
+
+	test(`${width}px 终端底部选项在默认和放大时均可一次收起查看`, async ({ page }) => {
+		await openWorkbench(page, width, 850, "compact&column=review");
+		const composer = page.getByTestId("task-message-composer");
+		const editor = composer.getByRole("textbox");
+		await editor.fill("保留这份草稿");
+		const options = await page.evaluate(() =>
+			(window as unknown as { writeWorkbenchOptions(): Promise<string[]> }).writeWorkbenchOptions(),
+		);
+		expect(options).toEqual(["1. Continue", "2. Cancel", "3. Go back"]);
+		const screen = (await page.locator(".xterm-screen").boundingBox())!;
+		const [cols, rows] = await page.evaluate(() =>
+			(window as unknown as { readWorkbenchTerminalGeometry(): [number, number] }).readWorkbenchTerminalGeometry(),
+		);
+		for (const tall of [false, true]) {
+			if (tall) await composer.getByRole("button", { name: "放大输入区" }).click();
+			const collapse = composer.getByRole("button", { name: "收起输入栏" });
+			await expect(collapse).toBeInViewport({ ratio: 1 });
+			await collapse.click();
+			await expect(editor).toHaveCount(0);
+			for (const [i, option] of options.entries()) {
+				for (const col of [0, option.length - 1]) {
+					const x = screen.x + ((col + 0.5) * screen.width) / cols;
+					const y = screen.y + screen.height * (1 - (options.length - i - 0.5) / rows);
+					expect(
+						await page.evaluate(
+							([x, y]) => !!document.elementFromPoint(x, y)?.closest(".kb-terminal-container"),
+							[x, y],
+						),
+					).toBe(true);
+				}
+			}
+			await composer.getByRole("button", { name: "写长消息" }).click();
+			await expect(editor).toHaveValue("保留这份草稿");
+		}
 	});
 
 	for (const panel of ["terminal", "chat", "history"]) {
@@ -405,6 +569,7 @@ test("任务菜单保留回调与 Stage/Shelved/侧会话资格", async ({ page 
 			),
 		)
 		.toEqual(["validation"]);
+	await page.getByLabel("工作台格位 1", { exact: true }).selectOption("task_sessions");
 	await page.getByText("侧会话验证", { exact: true }).click();
 	await expect(actions).toHaveCount(0);
 });
@@ -453,9 +618,9 @@ for (const [width, height] of [
 			expect(terminal!.width).toBeGreaterThan(width! * 0.7);
 		} else expect(workbench!.x).toBeGreaterThan(terminal!.x);
 		await page.screenshot({ path: test.info().outputPath(`task-workbench-${width}x${height}.png`) });
-		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("prompt_tools");
-		await expect(page.getByLabel("工作台格位 2", { exact: true })).toHaveValue("task_sessions");
-		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("cross_task_relations");
+		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("prompt_queue");
+		await expect(page.getByLabel("工作台格位 2", { exact: true })).toHaveValue("cross_task_relations");
+		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("task_sessions");
 		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("exploration_map");
 		await page.getByRole("button", { name: "工作台布局", exact: true }).click();
 		await page.getByRole("menuitemradio", { name: "上下", exact: true }).click();
@@ -482,7 +647,8 @@ for (const [width, height] of [
 		).toBe(1);
 		expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(1920);
 		await page.getByRole("button", { name: "重置布局", exact: true }).click();
-		await expect(page.getByLabel("工作台格位 1", { exact: true })).toHaveValue("task_sessions");
+		await expect(page.getByLabel("工作台格位 1", { exact: true })).toHaveValue("cross_task_relations");
+		await expect(page.getByLabel("工作台格位 2", { exact: true })).toHaveValue("prompt_queue");
 		await page.getByRole("button", { name: "工作台布局", exact: true }).click();
 		await expect(page.getByRole("menuitemradio", { name: "自动", exact: true })).toHaveAttribute(
 			"aria-checked",
@@ -493,6 +659,7 @@ for (const [width, height] of [
 
 test("会话对话框关闭、换格与 Changes 返回后保留草稿", async ({ page }) => {
 	await openWorkbench(page, 1080, 1920);
+	await page.getByLabel("工作台格位 1", { exact: true }).selectOption("task_sessions");
 	await page.getByRole("button", { name: "新建会话", exact: true }).click();
 	await page.getByPlaceholder("首条消息可留空，创建后再输入…").fill("跨格位保留的会话草稿");
 	await page.keyboard.press("Escape");

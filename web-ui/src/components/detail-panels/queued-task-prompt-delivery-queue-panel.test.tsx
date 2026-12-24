@@ -55,6 +55,7 @@ function createControllerDouble(
 		dismissSettledQueuedPromptDelivery: vi.fn(async () => {}),
 		retrySettledFailedQueuedPromptDelivery: vi.fn(async () => {}),
 		reconfirmQueuedPromptDeliveriesAfterRuntimeRestart: vi.fn(async () => true),
+		releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure: vi.fn(async () => {}),
 		fetchFullText: vi.fn(() => new Promise<string | null>(() => {})),
 		fetchDebugReference: vi.fn(async (entry) => ({ text: `调试引用 ${entry.queueEntryId}`, notice: null })),
 	};
@@ -197,7 +198,7 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 			]),
 		);
 		const row = container.querySelector('[data-queued-prompt-entry-id="metadata"]');
-		expect(row?.textContent).toContain("尝试次数：1");
+		expect(row?.querySelector('[aria-label="尝试次数：1"]')).not.toBeNull();
 		expect(row?.querySelector("dl")?.textContent).not.toContain("尝试次数");
 		expect(row?.textContent).toContain("最近投递：");
 		expect(row?.textContent).not.toContain("最近投递开始");
@@ -451,7 +452,7 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 		expect(container.textContent).toContain("自动注入");
 		expect(container.textContent).toContain("启动提示");
 		expect(container.textContent).toContain("未确认送达");
-		expect(container.textContent).toContain("1 个附件");
+		expect(container.querySelector('[aria-label="1 个附件"]')).not.toBeNull();
 		expect(buttonsWithLabel(container, "Move queued prompt up")).toHaveLength(0);
 		expect(buttonsWithLabel(container, "Link with next queued prompt")).toHaveLength(0);
 		expect(buttonsWithLabel(container, "重新排队")).toHaveLength(0);
@@ -472,7 +473,7 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 		render(createControllerDouble([projection("timed", { enqueuedAt, expiresAt })]));
 		const row = container.querySelector('[data-queued-prompt-entry-id="timed"]');
 		expect(row?.textContent).toContain("入队时间");
-		expect(row?.textContent).toContain("尝试次数：0");
+		expect(row?.querySelector('[aria-label="尝试次数：0"]')).not.toBeNull();
 		expect(row?.textContent).toContain("尚未尝试");
 		expect(row?.querySelector(`time[datetime="${new Date(enqueuedAt).toISOString()}"]`)).not.toBeNull();
 		expect(row?.querySelector(`time[datetime="${new Date(expiresAt).toISOString()}"]`)).not.toBeNull();
@@ -482,14 +483,14 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 				projection("timed", { enqueuedAt, expiresAt, deliveryAttemptCount: 1, ...{ lastAttemptedAt } }),
 			]),
 		);
-		expect(row?.textContent).toContain("尝试次数：1");
+		expect(row?.querySelector('[aria-label="尝试次数：1"]')).not.toBeNull();
 		expect(row?.textContent).toContain("最近投递：");
 		expect(row?.querySelector(`time[datetime="${new Date(lastAttemptedAt).toISOString()}"]`)).not.toBeNull();
 	});
 
 	it("旧投影有尝试次数但缺少时间时明确显示时间未知", () => {
 		render(createControllerDouble([projection("legacy", { deliveryAttemptCount: 2 })]));
-		expect(container.textContent).toContain("尝试次数：2");
+		expect(container.querySelector('[aria-label="尝试次数：2"]')).not.toBeNull();
 		expect(container.textContent).toContain("时间未知");
 		expect(container.textContent).not.toContain("尚未尝试");
 	});
@@ -717,6 +718,23 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 		expect(controller.reconfirmQueuedPromptDeliveriesAfterRuntimeRestart).toHaveBeenCalledWith(["q1"]);
 	});
 
+	it("触限期间扣着的条目都说明原因；「现在发送」只在队首，因为后面的条目越不过它", () => {
+		const held = {
+			dispatchBlockReason: "agent_still_generating" as const,
+			agentTurnFailureDeliveryHold: { failureType: "rate_limit" },
+		};
+		const controller = createControllerDouble([projection("q1", held), projection("q2", held)]);
+		render(controller);
+		expect(container.textContent?.match(/agent 触发用量限额/gu)).toHaveLength(2);
+		const releaseButtons = buttonsWithLabel(container, "现在发送");
+		expect(releaseButtons).toHaveLength(1);
+		expect(controller.releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure).not.toHaveBeenCalled();
+		act(() => {
+			releaseButtons[0]?.click();
+		});
+		expect(controller.releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure).toHaveBeenCalledWith("q1");
+	});
+
 	it("终态条目归到 Recent，失败的给 Requeue 并显示失败说明", () => {
 		const controller = createControllerDouble([
 			projection("q1"),
@@ -873,5 +891,69 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 			cancelButton?.click();
 		});
 		expect(controller.cancelQueuedPromptDelivery).toHaveBeenCalledWith("q1");
+	});
+
+	it("面板隐藏时不触发正文预取，且临时隐藏再恢复时保留已展开的投递历史", async () => {
+		const fetchHistoryPage = vi.fn(async () => ({
+			ok: true,
+			entries: [
+				{
+					projection: projection("hist-1", {
+						deliveryState: "settled_delivered",
+						textPreview: "历史投递正文",
+						settledAt: 10,
+					}),
+					text: "历史投递正文",
+					archivedAt: 11,
+					archiveReason: "dismissed" as const,
+				},
+			],
+			nextCursor: null,
+		}));
+		const controller: QueuedTaskPromptDeliveryQueueController = {
+			...createControllerDouble([projection("q-hidden", { textLength: 240 })]),
+			fetchHistoryPage,
+		};
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<QueuedTaskPromptDeliveryQueuePanel controller={controller} isPanelVisible={false} />
+				</TooltipProvider>,
+			);
+		});
+		expect(controller.fetchFullText).not.toHaveBeenCalled();
+
+		// 恢复可见后展开「更早的投递记录」，再临时隐藏并返回，历史展开态与已加载记录均应保留。
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<QueuedTaskPromptDeliveryQueuePanel controller={controller} isPanelVisible={true} />
+				</TooltipProvider>,
+			);
+		});
+		expect(controller.fetchFullText).toHaveBeenCalledTimes(1);
+		const historyToggle = buttonsWithLabel(container, "更早的投递记录")[0]!;
+		await act(async () => {
+			historyToggle.click();
+		});
+		expect(fetchHistoryPage).toHaveBeenCalledTimes(1);
+		expect(container.textContent).toContain("历史投递正文");
+
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<QueuedTaskPromptDeliveryQueuePanel controller={controller} isPanelVisible={false} />
+				</TooltipProvider>,
+			);
+		});
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<QueuedTaskPromptDeliveryQueuePanel controller={controller} isPanelVisible={true} />
+				</TooltipProvider>,
+			);
+		});
+		expect(fetchHistoryPage).toHaveBeenCalledTimes(1);
+		expect(container.textContent).toContain("历史投递正文");
 	});
 });

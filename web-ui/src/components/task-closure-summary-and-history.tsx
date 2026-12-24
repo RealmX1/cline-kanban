@@ -1,8 +1,10 @@
 import {
 	resolveTaskClosureOutcomeForBoardColumn,
 	TASK_CLOSURE_OUTCOME_LABELS,
+	type TaskClosureOutcome,
 	type TaskClosureRecord,
 } from "@runtime-task-closure-contract";
+import { ArchiveX, Ban, CheckCircle2, Clock, GitMerge, HelpCircle, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import {
@@ -20,6 +22,25 @@ import {
 } from "@/runtime/task-card-action-query";
 import type { BoardCard } from "@/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
+
+function renderClosureOutcomeIcon(outcome: TaskClosureOutcome | null, isPending: boolean, isReopened: boolean) {
+	if (isPending) return <Clock size={12} className="shrink-0 text-status-orange" aria-hidden="true" />;
+	if (isReopened) return <RotateCcw size={12} className="shrink-0 text-accent" aria-hidden="true" />;
+	switch (outcome) {
+		case "delivery_accepted":
+			return <CheckCircle2 size={12} className="shrink-0 text-status-green" aria-hidden="true" />;
+		case "merged_into_successor_task":
+			return <GitMerge size={12} className="shrink-0 text-status-purple" aria-hidden="true" />;
+		case "plan_retired":
+			return <ArchiveX size={12} className="shrink-0 text-text-secondary" aria-hidden="true" />;
+		case "implementation_unnecessary":
+			return <Ban size={12} className="shrink-0 text-text-secondary" aria-hidden="true" />;
+		case "cancelled_by_user":
+			return <Ban size={12} className="shrink-0 text-status-orange" aria-hidden="true" />;
+		default:
+			return <HelpCircle size={12} className="shrink-0 text-text-tertiary" aria-hidden="true" />;
+	}
+}
 
 export function TaskClosureSummaryAndHistory({
 	card,
@@ -56,6 +77,9 @@ export function TaskClosureSummaryAndHistory({
 	const reclamation = progress?.unverifiedCandidateReclamation;
 	const reclamationPending = reclamation && reclamation.phase !== "completed";
 	if (!isClosed && !card.taskClosureSummary && !progress) return null;
+	const resolvedOutcome = isClosed
+		? (resolveTaskClosureOutcomeForBoardColumn("trash", card.taskClosureSummary) ?? "closure_outcome_unspecified")
+		: null;
 	const label = reclamationPending
 		? "失败载荷待回收"
 		: pending
@@ -64,14 +88,16 @@ export function TaskClosureSummaryAndHistory({
 				: progress.phase === "preservation_waiting_for_recovery"
 					? "保全待恢复"
 					: "正在保全成果"
-			: isClosed
-				? TASK_CLOSURE_OUTCOME_LABELS[
-						resolveTaskClosureOutcomeForBoardColumn("trash", card.taskClosureSummary) ??
-							"closure_outcome_unspecified"
-					]
+			: isClosed && resolvedOutcome
+				? TASK_CLOSURE_OUTCOME_LABELS[resolvedOutcome]
 				: card.taskClosureSummary?.eventKind === "reopened"
 					? "已重新打开"
 					: "已取消结案";
+	const closureOutcomeIcon = renderClosureOutcomeIcon(
+		resolvedOutcome,
+		Boolean(reclamationPending || pending),
+		!isClosed && card.taskClosureSummary?.eventKind === "reopened",
+	);
 	const records = history?.records.length ? history.records : card.taskClosureSummary ? [card.taskClosureSummary] : [];
 	const latestClosed = [...records].reverse().find((record) => record.isCurrentlyClosed);
 	const saveCorrection = async () => {
@@ -102,7 +128,7 @@ export function TaskClosureSummaryAndHistory({
 		<>
 			<button
 				type="button"
-				className="max-w-full truncate text-left text-xs text-text-secondary underline-offset-2 hover:underline"
+				className="inline-flex max-w-full items-center gap-1 truncate text-left text-xs text-text-secondary underline-offset-2 hover:underline"
 				onMouseDown={(event) => event.stopPropagation()}
 				onClick={(event) => {
 					event.stopPropagation();
@@ -110,7 +136,8 @@ export function TaskClosureSummaryAndHistory({
 				}}
 				aria-label={`查看结案历史：${label}`}
 			>
-				{label}
+				{closureOutcomeIcon}
+				<span className="truncate">{label}</span>
 			</button>
 			<Dialog
 				open={open}

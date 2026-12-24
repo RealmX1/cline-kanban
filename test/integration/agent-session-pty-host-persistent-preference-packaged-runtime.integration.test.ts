@@ -135,7 +135,7 @@ describe.skipIf(!process.env.KANBAN_PTY_HOST_PREFERENCE_PACKAGED_RUNTIME_CLI_PAT
 				);
 				await writeFile(
 					join(codexHome, "auth.json"),
-					JSON.stringify({ OPENAI_API_KEY: "sk-isolated-no-external-inference" }),
+					JSON.stringify({ OPENAI_API_KEY: "isolated-no-external-inference" }),
 					{ mode: 0o600 },
 				);
 			}
@@ -302,23 +302,30 @@ describe.skipIf(!process.env.KANBAN_PTY_HOST_PREFERENCE_PACKAGED_RUNTIME_CLI_PAT
 					await page.goto(first.origin);
 					const onboarding = page.getByRole("dialog", { name: "Get started" });
 					await onboarding.waitFor({ timeout: 15_000 });
-					await onboarding.getByRole("button", { name: "Close", exact: true }).click();
+					await onboarding.getByRole("button", { name: "关闭填写窗口", exact: true }).click();
 					await page.getByTestId("open-settings-button").click();
 					const toggle = page.getByRole("switch", { name: "默认启用会话热接管" });
 					await toggle.waitFor();
 					await toggle.scrollIntoViewIfNeeded();
 					expect(await toggle.getAttribute("aria-checked")).toBe("true");
 					await page.getByText("当前实际模式：独立 host 已就绪", { exact: true }).waitFor();
+					if (process.platform === "darwin") {
+						expect(before.macOSLoginSession).toBeDefined();
+						await page
+							.getByText(`运行时的 macOS 会话类型为 ${before.macOSLoginSession?.manager}`, { exact: true })
+							.waitFor();
+					}
 					await toggle.click();
 					await page.getByRole("button", { name: "Save", exact: true }).click();
+					await toggle.waitFor({ state: "hidden" });
 					await wait(
 						async () =>
 							(await first.client.runtime.getConfig.query()).agentSessionPtyHostEnablementPreference ===
 							"disabled",
 					);
 					await page.getByTestId("open-settings-button").click();
-					expect(await toggle.getAttribute("aria-checked")).toBe("false");
 					await page.getByText("已保存的偏好等待下次 runtime 启动生效。", { exact: true }).waitFor();
+					expect(await toggle.getAttribute("aria-checked")).toBe("false");
 					if (evidenceDirectory) {
 						await mkdir(evidenceDirectory, { recursive: true });
 						await toggle.scrollIntoViewIfNeeded();

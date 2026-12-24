@@ -327,6 +327,58 @@ async function stopRuntimeTerminatingHostedSessions(
 }
 
 describe.skipIf(process.platform === "win32")("runtime hot restart preserving hosted agent sessions", () => {
+	it.skipIf(process.platform !== "darwin").for([false, true])(
+		"Background 中真实 CLI 与独立宿主仍能启动和派生会话，明确拒绝交互才告警（拒绝=%s）",
+		{ timeout: RUNTIME_HOT_RESTART_INTEGRATION_TEST_TIMEOUT_MS },
+		async (denied, testContext) => {
+			const environment = await createHotRestartTestEnvironment();
+			// 仅替换隔离子进程的两条系统探测，校验真实入口、宿主只读协议及诊断 CLI。
+			const preload = join(environment.fixture.fixtureRootDirectoryPath, "login-session.cjs");
+			writeFileSync(
+				preload,
+				`
+const cp = require("node:child_process");
+const original = cp.execFile;
+cp.execFile = function(file, args, ...rest) {
+	const manager = file === "/bin/launchctl" && args?.[0] === "managername";
+	const settings = file === "/usr/bin/security" && args?.[0] === "show-keychain-info";
+	if (!manager && !settings) return original.call(this, file, args, ...rest);
+	const denied = settings && ${denied};
+	rest.at(-1)(denied ? new Error("denied") : null, manager ? "Background" : "", denied ? "User interaction is not allowed." : "");
+	return {};
+};
+Object.defineProperties(cp.execFile, Object.getOwnPropertyDescriptors(original));
+require("node:module").syncBuiltinESMExports();
+`,
+			);
+			environment.childProcessEnvironment.NODE_OPTIONS = [
+				environment.childProcessEnvironment.NODE_OPTIONS,
+				`--require="${preload}"`,
+			]
+				.filter(Boolean)
+				.join(" ");
+			await startRuntime(environment);
+			const session = await startStandInShellInHostedSession(testContext, environment);
+			const report = await runCliSubcommandAndReadJson(testContext, environment, [
+				"diagnostics",
+				"agent-session-pty-hosts",
+				"--json",
+			]);
+			const expected = {
+				manager: "Background",
+				loginKeychain: denied ? "interaction_not_allowed" : "settings_readable",
+			};
+			expect(report.macOSLoginSession).toEqual(expected);
+			expect(report.generations).toContainEqual(
+				expect.objectContaining({ hostStatus: expect.objectContaining({ macOSLoginSession: expected }) }),
+			);
+			if (denied)
+				expect(report.macOSLoginSessionWarnings).toContainEqual(expect.stringContaining("登录钥匙串不允许交互"));
+			else expect(report.macOSLoginSessionWarnings).toBeUndefined();
+			await stopRuntimeTerminatingHostedSessions(testContext, environment, session.standInShellProcessId);
+		},
+	);
+
 	it(
 		"hands the hosted session over to the next runtime on a planned handover restart (exit 75)",
 		async (testContext) => {

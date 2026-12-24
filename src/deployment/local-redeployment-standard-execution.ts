@@ -6,15 +6,17 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as waitForRuntimeReadiness } from "node:timers/promises";
 import { z } from "zod";
 import {
+	macOSLoginSessionReportSchema,
+	macOSLoginSessionWarnings,
+} from "../core/agent-session-pty-host-diagnostics-contract";
+import {
 	type AuthorizedUnretainableHandoverSession,
 	authorizedUnretainableHandoverSessionSchema,
 	authorizedUnretainableSessionHandoverSchema,
 } from "../core/api-contract";
 import { getRuntimeFetch } from "../core/runtime-endpoint";
 import { inspectRequirements } from "../cross-device-sync/configuration-requirements";
-import { assertDeployFollowAuthorization } from "../cross-device-sync/deploy-follow-state";
 import { assertDeployPeerCompatibility } from "../cross-device-sync/deploy-impact";
-import { trainConflictBlocker, trainDeploymentBlocker } from "../cross-device-sync/train-lease";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
 	liveRuntimeAcceptsPlannedHandoverRestartWithAuthorizedUnretainableSessions,
@@ -69,6 +71,7 @@ import {
 	readLocalDeploymentTargetStageRecoveryBudget,
 } from "./local-deployment-target-stage-recovery-budget";
 import { observeCancelledQualityFailure } from "./local-redeployment-cancelled-quality-failure";
+import { assertDeploymentDecisions } from "./local-redeployment-decision-gate";
 import { verifyEmergencyDeploymentAuthorization } from "./local-redeployment-emergency-authorization";
 import { emergencyPublicationAlreadyApplied } from "./local-redeployment-emergency-recovery";
 import { registerLocalRedeploymentRebuildableArtifact } from "./local-redeployment-failed-attempt-artifact-cleanup";
@@ -137,6 +140,7 @@ import {
 	type LocalRedeploymentStorageCompatibilityBinding,
 	localRedeploymentStorageAdmissionReceiptSchema,
 } from "./local-redeployment-storage-compatibility";
+import { assertNoDeploymentTrainConflict } from "./local-redeployment-train-gate";
 import {
 	runMainlineTrainBeforePublication,
 	smokeLocalRedeploymentPackagedRelease,
@@ -167,6 +171,7 @@ export function extractLocalDeploymentManifestRequestFields(request: FrozenLocal
 		nonPreservableSessionInterruptionAuthorization: _sessionInterruptionAuthorization,
 		versionedRelease: _versionedRelease,
 		sourceValidationProfile: _sourceValidationProfile,
+		decisionOverrideUtteranceId: _decisionOverrideUtteranceId,
 		emergencyAuthorizationUtteranceId: _emergencyAuthorizationUtteranceId,
 		packagedBrowserAcceptanceEvidenceFilePaths: _packagedBrowserAcceptanceEvidenceFilePaths,
 		packagedBrowserAcceptancePolicy: _packagedBrowserAcceptancePolicy,
@@ -381,9 +386,14 @@ async function readSingleDeploymentRuntimeListener(port: number): Promise<number
 	}
 }
 
+function printLoginWarning(message: string) {
+	process.stderr.write(`[kanban] ${message}\n`);
+}
+
 export async function observeLocalRedeploymentRuntimeBaseline(
 	frozen: FrozenLocalRedeploymentRequest,
 	expectedLoadedEntrypointSha256?: string,
+	warn?: (message: string) => void,
 ) {
 	const request = frozen.request;
 	try {
@@ -431,6 +441,15 @@ export async function observeLocalRedeploymentRuntimeBaseline(
 				repeatedIdentity.nativeProcessGenerationIdentity !== nativeIdentity.nativeProcessGenerationIdentity
 			)
 				throw new Error("监听实例在旧诊断原生补证期间变化");
+		}
+		// 只报告已核对归属的实例。日志写入失败也不能影响监听归属或部署。
+		if (warn) {
+			try {
+				const parsed = macOSLoginSessionReportSchema.safeParse(report);
+				if (parsed.success) for (const warning of macOSLoginSessionWarnings(parsed.data)) warn(warning);
+			} catch {
+				// 诊断仅用于提示。
+			}
 		}
 		return localRedeploymentRuntimeBaselineSchema.parse({
 			state: "verified_online",
@@ -1387,7 +1406,7 @@ export async function startBoundLocalRedeploymentService(
 		frozen.serviceExecutableSha256
 	)
 		throw new Error("冻结服务启动入口内容变化");
-	const current = await observeLocalRedeploymentRuntimeBaseline(frozen);
+	const current = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, printLoginWarning);
 	if (current.state === "verified_online") return;
 	if (current.state !== "verified_offline") throw new Error("监听归属仍未知，禁止另起实例");
 	const session =
@@ -1446,7 +1465,11 @@ export async function startBoundLocalRedeploymentService(
 	const readinessDeadlineAtEpochMs = Date.now() + 30_000;
 	while (Date.now() < readinessDeadlineAtEpochMs) {
 		assertLocalRedeploymentNotRevoked(directory);
-		if ((await observeLocalRedeploymentRuntimeBaseline(frozen)).state === "verified_online") return;
+		if (
+			(await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, printLoginWarning)).state ===
+			"verified_online"
+		)
+			return;
 		await waitForRuntimeReadiness(1_000);
 	}
 	throw new Error("绑定服务尚未就绪，保留原 tmux pane 与启动原件");
@@ -2039,24 +2062,9 @@ export async function executeStandardLocalRedeploymentStage(
 				},
 				(args) => run("source-validation", [node, ...args]),
 			);
-			const automatic = await assertDeployFollowAuthorization({
-				repoPath: request.sourceCheckoutPath,
-				taskId: request.taskId,
-				workspaceId: request.workspaceId,
-				candidateOid: request.candidateSourceCommit,
-				deployedOid: manifest.previousDeployedSourceCommit,
-				...request.authorization,
-			});
-			if (automatic && request.emergencyAuthorizationUtteranceId)
-				throw new LocalRedeploymentIdentityMismatch("自动跟进不能使用紧急发布授权");
+			await assertNoDeploymentTrainConflict(request, manifest.previousDeployedSourceCommit, "publication");
 			// 紧急授权仅延后根全量，核心检查和打包验收已在上面逐项复核。
 			if (request.emergencyAuthorizationUtteranceId) return;
-			const blocker = await (automatic ? trainDeploymentBlocker : trainConflictBlocker)(
-				request.sourceCheckoutPath,
-				"main",
-				request.candidateSourceCommit,
-			);
-			if (blocker) throw new LocalRedeploymentIdentityMismatch(blocker);
 			await assertDeployPeerCompatibility(
 				request.sourceCheckoutPath,
 				manifest.previousDeployedSourceCommit,
@@ -2076,6 +2084,16 @@ export async function executeStandardLocalRedeploymentStage(
 				});
 			assertLocalRedeploymentNotRevoked(directory);
 		};
+		const guardPublication = (write: () => Promise<void>) =>
+			assertDeploymentDecisions(
+				request,
+				versioned?.previous.sourceCommit ?? manifest.previousDeployedSourceCommit,
+				async () => {
+					assertLocalRedeploymentNotRevoked(directory);
+					await write();
+				},
+				assertPublicationAllowed,
+			);
 		if (usesBackgroundSourceValidation(request)) {
 			await writeLocalRedeploymentBackgroundValidationIntent(
 				directory,
@@ -2105,12 +2123,12 @@ export async function executeStandardLocalRedeploymentStage(
 				assertLocalRedeploymentNotRevoked(directory);
 				if (switching && emergencyApplied)
 					throw new LocalRedeploymentIdentityMismatch("已切版紧急请求不得再次修改指针");
-				if (switching) await assertPublicationAllowed();
 			};
 			await publishBoundVersionedRelease({
 				directory,
 				release: versioned,
 				assertMayWrite: verifyPublicationAuthority,
+				guardPublication,
 			});
 			return;
 		}
@@ -2177,18 +2195,19 @@ export async function executeStandardLocalRedeploymentStage(
 			await writeLocalRedeploymentJson(join(directory, "publication-runtime-baseline.json"), current);
 		await verifyLocalRedeploymentBoundMissingGitParentWorktreePreservation(directory, frozen);
 		if (!emergencyApplied) await verifyPublicationEvidence();
-		await assertPublicationAllowed();
-		if (needsCandidatePublication) {
-			await run("promote-bound-candidate", [
-				node,
-				join(candidate, "scripts/promote-staged-kanban-build-output-into-distribution-directory.mjs"),
-				"--staging-directory",
-				staging,
-				"--distribution-directory",
-				request.distributionDirectoryPath,
-			]);
-			if (!(await candidatePublicationIsComplete())) throw new Error("发布文件清单不完整或 CLI 入口不可执行");
-		}
+		await guardPublication(async () => {
+			if (needsCandidatePublication)
+				await run("promote-bound-candidate", [
+					node,
+					join(candidate, "scripts/promote-staged-kanban-build-output-into-distribution-directory.mjs"),
+					"--staging-directory",
+					staging,
+					"--distribution-directory",
+					request.distributionDirectoryPath,
+				]);
+		});
+		if (needsCandidatePublication && !(await candidatePublicationIsComplete()))
+			throw new Error("发布文件清单不完整或 CLI 入口不可执行");
 		await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 		if (!(await localDeploymentGlobalCliLinkMatchesPublishedEntrypoint(node, request.distributionDirectoryPath))) {
 			await run(
@@ -2348,7 +2367,10 @@ export async function executeStandardLocalRedeploymentStage(
 				}
 			}
 		}
-		const successor = await observeLocalRedeploymentRuntimeBaseline(frozen);
+		const successorWarnings: string[] = [];
+		const successor = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, (message) =>
+			successorWarnings.push(message),
+		);
 		if (successor.state === "verified_offline") {
 			if (!versioned && !(await verifyLocalDeploymentPublishedFiles(manifest)))
 				throw new LocalRedeploymentIdentityMismatch("现场分发目录与冻结候选不匹配，禁止启动");
@@ -2366,6 +2388,8 @@ export async function executeStandardLocalRedeploymentStage(
 			)
 		)
 			throw new Error("原 runtime 尚未交接，保留待证");
+		if (successor.state === "verified_online" && successor.runtimeBefore.processId === after.runtimeProcessId)
+			for (const message of successorWarnings) printLoginWarning(message);
 		await preserveLocalRedeploymentRuntimeRestartAcceptance(directory, manifest, after);
 	}
 	if (stage === "runtime_validation") {
