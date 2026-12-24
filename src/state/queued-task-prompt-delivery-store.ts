@@ -522,6 +522,7 @@ function buildEnqueuedEntry(
 		queueEntryId: mutation.queueEntryId,
 		taskId: mutation.taskId,
 		text: mutation.text,
+		...(mutation.voiceInput ? { voiceInput: mutation.voiceInput } : {}),
 		deliverTogetherWithNextQueuedEntry: false,
 		sourcePromptLibraryEntryId,
 		// 客户端没给就由服务端按**冻结正文**算：「库里那条后来被改过没有」比对的就是入队这一刻的正文，

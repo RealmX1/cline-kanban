@@ -4,6 +4,7 @@
 // 同一浏览器的多个标签页共用同一份本地记录：每次写入前先并入存储里别的标签页的改动，所以存储里的每一版都建立在
 // 上一版之上。跨设备靠版本号比较后写入，冲突时走三方合并。
 // 发送与送达核验在 task-message-draft-delivery.ts，本文件只保存「哪些消息已点发送、还没确认」。
+
 import {
 	TASK_MESSAGE_DRAFT_MAX_OUTGOING_MESSAGES,
 	TASK_MESSAGE_DRAFT_NOTE_MAX_LENGTH,
@@ -30,6 +31,7 @@ import {
 	mergeTaskMessageDraftContent,
 } from "@/state/task-message-draft-document-merge";
 import { createRandomUuidV4WithInsecureContextFallback as createUuid } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
+import { editVoice, joinVoice, type VoiceSource } from "@/voice/source";
 
 const STORAGE_KEY_PREFIX = "kanban.task-message-draft.v1.";
 const SAVE_DEBOUNCE_MS = 400;
@@ -46,12 +48,14 @@ const localTaskMessageDraftSchema = z.object({
 	// 已发出、没拿到答复的保存。运行时那一版若带其中一个标识，就是自己写的，不算冲突。
 	unacknowledgedSaveIds: z.array(z.string()),
 	conflictingText: z.string().nullable(),
+	conflictingVoice: taskMessageDraftContentSchema.shape.voiceInput,
 	notice: z.object({ tone: z.enum(["danger", "info"]), message: z.string() }).nullable(),
 	storageRevisionId: z.string(),
 });
 type LocalTaskMessageDraft = z.infer<typeof localTaskMessageDraftSchema>;
 
 export interface TaskMessageDraftView {
+	voiceInput?: VoiceSource;
 	text: string;
 	outgoingMessages: readonly TaskMessageDraftOutgoingMessage[];
 	conflictingText: string | null;
@@ -106,7 +110,9 @@ export function joinReturnedTaskMessageText(returnedText: string, currentText: s
 
 function contentToPush(draft: LocalTaskMessageDraft): TaskMessageDraftContent {
 	// 冲突未决时不推正文：运行时继续保留另一处那份，本机这份留在浏览器，两份都不丢。
-	return draft.conflictingText === null ? draft.content : { ...draft.content, text: draft.conflictingText };
+	return draft.conflictingText === null
+		? draft.content
+		: { ...draft.content, text: draft.conflictingText, voiceInput: draft.conflictingVoice };
 }
 
 function isDirty(draft: LocalTaskMessageDraft): boolean {
@@ -120,6 +126,7 @@ function contentOfDocument(document: TaskMessageDraftDocument): TaskMessageDraft
 	return {
 		taskTitle: document.taskTitle,
 		text: document.text,
+		voiceInput: document.voiceInput,
 		outgoingMessages: document.outgoingMessages,
 		lastDispatch: document.lastDispatch,
 	};
@@ -220,10 +227,15 @@ export class TaskMessageDraftSession {
 	getTaskIndicator = (workspaceId: string, taskId: string, taskCreatedAtEpochMs: number): TaskMessageDraftIndicator =>
 		this.indicators.get(serializeTaskIdentity(workspaceId, taskId, taskCreatedAtEpochMs)) ?? "none";
 
-	setText = (key: TaskMessageDraftKey, taskTitle: string, text: string): void => {
+	setText = (key: TaskMessageDraftKey, taskTitle: string, text: string, original?: string, typed = false): void => {
 		this.edit(
 			key,
-			(content) => ({ ...content, taskTitle, text: text.slice(0, TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH) }),
+			(content) => ({
+				...content,
+				taskTitle,
+				voiceInput: editVoice(content.voiceInput, content.text, text, original, typed),
+				text: text.slice(0, TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
+			}),
 			{
 				notice:
 					text.length > TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH
@@ -242,7 +254,9 @@ export class TaskMessageDraftSession {
 		const otherText = draft?.conflictingText;
 		if (otherText === null || otherText === undefined) return;
 		const joinedText = `${draft?.content.text.trimEnd()}\n\n${otherText}`;
-		if (choice === "keep_both" && joinedText.length > TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH) {
+		const combined =
+			choice === "keep_both" ? joinVoice(draft?.content.voiceInput, draft?.conflictingVoice) : undefined;
+		if (choice === "keep_both" && (joinedText.length > TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH || combined === null)) {
 			this.edit(key, (content) => content, {
 				notice: { tone: "danger", message: "两份接起来超过 50 万字，放不下。请先删短，或只选其中一份。" },
 			});
@@ -252,6 +266,12 @@ export class TaskMessageDraftSession {
 			key,
 			(content) => ({
 				...content,
+				voiceInput:
+					choice === "keep_this"
+						? content.voiceInput
+						: choice === "use_other"
+							? draft?.conflictingVoice
+							: (combined ?? undefined),
 				text: choice === "keep_this" ? content.text : choice === "use_other" ? otherText : joinedText,
 			}),
 			{ conflictingText: null, notice: null },
@@ -279,6 +299,7 @@ export class TaskMessageDraftSession {
 		const outgoingMessage: TaskMessageDraftOutgoingMessage = {
 			deliveryRequestId,
 			text: draft.content.text.trim(),
+			...(draft.content.voiceInput ? { voiceInput: draft.content.voiceInput } : {}),
 			strategy,
 			// 严格递增：同一毫秒连点两次，也分得出先后。
 			submittedAtEpochMs: Math.max(
@@ -293,6 +314,7 @@ export class TaskMessageDraftSession {
 			(content) => ({
 				...content,
 				text: "",
+				voiceInput: undefined,
 				outgoingMessages: [...content.outgoingMessages, outgoingMessage],
 			}),
 			{ notice: null, saveDelayMs: 0 },
@@ -359,9 +381,11 @@ export class TaskMessageDraftSession {
 		const serializedKey = serializeTaskMessageDraftKey(key);
 		const message = this.getOutgoingMessage(key, deliveryRequestId);
 		if (!message) return;
-		const currentText = this.drafts.get(serializedKey)?.content.text ?? "";
+		const current = this.drafts.get(serializedKey)?.content;
+		const currentText = current?.text ?? "";
 		const joinedText = joinReturnedTaskMessageText(message.text, currentText);
-		if (joinedText === null) {
+		const voiceInput = currentText.trim() ? joinVoice(message.voiceInput, current?.voiceInput) : message.voiceInput;
+		if (joinedText === null || voiceInput === null) {
 			if (reason !== null)
 				this.updateOutgoingMessage(key, deliveryRequestId, {
 					phase: "not_delivered",
@@ -374,6 +398,7 @@ export class TaskMessageDraftSession {
 			(content) => ({
 				...content,
 				text: joinedText,
+				voiceInput,
 				outgoingMessages: content.outgoingMessages.filter(
 					(candidate) => candidate.deliveryRequestId !== deliveryRequestId,
 				),
@@ -417,13 +442,17 @@ export class TaskMessageDraftSession {
 		const current = this.syncFromStorage(serializedKey) ?? seenByUser;
 		const changedContent = change(seenByUser.content);
 		const next: LocalTaskMessageDraft = { ...current, content: changedContent };
-		if (options.conflictingText !== undefined) next.conflictingText = options.conflictingText;
+		if (options.conflictingText !== undefined) {
+			next.conflictingText = options.conflictingText;
+			next.conflictingVoice = undefined;
+		}
 		if (current !== seenByUser) {
 			// 用户是在旧的那一版上改的：两边的改动都要留下。
 			const merged = mergeTaskMessageDraftContent(seenByUser.content, changedContent, current.content);
 			next.content = merged.content;
 			// 解决旧冲突时另一页又改了正文，是一个新的冲突，不能跟着旧的一起清掉。
 			next.conflictingText = merged.conflictingText ?? next.conflictingText;
+			if (merged.conflictingText !== null) next.conflictingVoice = current.content.voiceInput;
 		}
 		next.content = withinContractLimits(next.content);
 		if (options.notice !== undefined) next.notice = options.notice;
@@ -470,6 +499,12 @@ export class TaskMessageDraftSession {
 				base: (stored.base?.version ?? 0) > (inMemory.base?.version ?? 0) ? stored.base : inMemory.base,
 				unacknowledgedSaveIds: [...stored.unacknowledgedSaveIds, ...inMemory.unacknowledgedSaveIds],
 				conflictingText: merged.conflictingText ?? inMemory.conflictingText ?? stored.conflictingText,
+				conflictingVoice:
+					merged.conflictingText !== null
+						? stored.content.voiceInput
+						: inMemory.conflictingText !== null
+							? inMemory.conflictingVoice
+							: stored.conflictingVoice,
 			};
 		}
 		this.drafts.set(serializedKey, latest);
@@ -599,6 +634,10 @@ export class TaskMessageDraftSession {
 				content: merged.content,
 				base,
 				unacknowledgedSaveIds: [],
+				conflictingVoice:
+					merged.conflictingText !== null || current.conflictingText === remoteContent.text
+						? remoteContent.voiceInput
+						: undefined,
 				conflictingText:
 					merged.conflictingText ??
 					// 冲突还没解决、另一处也没再改：继续保留那份供用户选择。
@@ -697,6 +736,7 @@ export class TaskMessageDraftSession {
 		if (!draft) return;
 		this.views.set(serializedKey, {
 			text: draft.content.text,
+			voiceInput: draft.content.voiceInput,
 			outgoingMessages: draft.content.outgoingMessages,
 			conflictingText: draft.conflictingText,
 			notice: draft.notice,

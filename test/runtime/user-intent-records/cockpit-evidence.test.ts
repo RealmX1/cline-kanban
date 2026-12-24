@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { collectBrowserRecord } from "../../../src/user-intent-records/browser-records";
+import { browserRecordSchema, collectBrowserRecord } from "../../../src/user-intent-records/browser-records";
 import type { ReadCockpitEvidence } from "../../../src/user-intent-records/host-access";
 import { collectCockpitRecord } from "../../../src/user-intent-records/kanban-host-access";
 import {
@@ -210,6 +210,27 @@ it("图上评论校验版本、部件和归一化坐标，只有文字成为引�
 		},
 	]);
 	expect((await loadUtteranceIndex(storage)).utterances.map((u) => u.text)).toEqual([comment.text]);
+});
+it.each([false, true])("核对发送后的语音评论只按定稿取证，拼接状态 %s", async (composed) => {
+	const evidence = example();
+	const original = "更换标前";
+	const text = composed ? "复制的描述。更换标签" : "更换标签";
+	evidence.action = { ...target, kind: "comment", expectedRevision: "r1", text, voiceInput: { original, composed } };
+	evidence.receipt.kind = "comment";
+	evidence.answers = [];
+	expect(await collectCockpitRecord(storage, "record", () => evidence)).toBe("collected");
+	const { records } = await readRecordLines(recordsPaths.browserSubmissions(storage.rootDirectory));
+	const saved = browserRecordSchema.parse(records[0]);
+	expect(saved.v).toBe(5);
+	for (const v of [2, 3, 4]) expect(browserRecordSchema.safeParse({ ...saved, v }).success).toBe(false);
+	const [utterance] = (await loadUtteranceIndex(storage)).utterances;
+	expect(utterance).toMatchObject({ inputMethod: "voice", text });
+	expect(verifyQuoteAgainstUtterance(utterance ?? null, original).verified).toBe(false);
+	expect(verifyQuoteAgainstUtterance(utterance ?? null, text)).toMatchObject({
+		verified: true,
+		grade: composed ? "pasted_or_composed" : "typed",
+	});
+	expect((await readRecordLines(recordsPaths.decisionChanges(storage.rootDirectory))).records).toHaveLength(0);
 });
 it("只收评论原文，不把评论解释成选择、确认或新决定", async () => {
 	const evidence = example();

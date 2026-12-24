@@ -180,6 +180,7 @@ function toHostDeliveryRecord(entry: QueuedTaskPromptDeliveryEntry): HostDeliver
 		messageType: toMessageType(metadata.messageType),
 		sourceLabel: metadata.sourceLabel,
 		text: entry.text,
+		...(entry.voiceInput ? { voice: true, voiceComposed: entry.voiceInput.composed } : {}),
 		registeredAt: toIso(entry.enqueuedAt),
 	};
 }
@@ -654,7 +655,11 @@ export async function collectCockpitRecord(
 				![action.point.x, action.point.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 1))
 		)
 			return "invalid";
-		entries.push({ text: action.text, composed: true });
+		entries.push(
+			action.voiceInput
+				? { text: action.text, voice: true, composed: action.voiceInput.composed }
+				: { text: action.text, composed: true },
+		);
 	} else {
 		if (!answers.length || action.orderedQuestionAnswers.length !== answers.length) return "invalid";
 		for (const [index, question] of answers.entries()) {
