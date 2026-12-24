@@ -33,6 +33,7 @@ import {
 	createDeploymentGroup,
 	getPostDeployVerificationStatePath,
 	markTaskVerified,
+	readPostDeployVerificationStateSnapshot,
 	reconcileGroup,
 	setPendingConfirmation,
 	updateTaskChecklist,
@@ -848,13 +849,103 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 		expect(readTask("t1")?.droppedReason).toBeNull();
 	});
 
-	it("未查询状态时新进 Validation 的卡也须核对", async () => {
-		writeActiveGroup([]);
+	it("新进 Validation 的空清单只在显式移入 Done 后结案，不要求原因、不写验证时间或账本事件", async () => {
+		const deploymentId = writeActiveGroup([]);
+		await reconcileGroup({
+			workspaceId: WORKSPACE_ID,
+			deploymentId,
+			nowIso: NOW_ISO,
+			loadCurrentBoardTasks: async () => [{ taskId: "empty", columnId: "validation" }],
+		});
+		expect(readTask("empty")).toMatchObject({
+			checklist: [],
+			postDeployVerificationClosure: null,
+			verifiedAt: null,
+			boardMovedToDoneAt: null,
+		});
+		expect(evaluatePostDeployVerificationDoneEntryGateForTask(readTask("empty") ?? null)).toBe("no_checklist_items");
+		expect(await authorizeWithoutClosureReasons("empty")).toMatchObject({
+			anticipatedPostDeployVerificationClosureOutcome: "no_checklist_items",
+		});
+		const legacyOutcome = "closed_into_done_with_unchecked_items_reasoned";
+		expect(
+			readTask("empty")?.doneEntryClosureAuthorizationInFlight?.anticipatedPostDeployVerificationClosureOutcome,
+		).toBe(legacyOutcome);
+		expect(
+			(await readPostDeployVerificationStateSnapshot(true)).deploymentGroups[0]?.tasks[0]
+				?.doneEntryClosureAuthorizationInFlight?.anticipatedPostDeployVerificationClosureOutcome,
+		).toBe("no_checklist_items");
+		expect(await finalizeMoveIntoDone("empty")).toBe("no_checklist_items");
+		expect(readTask("empty")?.postDeployVerificationClosure?.postDeployVerificationClosureOutcome).toBe(
+			legacyOutcome,
+		);
+		expect((await readPostDeployVerificationStateSnapshot(true)).deploymentGroups[0]?.tasks[0]).toMatchObject({
+			verifiedAt: null,
+			boardMovedToDoneAt: NOW_ISO,
+			postDeployVerificationClosure: {
+				postDeployVerificationClosureOutcome: "no_checklist_items",
+				uncheckedChecklistItemClosureReasons: [],
+			},
+		});
+		expect(recordedPostDeployVerificationClosureObservations).toEqual([]);
+		const edited = await updateTaskChecklist(
+			{ deploymentId, taskId: "empty", operation: "add_custom_checklist_item", label: "结案后添加" },
+			NOW_ISO,
+		);
+		expect(edited.ok).toBe(false);
+		expect(readTask("empty")?.checklist).toEqual([]);
+	});
+
+	it("在空清单上新增的唯一自定义项可移除，未移除时仍拦截结案", async () => {
+		const deploymentId = writeActiveGroup([buildTask("empty", [])]);
+		const target = { deploymentId, taskId: "empty" };
+		const added = await updateTaskChecklist(
+			{ ...target, operation: "add_custom_checklist_item", label: "临时验证" },
+			NOW_ISO,
+		);
+		const itemId = added.task?.checklist[0]?.id;
+		if (!itemId) throw new Error("未添加自定义项");
+		expect(await authorizeWithoutClosureReasons("empty")).toMatchObject({
+			uncheckedChecklistItemsMissingClosureReason: [{ checklistItemId: itemId }],
+		});
+		expect(
+			await updateTaskChecklist({ ...target, operation: "remove_custom_checklist_item", itemId }, NOW_ISO),
+		).toMatchObject({ ok: true, task: { checklist: [] } });
+		expect(await authorizeWithoutClosureReasons("empty")).toMatchObject({
+			anticipatedPostDeployVerificationClosureOutcome: "no_checklist_items",
+		});
+	});
+
+	async function registerLateManualCheck() {
+		const verificationId = randomUUID();
+		await upsertAuthoredVerificationDefinition(
+			{
+				verificationId,
+				workspaceId: WORKSPACE_ID,
+				taskId: "late",
+				label: "核对部署结果",
+				kind: "guided_manual",
+				guidance: null,
+				script: null,
+				cleanup: { mode: "manual", assetsDir: null, manualSteps: [] },
+				createdAtIso: NOW_ISO,
+			},
+			NOW_ISO,
+		);
+		return verificationId;
+	}
+
+	it("晚登记的定义在移入 Done 前合并到原空清单，未勾时仍拒绝", async () => {
+		writeActiveGroup([buildTask("late", [])]);
+		const verificationId = await registerLateManualCheck();
 		expect(await authorizeWithoutClosureReasons("late")).toMatchObject({
 			postDeployVerificationDoneEntryGateDecision:
 				"move_into_done_rejected_because_unchecked_items_lack_closure_reasons",
+			uncheckedChecklistItemsMissingClosureReason: [
+				{ checklistItemId: `authored:${verificationId}`, checklistItemLabel: "核对部署结果" },
+			],
 		});
-		expect(readTask("late")?.inclusionReason).toBe("validation_column");
+		expect(readTask("late")?.checklist).toHaveLength(1);
 	});
 
 	it("普通确认 token 不能冻结已修改的脚本定义", async () => {
@@ -911,6 +1002,7 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 		const old = writeActiveGroup([]);
 		const next = randomUUID();
 		const assembled = buildTask("late", [buildItem("x", false)]);
+		await registerLateManualCheck();
 		await authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone({
 			workspaceId: WORKSPACE_ID,
 			taskId: "late",
@@ -1009,9 +1101,8 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 			postDeployVerificationCompletionPath: DONE_ENTRY_GATE_COMPLETION_PATH,
 			nowIso: NEW_DEPLOYMENT_RECORDED_AT_ISO,
 		});
-		expect(result.postDeployVerificationDoneEntryGateDecision).toBe(
-			"move_into_done_rejected_because_unchecked_items_lack_closure_reasons",
-		);
+		expect(result).toMatchObject({ anticipatedPostDeployVerificationClosureOutcome: "no_checklist_items" });
+		expect(readTask("old")?.checklist).toEqual([]);
 	});
 
 	it("竞态一：授权写在旧组之后 record 建了新组——授权与锁内勾选进度随延续进活跃组，对账不误标 moved_out_manually，finalize 在活跃组结案", async () => {

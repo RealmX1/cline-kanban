@@ -106,7 +106,7 @@ describe.sequential("reconcileGroup authored 合并", () => {
 
 	// 2026-10-11 起行为变更：晚于建组注册的 authored 定义也要合并进组内已有任务（以前只在任务加入组那一刻 materialize，
 	// 之后注册的定义永远进不了组）。N+1 约束保持：每轮对账只按 workspace 读一次定义文件（materializeAuthoredVerificationItemsForWorkspaceTasks），
-	// 不随组内任务数线性重读。有 authored 项后，未勾的通用兜底项「在已部署 build 上手工验证」去掉。
+	// 不随组内任务数线性重读。没有新定义时也清理未勾的旧占位项。
 	it("组内已有任务合并晚注册的 authored 定义，并去掉未勾的通用兜底项", async () => {
 		const deploymentId = randomUUID();
 		const verificationId = randomUUID();
@@ -153,14 +153,21 @@ describe.sequential("reconcileGroup authored 合并", () => {
 		const statePath = getPostDeployVerificationStatePath();
 		mkdirSync(dirname(statePath), { recursive: true });
 		writeFileSync(statePath, JSON.stringify(state, null, 2), "utf8");
-		await upsertAuthoredVerificationDefinition(buildDefinition(verificationId, alreadyInGroupTaskId), NOW_ISO);
-
-		const group = await reconcileGroup({
-			deploymentId,
-			workspaceId: "ws-1",
-			loadCurrentBoardTasks: async () => [{ taskId: alreadyInGroupTaskId, columnId: "validation" }],
-			nowIso: NOW_ISO,
+		const reconcile = () =>
+			reconcileGroup({
+				deploymentId,
+				workspaceId: "ws-1",
+				loadCurrentBoardTasks: async () => [{ taskId: alreadyInGroupTaskId, columnId: "validation" }],
+				nowIso: NOW_ISO,
+			});
+		expect((await reconcile())?.tasks[0]?.checklist).toEqual([]);
+		expect(JSON.parse(readFileSync(statePath, "utf8")).deploymentGroups[0].tasks[0]).toMatchObject({
+			checklist: [],
+			verifiedAt: null,
+			postDeployVerificationClosure: null,
 		});
+		await upsertAuthoredVerificationDefinition(buildDefinition(verificationId, alreadyInGroupTaskId), NOW_ISO);
+		const group = await reconcile();
 
 		const task = group?.tasks.find((candidate) => candidate.taskId === alreadyInGroupTaskId);
 		expect(task?.checklist.map((item) => item.id)).toEqual([`authored:${verificationId}`]);

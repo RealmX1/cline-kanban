@@ -4,7 +4,7 @@ import { type ReactElement, useEffect, useMemo } from "react";
 import {
 	countPostDeployVerificationTasksAwaitingVerification,
 	groupActiveDeploymentGroupTasksByDeploymentAttributionZone,
-	isPostDeployVerificationTaskAwaitingVerification,
+	hasPendingPostDeployVerificationItems,
 	POST_DEPLOY_VERIFICATION_TASK_DEPLOYMENT_ATTRIBUTION_ZONE_SECTION_TITLE,
 	POST_DEPLOY_VERIFICATION_TASK_DEPLOYMENT_ATTRIBUTION_ZONES_IN_PANEL_ORDER,
 } from "@/components/post-deploy-verification/post-deploy-verification-active-deployment-group-tasks-grouped-by-deployment-attribution-zone";
@@ -120,7 +120,7 @@ export function listTaskIdsEligibleForBatchClosureWithReasons(
 ): string[] {
 	return tasks
 		.filter((task) => {
-			if (!isPostDeployVerificationTaskAwaitingVerification(task)) {
+			if (!hasPendingPostDeployVerificationItems(task)) {
 				return false;
 			}
 			const columnId = getTaskColumnId(board, task.taskId);

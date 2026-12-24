@@ -75,6 +75,8 @@ export type RuntimePostDeployVerificationUncheckedChecklistItemClosureReason = z
 >;
 
 export const runtimePostDeployVerificationClosureOutcomeSchema = z.enum([
+	// 仅用于运行时与 API，旧版状态文件的兼容编码见 mapEmptyChecklistClosures。
+	"no_checklist_items",
 	"all_checklist_items_checked",
 	"closed_into_done_with_unchecked_items_reasoned",
 ]);

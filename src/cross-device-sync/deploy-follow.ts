@@ -86,6 +86,8 @@ export function buildDeployFollowTaskPrompt(request: DeployFollowTaskRequest): s
 		"6. 收尾：",
 		"   - 分类器与声明有分歧时，先复用相同分类和兼容证据，仅有新事实时用 `kanban cross-device-sync declare-impact` 追加更正；",
 		"   - 汇报部署区间、实际类别处理与监控结论。",
+		"   - 部署成功后，按命令参考的收卡条件逐张结案本机同一项目中目标已上线的旧自动部署卡，写明上线和结案依据。",
+		"   - 未能部署时，写明阻塞原因、后续自动部署会暂停，以及需要用户回答的具体问题。",
 		"",
 		"## 计划摘要（派发时）",
 		`- 落地数：${plan.stepCount}；有效类别：${plan.effectiveCategories.join(", ") || "none"}`,

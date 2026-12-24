@@ -26,7 +26,9 @@ export type PostDeployVerificationDoneEntryGatePrecheckResult =
 			postDeployVerificationDoneEntryGatePrecheckOutcome: "task_not_subject_to_post_deploy_verification_done_entry_gate";
 	  }
 	| {
-			postDeployVerificationDoneEntryGatePrecheckOutcome: "all_checklist_items_checked_so_runtime_closes_as_passed";
+			postDeployVerificationDoneEntryGatePrecheckOutcome:
+				| "no_checklist_items"
+				| "all_checklist_items_checked_so_runtime_closes_as_passed";
 			deploymentId: string;
 			postDeployVerificationTask: RuntimePostDeployVerificationTask;
 	  }
@@ -73,7 +75,10 @@ export function evaluatePostDeployVerificationDoneEntryGatePrecheckForTask(
 	const uncheckedChecklistItemsRequiringClosureReason = listUncheckedChecklistItemsRequiringClosureReason(task);
 	if (uncheckedChecklistItemsRequiringClosureReason.length === 0) {
 		return {
-			postDeployVerificationDoneEntryGatePrecheckOutcome: "all_checklist_items_checked_so_runtime_closes_as_passed",
+			postDeployVerificationDoneEntryGatePrecheckOutcome:
+				task.checklist.length === 0
+					? "no_checklist_items"
+					: "all_checklist_items_checked_so_runtime_closes_as_passed",
 			deploymentId: activeDeploymentGroupOfCurrentProject.deploymentId,
 			postDeployVerificationTask: task,
 		};
