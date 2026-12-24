@@ -40,6 +40,21 @@ describe("resolvePostDeployVerificationStuckDoneRecovery", () => {
 		).toBeNull();
 	});
 
+	it("无核对项已结案，即便残留 token 也不再恢复", () => {
+		const closed = makeTask({
+			postDeployVerificationClosure: {
+				postDeployVerificationClosureOutcome: "no_checklist_items",
+				closedAtIso: "2026-07-05T11:59:00.000Z",
+				postDeployVerificationCompletionPath: "web_ui_post_deploy_verification_panel_atomic_confirmation",
+				uncheckedChecklistItemClosureReasons: [],
+				confirmedAcknowledgements: [],
+				taskDeploymentAttributionZoneAtClosure: null,
+				deferredNaturalUsageObservationRecordIds: [],
+			},
+		});
+		expect(resolvePostDeployVerificationStuckDoneRecovery(closed, "trash", NOW_MS)).toBeNull();
+	});
+
 	it("returns null when the task has been dropped by reconcile", () => {
 		expect(
 			resolvePostDeployVerificationStuckDoneRecovery(

@@ -20,6 +20,7 @@ import {
 	getPostDeployVerificationStatePath,
 	markTaskVerified,
 	migrateLegacyPostDeployVerificationStateFileIfNeeded,
+	readPostDeployVerificationStateSnapshot,
 	reconcileGroup,
 	setPendingConfirmation,
 	setVerificationRunState,
@@ -894,6 +895,35 @@ describe.sequential("post-deploy-verification-state", () => {
 		// 误标一并清除，不被 liveTasks(droppedReason===null) 过滤器排除出 done 计数。
 		expect(persisted?.droppedReason).toBeNull();
 	});
+
+	it.each([false, true])(
+		"原子确认按当前清单结案，空清单不写验证时间，新增未勾项则拒绝（有未勾项 %s）",
+		async (hasItem) => {
+			const token = randomUUID();
+			const deploymentId = newDeploymentId();
+			const task = buildTask({
+				taskId: "confirm",
+				checklist: hasItem
+					? [buildChecklistItem({ id: "late", label: "晚登记", checked: false, source: "custom" })]
+					: [],
+				pendingConfirmation: {
+					token,
+					expiresAtIso: FAR_FUTURE_ISO,
+					requiredAcknowledgements: [],
+					columnIdAtIssuance: "validation",
+				},
+			});
+			writeStateToDisk({ deploymentGroups: [buildGroup({ deploymentId, tasks: [task] })] });
+			const result = await consumePendingConfirmationAndMarkVerified(deploymentId, task.taskId, token, NOW_ISO);
+			expect(result.ok).toBe(!hasItem);
+			const persisted = (await readPostDeployVerificationStateSnapshot(true)).deploymentGroups[0]?.tasks[0];
+			expect(persisted?.verifiedAt).toBeNull();
+			expect(persisted?.postDeployVerificationClosure?.postDeployVerificationClosureOutcome).toBe(
+				hasItem ? undefined : "no_checklist_items",
+			);
+			expect(persisted?.pendingConfirmation?.token).toBe(hasItem ? token : undefined);
+		},
+	);
 
 	it("consumePendingConfirmationAndMarkVerified：已 verified 则幂等成功、不再要求 token（issue B 恢复）", async () => {
 		const deploymentId = newDeploymentId();

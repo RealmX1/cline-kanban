@@ -60,6 +60,16 @@ describe("PDV 结案门禁的客户端预检", () => {
 		]);
 	});
 
+	it("空清单可以结案且不预判为通过", () => {
+		const group = activeGroupWith([
+			createPostDeployVerificationTaskReadModelTestFixture({ taskId: "empty", checklist: [] }),
+		]);
+		expect(
+			evaluatePostDeployVerificationDoneEntryGatePrecheckForTask(group, "empty")
+				.postDeployVerificationDoneEntryGatePrecheckOutcome,
+		).toBe("no_checklist_items");
+	});
+
 	it("全勾的任务由服务端按「通过」结案，不需要原因", () => {
 		const group = activeGroupWith([
 			createPostDeployVerificationTaskReadModelTestFixture({

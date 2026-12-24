@@ -14,12 +14,13 @@ describe("PDV 工作区概览", () => {
 			previousDeployedSourceCommit: null,
 			deployedAtIso: "2026-11-08T00:00:00.000Z",
 			foldedAtIso: null,
-			tasks: Array.from({ length: 4 }, (_, index) => ({
+			tasks: Array.from({ length: 5 }, (_, index) => ({
 				taskId: `task-${index}`,
 				columnIdAtMatch: "validation",
 				matchedCommits: [],
 				inclusionReason: "validation_column",
-				checklist: [],
+				checklist:
+					index === 4 ? [] : [{ id: "manual", label: "检查运行状态", checked: index === 0, source: "custom" }],
 				verifiedAt: index === 0 ? "2026-11-08" : null,
 				boardMovedToDoneAt: null,
 				pendingConfirmation: null,

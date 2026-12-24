@@ -27,12 +27,10 @@ import { materializeAuthoredVerificationItemsForWorkspaceTasks } from "./authore
 import { readDeployMarker, writeDeployMarker } from "./deploy-marker";
 import {
 	applyPostDeployVerificationClosureToTaskWithinStateLock,
-	isChecklistOfPostDeployVerificationTaskFullyChecked,
 	markPostDeployVerificationTaskEnteredDoneWithoutProvableClosureWithinStateLock,
 	type PostDeployVerificationTaskClosedWithinStateLock,
 	readConfirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlagOfKanbanCliCompletionAuthorization,
 	resolvePostDeployVerificationClosureProvableFromCurrentChecklist,
-	resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask,
 	runPostDeployVerificationClosureSideEffectsOutsideStateLock,
 } from "./post-deploy-verification-closure-application";
 import {
@@ -139,6 +137,53 @@ function isEnoentError(error: unknown): boolean {
 	);
 }
 
+// 磁盘枚举不能扩展，旧版回滚时会隔离整个状态文件。用旧版的「未验证结案」记录承载空清单，
+// 其原因列表为空（真正的带原因结案至少有一条原因）。仅在读写边界转换，不改变返回值或锁外记账用的快照。
+function mapEmptyChecklistClosures(
+	state: RuntimePostDeployVerificationState,
+	direction: "read" | "write",
+): RuntimePostDeployVerificationState {
+	const legacy = "closed_into_done_with_unchecked_items_reasoned";
+	const from = direction === "read" ? legacy : "no_checklist_items";
+	const to = direction === "read" ? "no_checklist_items" : legacy;
+	function mapTask(task: RuntimePostDeployVerificationTask): RuntimePostDeployVerificationTask {
+		if (direction === "read" && task.checklist.length > 0) return task;
+		const closure = task.postDeployVerificationClosure;
+		const authorization = task.doneEntryClosureAuthorizationInFlight;
+		if (
+			closure?.postDeployVerificationClosureOutcome === from &&
+			(direction === "write" || closure.uncheckedChecklistItemClosureReasons.length === 0)
+		) {
+			task = { ...task, postDeployVerificationClosure: { ...closure, postDeployVerificationClosureOutcome: to } };
+		}
+		if (
+			authorization?.anticipatedPostDeployVerificationClosureOutcome === from &&
+			(direction === "write" || authorization.uncheckedChecklistItemClosureReasons.length === 0)
+		) {
+			return {
+				...task,
+				doneEntryClosureAuthorizationInFlight: {
+					...authorization,
+					anticipatedPostDeployVerificationClosureOutcome: to,
+				},
+			};
+		}
+		return task;
+	}
+	return {
+		...state,
+		deploymentGroups: state.deploymentGroups.map((group) => ({ ...group, tasks: group.tasks.map(mapTask) })),
+		...(state.supersededClosedTasks
+			? {
+					supersededClosedTasks: state.supersededClosedTasks.map((entry) => ({
+						...entry,
+						task: mapTask(entry.task),
+					})),
+				}
+			: {}),
+	};
+}
+
 // 只读快照：直接读盘 + schema 校验。ENOENT（尚无 state）与损坏都降级为空组 —— 损坏文件的隔离 + 重建由
 // state 模块的写路径（mutate 骨架 / getActiveGroup）负责，查询侧不重复实现隔离逻辑。
 export async function readPostDeployVerificationStateSnapshot(
@@ -152,7 +197,7 @@ export async function readPostDeployVerificationStateSnapshot(
 			if (!isEnoentError(error)) throw error;
 			raw = await readFile(getLegacyGuidedVerificationStatePath(), "utf8");
 		}
-		return parsePostDeployVerificationState(JSON.parse(raw));
+		return mapEmptyChecklistClosures(parsePostDeployVerificationState(JSON.parse(raw)), "read");
 	} catch (error) {
 		if (!isEnoentError(error)) {
 			if (throwOnReadFailure) throw error;
@@ -181,7 +226,7 @@ export async function readPostDeployVerificationStateCorruptionTolerant(
 		throw error;
 	}
 	try {
-		return parsePostDeployVerificationState(JSON.parse(raw));
+		return mapEmptyChecklistClosures(parsePostDeployVerificationState(JSON.parse(raw)), "read");
 	} catch (error) {
 		const isolatedPath = `${path}.corrupt-${corruptIsolationTimestamp}`;
 		try {
@@ -301,10 +346,14 @@ export async function mutatePostDeployVerificationState<ResultType>(
 					);
 				}
 			}
-			await lockedFileSystem.writeJsonFileAtomic(getPostDeployVerificationStatePath(), normalized, {
-				lock: null,
-				durable: true,
-			});
+			await lockedFileSystem.writeJsonFileAtomic(
+				getPostDeployVerificationStatePath(),
+				mapEmptyChecklistClosures(normalized, "write"),
+				{
+					lock: null,
+					durable: true,
+				},
+			);
 			return result;
 		}),
 	);
@@ -638,7 +687,11 @@ export async function createDeploymentGroup(
 		state.deploymentGroups.push(group);
 		const normalized = normalizeStateForPersistence(state, nowIso);
 		// marker + state 同一次锁内写入（均 lock:null 跳过内层加锁，由外层 state 锁串行化）。
-		await lockedFileSystem.writeJsonFileAtomic(getPostDeployVerificationStatePath(), normalized, { lock: null });
+		await lockedFileSystem.writeJsonFileAtomic(
+			getPostDeployVerificationStatePath(),
+			mapEmptyChecklistClosures(normalized, "write"),
+			{ lock: null },
+		);
 		await writeDeployMarker(marker, { lock: null });
 		return { group, marker };
 	});
@@ -667,11 +720,7 @@ export interface PostDeployVerificationTaskMutationResult {
 	executionAttempt?: VerificationExecutionAttempt;
 }
 
-/**
- * 勾选 / 增删自定义 checklist 项。定位键 (deploymentId, taskId)；可删的只有 custom 项与通用兜底项
- * 「在已部署 build 上手工验证」（它不是真的由提交生成，见 GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_ID），
- * 且不能删掉最后一项（空 checklist 既无法全勾、也没有可给原因的未勾项）。
- */
+/** 结案后的清单只读。结案前仅允许移除自定义项和旧版通用占位项，可删回空清单。 */
 export async function updateTaskChecklist(
 	request: RuntimeUpdateVerificationChecklistRequest,
 	nowIso: string,
@@ -682,6 +731,9 @@ export async function updateTaskChecklist(
 			const task = findTask(state, request.deploymentId, request.taskId);
 			if (!task) {
 				return { ok: false, task: null, error: taskNotFoundError(request.deploymentId, request.taskId) };
+			}
+			if (isPostDeployVerificationTaskClosed(task)) {
+				return { ok: false, task, error: "任务已结案，核对清单只读" };
 			}
 			switch (request.operation) {
 				case "toggle_checklist_item": {
@@ -719,9 +771,6 @@ export async function updateTaskChecklist(
 					}
 					if (item.source !== "custom" && !isGenericManualSmokeTestOnDeployedBuildChecklistItem(item)) {
 						return { ok: false, task, error: `仅可删除自定义 checklist 项：${request.itemId}` };
-					}
-					if (task.checklist.length === 1) {
-						return { ok: false, task, error: `不能删除最后一个 checklist 项：${request.itemId}` };
 					}
 					task.checklist = task.checklist.filter((entry) => entry.id !== request.itemId);
 					return { ok: true, task };
@@ -1035,7 +1084,8 @@ export type ConsumePendingConfirmationFailureReason =
 	| "task_not_found"
 	| "no_pending_confirmation"
 	| "token_mismatch"
-	| "expired";
+	| "expired"
+	| "unchecked_items";
 
 export interface ConsumePendingConfirmationResult {
 	ok: boolean;
@@ -1102,7 +1152,7 @@ function buildClosedWithinStateLock(
 
 /**
  * 原子「消费 token + 结案」：在单次 state 锁内校验并一次性消费 pendingConfirmation token，随后立即写结案
- * （全勾 = 通过、置 verifiedAt；否则须已有在途授权的逐项原因，见下）。issue B：consume 与结案合并为一次读改写，
+ * （空清单只结案，非空清单必须全勾）。issue B：consume 与结案合并为一次读改写，
  * 消除「token 已消费但标记失败」的中间坏态。幂等：任务此前已结案直接返回 ok（confirm 成功但响应丢失 / 重复提交的恢复；
  * 2026-10-11 起 Web 移入 Done 时 taskCardAction 的门禁已在服务端结案，之后的 confirm 都走这条幂等分支）。
  * 仅更新 verification state，绝不移列（移列职责在 Web/CLI，见 plan 1d）。
@@ -1142,10 +1192,14 @@ export async function consumePendingConfirmationAndMarkVerified(
 				task.pendingConfirmation = null;
 				return { ok: false, task, failureReason: "expired" as const };
 			}
+			// token 发放后允许补登记，不能拿旧快照给新增的未勾项记通过。
+			const resolution = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(task, undefined);
+			if (!resolution.postDeployVerificationClosureProvableFromCurrentChecklist)
+				return { ok: false, task, failureReason: "unchecked_items" };
 			applyPostDeployVerificationClosureToTaskWithinStateLock(
 				task,
 				{
-					postDeployVerificationClosureOutcome: "all_checklist_items_checked",
+					postDeployVerificationClosureOutcome: resolution.postDeployVerificationClosureOutcome,
 					uncheckedChecklistItemClosureReasons: [],
 					confirmedAcknowledgements: [...pending.requiredAcknowledgements],
 					postDeployVerificationCompletionPath: completionEvidence.postDeployVerificationCompletionPath,
@@ -1228,13 +1282,12 @@ export async function markTaskVerified(
 								),
 						}
 					: completionEvidence;
-			const fullyChecked = isChecklistOfPostDeployVerificationTaskFullyChecked(task);
-			const resolution = resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask(task, {
+			const resolution = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(task, {
 				uncheckedChecklistItemClosureReasons:
 					gate?.uncheckedChecklistItemClosureReasons ??
 					(cli ? (cli.uncheckedChecklistItemClosureReasons ?? []) : uncheckedChecklistItemClosureReasons),
 			});
-			if (!fullyChecked && !resolution.uncheckedChecklistItemClosureReasonsCoverAllUncheckedItems) {
+			if (!resolution.postDeployVerificationClosureProvableFromCurrentChecklist) {
 				return {
 					ok: false,
 					task,
@@ -1246,13 +1299,8 @@ export async function markTaskVerified(
 			applyPostDeployVerificationClosureToTaskWithinStateLock(
 				task,
 				{
-					postDeployVerificationClosureOutcome: fullyChecked
-						? "all_checklist_items_checked"
-						: "closed_into_done_with_unchecked_items_reasoned",
-					uncheckedChecklistItemClosureReasons:
-						!fullyChecked && resolution.uncheckedChecklistItemClosureReasonsCoverAllUncheckedItems
-							? resolution.resolvedReasons
-							: [],
+					postDeployVerificationClosureOutcome: resolution.postDeployVerificationClosureOutcome,
+					uncheckedChecklistItemClosureReasons: resolution.uncheckedChecklistItemClosureReasons,
 					confirmedAcknowledgements: [
 						...evidence.confirmedAcknowledgements,
 					] as RuntimePostDeployVerificationAcknowledgement[],
@@ -1664,7 +1712,7 @@ export async function reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcro
 							// 结局按当前 checklist 重新核验（授权后 checklist 仍可被改）；证明不了就按「未经结案进 Done」收尾。
 							const provableClosure = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(
 								task,
-								doneEntryAuthorization.uncheckedChecklistItemClosureReasons,
+								doneEntryAuthorization,
 							);
 							if (!provableClosure.postDeployVerificationClosureProvableFromCurrentChecklist) {
 								markPostDeployVerificationTaskEnteredDoneWithoutProvableClosureWithinStateLock(task, {
@@ -1722,7 +1770,7 @@ export async function reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcro
 					) {
 						const provableClosure = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(
 							task,
-							kanbanCliCompletionAuthorization.uncheckedChecklistItemClosureReasons ?? [],
+							kanbanCliCompletionAuthorization,
 						);
 						// 授权里的原因已不覆盖当前未勾项（授权后有人取消勾选 / 增项）：卡已在 Done、记录不会再按过期清，
 						// 跳过就会让任务永远卡在待核对——按「未经结案进 Done」确定收尾。

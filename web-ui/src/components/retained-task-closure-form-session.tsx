@@ -1,7 +1,7 @@
 import { type ComponentProps, useRef, useState } from "react";
 import {
+	hasPendingPostDeployVerificationItems,
 	isPostDeployVerificationTaskAwaitingVerification,
-	readCarriedForwardIntoDeploymentIdOrNull,
 } from "@/components/post-deploy-verification/post-deploy-verification-active-deployment-group-tasks-grouped-by-deployment-attribution-zone";
 import { buildPostDeployVerificationDoneEntryClosureDialogTaskEntriesFromReadModelAndBoard } from "@/components/post-deploy-verification/post-deploy-verification-done-entry-closure-dialog-task-entries-from-read-model-and-board";
 import {
@@ -40,6 +40,7 @@ export function RetainedTaskClosureFormSession(props: ComponentProps<typeof Task
 		board: BoardData;
 		comment: TaskCommentToAppendWhenMovingIntoDone;
 		hasVerification: boolean;
+		confirmationGroup?: typeof verification.activeGroup;
 		peerPdvReadUnsupported: boolean;
 	} | null>(null);
 	const completionReceipt = useRef<BoundFloatingFormTaskClosureCompletionReceipt>({ moveCompleted: false });
@@ -152,20 +153,22 @@ export function RetainedTaskClosureFormSession(props: ComponentProps<typeof Task
 						closure,
 					};
 					const verificationTask = group?.tasks.find((entry) => entry.taskId === request.taskId) ?? null;
-					const isAwaitingVerificationInActiveGroup =
-						verificationTask !== null &&
-						isPostDeployVerificationTaskAwaitingVerification(verificationTask) &&
-						readCarriedForwardIntoDeploymentIdOrNull(verificationTask) === null;
 					// 远端任务核对弹窗仅只读，只在仍受未勾项门禁约束时打开；本机任务仅对仍待核对条目打开，
 					// 避免已移出核对或从 Done 重开的任务进入没有确认按钮的死胡同。
 					const hasVerification = isRemotePeerPostDeployVerificationWorkspace(request.workspaceId)
 						? doesPostDeployVerificationDoneEntryGateRequireClosureReasonsForTask(group, request.taskId)
-						: isAwaitingVerificationInActiveGroup;
+						: verificationTask !== null && hasPendingPostDeployVerificationItems(verificationTask);
 					if (hasVerification || board.columns[0]?.id !== "validation")
 						setReview({
 							board,
 							comment,
 							hasVerification,
+							confirmationGroup:
+								verificationTask &&
+								!verificationTask.doneEntryClosureAuthorizationInFlight &&
+								isPostDeployVerificationTaskAwaitingVerification(verificationTask)
+									? group
+									: null,
 							peerPdvReadUnsupported: peerPdvReadUnsupportedRef.current,
 						});
 					else await complete(comment, undefined, board);
@@ -201,7 +204,7 @@ export function RetainedTaskClosureFormSession(props: ComponentProps<typeof Task
 						taskEntries={buildPostDeployVerificationDoneEntryClosureDialogTaskEntriesFromReadModelAndBoard({
 							taskIds: [request.taskId],
 							board: review.board,
-							deploymentGroupContainingTasks: null,
+							deploymentGroupContainingTasks: review.confirmationGroup ?? null,
 						})}
 						taskEntrySelectionMode="single_task_entry_always_included"
 						isSubmittingClosure={submitting}

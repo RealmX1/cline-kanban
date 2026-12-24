@@ -1,3 +1,4 @@
+import { isPostDeployVerificationTaskClosed } from "@runtime-post-deploy-verification-task-closed-and-awaiting-verification-predicates";
 import type {
 	RuntimePostDeployVerificationPendingConfirmation,
 	RuntimePostDeployVerificationTask,
@@ -28,7 +29,12 @@ export function resolvePostDeployVerificationStuckDoneRecovery(
 	currentColumnId: BoardColumnId | null,
 	nowMs: number,
 ): RuntimePostDeployVerificationPendingConfirmation | null {
-	if (currentColumnId !== "trash" || task === null || task.verifiedAt !== null || task.droppedReason !== null) {
+	if (
+		currentColumnId !== "trash" ||
+		task === null ||
+		isPostDeployVerificationTaskClosed(task) ||
+		task.droppedReason !== null
+	) {
 		return null;
 	}
 	const pending = task.pendingConfirmation;
