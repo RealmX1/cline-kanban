@@ -9,6 +9,7 @@ if (
 	)
 )
 	throw new Error("子进程继承了看板环境");
+const attempts = new Map<string, number>();
 process.on("message", (raw) => {
 	const item = modelRequest.parse(raw);
 	if ("cancel" in item) return;
@@ -50,6 +51,27 @@ process.on("message", (raw) => {
 			process.send?.({ id, value: { route: "main", id: "", label: "", correctPrevious: false } });
 			return;
 		case "interpret": {
+			// 模拟同一句分别收到三种原生判读。lookup 没有附问字段。
+			if (
+				/^(?:把封面改成蓝色，目录|转告：请重新检查，另外|转告：之后再发布|把封面改成蓝色，我只是举例|继续处理这项任务，|昨天说过台账备份|上次说把封面|不用改封面|要不要把封面)/u.test(
+					request.text,
+				)
+			) {
+				const attempt = attempts.get(request.text) ?? 0;
+				attempts.set(request.text, attempt + 1);
+				process.send?.({
+					id,
+					value:
+						attempt % 3 === 0
+							? { kind: "lookup", terms: [] }
+							: { kind: attempt % 3 === 1 ? "unrelated" : "clarify", question: request.text.split("，")[1] },
+				});
+				return;
+			}
+			if (/^(?:我记得语音那块|我刚到家，顺便查一下备份)/u.test(request.text)) {
+				process.send?.({ id, value: { kind: "unrelated", question: request.text.split("，")[1] } });
+				return;
+			}
 			if (request.text.includes("试读") || request.text.includes("试排")) {
 				const count = existsSync("read-attempts") ? Number(readFileSync("read-attempts", "utf8")) : 0;
 				writeFileSync("read-attempts", String(count + 1));

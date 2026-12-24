@@ -8,6 +8,7 @@ import { LocalControl } from "../../../src/chair/local";
 import { trialStorage } from "../../../src/chief-of-staff/board-port";
 import { ConversationService, submission } from "../../../src/chief-of-staff/conversation";
 import { type HostOptions, launchHost, type TrialHost } from "../../../src/chief-of-staff/host";
+import * as lookupModule from "../../../src/chief-of-staff/lookup";
 import { classify, splitQuestion } from "../../../src/chief-of-staff/requirement";
 import { loadDecisionLedger } from "../../../src/user-intent-records/decision-ledger";
 import { createKanbanHostAccess } from "../../../src/user-intent-records/kanban-host-access";
@@ -943,4 +944,92 @@ it("全局对话中语音定稿只用于问答，即使委托已开启也不预�
 	expect(apply).not.toHaveBeenCalled();
 	expect(followUp).not.toHaveBeenCalled();
 	expect((await read()).decisions).toHaveLength(1);
+}, 30000);
+
+it("语音和键入都保留整句查证线索，只有明确改动加未执行说明", async () => {
+	const { launch, followUp } = await trial();
+	const host = await launch();
+	const query = vi.spyOn(lookupModule, "queryReport").mockResolvedValue({ answer: "目录示例答复。" });
+	try {
+		for (const [index, text] of [
+			"昨天说过台账备份的事，后来定在哪儿放？",
+			"我记得语音那块要比三家，现在做到哪了？",
+			"我刚到家，顺便查一下备份做到哪了。",
+			"把封面改成蓝色，目录写到哪了？",
+		].entries()) {
+			const replies = [];
+			// 每组三种判读重放一遍，键入和语音逐组对照。
+			for (const voice of [false, false, false, true, true, true]) {
+				query.mockClear();
+				const id = await send(host, text, {
+					inputEvidence: "typed",
+					...(voice ? { voiceInput: { original: "合成提问", composed: false } } : {}),
+				});
+				replies.push((await host.connection.snapshot()).messages.find((m) => m.inputId === id)?.reply);
+				expect(query.mock.calls.map((args) => args[1].text)).toEqual(index === 2 ? [] : [text]);
+			}
+			for (let i = 0; i < 3; i++)
+				expect(replies[i + 3]).toBe(
+					index === 3 ? `语音消息只用于问答，未转告、派发或更改要求。\n${replies[i]}` : replies[i],
+				);
+		}
+		expect(followUp).not.toHaveBeenCalled();
+	} finally {
+		query.mockRestore();
+	}
+}, 30000);
+it("只问答状态下的语音派活请求与键入得到同一句答复", async () => {
+	const { launch } = await trial();
+	const host = await launch({
+		card: async () => {
+			throw new Error("模拟未启用");
+		},
+		questionsOnly: async () => true,
+	});
+	const text = "把纸换成白色。";
+	const first = await send(host, text, { inputEvidence: "typed" });
+	const second = await send(host, text, {
+		inputEvidence: "typed",
+		voiceInput: { original: "合成要求", composed: false },
+	});
+	const { messages } = await host.connection.snapshot();
+	const answer = messages.find((m) => m.inputId === first)?.reply;
+	expect(answer).toContain("现在只能问答");
+	expect(messages.find((m) => m.inputId === second)?.reply).toBe(answer);
+});
+
+it("查证、无关、澄清三种判读下，语音只对明确工作指令附未执行说明", async () => {
+	const { launch, followUp } = await trial();
+	const host = await launch();
+	const query = vi.spyOn(lookupModule, "queryReport").mockResolvedValue({ answer: "测试答复。" });
+	try {
+		for (const [text, warn] of [
+			["把封面改成蓝色，目录写到哪了？", true],
+			["转告：请重新检查，另外目录写到哪了？", true],
+			["继续处理这项任务，顺便查一下目录。", true],
+			["昨天说过台账备份的事，后来定在哪儿放？", false],
+			["上次说把封面改成蓝色，后来改了吗？", false],
+			["不用改封面，目录写到哪了？", false],
+			["要不要把封面改成蓝色？", false],
+			["转告：之后再发布，目录写到哪了？", true],
+			["继续处理这项任务，可以吗？", false],
+			["把封面改成蓝色，我只是举例，目录写到哪了？", false],
+		] as const) {
+			for (const kind of ["lookup", "unrelated", "clarify"]) {
+				query.mockClear();
+				const id = await send(host, text, {
+					inputEvidence: "typed",
+					voiceInput: { original: "合成语音", composed: false },
+				});
+				const reply = (await host.connection.snapshot()).messages.find((m) => m.inputId === id)?.reply;
+				expect(reply?.includes("未转告、派发或更改要求"), kind).toBe(warn);
+				expect(reply).toContain("测试答复。");
+				if (kind === "lookup" || text.endsWith("？"))
+					expect(query.mock.calls.map((args) => args[1].text)).toEqual([text]);
+			}
+		}
+		expect(followUp).not.toHaveBeenCalled();
+	} finally {
+		query.mockRestore();
+	}
 }, 30000);

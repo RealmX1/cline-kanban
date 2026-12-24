@@ -106,19 +106,38 @@ function workRequest(kind: ReturnType<typeof classify>["kind"]) {
 const questionsOnlyReply =
 	"现在只能问答，还不能派活。这句话没有派给任何卡。要动手的事，请到对应的卡里说。想查以前说过什么、做到哪了，可以直接问我。";
 
+const relayText = /^\s*(?:请)?转告(?:执行卡)?\s*[：:]\s*(\S[\s\S]*)$/u;
+const continueText = /(继续|接着做|重新派|重派|重新交给|重新安排|再派)/u;
+const excludeContinue = /(不|别|勿|禁止|取消本次|不要|暂停|停止|能否|是否|[?？]|[“”「」])/u;
 function forward(message: Exchange) {
 	if (message.composed || message.program) return null;
-	const captured = /^\s*(?:请)?转告(?:执行卡)?\s*[：:]\s*(\S[\s\S]*)$/u.exec(message.text)?.[1]?.trim();
+	const captured = relayText.exec(message.text)?.[1]?.trim();
 	return captured && safeForPreview(captured) ? captured : null;
 }
 // 独立的重派判断只能选择是否以当前决定继续。旧消息内容不作为执行指令。
 function requestToContinue(m: Exchange) {
-	return (
-		!m.composed &&
-		!m.program &&
-		/(继续|接着做|重新派|重派|重新交给|重新安排|再派)/u.test(m.text) &&
-		!/(不|别|勿|禁止|取消本次|不要|暂停|停止|能否|是否|[?？]|[“”「」])/u.test(m.text)
-	);
+	return !m.composed && !m.program && continueText.test(m.text) && !excludeContinue.test(m.text);
+}
+
+// 只决定是否在回答中提示没有执行，不生成执行请求。模型直接返回 lookup 时不一定提供附问。
+function voiceWorkNotice(text: string, reading: ReturnType<typeof classify>, statement?: string) {
+	if (workRequest(reading.kind) || reading.kind === "continue" || relayText.test(text)) return true;
+	const first = (statement ?? text.split(/[，,。；;\n]/u, 1)[0] ?? "").trim();
+	if (!first || /[?？]|之后|那次|不是|要不要|行不行|能不能|可不可以/u.test(first)) return false;
+	if (
+		/[，,。；;！!\n]\s*(?:要不要|能不能|可不可以|是不是|行不行|好不好|可以吗)(?:这样|这么|改|做|办|调整)*[呢吗吧？?。!！\s]*$/u.test(
+			text,
+		)
+	)
+		return false;
+	if (/举例|打比方|比如说|引用|[他她]说|有人说|不是让|(?:不用|不必|不需要|不是要)改/u.test(text)) return false;
+	const continuation = continueText.exec(first);
+	if (continuation && /^(?:请)?$/u.test(first.slice(0, continuation.index)) && !excludeContinue.test(first))
+		return true;
+	if (reading.kind !== "lookup") return /^(?:所有要求)?不变[。！!]?$/u.test(first);
+	if (!/^(?:请(?:你)?|帮我|麻烦你|现在)?(?:把|改为|改成|撤回|取消)/u.test(first)) return false;
+
+	return classify(first, { kind: "unrelated" }, true).kind === "clarify";
 }
 
 /** 所属运行时持有正式记录及写端。子进程只持有模型私有目录和受限的推理管道。 */
@@ -202,8 +221,19 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				? candidate
 				: undefined;
 		// 只依据分类后的结果。归入查证的整句保留上下文，不能按模型猜出的片段改写。
-		const declineWork = questionsOnly && workRequest(reading.kind);
-		return { reading, card, declineWork, question, terms, proposal, asksProgress: response.asksProgress };
+		// 附问只说明句子有两部分，不能据此认定前半句是工作指令。
+		const voiceWork = !!message.voice && voiceWorkNotice(message.text, reading, parts?.statement);
+		const declineWork = questionsOnly && (workRequest(reading.kind) || voiceWork);
+		return {
+			reading,
+			card,
+			declineWork,
+			voiceWork,
+			question,
+			terms,
+			proposal,
+			asksProgress: response.asksProgress,
+		};
 	};
 	// 分线不依赖判意图。先按当前委托所在讨论（或主聊）判读。只有路由和要求均一致时才复用。
 	type Meaning = Awaited<ReturnType<typeof interpret>>;
@@ -262,6 +292,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 					reading: { kind: "lookup", terms: [] },
 					card: undefined,
 					declineWork: false,
+					voiceWork: false,
 					question: undefined,
 					terms: [],
 					proposal: undefined,
@@ -396,27 +427,19 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 					return "本次判读未完成，没有作为工作要求。请稍后再试。";
 				}
 				const { reading, card } = determined;
-				const voiceWork =
-					message.voice &&
-					(workRequest(reading.kind) ||
-						reading.kind === "continue" ||
-						determined.question ||
-						(reading.kind !== "lookup" &&
-							/^(?:请)?(?:转告|继续|接着做|重新派|重派|重新交给|重新安排|再派|(?:所有要求)?不变[。！!]?$)/u.test(
-								message.text.trim(),
-							)));
-				const refusal = voiceWork
-					? "语音消息只用于问答，未转告、派发或更改要求。"
-					: !pending && determined.declineWork
+				const refusal =
+					!pending && determined.declineWork
 						? questionsOnlyReply
-						: null;
-				if (refusal && !determined.question) return refusal;
+						: determined.voiceWork
+							? "语音消息只用于问答，未转告、派发或更改要求。"
+							: null;
+				if (refusal && !determined.question && reading.kind !== "lookup") return refusal;
 				const owner = message.voice && (reading.kind === "lookup" || refusal) ? current() : null;
 				const queryReference = owner
 					? await owner.control.activeReference(owner.delegationId).catch(() => null)
 					: pending?.expected;
 				if (owner && !matches(owner)) return "委托状态已变化，请重新查询。";
-				if (refusal && determined.question) {
+				if (refusal && determined.question && reading.kind !== "lookup") {
 					const result = await lookup(
 						{ ...message, text: determined.question },
 						determined.terms,
@@ -432,18 +455,19 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 						mixedQuestion: true,
 					};
 				}
-				if (reading.kind === "lookup")
-					return {
-						...(await lookup(
-							message,
-							reading.terms.length ? reading.terms : determined.terms,
-							signal,
-							discussion,
-							queryReference,
-							determined.asksProgress,
-						)),
-						lookup: true,
-					};
+				if (reading.kind === "lookup") {
+					const result = await lookup(
+						message,
+						reading.terms.length ? reading.terms : determined.terms,
+						signal,
+						discussion,
+						queryReference,
+						determined.asksProgress,
+					);
+					return refusal
+						? { ...result, answer: `${refusal}\n${result.answer}`, lookup: true, mixedQuestion: true }
+						: { ...result, lookup: true };
+				}
 				if (pending) return "原决定已撤回或暂时无法核实。可以查询记录，不能按原决定继续派活。";
 				if (!options.configuredReference && reading.kind === "clarify")
 					return "这句还不能单独作为工作要求。请用一条消息说清要改什么和改成什么，把提问和举例分开发。";
