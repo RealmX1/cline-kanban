@@ -30,8 +30,8 @@
 		"shapeSha256": "bd75b0055b0a46c66744ce8b25a2f3e15d36ea8f24eaf9198db25c4394ac3d9c"
 	},
 	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
-		"version": 6,
-		"shapeSha256": "7431dd741956d7f992060e29f13a5cc53ec1bdbdecac9032291e8a62ffc5a67d"
+		"version": 7,
+		"shapeSha256": "7cdbe0cc915d290092ec5f3d1f0073c8489f4639d2bdc3cf6938bdebac422617"
 	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,
@@ -157,9 +157,8 @@
 		"compatibleChangeReason": "新增可选字段 establishedProgressInThisIncarnation，旧版读取时忽略、重写时省略，新版缺省按无可信进展处理，接管会话不会自动重启。"
 	},
 	"src/user-intent-records/browser-records.ts#BROWSER_UTTERANCE_SCHEMA_VERSION": {
-		"version": 5,
-		"shapeSha256": "cf689801d2d86a8250cc52b514f0a9b69443d91683035e1b7a277f3f1991d0a1",
-		"compatibleChangeReason": "未发布的第 5 版在首轮评审后补校验，只有 v5 语音记录可携带来源标记，确保 v2–v4 历史读取不变。"
+		"version": 6,
+		"shapeSha256": "3e3ef5bff4ff0a107d1ed6a64bcb6ff0fbea43c1ebdee264f1f03418cd4bb09c"
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,

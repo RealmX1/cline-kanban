@@ -15,6 +15,10 @@ import {
 	X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { RuntimeTaskChatMessage } from "@/runtime/types";
+import { VoiceInput } from "@/voice/input";
+import { useAnswerPlayback } from "@/voice/playback";
+import { editVoice, keyboardEdit, type VoiceSource } from "@/voice/source";
 import { AgentBrandIcon } from "../components/ui/agent-brand-icon";
 import { cn } from "../components/ui/cn";
 
@@ -33,6 +37,7 @@ type Pending = ConversationInput;
 export type ConversationReference = Pick<Pending, "inputId" | "itemRef" | "conflictRef">;
 type Subject = Omit<ConversationReference, "inputId">;
 export type ReferenceProps = {
+	panelVisible?: boolean;
 	subject?: Subject | null;
 	renderReference?: (reference: ConversationReference) => ReactNode;
 	restoreInputId?: string | null;
@@ -93,7 +98,13 @@ function sameSubject(a: Subject, b?: Subject | null) {
 		a.conflictRef.partId === b.conflictRef.partId
 	);
 }
-type Draft = { text: string; history?: DraftHistory; usedIme?: boolean };
+type Draft = {
+	unverifiedInsertion?: true;
+	voiceInput?: VoiceSource;
+	text: string;
+	history?: DraftHistory;
+	usedIme?: boolean;
+};
 
 function emptyDraft(): Draft {
 	return { text: "", history: { edits: 0, pasted: false, dropped: false, programmatic: false } };
@@ -111,6 +122,15 @@ function readDraft(keys: typeof previewKeys): Draft {
 				const draft = JSON.parse(raw);
 				if (typeof draft?.text === "string") {
 					if (!draft.text) return emptyDraft();
+					const source = draft.voiceInput;
+					const voiceInput =
+						keys === embeddedKeys &&
+						typeof source?.original === "string" &&
+						source.original.length > 0 &&
+						source.original.length <= 48000 &&
+						typeof source.composed === "boolean"
+							? { original: source.original, composed: source.composed }
+							: undefined;
 					const h = draft.history;
 					if (
 						h &&
@@ -122,10 +142,12 @@ function readDraft(keys: typeof previewKeys): Draft {
 					)
 						return {
 							text: draft.text,
+							voiceInput,
+							unverifiedInsertion: draft.unverifiedInsertion === true ? true : undefined,
 							history: { edits: h.edits, pasted: h.pasted, dropped: h.dropped, programmatic: h.programmatic },
 							usedIme: draft.usedIme === true,
 						};
-					return { text: draft.text };
+					return { text: draft.text, voiceInput: voiceInput ? { ...voiceInput, composed: true } : undefined };
 				}
 			} catch {
 				/* 无法还原撰写来源时保留旧文字，不凭推断升级。 */
@@ -672,7 +694,7 @@ function TrialCorrection({
 					<p className="text-xs text-text-secondary">可按原话重新判断，不会重发这条消息。</p>
 				</>
 			)}
-			<div className="mt-1 flex flex-wrap gap-2">
+			<div data-trial-correction="" className="mt-1 flex flex-wrap gap-2">
 				{options.map(({ label, submit }) => (
 					<button
 						key={label}
@@ -695,6 +717,7 @@ function TrialCorrection({
 }
 
 export function ConversationPanel({
+	panelVisible = true,
 	embedded,
 	renderReference,
 	subject,
@@ -772,6 +795,23 @@ export function ConversationPanel({
 	const [open, setOpen] = useState(false);
 	const [draft, setDraft] = useState(() => readDraft(keys));
 	const { text } = draft;
+	const answers = new Map<string, RuntimeTaskChatMessage>();
+	if (embedded)
+		for (const m of state?.messages ?? []) {
+			if (m.program || !m.reply || m.inputStatus !== "completed") continue;
+			const short = m.lookup
+				? m.reply.split(/(?:^|\n)(?:本次查询（|出处\s*·|查询范围[：:]|缺口[：:])/u, 1)[0]
+				: m.reply;
+			if (short?.trim())
+				answers.set(m.inputId, {
+					role: "assistant",
+					content: short,
+					id: m.inputId,
+					createdAt: m.recordedAt,
+					meta: { assistantTier: "turn_final_response" },
+				});
+		}
+	const playback = useAnswerPlayback("chief", [...answers.values()], !embedded || !panelVisible);
 	const [unconfirmed, setUnconfirmed] = useState(() => sessionStorage.getItem(pendingKey));
 	const [posting, setPosting] = useState(false);
 	const [error, setError] = useState("");
@@ -1036,10 +1076,19 @@ export function ConversationPanel({
 			if (transfer.current === pending) transfer.current = null;
 		}, 0);
 	}
-	function edit(value: string, inputType = "programmatic") {
+	function edit(value: string, inputType = "programmatic", original?: string, verified = true) {
 		if (!value || inputType === "programmatic") ime.current = false;
 		sessionStorage.removeItem(movingDraftKey);
-		const next = updateDraft(currentDraft.current, value, inputType, transfer.current?.kind);
+		const before = currentDraft.current;
+		const next = updateDraft(before, value, inputType, transfer.current?.kind);
+		if (embedded && value && (before.unverifiedInsertion || !verified)) next.unverifiedInsertion = true;
+		if (embedded && (before.voiceInput || original)) {
+			const history = next.history;
+			const clean =
+				!next.unverifiedInsertion && !!history && !history.pasted && !history.dropped && !history.programmatic;
+			const voice = editVoice(before.voiceInput, before.text, value, original, clean, 48000, clean);
+			if (voice) next.voiceInput = { ...voice, composed: voice.composed || !clean };
+		}
 		transfer.current = null;
 		currentDraft.current = next;
 		saveDraft(next, keys);
@@ -1071,6 +1120,7 @@ export function ConversationPanel({
 			...(fresh ? { fresh: true } : reply ? { replyTo: reply.inputId } : {}),
 			inputEvidence: inputSource(draftToSend),
 			draftHistory: draftToSend.history,
+			...(embedded && draftToSend.voiceInput ? { voiceInput: draftToSend.voiceInput } : {}),
 		};
 		setError("");
 		inFlight.current = true;
@@ -1346,6 +1396,7 @@ export function ConversationPanel({
 										)}
 									</div>
 								)}
+								{answers.has(m.inputId) && playback(answers.get(m.inputId)!)}
 								{!m.program && (m.pendingChange || m.outsideTrial) && embedded && (
 									<TrialCorrection
 										key={
@@ -1537,6 +1588,23 @@ export function ConversationPanel({
 							void send();
 						}}
 					>
+						{embedded && draft.voiceInput && (
+							<div role="status" className="text-xs text-text-secondary">
+								语音草稿 · 核对后点发送，仅用于问答
+								<button
+									type="button"
+									className="ml-2 underline"
+									disabled={posting || !!unconfirmed}
+									onClick={() => {
+										setError("");
+										edit("");
+										field.current?.focus();
+									}}
+								>
+									清空重写
+								</button>
+							</div>
+						)}
 						<textarea
 							ref={field}
 							aria-label="消息"
@@ -1570,6 +1638,8 @@ export function ConversationPanel({
 								edit(
 									e.target.value,
 									composing && inputType === "insertText" ? "insertCompositionText" : inputType,
+									undefined,
+									composing || keyboardEdit(event),
 								);
 							}}
 							onKeyDown={(e) => {
@@ -1582,10 +1652,22 @@ export function ConversationPanel({
 									e.keyCode !== 229
 								) {
 									e.preventDefault();
-									void send();
+									if (!currentDraft.current.voiceInput) void send();
 								}
 							}}
 						/>
+						{embedded && panelVisible && (
+							<VoiceInput
+								purpose="chief_conversation"
+								target={draftKey}
+								workspaceId={null}
+								textarea={field}
+								value={text}
+								originalLength={draft.voiceInput?.original.length}
+								disabled={posting || !!unconfirmed || !state}
+								onChange={(value, original) => edit(value, "insertFromDictation", original)}
+							/>
+						)}
 						<div className="flex items-center justify-between gap-2 pl-2 text-xs text-text-secondary">
 							<span className="inline-flex items-center gap-1.5">
 								<AgentBrandIcon agentId="codex" size={12} />

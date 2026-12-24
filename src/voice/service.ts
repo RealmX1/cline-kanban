@@ -12,7 +12,7 @@ import { corrections, vocabulary } from "./vocabulary";
 const maxBytes = 44 + 600 * 32000;
 const metadata = z.strictObject({
 	provider: z.literal("openai"),
-	purpose: z.enum(["task_message", "cockpit_comment"]),
+	purpose: z.enum(["task_message", "cockpit_comment", "chief_conversation"]),
 	deviceId: z.uuid(),
 	deviceName: z
 		.string()

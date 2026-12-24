@@ -49,7 +49,10 @@ async function connect<T>(action: (api: ReturnType<typeof getRuntimeTrpcClient>[
 			if (error.data?.code === "SERVICE_UNAVAILABLE") throw new RejectedInput("对话服务暂不可用，草稿已保留");
 			if (error.data?.code === "BAD_REQUEST")
 				throw new RejectedInput(
-					error.message === "这条消息不适合发往体验会话" ? error.message : "消息或引用无效，请核对后再发",
+					error.message === "这条消息不适合发往体验会话" ||
+						error.message === "识别原文未通过内容检查，请清空语音草稿后手动输入。"
+						? error.message
+						: "消息或引用无效，请核对后再发",
 				);
 		}
 		throw error;

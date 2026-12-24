@@ -69,9 +69,13 @@ export function VoiceUsage() {
 						</p>
 						{items.map((row) => (
 							<p key={[row.provider, row.model, row.purpose].join(".")} className="text-xs text-text-secondary">
-								{row.purpose === "task_message" ? "任务消息" : "驾驶舱评论"} · {row.provider} / {row.model} ·{" "}
-								{row.seconds.toFixed(1)} 秒 · 估算 ${row.estimatedUsd.toFixed(6)} USD · 成功 {row.success} /
-								失败 {row.failure}
+								{row.purpose === "task_message"
+									? "任务消息"
+									: row.purpose === "chief_conversation"
+										? "全局 Agent 对话"
+										: "驾驶舱评论"}{" "}
+								· {row.provider} / {row.model} · {row.seconds.toFixed(1)} 秒 · 估算 $
+								{row.estimatedUsd.toFixed(6)} USD · 成功 {row.success} / 失败 {row.failure}
 							</p>
 						))}
 					</div>

@@ -116,9 +116,11 @@ export function useAnswerPlayback(
 					size="sm"
 					variant="ghost"
 					icon={live ? <Square size={14} /> : <Volume2 size={14} />}
+					aria-label={live ? "停止朗读" : "念给我听"}
+					title={live ? "停止朗读" : "念给我听"}
 					onClick={() => (live ? cancelSpeech(owner) : play(answer))}
 				>
-					{live ? "停止朗读" : "念给我听"}
+					{answer.id === latest?.id || live ? (live ? "停止朗读" : "念给我听") : null}
 				</Button>
 				{!manualOnly && answer.id === latest?.id && (
 					<label className="flex items-center gap-1">

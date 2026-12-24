@@ -16,7 +16,7 @@ import {
 } from "./records-storage";
 import type { UtteranceRecord } from "./utterance-index";
 
-export const BROWSER_UTTERANCE_SCHEMA_VERSION = 5;
+export const BROWSER_UTTERANCE_SCHEMA_VERSION = 6;
 const id = z
 	.string()
 	.max(256)
@@ -38,7 +38,7 @@ const question = z
 	.refine((q) => q.selected.every((label) => !!label.trim() && q.options.includes(label)));
 const browserRecordSchema = z
 	.object({
-		v: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(BROWSER_UTTERANCE_SCHEMA_VERSION)]),
+		v: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(BROWSER_UTTERANCE_SCHEMA_VERSION)]),
 		answerPrompt: z.string().nullable().optional(),
 		commentTarget: z
 			.strictObject({
@@ -74,7 +74,12 @@ const browserRecordSchema = z
 			.min(1),
 	})
 	.strict()
-	.refine((r) => !r.entries.some((entry) => entry.voice) || (r.v === 5 && r.kind === "comment"))
+	.refine(
+		(r) =>
+			!r.entries.some((entry) => entry.voice) ||
+			(r.v >= 5 && r.kind === "comment") ||
+			(r.v === 6 && r.kind === "message" && r.channel === "conversation"),
+	)
 	.refine((r) => r.v >= 4 || r.openedFromInstanceId === undefined)
 	.refine((r) => (r.v === 2 ? !r.commentTarget : (r.kind === "comment") === !!r.commentTarget))
 	.refine((r) =>
@@ -141,6 +146,7 @@ export async function collectBrowserRecord(
 	if (!validated.success) throw new BrowserRecordError("invalid", "本人证据格式不符");
 	// 未携带打开设备的本机记录继续使用第三版，避免仅因本机使用就阻断旧版回读。
 	const record = validated.data;
+	if (record.v === 6 && !(record.kind === "message" && record.entries.some((e) => e.voice))) record.v = 5;
 	if (record.v === 5 && !record.entries.some((e) => e.voice)) record.v = 4;
 	if (record.v === 4 && !record.openedFromInstanceId) record.v = 3;
 	if (evidence.actor !== "verified_browser" || record.browserSessionId !== evidence.sessionId)
