@@ -56,6 +56,7 @@ import {
 import {
 	acquireHostTestResourceSlot,
 	classifyVitestResourcePool,
+	clearTestRunIdentity,
 	evaluateFullTestSuiteExecutionGuard,
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
 	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
@@ -63,6 +64,7 @@ import {
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
 	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
 	type HostTestResourcePool,
+	identifyTestRun,
 	isProcessAlive,
 	isVitestWatchMode,
 	normalizeTestColorEnvironment,
@@ -898,12 +900,19 @@ async function runStagedFullRootTests(options: {
 		// 3) 整轮保留与单次 canary 等价的跨段工作树不变性检查（即便收据关闭或脏工作树也拦截跨段切分支/改树）；
 		// 4) 若启用共享收据，由 canary 在取得 heavy-test 槽位后（执行前）与执行结束后同时校验干净树指纹、依赖环境指纹与无 dist/cli.js
 		//    （闭环防排队期 A→B→A 树/环境漂移），并通过结构化 outcome 文件精确上报 canaryDrifted / spawnError / originalChildSignal。
+		const testRunId = randomBytes(16).toString("hex");
+		const started = String(Date.now());
 		for (const projectName of STAGED_FULL_ROOT_TEST_PROJECTS) {
 			if (!checkWholeRunRepoUnchanged(`${projectName}:before`)) {
 				finalCompletion = { exitCode: 1, signal: null, spawnError: false };
 				return 1;
 			}
-			const stageEnv: NodeJS.ProcessEnv = { ...childBaseEnv };
+			const stageEnv: NodeJS.ProcessEnv = {
+				...childBaseEnv,
+				KANBAN_FULL_TEST_RUN_ID: testRunId,
+				KANBAN_FULL_TEST_STARTED_AT: started,
+				KANBAN_TEST_STAGE: projectName,
+			};
 			stageEnv[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR] = "heavy-test";
 			delete stageEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
 			const outcomeFilePath = teeContext
@@ -1232,6 +1241,10 @@ async function main(): Promise<void> {
 	} else {
 		try {
 			slot = await acquireHostTestResourceSlot({
+				testRun:
+					receiptSuiteScope === "web:test" || process.env.KANBAN_OBSERVED_TRAIN_ID
+						? identifyTestRun("web", plan.args)
+						: undefined,
 				pool: plan.pool,
 				commandLabel: plan.commandLabel,
 				worktreePath: repositoryRootPath,
@@ -1277,6 +1290,7 @@ async function main(): Promise<void> {
 			normalizeTestColorEnvironment(childEnv);
 			if (observation) childEnv[FAILURE_OBSERVATION_ENV] = observation;
 		}
+		clearTestRunIdentity(childEnv);
 		delete childEnv.CLINE_HANDBACK_OBSERVATION;
 		const completion = await spawnCommandWithOptionalReceiptTee({
 			command: plan.command,

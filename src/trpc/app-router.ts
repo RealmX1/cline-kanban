@@ -1,4 +1,11 @@
 import {
+	type DeviceActivity,
+	type DeviceActivityQuery,
+	deviceActivityQuerySchema,
+	deviceActivityResultSchema,
+	deviceActivitySchema,
+} from "../core/device-activity-contract";
+import {
 	type EvidenceQuery,
 	type EvidenceResult,
 	evidenceQuerySchema,
@@ -8,6 +15,7 @@ import {
 	type WorkspaceEvidence,
 	workspaceEvidenceSchema,
 } from "../core/task-evidence-search-contract";
+import { queryDeviceActivity } from "../peer-kanban-instance-access/device-activity";
 import { readVoiceUsage, recognize, recordingSchema, renameDevice, renameSchema } from "../voice/service";
 // Defines the typed TRPC boundary between the browser and the local runtime.
 // Keep request and response contracts plus workspace-scoped procedures here,
@@ -1193,6 +1201,7 @@ export interface RuntimeTrpcContext {
 		| "claimCelebrations"
 		| "setWorkDayStart"
 	>;
+	readDeviceActivity?: (query: DeviceActivityQuery) => Promise<DeviceActivity>;
 	deviceUsageApi?: {
 		getOverview: () => Promise<DeviceUsageOverview>;
 		readLocal: (input?: { sampleOnDemand?: boolean }) => DeviceAccountUsage[] | Promise<DeviceAccountUsage[]>;
@@ -6742,6 +6751,36 @@ const taskTopicsPeerRouter = t.router({
 			return { accepted: true };
 		}),
 });
+const deviceActivityRouter = t.router({
+	read: localInstanceAdministrationProcedure
+		.input(
+			deviceActivityQuerySchema.extend({
+				peer: z.object({ instanceId: z.string().min(1), grantId: z.string().min(1) }).optional(),
+			}),
+		)
+		.output(deviceActivityResultSchema)
+		.query(async ({ ctx, input }) => {
+			const { peer, ...query } = input;
+			if (peer) return queryDeviceActivity(peer.instanceId, peer.grantId, query);
+			if (!ctx.readDeviceActivity) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return { status: "available" as const, data: await ctx.readDeviceActivity(query) };
+		}),
+});
+const deviceActivityPeerRouter = t.router({
+	readLocal: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(deviceActivityQuerySchema)
+		.output(deviceActivitySchema)
+		.query(({ ctx, input }) => {
+			if (
+				!ctx.peerKanbanInstanceAccessorPrincipal?.accessorPersistentKanbanInstanceId ||
+				doesRequestCarryWorkingAgentActorClaims(ctx) ||
+				ctx.quotaObserverCapabilityTokenAuthorized
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			if (!ctx.readDeviceActivity) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.readDeviceActivity(input);
+		}),
+});
 const deviceUsageRouter = t.router({
 	getOverview: quotaHumanOperatorAdminProcedure.output(deviceUsageOverviewSchema).query(({ ctx }) => {
 		if (!ctx.deviceUsageApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
@@ -6825,6 +6864,8 @@ type RuntimeAppRouterProcedureRecord = {
 	subscriptionQuotaPeer: typeof runtimeApplicationSubscriptionQuotaPeerProcedureRouter;
 	taskTopics: typeof taskTopicsRouter;
 	taskTopicsPeer: typeof taskTopicsPeerRouter;
+	deviceActivity: typeof deviceActivityRouter;
+	deviceActivityPeer: typeof deviceActivityPeerRouter;
 	deviceUsage: typeof deviceUsageRouter;
 	deviceUsagePeer: typeof deviceUsagePeerRouter;
 };
@@ -6868,6 +6909,8 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	subscriptionQuotaPeer: runtimeApplicationSubscriptionQuotaPeerProcedureRouter,
 	taskTopics: taskTopicsRouter,
 	taskTopicsPeer: taskTopicsPeerRouter,
+	deviceActivity: deviceActivityRouter,
+	deviceActivityPeer: deviceActivityPeerRouter,
 	deviceUsage: deviceUsageRouter,
 	deviceUsagePeer: deviceUsagePeerRouter,
 };

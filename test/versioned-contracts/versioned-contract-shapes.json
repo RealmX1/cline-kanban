@@ -39,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "cb7b0d72f65c1387b5305be01905f2c115f3e4732a7733f973d0216f978e2141",
-		"compatibleChangeReason": "握手中的 supportsTaskTopics、supportsTaskEvidenceSearch、supportsTaskEvidenceFilter、supportsCockpit 与 fileExchangeCapabilities 均可选，旧端忽略新增字段。检索请求中的卡号筛选和响应中的索引进度均可省略。仅向协议兼容、授权且明确通告相应能力的设备发起请求。缺能力时标明未覆盖，旧端仍可普通检索。驾驶舱和文件交换缺能力时提示升级。文件元数据、回执和只读查询仅供新通道使用。旧设置及握手缺少 acceptsPeerFileTransfers 时按关闭处理，推送还需 operate 授权与接收端显式开启。"
+		"shapeSha256": "cb953942ce2112a61336227039427db0e0c6d65177585bcee630e1a55fb7729a",
+		"compatibleChangeReason": "握手中的 supportsTaskTopics、supportsTaskEvidenceSearch、supportsTaskEvidenceFilter、supportsCockpit 与 fileExchangeCapabilities 均可选，旧端忽略新增字段。检索请求中的卡号筛选和响应中的索引进度均可省略。仅向协议兼容、授权且明确通告相应能力的设备发起请求。缺能力时标明未覆盖，旧端仍可普通检索。驾驶舱和文件交换缺能力时提示升级。文件元数据、回执和只读查询仅供新通道使用。旧设置及握手缺少 acceptsPeerFileTransfers 时按关闭处理，推送还需 operate 授权与接收端显式开启。设备运行状态通过可选的 supportsDeviceActivity 协商，仅向已授权且明确支持的对端发起只读查询。缺少字段时显示版本暂不支持。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
