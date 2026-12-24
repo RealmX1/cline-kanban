@@ -5,23 +5,27 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
-import { privateDirectory, type Reading, safeForPreview } from "./board-port";
+import { privateDirectory, safeForPreview, safeLookupCatalog, safeLookupReply } from "./board-port";
 import { type ConversationDriver, DriverError } from "./conversation";
-import { inference, interpretationResult, type ModelRequest, modelResponse } from "./model-protocol";
+import { checkedPickReply } from "./lookup-answer";
+import { checkedCatalogIds } from "./lookup-catalog";
+import { canOverlap, inference, interpretationResult, type ModelRequest, modelResponse } from "./model-protocol";
 import { choice } from "./topics";
 
 export interface ModelProcess extends ConversationDriver {
+	pick(catalog: string, question: string, signal: AbortSignal): Promise<string>;
 	interpret(
 		text: string,
-		subject: string,
+		subject: string | null,
 		signal: AbortSignal,
 		cancelled: string[],
-	): Promise<Reading | { kind: "continue" }>;
+		context: string,
+	): Promise<z.infer<typeof interpretationResult>>;
 	read(threadId: string, text: string, signal: AbortSignal): Promise<string | null>;
 	close(): Promise<void>;
 }
 
-// 同一时刻只有一个在途请求，管道上的回包不得扩大方法范围或改变现有原生线程。
+// 只读推理按请求号配对，管道上的回包不得扩大方法范围或改变现有原生线程。
 export async function launchModel(root: string, onDisconnect: () => void, entry?: string): Promise<ModelProcess> {
 	const executable =
 		entry ??
@@ -52,7 +56,10 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 		});
 	});
 	type Started = (threadId: string, turnId: string) => Promise<void>;
-	let active: { id: string; onStart?: Started; resolve: (value: unknown) => void; reject: () => void } | undefined;
+	const pending = new Map<
+		string,
+		{ kind: ModelRequest["kind"]; onStart?: Started; resolve: (value: unknown) => void; reject: () => void }
+	>();
 	let closed = false;
 	let online = false;
 	let ready!: () => void;
@@ -65,7 +72,7 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 		if (closed) return;
 		closed = true;
 		failed();
-		active?.reject();
+		for (const active of pending.values()) active.reject();
 		if (child.connected) child.disconnect();
 		if (online) onDisconnect();
 	};
@@ -82,7 +89,8 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 			ready();
 			return;
 		}
-		if (!active || value.id !== active.id) return lost();
+		const active = pending.get(value.id);
+		if (!active) return lost();
 		if ("threadId" in value) {
 			if (!active.onStart) return lost();
 			const onStart = active.onStart;
@@ -94,7 +102,7 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 	const close = async () => {
 		if (!closed) {
 			closed = true;
-			active?.reject();
+			for (const active of pending.values()) active.reject();
 			if (child.connected) child.disconnect();
 		}
 		const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
@@ -104,7 +112,7 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 			clearTimeout(timer);
 		}
 	};
-	const startup = setTimeout(lost, 20000);
+	const startup = setTimeout(lost, 45000);
 	try {
 		await opening;
 	} catch (error) {
@@ -114,7 +122,8 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 		clearTimeout(startup);
 	}
 	async function ask(request: ModelRequest, signal: AbortSignal, onStart?: Started) {
-		if (closed || active || signal.aborted) throw failure();
+		if (closed || signal.aborted || [...pending.values()].some((item) => !canOverlap(item.kind, request.kind)))
+			throw failure();
 		const id = randomUUID();
 		const cancel = () => {
 			if (child.connected) child.send({ cancel: id }, () => {});
@@ -123,8 +132,8 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 		let started: Promise<void> | undefined;
 		try {
 			const result = await new Promise<unknown>((resolve, reject) => {
-				active = {
-					id,
+				pending.set(id, {
+					kind: request.kind,
 					resolve,
 					reject: () => reject(failure()),
 					onStart: onStart
@@ -133,7 +142,7 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 								return started;
 							}
 						: undefined,
-				};
+				});
 				signal.addEventListener("abort", cancel, { once: true });
 				child.send({ id, request: inference.parse(request) }, (err) => {
 					if (err) lost();
@@ -147,14 +156,23 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 			try {
 				await started;
 			} finally {
-				active = undefined;
+				pending.delete(id);
 			}
 		}
 	}
 	const text = z.string().refine(safeForPreview).nullable();
 	return {
 		close,
+		async pick(catalog, question, signal) {
+			const ids = checkedCatalogIds(catalog, question, safeLookupCatalog);
+			if (!ids) throw failure();
+			const raw = await ask({ kind: "pick", catalog, question }, signal);
+			const safe = typeof raw === "string" && checkedPickReply(raw, ids, safeLookupReply);
+			if (!safe) throw failure();
+			return safe;
+		},
 		async choose(prompt, signal) {
+			if (!safeForPreview(prompt)) return;
 			const result = await ask({ kind: "choose", text: prompt }, signal);
 			return result === null ? undefined : choice.parse(result);
 		},
@@ -168,8 +186,11 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 			if (!safeForPreview(input)) throw new DriverError("filtered", "输入不可转交");
 			return text.parse(await ask({ kind: "turn", text: input, threadId, forkFrom, opening }, signal, onStart));
 		},
-		async interpret(input, subject, signal, cancelled) {
-			return interpretationResult.parse(await ask({ kind: "interpret", text: input, subject, cancelled }, signal));
+		async interpret(input, subject, signal, cancelled, context) {
+			const data = { kind: "interpret" as const, text: input, subject, cancelled, context };
+			if (![input, subject ?? "", ...cancelled, context, JSON.stringify(data)].every(safeForPreview))
+				return { kind: "clarify" };
+			return interpretationResult.parse(await ask(data, signal));
 		},
 		async read(threadId, input, signal) {
 			return z

@@ -304,7 +304,7 @@ export function ConversationDock({
 		>
 			<DismissableLayer
 				role={wide ? "complementary" : "dialog"}
-				aria-label="助理对话"
+				aria-label="全局 Agent 对话"
 				aria-modal={modal || undefined}
 				id="cockpit-chat"
 				onEscapeKeyDown={(e) => {

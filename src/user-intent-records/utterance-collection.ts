@@ -12,7 +12,7 @@ import {
 } from "./utterance-index";
 
 /** 分类规则的版本。规则变了就加一，收录器会把所有会话重看一遍。 */
-export const UTTERANCE_CLASSIFIER_VERSION = 10;
+export const UTTERANCE_CLASSIFIER_VERSION = 11;
 
 export interface ParsedInputSegment {
 	origin: "typed" | "pasted_content_block" | "unresolved_after_redaction";
@@ -146,6 +146,9 @@ const DELIVERY_MAY_FOLLOW_MESSAGE_BY_MS = 5 * 60_000;
 
 // 保留 task-conversation-session-service.ts 的历史投递格式，即便发送方以后更新也要认得旧转录。
 const SESSION_REPORT_HEADER = /^\s*来自会话 [a-zA-Z0-9_-]+ 的 Agent 回报（程序化消息，不代表真人批准）：\r?\n\r?\n/u;
+// 保留试用首发的历史格式。只能从同代卡片首条正文后识别，不按标题片段排除后续键入。
+const trialSuffix =
+	/\r?\n\r?\n## (?:全局 Agent 试用|助理试用)的现行要求\r?\n依据 D-[0-9a-z]{4}@[1-9]\d*\r?\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\r?\n\r?\n(?=\S|\s+\S)/u;
 // 参数启动只登记题面，延迟投递还可能登记 /plan 和 task-image-prompt.ts 生成的路径表。
 const IMAGE_PROMPT_HEADER = /^\s*(?:\/plan\s+)?Attached reference images:\r?\n(?:\d+\. [^\r\n]+\r?\n)+\r?\nTask:\r?\n/u;
 
@@ -267,9 +270,12 @@ export function matchesTaskPrompt(input: ParsedUserInput, normalizedPrompt: stri
 	// 迁入的旧对话可能早于这张卡。只排除确定早于建卡的历史，沿用登记时间的时钟容差。
 	if (input.utteredAt && Date.parse(input.utteredAt) + DELIVERY_MAY_FOLLOW_MESSAGE_BY_MS < createdAt) return false;
 	const text = input.kind === "prompt" ? input.text : input.wrapperText;
-	return (
-		!!text && deliveryBodyVariants(normalizedPrompt).includes(wholeBodyForComparison(workspaceTaskBody(text) ?? text))
-	);
+	if (!text) return false;
+	const body = wholeBodyForComparison(workspaceTaskBody(text) ?? text);
+	if (!body) return false;
+	const suffix = body.search(trialSuffix);
+	const variants = deliveryBodyVariants(normalizedPrompt);
+	return variants.includes(body) || (suffix > 0 && variants.includes(body.slice(0, suffix)));
 }
 
 /** 按整条正文索引别的会话的登记。 */
@@ -527,6 +533,8 @@ export function classifySessionUserInputs(
 			if (delivery.messageType === "session_startup") isStartup = true;
 		}
 		if (isStartup) {
+			const trial = (taskBody ?? text).search(trialSuffix);
+			if (trial >= 0) ranges.push({ start: taskStart + trial, end: text.length, kind: "program_delivered" });
 			if (isGeneratedTaskForm(promptBody)) {
 				exclude("declared_programmatic");
 				continue;
