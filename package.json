@@ -100,7 +100,6 @@
   "devDependencies": {
     "@biomejs/biome": "^2.3.5",
     "@opencode-ai/models": "0.0.167",
-    "@sentry/cli": "^3.3.3",
     "@types/better-sqlite3": "^9.6.0",
     "@types/compression": "^1.8.1",
     "@types/node": "^22.10.5",
@@ -134,7 +133,6 @@
     "@modelcontextprotocol/sdk": "^1.27.1",
     "@napi-rs/keyring": "2.1.0",
     "@openrouter/ai-sdk-provider": "3.1.0",
-    "@sentry/node": "^10.45.0",
     "@trpc/client": "^11.11.0",
     "@trpc/server": "^11.11.0",
     "@xterm/addon-serialize": "^0.14.0",
