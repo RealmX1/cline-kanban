@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { readOwnedCommandWorkspaceState } from "../../../src/server/owned-command-workspace-state";
+import { getWorkspaceDirectoryPath } from "../../../src/state/workspace-state";
 import * as recoveryObservation from "../../../src/task-command-execution/read-only-task-command-execution-recovery-evidence-observation";
 import * as continuationNotices from "../../../src/task-command-execution/task-command-execution-continuation-notices";
 import {
@@ -17,15 +19,17 @@ import {
 	readTaskCommandExecutions,
 } from "../../../src/task-command-execution/task-command-execution-store";
 import * as supervisor from "../../../src/task-command-execution/task-command-execution-supervisor";
+import * as git from "../../../src/workspace/git-utils";
 
 const isolatedHome = vi.hoisted(() => ({ path: "" }));
-const ledgerIo = vi.hoisted(() => ({ reads: 0, writes: 0 }));
+const ledgerIo = vi.hoisted(() => ({ reads: 0, writes: 0, boards: 0 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof FileSystemPromises>();
 	return {
 		...actual,
 		readFile: (...args: Parameters<typeof actual.readFile>) => {
 			if (String(args[0]).endsWith("task-command-executions.json")) ledgerIo.reads++;
+			if (String(args[0]).endsWith("/board.json")) ledgerIo.boards++;
 			return actual.readFile(...args);
 		},
 		rename: (...args: Parameters<typeof actual.rename>) => {
@@ -34,8 +38,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		},
 	};
 });
-vi.mock("../../../src/state/workspace-state", () => ({
-	getWorkspaceDirectoryPath: (workspaceId: string) => join(isolatedHome.path, workspaceId),
+vi.mock("../../../src/state/runtime-home-path", () => ({
 	getRuntimeHomePath: () => isolatedHome.path,
 }));
 
@@ -267,6 +270,108 @@ it.each(["running", "unknown"] as const)(
 	},
 );
 
+it.each(["submission_unknown", "known_not_submitted"])(
+	"50 条未变化的 %s 记录共用一次整板解析且不探测 Git",
+	async (state) => {
+		const f = fixture();
+		const record = await f.service.start("workspace", f.request);
+		await writeFile(f.request.specification.resultFile, JSON.stringify({ disposition: "agent_review_ready" }));
+		f.deliver.mockImplementationOnce(async (_record, validate) => {
+			if (state === "submission_unknown") await validate("before_first_transport_write");
+			throw new Error("投递中断");
+		});
+		await f.service.sweepExecution("workspace", record.executionId);
+		await f.service.sweepExecution("workspace", record.executionId);
+		const observed = await f.service.inspect("workspace", record);
+		expect(observed.resultDelivery?.state).toBe(state);
+		const records = Array.from({ length: 50 }, () => ({ ...observed, executionId: randomUUID() }));
+		await mutateTaskCommandExecutions("workspace", () => ({ records, result: undefined }));
+		// 每份副本对应自己的会话，不能把原记录的等待算成另一条新出现的等待。
+		f.summary.awaitingDispatchedBackgroundWork = undefined;
+		const root = getWorkspaceDirectoryPath("workspace");
+		await writeFile(join(root, "board.json"), JSON.stringify({ columns: [] }));
+		const runGit = vi.spyOn(git, "runGit").mockRejectedValue(new Error("不应运行 Git"));
+		f.readOwner.mockImplementation(async (id, _taskId, _execution, observationOnly) => {
+			await readOwnedCommandWorkspaceState(id, directory, observationOnly);
+			return f.owner;
+		});
+		ledgerIo.boards = ledgerIo.reads = ledgerIo.writes = 0;
+		try {
+			for (const entry of records) await f.service.sweepExecution("workspace", entry.executionId);
+			expect(ledgerIo).toEqual({ boards: 1, reads: 1, writes: 0 });
+			expect(runGit).not.toHaveBeenCalled();
+			await writeFile(join(root, "sessions.json"), "{}");
+			await readOwnedCommandWorkspaceState("workspace", directory, true);
+			expect(ledgerIo.boards).toBe(2);
+			await readOwnedCommandWorkspaceState("workspace", directory);
+			expect(ledgerIo.boards).toBe(3);
+			const controls = join(directory, "duplicate-project-consolidation-controls", "by-workspace-id");
+			await mkdir(controls, { recursive: true });
+			await writeFile(
+				join(controls, "workspace.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					consolidationsBySourceWorkspaceId: {
+						workspace: {
+							operationId: randomUUID(),
+							sourceWorkspaceId: "workspace",
+							targetWorkspaceId: "other",
+							sourceRepositoryPath: directory,
+							targetRepositoryPath: "/other",
+							status: "completed",
+							tasks: [],
+						},
+					},
+				}),
+			);
+			await expect(readOwnedCommandWorkspaceState("workspace", directory, true)).rejects.toThrow("合并");
+		} finally {
+			runGit.mockRestore();
+			f.service.stop();
+		}
+	},
+);
+
+it("新结果写入后 3 秒内开始投递，写前重新核验归属", async () => {
+	const f = fixture();
+	await f.service.start("workspace", f.request);
+	f.service.startRecovery();
+	try {
+		await vi.waitFor(() => expect(f.inspectWorker).toHaveBeenCalled());
+		f.readOwner.mockClear();
+		await writeFile(f.request.specification.resultFile, JSON.stringify({ disposition: "agent_review_ready" }));
+		await vi.waitFor(() => expect(f.deliver).toHaveBeenCalledTimes(1), { timeout: 3000 });
+		expect(f.readOwner.mock.calls.some((call) => call[3] === false)).toBe(true);
+		await vi.waitFor(() => expect(f.unpark).toHaveBeenCalled());
+	} finally {
+		f.service.stop();
+	}
+});
+
+it("对账期间新增的等待按对账后的归属计入写前证据，不多领一次重试", async () => {
+	const f = fixture();
+	const record = await f.service.start("workspace", f.request);
+	await writeFile(f.request.specification.resultFile, JSON.stringify({ disposition: "agent_review_ready" }));
+	f.deliver.mockImplementationOnce(async (_record, validate) => {
+		await validate("before_first_transport_write");
+		throw new Error("提交结果未知");
+	});
+	await f.service.sweepExecution("workspace", record.executionId);
+	f.readOwner.mockImplementation(async () => structuredClone(f.owner));
+	f.reconcileDelivery.mockImplementationOnce(async () => {
+		f.summary.awaitingDispatchedBackgroundWork = {
+			sinceMs: 1,
+			owningCommandExecutionIds: [record.executionId, "another"],
+		};
+		return "known_not_submitted";
+	});
+	f.deliver.mockRejectedValue(new Error("写前忙碌"));
+	await f.service.sweepExecution("workspace", record.executionId);
+	await f.service.sweepExecution("workspace", record.executionId);
+	expect(f.deliver).toHaveBeenCalledTimes(2);
+	f.service.stop();
+});
+
 it("原地修改并返回原数组的存储调用继续持久化", async () => {
 	const f = fixture();
 	const record = await f.service.start("workspace", f.request);
@@ -328,12 +433,21 @@ it("取消补证预算跨重启保留，证据变化后恢复且不重派业务"
 			now += 15_000;
 		}
 		expect(f.cancel).toHaveBeenCalledTimes(4);
-		await resumed.service.sweepExecution("workspace", record.executionId);
+		ledgerIo.writes = 0;
+		for (let elapsed = 0; elapsed <= 300_000; elapsed += 15_000) {
+			await resumed.service.sweepExecution("workspace", record.executionId);
+			now += 15_000;
+		}
+		expect(ledgerIo.writes).toBe(0);
 		expect(resumed.cancel).not.toHaveBeenCalled();
 		fingerprint = "native-generation-now-proven";
+		resumed.cancel.mockResolvedValueOnce({ nativeCancellationStatus: "confirmed" });
 		now += 15_000;
 		await resumed.service.sweepExecution("workspace", record.executionId);
 		expect(resumed.cancel).toHaveBeenCalledTimes(1);
+		expect(
+			(await resumed.service.inspect("workspace", record)).cancellationObservation?.nativeCancellationStatus,
+		).toBe("confirmed");
 		expect(resumed.launch).not.toHaveBeenCalled();
 		expect(resumed.deliver).not.toHaveBeenCalled();
 		expect((await resumed.service.inspect("workspace", record)).revokedAtEpochMs).not.toBeNull();
@@ -913,8 +1027,8 @@ describe("所属执行与一次逻辑交回", () => {
 	it("artifact 目录创建失败后在同一 runtime 恢复首次派发", async () => {
 		const { service, request, launch, inspectWorker } = fixture();
 		inspectWorker.mockResolvedValue("not_started");
-		await mkdir(join(directory, "workspace"), { recursive: true });
-		const obstruction = join(directory, "workspace", "task-command-executions");
+		await mkdir(getWorkspaceDirectoryPath("workspace"), { recursive: true });
+		const obstruction = join(getWorkspaceDirectoryPath("workspace"), "task-command-executions");
 		await writeFile(obstruction, "暂时不可创建目录");
 		await expect(service.start("workspace", request)).rejects.toThrow();
 		const [record] = await readTaskCommandExecutions("workspace");
@@ -2341,7 +2455,11 @@ describe("离线既有监督进程接回", () => {
 		const original = await f.service.start("workspace", f.request);
 		await mutateTaskCommandExecutions("workspace", () => ({ records: [], result: undefined }));
 		f.launch.mockClear();
-		const artifactDirectory = join(directory, "workspace", "task-command-executions", original.executionId);
+		const artifactDirectory = join(
+			getWorkspaceDirectoryPath("workspace"),
+			"task-command-executions",
+			original.executionId,
+		);
 		await mkdir(artifactDirectory, { recursive: true });
 		const launchMaterials = JSON.stringify({
 			executionId: original.executionId,

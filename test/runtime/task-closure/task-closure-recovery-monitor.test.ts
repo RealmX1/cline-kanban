@@ -1,6 +1,7 @@
 import type * as NodeFsPromises from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TaskClosureRecord } from "../../../src/core/task-closure-contract";
+import { reclaimCancelledTaskClosureRestorationWorktrees } from "../../../src/task-closure/task-closure-archive";
 import { getTaskClosureAutomaticRecoveryState } from "../../../src/task-closure/task-closure-automatic-recovery-policy";
 import type { TaskClosureOperation } from "../../../src/task-closure/task-closure-operation-store";
 import { createTaskClosureRecoveryMonitor } from "../../../src/task-closure/task-closure-recovery-monitor";
@@ -10,6 +11,7 @@ const recoveryHarness = vi.hoisted(() => ({
 	availableBlocks: 100_000,
 	toolDirectoryModifiedAt: 1,
 	activeLifecycleLocks: 0,
+	cardCreatedAt: 1 as number | null,
 	cancelledRequests: new Set<string>(),
 	reopenedRecords: new Map<string, TaskClosureRecord>(),
 	history: [] as TaskClosureRecord[],
@@ -18,7 +20,10 @@ const recoveryHarness = vi.hoisted(() => ({
 vi.mock("node:fs/promises", async (importOriginal) => ({
 	...(await importOriginal<typeof NodeFsPromises>()),
 	statfs: vi.fn(async () => ({ bavail: recoveryHarness.availableBlocks, bsize: 4096 })),
-	lstat: vi.fn(async () => ({ size: 1, mtimeMs: recoveryHarness.toolDirectoryModifiedAt })),
+	lstat: vi.fn(async (path: string) => {
+		if (path.startsWith("/isolated-closure/")) throw Object.assign(new Error("absent"), { code: "ENOENT" });
+		return { size: 1, mtimeMs: recoveryHarness.toolDirectoryModifiedAt };
+	}),
 }));
 vi.mock("../../../src/workspace/git-utils", () => ({ getGitStdout: vi.fn(async () => "") }));
 vi.mock("../../../src/task-closure/task-closure-failure-recovery-evidence", () => ({
@@ -36,17 +41,22 @@ vi.mock("../../../src/state/workspace-state", () => ({
 		columns: [
 			{
 				id: "review",
-				cards: recoveryHarness.operations.map((operation) => ({
-					id: operation.taskIdentity.taskId,
-					createdAt: 1,
-					updatedAt: 1,
-					taskClosureSummary: recoveryHarness.reopenedRecords.get(operation.taskIdentity.taskId),
-				})),
+				cards:
+					recoveryHarness.cardCreatedAt === null
+						? []
+						: recoveryHarness.operations.map((operation) => ({
+								id: operation.taskIdentity.taskId,
+								createdAt: recoveryHarness.cardCreatedAt,
+								updatedAt: 1,
+								taskClosureSummary: recoveryHarness.reopenedRecords.get(operation.taskIdentity.taskId),
+							})),
 			},
 		],
 	})),
 }));
 vi.mock("../../../src/task-closure/task-closure-operation-store", () => ({
+	taskClosureOperationDirectory: () => "/isolated-closure",
+	taskClosureVerifiedArchivePublicationReceiptPath: () => "/isolated-closure/receipt",
 	taskClosureIdentityKey: (value: unknown) => JSON.stringify(value),
 	withTaskClosureLifecycleCancellationGuards: async (
 		_operations: TaskClosureOperation[],
@@ -94,19 +104,16 @@ vi.mock("../../../src/task-closure/task-closure-archive", () => ({
 	reconcileTaskClosureCompletedArchiveRestoration: vi.fn(async () => false),
 	reclaimCancelledTaskClosureRestorationWorktrees: vi.fn(async () => undefined),
 }));
-vi.mock("../../../src/task-closure/task-closure-unverified-candidate-reclamation", () => ({
-	reconcileCancelledTaskClosureCandidateReclamation: vi.fn(async (operation: TaskClosureOperation) => {
-		if (operation.progress.unverifiedCandidateReclamation)
-			operation.progress.unverifiedCandidateReclamation.phase = "completed";
-	}),
-}));
 vi.mock("../../../src/task-closure/task-closure-operation-progress-projection", () => ({
 	persistTaskClosureProgressAndProjectOntoCurrentCard: vi.fn(
 		async (_scope: unknown, operation: TaskClosureOperation) => {
-			recoveryHarness.operations[
-				recoveryHarness.operations.findIndex((entry) => entry.taskIdentity.taskId === operation.taskIdentity.taskId)
-			] = structuredClone(operation);
-			return true;
+			const index = recoveryHarness.operations.findIndex(
+				(entry) => entry.taskIdentity.taskId === operation.taskIdentity.taskId,
+			);
+			const changed =
+				JSON.stringify(recoveryHarness.operations[index]?.progress) !== JSON.stringify(operation.progress);
+			recoveryHarness.operations[index] = structuredClone(operation);
+			return changed && recoveryHarness.cardCreatedAt === operation.taskIdentity.taskIncarnationCreatedAtEpochMs;
 		},
 	),
 }));
@@ -145,6 +152,7 @@ function createSixPendingClosureRequests(): TaskClosureOperation[] {
 beforeEach(() => {
 	vi.useFakeTimers();
 	recoveryHarness.operations = createSixPendingClosureRequests();
+	recoveryHarness.cardCreatedAt = 1;
 	recoveryHarness.availableBlocks = 100_000;
 	recoveryHarness.toolDirectoryModifiedAt = 1;
 	recoveryHarness.cancelledRequests.clear();
@@ -166,6 +174,55 @@ const failArchiveVerification = vi.fn(async (operation: TaskClosureOperation) =>
 });
 
 describe("六请求结案事故的有界恢复", () => {
+	it("原卡仍在时只广播变化的进度，连续三轮相同的回收失败不再广播", async () => {
+		const reclaim = vi.mocked(reclaimCancelledTaskClosureRestorationWorktrees);
+		reclaim.mockRejectedValue(new Error("候选目录暂不可读"));
+		for (const operation of recoveryHarness.operations) {
+			operation.schemaVersion = 2;
+			recoveryHarness.cancelledRequests.add(operation.progress.closureRequestId);
+		}
+		const publish = vi.fn();
+		const monitor = createTaskClosureRecoveryMonitor(vi.fn(), publish);
+		try {
+			monitor.start();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(publish).toHaveBeenCalled();
+			publish.mockClear();
+			reclaim.mockClear();
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect(reclaim).toHaveBeenCalledTimes(3 * recoveryHarness.operations.length);
+			expect(publish).not.toHaveBeenCalled();
+		} finally {
+			await monitor.close();
+			reclaim.mockReset().mockResolvedValue(undefined);
+		}
+	});
+
+	it.each([null, 2])("已取消且没有候选文件，卡片创建时间为 %s 时不广播也不回收新卡", async (createdAt) => {
+		recoveryHarness.cardCreatedAt = createdAt;
+		for (const operation of recoveryHarness.operations) {
+			operation.schemaVersion = 2;
+			operation.progress.phase = "cancelled";
+			operation.progress.unverifiedCandidateReclamation = {
+				phase: "pending",
+				automaticAttemptCount: 0,
+				lastError: null,
+			};
+			recoveryHarness.cancelledRequests.add(operation.progress.closureRequestId);
+		}
+		const publish = vi.fn();
+		const monitor = createTaskClosureRecoveryMonitor(vi.fn(), publish);
+		monitor.start();
+		await vi.advanceTimersByTimeAsync(0);
+		for (const operation of recoveryHarness.operations)
+			expect(operation.progress.unverifiedCandidateReclamation?.phase).toBe(
+				createdAt === null ? "completed" : "pending",
+			);
+		await vi.advanceTimersByTimeAsync(45_000);
+		await monitor.close();
+		expect(publish).not.toHaveBeenCalled();
+	});
+
 	it.each(["closure_publication", "reopening_restoration"] as const)(
 		"持久撤销先于 %s 补记恢复为终态并登记回收",
 		async (scenario) => {

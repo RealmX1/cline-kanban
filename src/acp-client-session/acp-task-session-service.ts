@@ -451,6 +451,10 @@ export class AcpTaskSessionService {
 		// 只恢复已核对的旧归属，不提前发布新进程、代际或回合。
 		let provisionalSummary = priorEntry ? undefined : entry.summary;
 		const identity = request.observedAgentNativeConversationSessionIdentity;
+		// 普通主会话冷水合时终端管理器会清空目录，老摘要还可能没有角色元数据。
+		// 仅允许所属结果唤醒按原任务与原生身份预填，工作树实体仍由启动前门禁核实。
+		const ownedResultWake =
+			request.priorAgentConversationResumption?.resumptionCause === "task_owned_command_result_delivery_wake";
 		if (
 			!priorEntry &&
 			request.beforeAgentProcessLaunch &&
@@ -458,16 +462,25 @@ export class AcpTaskSessionService {
 			persistedProgressSummary?.taskId === request.taskId &&
 			persistedProgressSummary.sessionTransport === "acp_stdio_subprocess" &&
 			persistedProgressSummary.agentId === request.agentId &&
-			persistedProgressSummary.workspacePath === request.cwd &&
+			(persistedProgressSummary.workspacePath === request.cwd ||
+				(ownedResultWake && persistedProgressSummary.workspacePath === null)) &&
 			identity?.sourceAgentId === request.agentId &&
 			persistedProgressSummary.agentNativeConversationSessionIdentity?.sourceAgentId === identity.sourceAgentId &&
 			persistedProgressSummary.agentNativeConversationSessionIdentity.nativeSessionId === identity.nativeSessionId &&
 			request.workspaceTaskId &&
-			persistedProgressSummary.taskConversationSessionMetadata?.taskConversationSessionRole === "main" &&
-			persistedProgressSummary.taskConversationSessionMetadata.workspaceTaskId === request.workspaceTaskId
+			(persistedProgressSummary.taskConversationSessionMetadata
+				? persistedProgressSummary.taskConversationSessionMetadata.taskConversationSessionRole === "main" &&
+					persistedProgressSummary.taskConversationSessionMetadata.workspaceTaskId === request.workspaceTaskId
+				: ownedResultWake && request.taskId === request.workspaceTaskId)
 		) {
 			entry.summary = {
 				...entry.summary,
+				...(ownedResultWake
+					? {
+							runtimeSessionIncarnationId: persistedProgressSummary.runtimeSessionIncarnationId,
+							awaitingDispatchedBackgroundWork: persistedProgressSummary.awaitingDispatchedBackgroundWork,
+						}
+					: {}),
 				workspacePath: persistedProgressSummary.workspacePath,
 				agentNativeConversationSessionIdentity: persistedProgressSummary.agentNativeConversationSessionIdentity,
 				taskConversationSessionMetadata: persistedProgressSummary.taskConversationSessionMetadata,
