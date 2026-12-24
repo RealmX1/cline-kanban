@@ -230,7 +230,11 @@ export function TaskEvidenceSearchPanel({
 							value={query}
 							maxLength={512}
 							aria-label="会话关键词"
-							aria-describedby="task-evidence-scope"
+							aria-describedby={
+								query.length > 512
+									? "task-evidence-query-error task-evidence-scope task-evidence-query-tip"
+									: "task-evidence-scope task-evidence-query-tip"
+							}
 							aria-invalid={query.length > 512}
 							placeholder="搜索原话、决定或讨论内容"
 							className={cn(
@@ -263,8 +267,11 @@ export function TaskEvidenceSearchPanel({
 							</Button>
 						)}
 					</div>
+					<p id="task-evidence-query-tip" className="text-sm text-text-secondary">
+						原话或完整标识符可以单独搜。只记得大意时，用空格分隔关键词，如“草稿 切换 保存”。
+					</p>
 					{query.length > 512 && (
-						<p role="alert" className="text-sm text-status-red">
+						<p id="task-evidence-query-error" role="alert" className="text-sm text-status-red">
 							请将关键词缩短到 512 个字符以内。
 						</p>
 					)}
@@ -371,6 +378,7 @@ export function TaskEvidenceSearchPanel({
 					)}
 				>
 					{pending ? "正在检索会话，首次建立索引可能需要几十秒…" : result ? searchStatus(result) : ""}
+					{result?.hits.some((hit) => !hit.exact) && " 词项匹配可能只包含部分关键词，请核对摘录。"}
 					{(pending || result) &&
 						submittedQuery !== query.trim() &&
 						` 当前显示的是“${submittedQuery}”的检索，修改后的关键词尚未提交。`}

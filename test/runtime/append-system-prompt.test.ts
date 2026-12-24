@@ -89,6 +89,11 @@ describe("精简的角色提示", () => {
 		expect(prompt).toContain("先确认其编辑归属");
 		expect(prompt).toContain("不能传 task worktree");
 		expect(prompt).toContain("task get-current-task");
+		expect(prompt).toContain('task search "<原话或关键词>"');
+		expect(prompt).toContain("完整标识符单搜");
+		expect(prompt).toContain("用空格分隔");
+		expect(prompt).toContain("词项可能只匹配部分");
+		expect(prompt).toContain("hits[].excerpt");
 		expect(prompt).toContain("git rev-parse --git-common-dir");
 		expect(prompt).not.toContain("不直接修改项目源码");
 		expect(prompt).toContain("人工 rewind 和 checkpoint");
