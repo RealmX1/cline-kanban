@@ -24,6 +24,7 @@ import {
 	isSharedValidationReceiptsEnabled,
 	lookupLatestConclusiveSharedValidationReceipt,
 	resolveGitCommonDirectory,
+	rootTestExecutionEnvironment,
 	type SharedValidationReceipt,
 	type ValidationSubtreeScope,
 } from "../validation-cache/shared-validation-receipt-store";
@@ -603,9 +604,8 @@ async function observe(
 		await git("merge-base", "--is-ancestor", commit, ref);
 	}
 	if (trainDigest && !ref) return null;
-	const env: NodeJS.ProcessEnv = { ...process.env };
-	delete env.KANBAN_COMMAND_EXECUTION_ID;
-	delete env.KANBAN_COMMAND_EXECUTION_REVOCATION_FILE;
+	// 监督者会继承旧服务的发布目录和启动参数。按根测试实际运行环境核验，保留未知测试开关。
+	const env = rootTestExecutionEnvironment();
 	const snapshot = captureCleanCandidateTreeSnapshot(checkout, commit, env);
 	if (snapshot.treeOid === check.treeOid || snapshot.treeOid !== (await git("rev-parse", `${commit}^{tree}`)))
 		return null;
