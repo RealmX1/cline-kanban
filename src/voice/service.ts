@@ -6,12 +6,14 @@ import { z } from "zod";
 import { safeForPreview } from "../chief-of-staff/board-port";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { readCockpitDecisions } from "../user-intent-records/cockpit-projection";
-import { estimatedUsd, model, type Recognition, transcribeOpenAi } from "./openai";
+import { targetSchema, withLibrary } from "./library";
+import { model as cloudModel, estimatedUsd, type Recognition, transcribeOpenAi } from "./openai";
+import { localVoiceModel, transcribeLocal } from "./openvoice";
 import { corrections, vocabulary } from "./vocabulary";
 
 const maxBytes = 44 + 600 * 32000;
 const metadata = z.strictObject({
-	provider: z.literal("openai"),
+	provider: z.enum(["openai", "openvoice"]),
 	purpose: z.enum(["task_message", "cockpit_comment", "chief_conversation"]),
 	deviceId: z.uuid(),
 	deviceName: z
@@ -20,6 +22,8 @@ const metadata = z.strictObject({
 		.optional(),
 });
 export const recordingSchema = metadata.extend({
+	// 仅用户在终端语音面板发起的听写保留历史。老客户端与其他入口保持原有保留策略。
+	historyTarget: targetSchema.optional(),
 	// 旧卡使用长编号。输入只用于清单内定位，绝不作为关键词直接发给服务商。
 	taskId: z.string().trim().min(1).max(256).optional(),
 	audio: z
@@ -167,9 +171,24 @@ export async function recognize(input: z.infer<typeof recordingSchema>, cards: P
 	const recording = parseRecording(input.audio);
 	if (!recording) return { ok: false, reason: "format" } as const;
 	const decisions = await readCockpitDecisions().catch(() => null);
-	const { ids, keywords } = vocabulary(cards, decisions?.map((d) => d.decisionId) ?? [], input.taskId);
-	const result = await transcribeOpenAi(recording.audio, keywords);
-	const { deviceId, deviceName, provider, purpose } = input;
+	const { ids, keywords, localKeywords } = vocabulary(cards, decisions?.map((d) => d.decisionId) ?? [], input.taskId);
+	const { deviceId, deviceName, provider, purpose, historyTarget } = input;
+	if (historyTarget && purpose !== "task_message") return { ok: false, reason: "format" } as const;
+	const local = provider === "openvoice";
+	const model = local ? await localVoiceModel() : cloudModel;
+	if (!model) return { ok: false, reason: "configuration" } as const;
+	let personal: string[] = [];
+	if (historyTarget) {
+		try {
+			personal = withLibrary((lib) => lib.terms());
+		} catch {
+			/* 词库暂不可用时仍可听写。 */
+		}
+	}
+	const hints = [...new Set([...personal, ...keywords])].slice(0, 100);
+	const result = local
+		? await transcribeLocal(recording.audio, [...new Set([...personal, ...localKeywords])], model)
+		: await transcribeOpenAi(recording.audio, hints);
 	const { seconds } = recording;
 	const row = event.parse({
 		deviceName,
@@ -178,7 +197,7 @@ export async function recognize(input: z.infer<typeof recordingSchema>, cards: P
 		purpose,
 		model,
 		seconds,
-		estimatedUsd: estimateRecognitionCost(result, seconds),
+		estimatedUsd: local ? 0 : estimateRecognitionCost(result, seconds),
 		ok: result.ok,
 		at: Date.now(),
 	});
@@ -190,7 +209,17 @@ export async function recognize(input: z.infer<typeof recordingSchema>, cards: P
 		accounted = false;
 	}
 	if (!result.ok) return result;
-	// 标题和决定说明只用于浏览器校对，决定内容不进入转写关键词。
+	let historyId: string | null = null;
+	if (historyTarget) {
+		try {
+			historyId = withLibrary((lib) =>
+				lib.save(historyTarget, Buffer.from(input.audio, "base64"), provider, model, result.text),
+			);
+		} catch {
+			// 仍把识别结果交给用户，前端保留本次原音供下载。
+		}
+	}
+	// 决定说明只用于浏览器校对，卡名按 vocabulary 的筛选规则提供提示。
 	const labels = new Map<string, string>();
 	for (const card of cards) {
 		labels.set(card.id, labels.has(card.id) ? "多个项目有同号任务" : displayLabel(card.title, "任务名称不可用"));
@@ -204,6 +233,7 @@ export async function recognize(input: z.infer<typeof recordingSchema>, cards: P
 	}
 	return {
 		...result,
+		historyId,
 		accounted,
 		incomplete: mayBeIncomplete(recording.pcm, result.text),
 		corrections: corrections(result.text, ids, labels),

@@ -22,7 +22,16 @@ import {
 	Terminal,
 	X,
 } from "lucide-react";
-import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+	type MutableRefObject,
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 
 import { AgentConversationTimeline } from "@/components/detail-panels/agent-conversation-timeline";
 import {
@@ -149,6 +158,7 @@ export function filterMessagesForCondensedLens(
 }
 
 export interface TaskSessionContextOverviewPanelProps {
+	taskActions?: ReactNode;
 	workspaceId: string | null;
 	workspaceTaskId: string;
 	taskConversationSessionId: string;
@@ -181,6 +191,7 @@ export interface TaskSessionContextOverviewPanelProps {
 }
 
 export function TaskSessionContextOverviewPanel({
+	taskActions,
 	workspaceId,
 	workspaceTaskId,
 	taskConversationSessionId,
@@ -781,7 +792,8 @@ export function TaskSessionContextOverviewPanel({
 					</span>
 				) : null}
 
-				<div className="ml-auto flex items-center gap-1">
+				<div className="ml-auto flex flex-wrap items-center gap-1">
+					{taskActions}
 					{viewMode === "split" && isMobile && onToggleMobileDrawerHeightPreset ? (
 						<button
 							type="button"

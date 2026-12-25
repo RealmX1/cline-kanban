@@ -19,6 +19,11 @@ Terminal.prototype.open = function (parent) { openTerminal.call(this, parent); t
 Object.assign(window, {readWorkbenchTerminalCount: () => terminals.length, readWorkbenchTerminalColumns: () => terminals[0]?.cols});
 Object.assign(window, { readWorkbenchTerminalGeometry: () => [terminals[0]?.cols, terminals[0]?.rows] });
 Object.assign(window, {
+	scrollWorkbenchAway: async () => {
+		const terminal=terminals[0]!;
+		await new Promise<void>(resolve=>terminal.write("终端输出\r\n".repeat(160),resolve));
+		terminal.scrollToTop();
+	},
 	writeWorkbenchOptions: async () => {
 		const terminal = terminals[0]!;
 		const options = ["1. Continue", "2. Cancel", "3. Go back"];

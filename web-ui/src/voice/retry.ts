@@ -1,5 +1,13 @@
 // 失败时只在录音所在的浏览器和原输入框提供重试，不做后台上传。
-export type Clip = { id: string; target: string; expires: number; audio: Blob };
+export type Clip = {
+	id: string;
+	target: string;
+	expires: number;
+	audio: Blob;
+	fromHistory?: boolean;
+	archive?: boolean;
+	provider?: "openvoice" | "openai";
+};
 export const lifetime = 24 * 3600 * 1000;
 function store<T>(operation: (s: IDBObjectStore) => IDBRequest<T>) {
 	return new Promise<T>((resolve, reject) => {
