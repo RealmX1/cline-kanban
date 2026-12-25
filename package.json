@@ -137,6 +137,7 @@
     "@trpc/server": "^11.11.0",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
+    "acorn": "^8.16.0",
     "agent-conversation-exploration-thread-graph": "github:RealmX1/agent-conversation-exploration-thread-graph#233d3e765405fd27df0499c6cb4916ee3566d86b",
     "ai": "7.0.184",
     "better-sqlite3": "12.11.1",

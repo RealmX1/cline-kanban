@@ -8125,6 +8125,7 @@ export interface CockpitService {
 }
 
 export const runtimeAgentRaisedPendingUserDecisionSchema = z.object({
+	nativeConversationSessionId: z.string().nullable().optional(),
 	nativeToolCallOutcome: z.enum(["interrupted_without_answer", "failed_without_answer"]).optional(),
 	decisionId: z.string(),
 	taskId: z.string(),
@@ -8298,6 +8299,8 @@ export type RuntimeAnswerAgentRaisedPendingUserDecisionRequest = z.infer<
 >;
 
 export const runtimeAnswerAgentRaisedPendingUserDecisionResponseSchema = z.object({
+	answerDeliveryState: runtimeAgentRaisedPendingUserDecisionSchema.shape.answerDeliveryState.optional(),
+	lastAnswerDeliveryFailureReason: z.string().nullable().optional(),
 	ok: z.boolean(),
 	// 答案是否已经真正送进（恢复出来的）agent 会话。false 且 ok=true = 已 durable 记下，
 	// 但会话还没起来，稍后由重试送达——绝不会重复送。
@@ -8357,12 +8360,20 @@ export type RuntimeConfirmAgentRaisedPendingUserDecisionAnswerHandledResponse = 
 // ==========================================================================
 
 const deploymentCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const commitDistanceSchema = z
+	.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() })
+	.nullable();
 export const localDeploymentStatusSchema = z.object({
+	originMain: z
+		.object({ commit: deploymentCommitSchema, observedAtIso: z.string(), stale: z.boolean() })
+		.nullable()
+		.optional(),
+	greenDistance: commitDistanceSchema.optional(),
 	packageVersion: z.string(),
 	platformKey: z.string(),
 	deployment: z.object({ commit: deploymentCommitSchema, deployedAtIso: z.string() }).nullable(),
 	green: z.object({ commit: deploymentCommitSchema, verifiedAtIso: z.string() }).nullable(),
-	distance: z.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() }).nullable(),
+	distance: commitDistanceSchema,
 });
 export type LocalDeploymentStatusSnapshot = z.infer<typeof localDeploymentStatusSchema>;
 
@@ -9487,3 +9498,12 @@ export type RuntimeAutomaticAgentFailureContinuationActionRequest = z.infer<
 	typeof runtimeAutomaticAgentFailureContinuationActionRequestSchema
 >;
 export const runtimeAutomaticAgentFailureContinuationActionResponseSchema = z.object({ ok: z.boolean() });
+
+export type {
+	DeviceActivity,
+	DeviceActivityResult,
+	FullTestActivity,
+	TrainActivity,
+	TrainEvent,
+	TrainNode,
+} from "./device-activity-contract";

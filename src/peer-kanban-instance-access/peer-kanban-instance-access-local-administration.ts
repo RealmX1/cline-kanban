@@ -325,6 +325,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		supportsTaskEvidenceFilter: true,
 		grantId: bound.grant.grantId,
 		supportsTaskTopics: true,
+		supportsDeviceActivity: true,
 		supportsDeviceAccountUsage: true,
 		supportsCockpit: true,
 		grantedPermissionLevel: bound.grant.permissionLevel,

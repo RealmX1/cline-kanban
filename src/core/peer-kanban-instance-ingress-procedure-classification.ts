@@ -203,6 +203,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"taskTopicsPeer.readLocal": peerRuntimeDirect("read"),
 	"taskTopicsPeer.readSnapshot": peerRuntimeDirect("read"),
 	"taskTopicsPeer.correct": peerRuntimeDirect("operate"),
+	"deviceActivityPeer.readLocal": peerRuntimeDirect("read"),
 	"deviceUsagePeer.readLocal": peerRuntimeDirect("read"),
 	"deviceUsagePeer.checkClaudeActivity": peerRuntimeDirect("read"),
 

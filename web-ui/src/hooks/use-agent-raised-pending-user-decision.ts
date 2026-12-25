@@ -15,6 +15,31 @@ export type PendingUserDecisionQuestionAnswerDraft = RuntimePendingUserDecisionQ
 
 const PASSIVE_REFRESH_RECOVERY_DELAYS_MS = [15_000, 30_000, 60_000] as const;
 
+function notifyAnswerStatus(
+	response: {
+		delivered: boolean;
+		answerDeliveryState?: RuntimeAgentRaisedPendingUserDecision["answerDeliveryState"];
+		lastAnswerDeliveryFailureReason?: string | null;
+	},
+	recheck = false,
+) {
+	if (response.delivered)
+		return toast.success(recheck ? "已核实答案送达。" : "答案已送达 agent，可在「问答记录」里回看。");
+	switch (response.answerDeliveryState) {
+		case "delivery_failed": {
+			const reason = response.lastAnswerDeliveryFailureReason?.replace(/^Error:\s*/u, "");
+			return toast.warning(
+				(recheck ? "已确认未发送。" : "答案已保存，尚未送达。") + (reason?.trim() || "可在问题面板重试投递。"),
+			);
+		}
+		case "answer_recorded":
+			return toast.info("答案已保存，等待投递。");
+		case "delivery_in_progress":
+			return toast.info("正在投递，请稍候。");
+		default:
+			return toast.info("答案已保存，送达待确认。请先检查终端，避免重复发送。");
+	}
+}
 function buildPassiveRefreshTriggerKey(input: {
 	latestHookActivity: RuntimeTaskHookActivity | null;
 	promptSubmissionAcceptance: RuntimeTaskSessionSummary["agentConversationPromptSubmissionAcceptance"] | undefined;
@@ -407,12 +432,7 @@ export function useAgentRaisedPendingUserDecision(input: {
 				if (!response.ok) {
 					throw new Error(response.error ?? "无法提交待答问题");
 				}
-				if (response.delivered) {
-					toast.success("答案已送达 agent，可在「问答记录」里回看。");
-				} else {
-					// 不自动重试：面板会回显已保存的答案与未送达原因，并提供「重试投递」。
-					toast.warning("答案已保存，送达待确认，可在问题面板重新核验。");
-				}
+				notifyAnswerStatus(response);
 				await refreshAfterExplicitMutation();
 				return true;
 			} catch (error) {
@@ -436,8 +456,7 @@ export function useAgentRaisedPendingUserDecision(input: {
 				input.workspaceId,
 			).runtime.reconcileAgentRaisedPendingUserDecisionAnswerDelivery.mutate({ decisionId: decision.decisionId });
 			if (!response.ok) throw new Error(response.error ?? "无法核验答案送达");
-			if (response.delivered) toast.success("已核实答案送达。");
-			else toast.info("暂未取得送达证据，已保留答案与核验进度。");
+			notifyAnswerStatus(response, true);
 			await refreshAfterExplicitMutation();
 			return true;
 		} catch (error) {

@@ -2368,6 +2368,7 @@ export function CardDetailView({
 				(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null) ||
 			(pendingUserDecision.decision.agentId === "antigravity" &&
 				pendingUserDecisionSessionFacets?.liveness !== "live"));
+	const canOperateQuestion = !isTaskExecutionWriteDisabled && !isPeerInstanceTerminalAccessWithheld;
 	const agentChatPanel = (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 			{(isDoneTaskReadOnly || showAgentConversationChatPanel || isPeerTranscriptDocumentReaderDefaultMode) &&
@@ -2381,7 +2382,8 @@ export function CardDetailView({
 					{pendingUserDecision.transcriptRecoveryNotice}
 				</p>
 			) : null}
-			{pendingUserDecision.decision && !isTaskExecutionWriteDisabled && !isPeerInstanceTerminalAccessWithheld ? (
+			{pendingUserDecision.decision &&
+			(canOperateQuestion || (!isDoneTaskReadOnly && pendingUserDecision.decision.recordedAnswerQuestionAnswers)) ? (
 				<AgentRaisedPendingUserDecisionPanel
 					key={JSON.stringify([
 						currentProjectId,
@@ -2390,11 +2392,26 @@ export function CardDetailView({
 					])}
 					workspaceId={currentProjectId}
 					decision={pendingUserDecision.decision}
-					isSubmitting={pendingUserDecision.isSubmitting}
+					isSubmitting={!canOperateQuestion || pendingUserDecision.isSubmitting}
 					onAnswer={pendingUserDecision.answer}
 					onDismiss={pendingUserDecision.dismiss}
 					onReconcileDelivery={pendingUserDecision.reconcileDelivery}
 					onConfirmHandled={pendingUserDecision.confirmHandled}
+					onFillAnswer={
+						canOperateQuestion &&
+						pendingUserDecision.decision.taskId === selectedTaskConversationSessionId &&
+						(!pendingUserDecision.decision.nativeConversationSessionId ||
+							pendingUserDecision.decision.nativeConversationSessionId ===
+								activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity
+									?.nativeSessionId) &&
+						pendingUserDecisionSessionFacets?.liveness === "live" &&
+						(!pendingUserDecisionSessionFacets.userTurnKind ||
+							pendingUserDecisionSessionFacets.userTurnKind === "review") &&
+						!isPeerTranscriptDocumentReaderDefaultMode &&
+						(showAgentConversationChatPanel || (isTaskTerminalEnabled && onAddReviewComments))
+							? handleFillPromptIntoActiveInput
+							: undefined
+					}
 					onDecisionNoLongerPending={() => void pendingUserDecision.refresh()}
 					agentResponseGenerationTurnSequence={
 						activeTaskConversationSessionSummary?.agentResponseGenerationTurnSequence ?? 0

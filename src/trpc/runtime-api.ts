@@ -3810,6 +3810,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					)
 					.map((decision) => ({
 						decisionId: decision.decisionId,
+						nativeConversationSessionId: decision.nativeConversationSessionId,
 						taskId: decision.taskId,
 						agentId: decision.agentId,
 						decisionKind: decision.decisionKind,
@@ -3852,7 +3853,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 			});
 			if (isHomeAgentUserDecision(record))
 				return { ok: false, delivered: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
-			return { ok: record !== null, delivered: record?.answerDeliveryState === "delivered" };
+			return {
+				ok: record !== null,
+				delivered: record?.answerDeliveryState === "delivered",
+				answerDeliveryState: record?.answerDeliveryState,
+				lastAnswerDeliveryFailureReason: record?.lastAnswerDeliveryFailureReason,
+			};
 		},
 		confirmAgentRaisedPendingUserDecisionAnswerHandled: async (workspaceScope, input) => {
 			const manager = await deps.getScopedTerminalManager(workspaceScope);
@@ -4000,7 +4006,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						throw new Error("会话归属已变或无法核实");
 				};
 				await checkTarget();
-				return await createAgentRaisedPendingUserDecisionAnswerDelivery({
+				const result = await createAgentRaisedPendingUserDecisionAnswerDelivery({
 					submission,
 					checkTarget,
 					getSummary: (taskId) => answerAcpService?.getSummary(taskId) ?? answerManager.getSummary(taskId),
@@ -4167,11 +4173,16 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 													throw new Error("无法确认原问题所属的 Codex 对话，答案已保存但未投递。");
 												// 等账本读完再读转录，覆盖问答 hook 尚未入账的原生记录。
 												const recovered = await recoverCodexUserQuestionsFromKnownConversation({
+													questionHooks: { taskId, records },
 													sessionId: identity.nativeSessionId,
 													transcriptPath: identity.transcriptPath,
 													homeDirectoryPath:
 														currentTerminalSummary?.codexConversationStorageHomeDirectoryPath,
 												});
+												if (recovered.execQuestionUnverified)
+													throw new Error(
+														"无法唯一核实 Codex 嵌套提问或其作答状态，请检查终端后手动处理。",
+													);
 												if (recovered.coverage !== "complete")
 													throw new Error("旧问答记录尚未完整读取，答案已保存；请稍后重试投递。");
 												const nativeQuestion = recovered.exchanges.find(
@@ -4366,7 +4377,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 									status: "delivery_failed",
 									reason: "cancelled_before_delivery",
 									submissionMayHaveStarted: false,
-									failureNote: String(error),
+									failureNote: error instanceof Error ? error.message : String(error),
 								};
 							}
 							if (shouldDismissQuestionSelector) {
@@ -4462,7 +4473,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 										outcome.reason !== "cancelled_before_delivery" &&
 										!isTerminalInputBoxContention(outcome.reason)),
 								...(terminalWriteValidationFailure
-									? { failureNote: String(terminalWriteValidationFailure) }
+									? { failureNote: (terminalWriteValidationFailure as Error).message }
 									: {}),
 							};
 						};
@@ -4526,6 +4537,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					freeformText: body.freeformText,
 					...(body.orderedQuestionAnswers ? { orderedQuestionAnswers: body.orderedQuestionAnswers } : {}),
 				});
+				if (!result.ok || result.delivered) return result;
+				const recorded = resolveAgentRaisedPendingUserDecisionThroughDuplicateSupersession(
+					await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId),
+					body.decisionId,
+				);
+				return {
+					...result,
+					delivered: recorded?.answerDeliveryState === "delivered",
+					answerDeliveryState: recorded?.answerDeliveryState,
+					lastAnswerDeliveryFailureReason: recorded?.lastAnswerDeliveryFailureReason,
+				};
 			} catch (error) {
 				return { ok: false, delivered: false, error: error instanceof Error ? error.message : String(error) };
 			}

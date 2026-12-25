@@ -20,6 +20,7 @@ import {
 	HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR,
 	inspectHostTestResourceGateActivity,
 	isVitestWatchMode,
+	readHostTestResourceWaitEvents,
 	resolveExplicitHostTestResourcePoolOverride,
 	resolveHostTestResourcePoolLimit,
 	resolveVitestResourcePriority,
@@ -41,6 +42,27 @@ describe("host-test-resource-concurrency-gate", () => {
 		return dir.path;
 	}
 
+	it("首次直接获槽不报告排队，实际让槽后保留等待证据", async () => {
+		const gateRootDirectoryPath = createIsolatedGateRoot();
+		const options = {
+			gateRootDirectoryPath,
+			pool: "heavy-test" as const,
+			commandLabel: "fixture",
+			slotLimit: 1,
+			forceEnable: true,
+			pollIntervalMs: 10,
+		};
+		const first = await acquireHostTestResourceSlot(options);
+		const second = acquireHostTestResourceSlot(options);
+		await delay(35);
+		first.release();
+		const next = await second;
+		next.release();
+		expect(readHostTestResourceWaitEvents({ gateRootDirectoryPath }).map((event) => event.wasQueued)).toEqual([
+			false,
+			true,
+		]);
+	});
 	it("classifyVitestResourcePool 准确区分 heavy-test、medium-test、串行集成测试与定向 light-test", () => {
 		expect(classifyVitestResourcePool(["run"])).toBe("heavy-test");
 		expect(classifyVitestResourcePool(["run", "--project", "precommit-safe"])).toBe("medium-test");
@@ -1082,9 +1104,11 @@ describe("host-test-resource-concurrency-gate", () => {
 			"utf8",
 		);
 
+		const observed: Array<{ pool: string; position: number | null }> = [];
 		const snap = inspectHostTestResourceGateActivity(
 			{ [HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]: gateRoot },
 			{
+				onLiveEntry: (entry) => observed.push(entry),
 				isProcessAlive: (pid) => pid === 50002 || pid === 50004 || pid === 50005 || pid === 50007,
 				readProcessStartedAtSignature: (pid) => {
 					if (pid === 50002) return "Mon Dec 14 08:00:01 2026";
@@ -1097,6 +1121,8 @@ describe("host-test-resource-concurrency-gate", () => {
 		);
 
 		expect(snap.busy).toBe(true);
+		expect(observed).toHaveLength(3);
+		expect(observed.filter((row) => row.position !== null)).toMatchObject([{ pool: "heavy-test", position: 1 }]);
 		expect(snap.totalActiveSlots).toBe(2);
 		expect(snap.totalQueuedWaiters).toBe(1);
 		expect(snap.pools["heavy-test"].activeSlots).toBe(1);
