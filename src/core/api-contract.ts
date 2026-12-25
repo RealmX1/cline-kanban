@@ -8125,6 +8125,7 @@ export interface CockpitService {
 }
 
 export const runtimeAgentRaisedPendingUserDecisionSchema = z.object({
+	nativeConversationSessionId: z.string().nullable().optional(),
 	nativeToolCallOutcome: z.enum(["interrupted_without_answer", "failed_without_answer"]).optional(),
 	decisionId: z.string(),
 	taskId: z.string(),
@@ -8298,6 +8299,8 @@ export type RuntimeAnswerAgentRaisedPendingUserDecisionRequest = z.infer<
 >;
 
 export const runtimeAnswerAgentRaisedPendingUserDecisionResponseSchema = z.object({
+	answerDeliveryState: runtimeAgentRaisedPendingUserDecisionSchema.shape.answerDeliveryState.optional(),
+	lastAnswerDeliveryFailureReason: z.string().nullable().optional(),
 	ok: z.boolean(),
 	// 答案是否已经真正送进（恢复出来的）agent 会话。false 且 ok=true = 已 durable 记下，
 	// 但会话还没起来，稍后由重试送达——绝不会重复送。

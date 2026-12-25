@@ -13,6 +13,7 @@ const listPendingUserDecisionsQueryMock = vi.hoisted(() => vi.fn());
 const answerPendingUserDecisionMutateMock = vi.hoisted(() => vi.fn());
 const dismissPendingUserDecisionMutateMock = vi.hoisted(() => vi.fn());
 const savePendingUserDecisionDraftMutateMock = vi.hoisted(() => vi.fn());
+const warningSpy = vi.hoisted(() => vi.fn());
 const toastErrorSpy = vi.hoisted(() => vi.fn());
 
 vi.mock("sonner", async () => {
@@ -20,6 +21,7 @@ vi.mock("sonner", async () => {
 	return {
 		...actual,
 		toast: Object.assign(actual.toast, {
+			warning: warningSpy,
 			error: toastErrorSpy,
 		}),
 	};
@@ -30,6 +32,14 @@ vi.mock("@/runtime/trpc-client", () => ({
 		runtime: {
 			listAgentRaisedPendingUserDecisions: { query: listPendingUserDecisionsQueryMock },
 			answerAgentRaisedPendingUserDecision: { mutate: answerPendingUserDecisionMutateMock },
+			reconcileAgentRaisedPendingUserDecisionAnswerDelivery: {
+				mutate: async () => ({
+					ok: true,
+					delivered: false,
+					answerDeliveryState: "delivery_failed",
+					lastAnswerDeliveryFailureReason: "Error: 原题未核实",
+				}),
+			},
 			dismissAgentRaisedPendingUserDecision: { mutate: dismissPendingUserDecisionMutateMock },
 			saveAgentRaisedPendingUserDecisionAnswerDraft: { mutate: savePendingUserDecisionDraftMutateMock },
 		},
@@ -98,6 +108,7 @@ function renderPanel(props: {
 	onDismiss?: () => Promise<boolean>;
 	onReconcileDelivery?: () => Promise<boolean>;
 	onConfirmHandled?: () => Promise<boolean>;
+	onFillAnswer?: (text: string) => void;
 	decision?: RuntimeAgentRaisedPendingUserDecision;
 	isAgentStoppedOnThisQuestionSelectorInLiveTerminal?: boolean;
 	isQuestionRaisedByEarlierAgentSessionIncarnation?: boolean;
@@ -113,6 +124,7 @@ function renderPanel(props: {
 				onAnswer={props.onAnswer ?? vi.fn(async () => true)}
 				onDismiss={props.onDismiss ?? vi.fn(async () => true)}
 				onReconcileDelivery={props.onReconcileDelivery ?? vi.fn(async () => true)}
+				onFillAnswer={props.onFillAnswer}
 				onConfirmHandled={props.onConfirmHandled ?? vi.fn(async () => true)}
 				agentResponseGenerationTurnSequence={props.agentResponseGenerationTurnSequence}
 				isAgentStoppedOnThisQuestionSelectorInLiveTerminal={
@@ -324,12 +336,14 @@ describe("AgentRaisedPendingUserDecisionPanel", () => {
 
 	it("答案已保存但未送达：只读回显答案与失败原因，重试投递沿用已记下的答案，不再提供取消", async () => {
 		const onAnswer = vi.fn(async () => true);
+		const onFillAnswer = vi.fn();
 		const recordedAnswerQuestionAnswers = [
 			{ decisionQuestionId: "question-0", selectedOptionIds: ["option-b"], freeformText: "先测再修" },
 			{ decisionQuestionId: "question-1", selectedOptionIds: [], freeformText: null },
 		];
 		const host = renderPanel({
 			agentResponseGenerationTurnSequence: 3,
+			onFillAnswer,
 			onAnswer,
 			decision: {
 				...decision,
@@ -341,6 +355,15 @@ describe("AgentRaisedPendingUserDecisionPanel", () => {
 		expect(host.textContent).toContain("答案已保存，尚未送达 agent");
 		act(() => host.querySelector<HTMLButtonElement>('[aria-label="展开问题"]')?.click());
 		expect(host.textContent).toContain("你的选择：恢复并继续");
+		expect(host.textContent).toContain("未选只恢复等待用户");
+		act(() => findButtonByText(host, "填入终端")?.click());
+		expect(onFillAnswer).toHaveBeenCalledOnce();
+		const message = onFillAnswer.mock.calls[0]?.[0];
+		expect(message).toContain("[未选] 只恢复");
+		expect(message).toContain("[已选] 恢复并继续");
+		expect(message).toContain("先测再修");
+		expect(message).not.toContain("答案投递标识");
+		expect(onAnswer).not.toHaveBeenCalled();
 		expect(host.textContent).toContain("补充说明：先测再修");
 		expect(host.textContent).toContain("未送达原因：无法恢复该任务的 agent 会话运行时");
 		expect(findButtonByText(host, "取消问题")).toBeUndefined();
@@ -350,6 +373,61 @@ describe("AgentRaisedPendingUserDecisionPanel", () => {
 		expect(onAnswer).toHaveBeenCalledWith(recordedAnswerQuestionAnswers);
 	});
 
+	it("填入保留多选、未选评论与预览，在投递过程中禁用", () => {
+		const fill = vi.fn();
+		const saved: RuntimeAgentRaisedPendingUserDecision = {
+			...decision,
+			orderedQuestions: decision.orderedQuestions.map((q) => ({
+				...q,
+				selectionMode: "multiple",
+				options: [...q.options, { optionId: "skip", label: "跳过", previewText: "示例\n  保留缩进" }],
+			})),
+			answerDeliveryState: "delivery_failed",
+			recordedAnswerQuestionAnswers: [
+				{
+					decisionQuestionId: "question-0",
+					selectedOptionIds: ["option-a", "option-b"],
+					freeformText: null,
+					optionComments: [{ optionId: "skip", text: "不采用" }],
+				},
+			],
+		};
+		const host = renderPanel({ decision: saved, agentResponseGenerationTurnSequence: 3, onFillAnswer: fill });
+		act(() => host.querySelector<HTMLButtonElement>('[aria-label="展开问题"]')?.click());
+		act(() => findButtonByText(host, "填入终端")?.click());
+		const message = fill.mock.calls[0]?.[0];
+		expect(message).toContain("[已选] 只恢复");
+		expect(message).toContain("[已选] 恢复并继续");
+		expect(message).toContain("[未选] 跳过\n示例\n  保留缩进\n选项评论：不采用");
+		renderPanel({
+			decision: { ...saved, answerDeliveryState: "delivery_in_progress" },
+			agentResponseGenerationTurnSequence: 3,
+			onFillAnswer: fill,
+		});
+		expect(findButtonByText(host, "填入终端")?.disabled).toBe(true);
+		expect(findButtonByText(host, "复制完整问答")?.disabled).toBe(false);
+	});
+	it("旧单问的顶层选择与补充仍能复制，待确认提示清除 Error 前缀", () => {
+		const fill = vi.fn();
+		const host = renderPanel({
+			agentResponseGenerationTurnSequence: 3,
+			onFillAnswer: fill,
+			decision: {
+				...decision,
+				answerDeliveryState: "delivery_unconfirmed",
+				lastAnswerDeliveryFailureReason: "Error: 暂无回执",
+				options: [{ optionId: "option-0", label: "只恢复" }],
+				orderedQuestions: decision.orderedQuestions.slice(0, 1).map((q) => ({ ...q, decisionQuestionId: "old" })),
+				recordedAnswerQuestionAnswers: [
+					{ decisionQuestionId: "question-0", selectedOptionIds: ["option-0"], freeformText: "保留补充" },
+				],
+			},
+		});
+		act(() => host.querySelector<HTMLButtonElement>('[aria-label="展开问题"]')?.click());
+		expect(host.textContent).toContain("确认进度：暂无回执");
+		act(() => findButtonByText(host, "填入终端")?.click());
+		expect(fill.mock.calls[0]?.[0]).toMatch(/^\n.*\[已选\] 只恢复.*保留补充\n$/su);
+	});
 	it("只保存尚未开始发送的答案仍提供首次投递入口", async () => {
 		const onAnswer = vi.fn(async () => true);
 		const recordedAnswerQuestionAnswers = [
@@ -516,6 +594,35 @@ describe("useAgentRaisedPendingUserDecision 实时会话绑定", () => {
 		expect(container.textContent).toBe("task-1:ask-user-question:同一问题");
 	});
 
+	it("重试和重新核验均如实说明确定未发的原因", async () => {
+		listPendingUserDecisionsQueryMock.mockResolvedValue({ decisions: [decision] });
+		answerPendingUserDecisionMutateMock.mockResolvedValueOnce({
+			ok: true,
+			delivered: false,
+			answerDeliveryState: "delivery_failed",
+			lastAnswerDeliveryFailureReason: "Error: 原题未核实",
+		});
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		await act(async () => {
+			await latestPendingUserDecisionHookResult?.answer([]);
+		});
+		expect(warningSpy).toHaveBeenLastCalledWith("答案已保存，尚未送达。原题未核实");
+		await act(async () => {
+			await latestPendingUserDecisionHookResult?.reconcileDelivery();
+		});
+		expect(warningSpy).toHaveBeenLastCalledWith("已确认未发送。原题未核实");
+		expect(answerPendingUserDecisionMutateMock).toHaveBeenCalledOnce();
+	});
 	it("回答被拒（记录已在终端里了结）后重新拉取，已了结的问题从面板消失", async () => {
 		listPendingUserDecisionsQueryMock
 			.mockResolvedValueOnce({ decisions: [createDecisionForTask("task-1")] })

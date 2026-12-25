@@ -55,13 +55,14 @@ const resultLine = (output: string) =>
 async function withSyntheticCodexConversation(
 	run: (harness: Awaited<ReturnType<typeof createHarness>>) => Promise<void>,
 	recordManagedTaskPromptDeliveries = false,
+	nested = false,
 ) {
 	await withIsolatedWorkspaceHome(async (register) => {
 		const { workspaceId, path } = await register("codex-prewrite-validation");
 		const previousCodexHome = process.env.CODEX_HOME;
 		process.env.CODEX_HOME = join(homedir(), ".codex");
 		try {
-			await run(await createHarness(workspaceId, path, recordManagedTaskPromptDeliveries));
+			await run(await createHarness(workspaceId, path, recordManagedTaskPromptDeliveries, nested));
 		} finally {
 			vi.clearAllTimers();
 			vi.useRealTimers();
@@ -71,14 +72,19 @@ async function withSyntheticCodexConversation(
 	});
 }
 
-async function createHarness(workspaceId: string, workspacePath: string, recordManagedTaskPromptDeliveries: boolean) {
+async function createHarness(
+	workspaceId: string,
+	workspacePath: string,
+	recordManagedTaskPromptDeliveries: boolean,
+	nested: boolean,
+) {
 	const transcriptDirectory = join(homedir(), ".codex", "sessions", "2026", "10", "17");
 	await mkdir(transcriptDirectory, { recursive: true });
 	const transcriptPath = join(transcriptDirectory, `rollout-${nativeSessionId}.jsonl`);
 	const transcript = `${JSON.stringify({ type: "session_meta", timestamp: new Date(1000).toISOString(), payload: { id: nativeSessionId } })}\n${callLine("old-call")}\n${resultLine("aborted")}\n`;
 	await writeFile(transcriptPath, transcript);
 	const question = extractCodexUserQuestionPayload({
-		callId: "old-call",
+		callId: nested ? "exec-inner" : "old-call",
 		toolInput,
 		nativeConversationSessionId: nativeSessionId,
 	});
@@ -363,102 +369,263 @@ describe.sequential("Codex 面板答题在实际 PTY 写入前重新读取原生
 		},
 	);
 
-	it.each([false, true])("恢复后只粘贴和提交一次，旧摘要仍写 question=%s", async (hasStaleQuestionSummary) => {
-		await withSyntheticCodexConversation(async (harness) => {
-			if (hasStaleQuestionSummary) {
-				const before = harness.entry.summary;
-				before.userTurnKind = "question";
-				before.runtimeSessionIncarnationId = "3c67bb51-7969-4681-becc-9028d82423f1";
-				before.codexNativeSessionControlEndpoint = {
-					workspaceId: harness.workspaceId,
-					conversationSessionId: before.taskId,
-					runtimeSessionIncarnationId: before.runtimeSessionIncarnationId,
-					socketPath: "/isolated/codex-control",
-				};
-				expect((await harness.answer()).delivered).toBe(false);
-				expect(harness.submit).not.toHaveBeenCalled();
-				expect(harness.write).not.toHaveBeenCalled();
-				const [saved] = await readAgentRaisedPendingUserDecisions(harness.workspaceId);
-				const failureNote = saved?.lastAnswerDeliveryFailureReason;
-				expect(failureNote).toContain("正在核实");
-				expect(saved).toMatchObject({
-					answerDeliveryState: "delivery_failed",
-				});
-				expect(saved?.answerDeliveryAttempts?.at(-1)).toMatchObject({ submissionMayHaveStarted: false });
-				const queue = await readWorkspaceQueuedTaskPromptDeliverySnapshot(harness.workspaceId);
-				expect(queue.entriesByTaskId[before.taskId]?.[0]).toMatchObject({
-					deliveryState: "cancelled",
-					lastDeliveryFailureNote: failureNote,
-					managedDelivery: {
-						terminalDeliveryReceipt: { reason: "cancelled_before_delivery", submissionMayHaveStarted: false },
-					},
-				});
-				const ledger = await readTaskMessageInjectionLedger(
-					getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(harness.workspaceId)),
+	it("终端已答的嵌套问答允许识别上一代选择器，不再发送", async () => {
+		await withSyntheticCodexConversation(
+			async (h) => {
+				await writeFile(
+					h.transcriptPath,
+					[
+						h.transcript.split("\n")[0],
+						JSON.stringify({
+							type: "response_item",
+							timestamp: new Date(1900).toISOString(),
+							payload: {
+								type: "custom_tool_call",
+								call_id: "outer",
+								name: "exec",
+								input: `return await tools.message_user__request_user_input(${JSON.stringify(toolInput)})`,
+							},
+						}),
+						JSON.stringify({
+							type: "retained_context",
+							timestamp: new Date(2500).toISOString(),
+							payload: {
+								type: "verified_answer",
+								call_id: "exec-inner",
+								questions: [{ question: "采用哪种存储方案？", answer: "SQLite" }],
+							},
+						}),
+						"",
+					].join("\n"),
 				);
-				expect(ledger[0]).toMatchObject({
-					submission_may_have_started: false,
-					terminal_delivery_failure_detail: failureNote,
-				});
-
-				const nativeReadiness = { nativeSessionId, observedAtMs: 3500 };
-				const persistReadiness = (observation: typeof nativeReadiness) =>
-					persistCodexNativeDirectInputReadinessReconciliation({
-						workspaceId: harness.workspaceId,
-						summaryBeforeRead: before,
-						getCurrentSummary: () => harness.manager.getSummary(before.taskId),
-						change: { observation },
-					});
-				expect(await persistReadiness(nativeReadiness)).toBe(false);
-				await appendFile(harness.transcriptPath, "\n{未写完的原生记录");
-				expect(await readCodexReplacedQuestionSelectorEvidence(harness.workspaceId, before)).toBeNull();
-				await writeFile(harness.transcriptPath, harness.transcript);
-				const replacedQuestionSelector = await readCodexReplacedQuestionSelectorEvidence(
-					harness.workspaceId,
-					before,
-				);
-				expect(replacedQuestionSelector).toEqual({
+				expect(await readCodexReplacedQuestionSelectorEvidence(h.workspaceId, h.entry.summary)).toMatchObject({
 					originRuntimeSessionIncarnationId: "old-incarnation",
-					nativeQuestionAskedAtMs: 2000,
 				});
-				if (!replacedQuestionSelector) throw new Error("缺少已退出进程的选择题证据");
-				const observation = { ...nativeReadiness, replacedQuestionSelector };
-				expect(await persistReadiness(observation)).toBe(true);
-				const persisted = await loadPersistedWorkspaceStateById(harness.workspaceId);
-				expect(persisted?.sessions[before.taskId]).toMatchObject({ userTurnKind: "review" });
-				harness.manager.reconcileCodexAwaitingInputWithNativeDirectInputReadiness(
-					before.taskId,
-					before,
-					observation,
+				expect((await h.answer()).delivered).toBe(true);
+				expect(h.write).not.toHaveBeenCalled();
+			},
+			false,
+			true,
+		);
+	});
+	it("只有内层 verified_answer 时，按原生编号补证终端答案，不重复投递", async () => {
+		await withSyntheticCodexConversation(
+			async (h) => {
+				await writeFile(
+					h.transcriptPath,
+					[
+						h.transcript.split("\n")[0],
+						JSON.stringify({
+							type: "retained_context",
+							timestamp: new Date(2500).toISOString(),
+							payload: {
+								type: "verified_answer",
+								call_id: "exec-inner",
+								questions: [{ question: "采用哪种存储方案？", answer: "SQLite" }],
+							},
+						}),
+						"",
+					].join("\n"),
 				);
-				expect(harness.write).not.toHaveBeenCalled();
-				expect(harness.manager.getSummary(before.taskId)?.userTurnKind).toBe("review");
-			}
-			vi.useFakeTimers();
-			const pendingAnswer = harness.answer();
-			await vi.waitFor(() => expect(harness.submit).toHaveBeenCalledOnce());
-			await vi.advanceTimersByTimeAsync(1000);
-			await vi.waitFor(() => expect(harness.write).toHaveBeenCalledOnce());
-			harness.entry.active.ptyOutputChunkArrivalSequenceNumber++;
-			await vi.advanceTimersByTimeAsync(60);
-			await vi.waitFor(() => expect(harness.write).toHaveBeenCalledTimes(2));
-			const receipt = harness.entry.active.programmaticDeliveryReceipt;
-			if (!receipt) throw new Error("缺少待确认的问题答复回执");
-			receipt.nativeConversationActivityCursorImmediatelyBeforeSubmit = {
-				transport: "codex_control",
-				predecessorTurnId: "question-answer-before-submit",
-				seenEventIds: [],
-			};
-			confirmTestNativeUserInputAcceptance({
-				manager: harness.manager,
-				taskId: "guarded-answer",
-				promptText: receipt.promptText,
-			});
-			await vi.advanceTimersByTimeAsync(2500);
-			expect((await pendingAnswer).delivered).toBe(true);
-			expect((await harness.answer()).delivered).toBe(true);
-			expect(harness.write).toHaveBeenCalledTimes(2);
-		}, hasStaleQuestionSummary);
+				expect(await h.answer()).toMatchObject({ delivered: true });
+				expect(h.write).not.toHaveBeenCalled();
+				expect((await readAgentRaisedPendingUserDecisions(h.workspaceId))[0]?.answer?.answerSource).toBe(
+					"agent_terminal",
+				);
+			},
+			false,
+			true,
+		);
+	});
+	it.each([
+		[false, false],
+		[true, false],
+		[false, true],
+	])("恢复后只粘贴和提交一次，旧摘要仍写 question=%s，嵌套提问=%s", async (hasStaleQuestionSummary, nested) => {
+		await withSyntheticCodexConversation(
+			async (harness) => {
+				if (nested) {
+					const wrapper = (id: string, args: string) =>
+						JSON.stringify({
+							type: "response_item",
+							timestamp: new Date(id === "first" ? -5000 : 1900).toISOString(),
+							payload: {
+								type: "custom_tool_call",
+								name: "exec",
+								call_id: id,
+								input: `text(await tools.message_user__request_user_input(${args}))`,
+							},
+						});
+					const prefix = `${[
+						harness.transcript.split("\n")[0],
+						wrapper("first", '{questions:[{id:"other",question:"上一个问题",options:[{label:"是"}]}]}'),
+						JSON.stringify({
+							type: "retained_context",
+							payload: { type: "verified_answer", call_id: "exec-first" },
+						}),
+					].join("\n")}\n`;
+					const last = wrapper("last", JSON.stringify(toolInput).replace('"questions":', "questions:"));
+					for (const invalid of [
+						wrapper("last", "dynamicArgs"),
+						last.replace(new Date(1900).toISOString(), new Date(2100).toISOString()),
+						[
+							last,
+							JSON.stringify({
+								type: "response_item",
+								timestamp: new Date(2020).toISOString(),
+								payload: { type: "custom_tool_call_output", call_id: "last", output: "aborted" },
+							}),
+							wrapper("again", JSON.stringify(toolInput)).replace(
+								new Date(1900).toISOString(),
+								new Date(2100).toISOString(),
+							),
+						].join("\n"),
+						[
+							last,
+							wrapper("again", "dynamicArgs").replace(
+								"tools.message_user__request_user_input",
+								"tools[`message_user__request_user_input`]",
+							),
+						].join("\n"),
+						`${last.replace(new Date(1900).toISOString(), "bad")}\n${last}`,
+						last.replace("SQLite", "其他"),
+						`${last}\n${wrapper("duplicate", JSON.stringify(toolInput))}`,
+						last +
+							"\n" +
+							JSON.stringify({
+								type: "retained_context",
+								payload: { type: "verified_answer", call_id: "exec-inner" },
+							}),
+						last +
+							"\n" +
+							JSON.stringify({
+								type: "response_item",
+								payload: { type: "custom_tool_call_output", call_id: "last", output: "{}" },
+							}),
+					]) {
+						await writeFile(harness.transcriptPath, [prefix.trim(), invalid, ""].join("\n"));
+						expect(await harness.answer()).toMatchObject({
+							delivered: false,
+							answerDeliveryState: "delivery_failed",
+							lastAnswerDeliveryFailureReason: expect.stringContaining("嵌套提问"),
+						});
+						expect(harness.write).not.toHaveBeenCalled();
+					}
+					const search = wrapper("search", "dynamicArgs").replace(
+						"text(await tools.message_user__request_user_input(dynamicArgs))",
+						"text('message_user__request_user_input')",
+					);
+					await writeFile(
+						harness.transcriptPath,
+						[
+							prefix.trim(),
+							last.replace('"storage"', "`storage`"),
+							JSON.stringify({
+								type: "response_item",
+								payload: { type: "custom_tool_call_output", call_id: "last", output: "aborted" },
+							}),
+							search,
+							"",
+						].join("\n"),
+					);
+				}
+				if (hasStaleQuestionSummary) {
+					const before = harness.entry.summary;
+					before.userTurnKind = "question";
+					before.runtimeSessionIncarnationId = "3c67bb51-7969-4681-becc-9028d82423f1";
+					before.codexNativeSessionControlEndpoint = {
+						workspaceId: harness.workspaceId,
+						conversationSessionId: before.taskId,
+						runtimeSessionIncarnationId: before.runtimeSessionIncarnationId,
+						socketPath: "/isolated/codex-control",
+					};
+					expect((await harness.answer()).delivered).toBe(false);
+					expect(harness.submit).not.toHaveBeenCalled();
+					expect(harness.write).not.toHaveBeenCalled();
+					const [saved] = await readAgentRaisedPendingUserDecisions(harness.workspaceId);
+					const failureNote = saved?.lastAnswerDeliveryFailureReason;
+					expect(failureNote).toContain("正在核实");
+					expect(saved).toMatchObject({
+						answerDeliveryState: "delivery_failed",
+					});
+					expect(saved?.answerDeliveryAttempts?.at(-1)).toMatchObject({ submissionMayHaveStarted: false });
+					const queue = await readWorkspaceQueuedTaskPromptDeliverySnapshot(harness.workspaceId);
+					expect(queue.entriesByTaskId[before.taskId]?.[0]).toMatchObject({
+						deliveryState: "cancelled",
+						lastDeliveryFailureNote: failureNote,
+						managedDelivery: {
+							terminalDeliveryReceipt: { reason: "cancelled_before_delivery", submissionMayHaveStarted: false },
+						},
+					});
+					const ledger = await readTaskMessageInjectionLedger(
+						getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(harness.workspaceId)),
+					);
+					expect(ledger[0]).toMatchObject({
+						submission_may_have_started: false,
+						terminal_delivery_failure_detail: failureNote,
+					});
+
+					const nativeReadiness = { nativeSessionId, observedAtMs: 3500 };
+					const persistReadiness = (observation: typeof nativeReadiness) =>
+						persistCodexNativeDirectInputReadinessReconciliation({
+							workspaceId: harness.workspaceId,
+							summaryBeforeRead: before,
+							getCurrentSummary: () => harness.manager.getSummary(before.taskId),
+							change: { observation },
+						});
+					expect(await persistReadiness(nativeReadiness)).toBe(false);
+					await appendFile(harness.transcriptPath, "\n{未写完的原生记录");
+					expect(await readCodexReplacedQuestionSelectorEvidence(harness.workspaceId, before)).toBeNull();
+					await writeFile(harness.transcriptPath, harness.transcript);
+					const replacedQuestionSelector = await readCodexReplacedQuestionSelectorEvidence(
+						harness.workspaceId,
+						before,
+					);
+					expect(replacedQuestionSelector).toEqual({
+						originRuntimeSessionIncarnationId: "old-incarnation",
+						nativeQuestionAskedAtMs: 2000,
+					});
+					if (!replacedQuestionSelector) throw new Error("缺少已退出进程的选择题证据");
+					const observation = { ...nativeReadiness, replacedQuestionSelector };
+					expect(await persistReadiness(observation)).toBe(true);
+					const persisted = await loadPersistedWorkspaceStateById(harness.workspaceId);
+					expect(persisted?.sessions[before.taskId]).toMatchObject({ userTurnKind: "review" });
+					harness.manager.reconcileCodexAwaitingInputWithNativeDirectInputReadiness(
+						before.taskId,
+						before,
+						observation,
+					);
+					expect(harness.write).not.toHaveBeenCalled();
+					expect(harness.manager.getSummary(before.taskId)?.userTurnKind).toBe("review");
+				}
+				vi.useFakeTimers();
+				const pendingAnswer = harness.answer();
+				await vi.waitFor(() => expect(harness.submit).toHaveBeenCalledOnce());
+				await vi.advanceTimersByTimeAsync(1000);
+				await vi.waitFor(() => expect(harness.write).toHaveBeenCalledOnce());
+				harness.entry.active.ptyOutputChunkArrivalSequenceNumber++;
+				await vi.advanceTimersByTimeAsync(60);
+				await vi.waitFor(() => expect(harness.write).toHaveBeenCalledTimes(2));
+				const receipt = harness.entry.active.programmaticDeliveryReceipt;
+				if (!receipt) throw new Error("缺少待确认的问题答复回执");
+				receipt.nativeConversationActivityCursorImmediatelyBeforeSubmit = {
+					transport: "codex_control",
+					predecessorTurnId: "question-answer-before-submit",
+					seenEventIds: [],
+				};
+				confirmTestNativeUserInputAcceptance({
+					manager: harness.manager,
+					taskId: "guarded-answer",
+					promptText: receipt.promptText,
+				});
+				await vi.advanceTimersByTimeAsync(2500);
+				expect((await pendingAnswer).delivered).toBe(true);
+				expect((await harness.answer()).delivered).toBe(true);
+				expect(harness.write).toHaveBeenCalledTimes(2);
+			},
+			hasStaleQuestionSummary,
+			nested,
+		);
 	});
 
 	it("问题答复先登记并等待真实回执，保留 agent 内排队的结果且重复答题不新增消息", async () => {
