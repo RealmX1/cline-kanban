@@ -207,7 +207,11 @@ Focus View 左栏（`ViewingSystemPanel`）的分组标题用 `FocusViewGroupHea
 
 Focus View 的 Pinned 固定区与普通分组共用 `FocusViewGroupHeaderRails` 测得的滚动条避让宽度；Pinned 自身出现占宽滚动条时，把该滚动条伸进这条预留槽，分组外框和其中的卡片都与普通分组对齐。面板的 `data-focus-view-column-scroll-boundary` 同时界定固定区与吸顶区的滚轮归属。内部内容可滚时保留原生滚动，到边界后接续同列主列表；外层 rail 仅在主列表到边界后自行滚动，避免标题的少量溢出吞掉整次滚轮。缩放与横向手势保持原生行为，Portal 弹层不属于此 DOM 边界。
 
-卡片的 Tooltip、快捷菜单、侧边按钮及统计／便签／关联预览通过 `use-task-card-portal-wheel-scroll-forwarding.ts` 在挂载时关联触发控件，嵌套 Portal 沿原入口找到所属卡片和列。浮层自身能滚时保留原生滚动，到边界后复用吸顶栏的滚轮接续；所属列到边界后停住，不滚动页面或相邻列。普通卡片之外的 Tooltip 不转交滚轮。紧凑卡片和跨项目精简行使用同一低对比灰色内描边与浅底色，让摘要和标题归属于同一卡面，内描边不改变测量尺寸。
+卡片的 Tooltip、快捷菜单、侧边按钮及统计／便签浮层通过 `use-task-card-portal-wheel-scroll-forwarding.ts` 在挂载时关联触发控件，嵌套 Portal 沿原入口找到所属卡片和列。浮层自身能滚时保留原生滚动，到边界后复用吸顶栏的滚轮接续。所属列到边界后停住，不滚动页面或相邻列。普通卡片之外的 Tooltip 不转交滚轮。
+
+关联任务预览独立滚动。面板不登记向来源卡转交滚轮的入口。预览卡上的嵌套浮层可以接续滚动到面板内部的网格，最远停在网格边界。列表或右侧卡片到达边界、内容不足以滚动、指针位于标题或嵌套浮层时，主列表都保持原位。
+
+紧凑卡片和跨项目精简行使用同一低对比灰色内描边与浅底色，让摘要和标题归属于同一卡面，内描边不改变测量尺寸。
 
 手机首页（≤768px）在两种范围下都渲染统一任务视图的竖排面板（`docs/viewing-system-scope-grouping-and-activity-window.md`）：行是精简行，长按展开完整卡片。2026-12-01 前单项目手机首页是按阶段竖排的看板卡列表（`compactRowWithExpandableDetails` 展开按钮、触屏拖拽），随单项目看板一起退役。
 

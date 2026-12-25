@@ -17,7 +17,6 @@ import {
 	hasOpenModalDialogOutsideRelatedTaskPreview,
 	useRelatedTaskPreviewFocusReturnAfterModalDialog,
 } from "@/hooks/use-related-task-preview-focus-return-after-modal-dialog";
-import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
 import { resolveAssertedRelationDecisionSourceCategory } from "@/hooks/work-unit-asserted-relation-neighborhood-presentation-model";
 import {
 	buildPeerQualifiedKanbanBoardCardReferenceOfWorkUnitOnOtherKanbanInstance,
@@ -292,7 +291,10 @@ function RelatedTasksPreviewContents({
 	const visibleEntries = load.page?.entries.filter((entry) => !entry.mutedOnly) ?? [];
 	const mutedEntries = load.page?.entries.filter((entry) => entry.mutedOnly) ?? [];
 	return (
-		<div className="grid min-h-0 flex-1 overflow-y-auto md:grid-cols-2">
+		<div
+			data-task-card-column-scroll-container=""
+			className="grid min-h-0 flex-1 overflow-y-auto overscroll-contain md:grid-cols-2"
+		>
 			<div className="flex min-h-0 min-w-0 flex-col border-border p-2 md:border-r">
 				<div className="mb-2 flex items-center justify-between px-1 text-xs text-text-secondary">
 					<span>
@@ -417,7 +419,6 @@ export function TaskRelatedTasksPreviewButton({
 	const [knownCount, setKnownCount] = useState<number | null>(null);
 	const triggerRef = useRef<HTMLButtonElement>(null);
 	const contentRef = useRef<HTMLDivElement>(null);
-	const forwardWheelRef = useTaskCardPortalWheelScrollForwarding(triggerRef, contentRef);
 	const isWithinSeparateFloatingForm = (target: EventTarget | null) => {
 		const floatingForm = target instanceof Element ? target.closest("[data-non-modal-floating-form-window]") : null;
 		return floatingForm !== null && !floatingForm.contains(triggerRef.current);
@@ -555,7 +556,7 @@ export function TaskRelatedTasksPreviewButton({
 					<Popover.Anchor virtualRef={triggerRef} />
 					<Popover.Portal>
 						<Popover.Content
-							ref={forwardWheelRef}
+							ref={contentRef}
 							id={dialogId}
 							tabIndex={-1}
 							data-related-tasks-preview-dialog=""
@@ -567,7 +568,7 @@ export function TaskRelatedTasksPreviewButton({
 							align="start"
 							sideOffset={6}
 							collisionPadding={8}
-							className="z-[45] flex w-[min(52rem,calc(100vw-1rem))] max-h-[min(42rem,80dvh,var(--radix-popover-content-available-height))] flex-col overflow-hidden rounded-lg border border-border-bright bg-surface-2 font-sans text-text-primary shadow-xl focus:outline-none"
+							className="z-[45] flex w-[min(52rem,calc(100vw-1rem))] max-h-[min(42rem,80dvh,var(--radix-popover-content-available-height))] flex-col overflow-hidden overscroll-contain rounded-lg border border-border-bright bg-surface-2 font-sans text-text-primary shadow-xl focus:outline-none"
 							onOpenAutoFocus={(event) => {
 								if (!requestedKeyboardFocus.current) event.preventDefault();
 								else contentRef.current?.focus();
