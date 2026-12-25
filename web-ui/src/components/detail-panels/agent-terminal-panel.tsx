@@ -164,6 +164,7 @@ export interface AgentTerminalPanelProps {
 	cancelAutomaticActionLabel?: string | null;
 	showMoveToTrash?: boolean;
 	showMoveToValidation?: boolean;
+	showPendingTaskActions?: boolean;
 	showSessionToolbar?: boolean;
 	headerInformationContent?: ReactNode;
 	narrowMobileInformationContent?: ReactNode;
@@ -870,6 +871,7 @@ function AgentTerminalPanelLayout({
 	cancelAutomaticActionLabel,
 	showMoveToTrash,
 	showMoveToValidation,
+	showPendingTaskActions,
 	showSessionToolbar = true,
 	headerInformationContent,
 	narrowMobileInformationContent,
@@ -914,7 +916,10 @@ function AgentTerminalPanelLayout({
 	if (collapsedComposerTaskKey !== null && collapsedComposerTaskKey !== composerTaskKey) {
 		setCollapsedComposerTaskKey(null);
 	}
-	const revealTerminalInput = useCallback(() => setCollapsedComposerTaskKey(composerTaskKey), [composerTaskKey]);
+	const [voiceBusy, setVoiceBusy] = useState(false);
+	const revealTerminalInput = useCallback(() => {
+		if (!voiceBusy) setCollapsedComposerTaskKey(composerTaskKey);
+	}, [composerTaskKey, voiceBusy]);
 	useImperativeHandle(composerCollapseRef, () => revealTerminalInput, [revealTerminalInput]);
 	const {
 		containerRef,
@@ -1578,12 +1583,30 @@ function AgentTerminalPanelLayout({
 			) : null}
 		</div>
 	);
+	const taskActionsMenu = (
+		<TaskTerminalActionsMenu
+			key={JSON.stringify([workspaceId, taskId, taskColumnId, summary?.runtimeSessionIncarnationId])}
+			taskId={taskId}
+			taskColumnId={taskColumnId}
+			showWhileInProgress={showPendingTaskActions}
+			onCommit={onCommit}
+			onOpenPr={onOpenPr}
+			isCommitLoading={isCommitLoading}
+			isOpenPrLoading={isOpenPrLoading}
+			onMoveToTrash={showMoveToTrash ? onMoveToTrash : undefined}
+			onMoveToValidation={showMoveToValidation ? onMoveToValidation : undefined}
+			isMoveToTrashLoading={isMoveToTrashLoading}
+			isMoveToValidationLoading={isMoveToValidationLoading}
+		/>
+	);
+	const actionsOutsideToolbar = !headerInformationContent || isMobile;
 	const compactFocusViewToolbar = (
 		<div
 			data-focus-view-session-information-toolbar=""
 			className="flex h-8 min-w-0 shrink-0 items-center gap-1 border-b border-border px-2 max-[769px]:h-11 max-[769px]:shrink max-[769px]:border-0 max-[769px]:px-0"
 		>
 			{headerInformationContent}
+			{!isMobile && taskActionsMenu}
 			{!isSyntheticShellSession ? (
 				<TerminalContextSplitToggleButton
 					viewMode={terminalPaneViewMode}
@@ -1665,22 +1688,6 @@ function AgentTerminalPanelLayout({
 				</button>
 			) : null}
 		</div>
-	);
-	const hasTaskActions = Boolean((showMoveToTrash && onMoveToTrash) || (showMoveToValidation && onMoveToValidation));
-	const taskActionsMenu = (
-		<TaskTerminalActionsMenu
-			key={JSON.stringify([workspaceId, taskId, taskColumnId, summary?.runtimeSessionIncarnationId])}
-			taskId={taskId}
-			taskColumnId={taskColumnId}
-			onCommit={onCommit}
-			onOpenPr={onOpenPr}
-			isCommitLoading={isCommitLoading}
-			isOpenPrLoading={isOpenPrLoading}
-			onMoveToTrash={showMoveToTrash ? onMoveToTrash : undefined}
-			onMoveToValidation={showMoveToValidation ? onMoveToValidation : undefined}
-			isMoveToTrashLoading={isMoveToTrashLoading}
-			isMoveToValidationLoading={isMoveToValidationLoading}
-		/>
 	);
 	return (
 		<div
@@ -1977,6 +1984,9 @@ function AgentTerminalPanelLayout({
 						}
 					>
 						<TaskSessionContextOverviewPanel
+							taskActions={
+								actionsOutsideToolbar && terminalPaneViewMode !== "terminal_only" ? taskActionsMenu : null
+							}
 							key={transcriptReaderIdentity}
 							workspaceId={workspaceId}
 							workspaceTaskId={summary?.taskConversationSessionMetadata?.workspaceTaskId ?? taskId}
@@ -2140,12 +2150,22 @@ function AgentTerminalPanelLayout({
 							<div
 								className={cn(
 									"pointer-events-none absolute z-10 flex flex-col justify-end",
-									showEmptyTerminalRecoveryState ? "top-0" : "max-h-[85%]",
+									showEmptyTerminalRecoveryState
+										? "top-0"
+										: messageComposer
+											? isScrolledAwayFromLatest && collapsedComposerTaskKey !== composerTaskKey
+												? "max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-4.75rem))] max-[769px]:max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-7rem))]"
+												: "max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-2.5rem))] max-[769px]:max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-3.5rem))]"
+											: "max-h-[85%]",
 									messageComposer
-										? "bottom-[max(0.25rem,env(safe-area-inset-bottom))] left-1"
+										? "bottom-[max(1.5rem,env(safe-area-inset-bottom))] left-1"
 										: "bottom-0 inset-x-0",
-									messageComposer && (hasTaskActions ? "right-28" : "right-1"),
+									messageComposer && "right-1",
 									messageComposer &&
+										((showVirtualKeyInputBar && !lowerKeysExpanded) ||
+											Boolean(
+												headerInformationContent && cancelAutomaticActionLabel && onCancelAutomaticAction,
+											)) &&
 										(terminalPaneViewMode === "split" && !lowerKeysExpanded
 											? "max-[769px]:right-[calc(4.25rem+env(safe-area-inset-right))]"
 											: "max-[769px]:right-[calc(3.5rem+env(safe-area-inset-right))]"),
@@ -2153,7 +2173,14 @@ function AgentTerminalPanelLayout({
 							>
 								{showEmptyTerminalRecoveryState ? (
 									// 空终端操作和编辑框共享浮层高度，矮屏或放大编辑时可单独滚动到恢复按钮。
-									<div className="pointer-events-auto min-h-[50%] flex-1 overflow-y-auto p-2">
+									<div
+										className={cn(
+											"pointer-events-auto min-h-[40%] flex-1 overflow-y-auto p-2",
+											messageComposer &&
+												collapsedComposerTaskKey !== composerTaskKey &&
+												"mb-9 max-[769px]:mb-14",
+										)}
+									>
 										<div className="flex min-h-full items-center justify-center">
 											<AgentTerminalEmptySessionRecoveryNotice
 												cause={emptyTerminalSessionCause}
@@ -2165,7 +2192,14 @@ function AgentTerminalPanelLayout({
 										</div>
 									</div>
 								) : null}
-								<div className="relative shrink-0">
+								<div
+									className={cn(
+										"relative shrink-0",
+										messageComposer &&
+											collapsedComposerTaskKey !== composerTaskKey &&
+											"bottom-9 max-[769px]:bottom-14",
+									)}
+								>
 									<TerminalScrollToLatestButton
 										isScrolledAwayFromLatest={isScrolledAwayFromLatest}
 										onScrollToLatest={scrollTerminalToLatest}
@@ -2177,6 +2211,8 @@ function AgentTerminalPanelLayout({
 										{...messageComposer}
 										terminalOverlay={{
 											isExpanded: collapsedComposerTaskKey !== composerTaskKey,
+											voiceBusy,
+											onVoiceBusyChange: setVoiceBusy,
 											onExpandedChange: (expanded) =>
 												setCollapsedComposerTaskKey(expanded ? null : composerTaskKey),
 										}}
@@ -2187,8 +2223,13 @@ function AgentTerminalPanelLayout({
 					</div>
 				</div>
 
+				{actionsOutsideToolbar && (terminalPaneViewMode === "terminal_only" || isSyntheticShellSession) && (
+					<div className="absolute right-[max(0.5rem,env(safe-area-inset-right))] top-1 z-20 empty:hidden">
+						{taskActionsMenu}
+					</div>
+				)}
 				<div
-					className="absolute bottom-[max(0.5rem,env(safe-area-inset-bottom))] right-[max(0.5rem,env(safe-area-inset-right))] z-20 flex flex-col items-end gap-1"
+					className="absolute bottom-[max(1.5rem,env(safe-area-inset-bottom))] right-[max(0.5rem,env(safe-area-inset-right))] z-20 flex flex-col items-end gap-1"
 					data-mobile-terminal-floating-scroll-controls={
 						showVirtualKeyInputBar && !lowerKeysExpanded ? "" : undefined
 					}
@@ -2247,7 +2288,6 @@ function AgentTerminalPanelLayout({
 							</button>
 						</>
 					) : null}
-					{taskActionsMenu}
 				</div>
 			</div>
 			{showVirtualKeyInputBar && lowerKeysExpanded ? (

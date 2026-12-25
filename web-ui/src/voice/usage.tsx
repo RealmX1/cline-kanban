@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { voiceDevice } from "./device";
+import { VoiceEngine } from "./engine";
 
 const load = () => getRuntimeTrpcClient(null).voice.usage.query();
 type Rows = Awaited<ReturnType<typeof load>>["rows"];
@@ -23,6 +24,7 @@ export function VoiceUsage() {
 	}
 	return (
 		<section className="space-y-2 text-sm">
+			<VoiceEngine />
 			<h3 className="font-medium">语音用量</h3>
 			<p className="text-xs text-text-secondary">
 				按看板服务器本月、浏览器标识统计。Safari

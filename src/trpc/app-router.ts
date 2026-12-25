@@ -16,6 +16,8 @@ import {
 	workspaceEvidenceSchema,
 } from "../core/task-evidence-search-contract";
 import { queryDeviceActivity } from "../peer-kanban-instance-access/device-activity";
+import { historySchema, revisionSchema, selectionSchema, targetSchema, withLibrary } from "../voice/library";
+import { localVoiceModel } from "../voice/openvoice";
 import { readVoiceUsage, recognize, recordingSchema, renameDevice, renameSchema } from "../voice/service";
 // Defines the typed TRPC boundary between the browser and the local runtime.
 // Keep request and response contracts plus workspace-scoped procedures here,
@@ -2728,6 +2730,16 @@ const voiceProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) 
 	return next();
 });
 const voiceRouter = t.router({
+	localModel: voiceProcedure.query(() => localVoiceModel()),
+	history: voiceProcedure.input(historySchema).mutation(({ input }) => withLibrary((lib) => lib.list(input))),
+	audio: voiceProcedure.input(selectionSchema).mutation(({ input }) => withLibrary((lib) => lib.audio(input))),
+	markInserted: voiceProcedure
+		.input(selectionSchema)
+		.mutation(({ input }) => withLibrary((lib) => lib.markInserted(input))),
+	revise: voiceProcedure.input(revisionSchema).mutation(({ input }) => withLibrary((lib) => lib.revise(input))),
+	remove: voiceProcedure
+		.input(z.strictObject({ target: targetSchema, ids: z.array(z.uuid()).min(1).max(20) }))
+		.mutation(({ input }) => withLibrary((lib) => lib.remove(input.target, input.ids))),
 	rename: voiceProcedure.input(renameSchema).mutation(({ input }) => renameDevice(input)),
 	usage: voiceProcedure.query(() => readVoiceUsage()),
 	transcribe: voiceProcedure.input(recordingSchema).mutation(async ({ ctx, input }) => {

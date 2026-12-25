@@ -11,24 +11,68 @@ for (const width of [1440, 390]) {
 		await page.route("**/api/**", (route) => route.abort());
 		await page.routeWebSocket("**/*", () => {});
 		let calls = 0;
+		let encoded = "";
+		let inserted = false;
+		let history = false;
+		let revision = "",
+			term = "";
+		const id = "ceaa22e5-6030-4cd1-a655-cfc816a7764b";
 		let sent: Record<string, unknown> | undefined;
 		await page.route("**/api/trpc/**", async (route) => {
 			const { calls: requests, isBatch } = readIsolatedRuntimeTrpcRequest(route);
 			const replies = requests.map(({ input, procedure }) => {
+				if (procedure === "voice.history")
+					return {
+						result: {
+							data: history
+								? [
+										{
+											id,
+											position: 1,
+											at: Date.now(),
+											original: "卡号 AB123",
+											model: "test",
+											term,
+											revision,
+											inserted,
+										},
+									]
+								: [],
+						},
+					};
+				if (procedure === "voice.localModel") return { result: { data: "local-model" } };
+				if (procedure === "voice.audio") return { result: { data: encoded } };
+				if (procedure === "voice.markInserted") {
+					inserted = true;
+					return { result: { data: true } };
+				}
+				if (procedure === "voice.revise") {
+					expect(input.term).toBe("API");
+					revision = String(input.revision);
+					term = String(input.term);
+					return { result: { data: true } };
+				}
 				if (procedure === "voice.transcribe") {
+					expect(input.historyTarget).toBe(JSON.stringify(["isolated", "ab123", 1, "ab123"]));
+					if (calls === 1) {
+						history = true;
+						encoded = String(input.audio);
+					}
 					const wav = Buffer.from(String(input.audio), "base64");
 					expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
 					expect(wav.readUInt32LE(24)).toBe(16000);
 					expect(wav.readUInt32LE(40)).toBeGreaterThan(0);
 					calls++;
+					if (calls >= 4) expect(input.provider).toBe("openvoice");
 					return {
 						result: {
 							data:
-								calls === 1
+								calls === 1 || calls === 4
 									? { ok: false, reason: "network" }
 									: {
 											ok: true,
 											text: "卡号 AB123",
+											historyId: id,
 											corrections: [
 												{
 													original: "AB123",
@@ -75,14 +119,23 @@ for (const width of [1440, 390]) {
 		await open();
 		const composer = page.getByTestId("task-message-composer");
 		const field = composer.getByLabel("给这个会话写消息");
-		const mic = composer.getByRole("button", { name: "开始录音" });
+		const panel = page.getByRole("dialog", { name: "语音输入与历史" });
+		const show = async () => {
+			await field.hover();
+			await composer.getByRole("button", { name: "语音输入与历史" }).click();
+			await expect(panel).toBeVisible();
+		};
+		await show();
+		const mic = panel.getByRole("button", { name: "开始录音" });
+		if (!(await panel.isVisible())) await show();
 		await mic.click();
-		await expect(composer.getByText("保留本次 WAV 供下载")).toBeVisible();
+		await expect(panel.getByText("保留本次 WAV 供下载")).toBeVisible();
 		// 给 Chrome 的合成音源留足一个音频缓冲区。
 		await page.waitForTimeout(500);
-		await composer.getByRole("button", { name: "停止录音" }).click();
-		await expect(composer.getByText(/无法连接识别服务/)).toBeVisible();
+		await panel.getByRole("button", { name: "停止录音" }).click();
+		await expect(panel.getByText(/无法连接识别服务/)).toBeVisible();
 		await open();
+		await show();
 		await field.evaluate((element: HTMLTextAreaElement) => {
 			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(element, "开始结束");
 			element.dispatchEvent(
@@ -90,10 +143,27 @@ for (const width of [1440, 390]) {
 			);
 		});
 		await field.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(2, 2));
-		await composer.getByRole("button", { name: "重试识别" }).click();
+		await panel.getByRole("button", { name: "重试识别" }).click();
 		await expect(field).toHaveValue("开始卡号 ab123结束");
-		await expect(composer.getByText(/已校正/)).toBeVisible();
-		await expect(composer.getByText("ab123 · 校对示例")).toBeVisible();
+		await expect(panel.getByText(/已校正/)).toBeVisible();
+		await expect(panel.getByText("ab123 · 校对示例")).toBeVisible();
+		await panel.getByRole("button", { name: /已插入过草稿/ }).click();
+		const playback = panel.getByLabel("回放原声");
+		await expect(playback).toBeVisible();
+		await playback.evaluate(async (el: HTMLAudioElement) => {
+			await el.play();
+			el.pause();
+		});
+		await panel.getByLabel("校正文字").fill("卡号 API");
+		await panel.getByLabel(/记住术语/).fill("API");
+		await panel.getByRole("button", { name: "保存校正" }).click();
+		await expect(panel.getByText("校正已保存")).toBeVisible();
+		const latest = panel.getByRole("button", { name: /已插入过草稿/ });
+		await latest.click();
+		await expect(latest).toContainText("卡号 API");
+		await latest.click();
+		await expect(panel.getByLabel("校正文字")).toHaveValue("卡号 API");
+		await expect(panel.getByLabel(/记住术语/)).toHaveValue("API");
 		expect(calls).toBe(2);
 		expect(sent).toBeUndefined();
 		await field.fill("检查卡号 ab123 的 API");
@@ -105,15 +175,16 @@ for (const width of [1440, 390]) {
 				text: "检查卡号 ab123 的 API",
 				deliveryOrigin: { messageType: "human_message", voiceInput: { original: "卡号 AB123", composed: true } },
 			});
+		if (!(await panel.isVisible())) await show();
 		await mic.click();
-		await expect(composer.getByText("保留本次 WAV 供下载")).toBeVisible();
-		await composer.getByRole("button", { name: "停止录音" }).click();
-		await expect(composer.getByText(/这一段可能没识别全/)).toBeVisible();
+		await expect(panel.getByText("保留本次 WAV 供下载")).toBeVisible();
+		await panel.getByRole("button", { name: "停止录音" }).click();
+		await expect(panel.getByText(/这一段可能没识别全/)).toBeVisible();
 		await expect(field).toHaveValue("");
 		await field.pressSequentially("Hi ");
-		await composer.getByRole("button", { name: "插入这段文字" }).click();
+		await panel.getByRole("button", { name: "插入这段文字" }).click();
 		await expect(field).toHaveValue("Hi 卡号 ab123");
-		await composer.getByRole("button", { name: "原文", exact: true }).click();
+		await panel.getByRole("button", { name: "原文", exact: true }).click();
 		await expect(field).toHaveValue("Hi 卡号 AB123");
 		await composer.getByRole("button", { name: "发送", exact: true }).click();
 		await expect
@@ -124,8 +195,22 @@ for (const width of [1440, 390]) {
 				throw new DOMException("denied", "NotAllowedError");
 			};
 		});
+		if (!(await panel.isVisible())) await show();
 		await mic.click();
-		await expect(composer.getByText(/麦克风权限被拒绝.*系统听写/)).toBeVisible();
+		await expect(panel.getByText(/麦克风权限被拒绝.*系统听写/)).toBeVisible();
 		expect(calls).toBe(3);
+		await panel.getByRole("combobox").selectOption("openvoice");
+		await expect(panel.getByText("local-model")).toBeVisible();
+		await latest.click();
+		await panel.getByRole("button", { name: "用所选引擎重新识别" }).click();
+		await expect(panel.getByText(/无法连接识别服务/)).toBeVisible();
+		await panel.getByRole("button", { name: "重试识别" }).click();
+		await expect(panel.getByText(/已重新识别/)).toBeVisible();
+		await expect(field).toHaveValue("");
+		await open();
+		await show();
+		await expect(mic).toBeEnabled();
+		await expect(panel.getByRole("combobox")).toHaveValue("openvoice");
+		expect(calls).toBe(5);
 	});
 }

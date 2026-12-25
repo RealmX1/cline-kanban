@@ -2289,6 +2289,12 @@ export function CardDetailView({
 				</div>
 			}
 			autoFocus={!taskLookupWorkbenchContent}
+			showPendingTaskActions={
+				isMainTaskConversationSessionSelected &&
+				!isMovementWithheldForSelectedCard &&
+				selection.column.id === "in_progress" &&
+				Boolean(onMoveToTrash || onMoveToValidation)
+			}
 			showMoveToTrash={
 				!isTaskExecutionWriteDisabled && isMainTaskConversationSessionSelected && showMoveToTrashActions
 			}
