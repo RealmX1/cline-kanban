@@ -5,7 +5,7 @@ import { queryDeviceActivity } from "../../../src/peer-kanban-instance-access/de
 const mocks = vi.hoisted(() => ({ generation: 0, read: vi.fn() }));
 vi.mock("../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store", () => ({
 	listPairedPeerKanbanInstanceRecordsWithAccessToken: async () =>
-		["old", "ok", "offline", "removed"].map((id) => ({ persistentKanbanInstanceId: id, grantId: id })),
+		["old", "ok", "offline", "removed", "legacy"].map((id) => ({ persistentKanbanInstanceId: id, grantId: id })),
 	buildOutboundEndpointFromPairedPeerRecord: (p: unknown) => p,
 }));
 vi.mock("../../../src/peer-kanban-instance-access/peer-kanban-instance-access-local-administration", () => ({
@@ -36,6 +36,11 @@ vi.mock("../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-o
 						trainIncomplete: false,
 						more: false,
 						trains: [],
+						...(grantId === "legacy"
+							? {}
+							: {
+									trainGate: { active: 1, queued: 2, unmatchedActive: 1, privateRunIds: ["private"] },
+								}),
 						pid: 99,
 						command: "private",
 					};
@@ -60,4 +65,8 @@ it("来访端仅允许读本机，旧端与撤权独立降级，迟到响应和�
 	expect(result.status).toBe("available");
 	expect(result.data).not.toHaveProperty("pid");
 	expect(result.data).not.toHaveProperty("command");
+	expect(result.data?.trainGate).toEqual({ active: 1, queued: 2, unmatchedActive: 1 });
+	const legacy = await query("legacy");
+	expect(legacy.status).toBe("available");
+	expect(legacy.data?.trainGate).toBeUndefined();
 });

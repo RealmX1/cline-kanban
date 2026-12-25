@@ -14,6 +14,7 @@ import type {
 	DeviceActivity,
 	DeviceActivityResult,
 	RuntimeProjectSummary,
+	RuntimeProjectUnavailableReason,
 	TrainActivity,
 	TrainNode,
 } from "@/runtime/types";
@@ -22,6 +23,7 @@ export type ActivityDevice = {
 	id: string;
 	name: string;
 	grantId?: string;
+	streamGrantId?: string | null;
 	pending?: boolean;
 	offline?: boolean;
 	denied?: boolean;
@@ -142,11 +144,11 @@ export function deviceTaskCounts(
 
 // 请求结果绑定授权与视图。切换设备、撤权或关窗时丢弃在途响应，隐藏页面停止轮询。
 function useActivity(
-	{ id, grantId, offline, denied, blocked, pending: probing, refreshAt }: ActivityDevice,
+	{ id, grantId, streamGrantId, offline, denied, blocked, pending: probing, refreshAt }: ActivityDevice,
 	view: "summary" | "detail" | "history",
 	page = 0,
 ) {
-	const key = JSON.stringify([id, grantId, offline, denied, blocked, probing, view, page]);
+	const key = JSON.stringify([id, grantId, streamGrantId, offline, denied, blocked, probing, view, page]);
 	const [result, setResult] = useState<{ key: string; value: DeviceActivityResult }>();
 	useEffect(() => {
 		if (offline || denied || blocked || (id && !grantId)) {
@@ -200,14 +202,32 @@ function progress(run: TrainActivity) {
 	).length;
 	return run.nodes.length ? completed + "/" + run.nodes.length : "未记录";
 }
-function brief(data: DeviceActivity) {
-	const run = data.trains[0];
-	if (!run) return data.trainIncomplete ? "未知" : "暂无";
-	return (
-		(data.trains.length > 1 ? data.trains.length + " 趟 · " : "") +
-		states[run.status] +
-		(run.ended === null ? " " + progress(run) : " " + run.target.slice(0, 7))
-	);
+// 各视图只汇总自身快照。摘要没有测试明细，列车列表则可能只有最近完结的一趟。
+function workload(data: DeviceActivity) {
+	const { trainGate, incomplete, trainIncomplete } = data;
+	const flights = data.trains.filter((run) => run.ended === null);
+	const matchedQueued = flights.filter((run) => run.gateState === "queued").length;
+	const partial = incomplete ? "*" : "";
+	return {
+		stalled: flights.find((run) => run.status === "stalled"),
+		unmatchedQueued: Math.max(0, (trainGate?.queued ?? 0) - matchedQueued),
+		total: trainGate ? (incomplete ? "已识别 " : "") + (data.active + trainGate.active) + partial : "—",
+		occupied: trainGate ? trainGate.active + partial : "—",
+		inFlight: flights.length + (trainIncomplete ? "*" : ""),
+		flights,
+	};
+}
+function brief(data: DeviceActivity, { flights, stalled, unmatchedQueued }: ReturnType<typeof workload>) {
+	if (stalled && (data.trainGate?.unmatchedActive || unmatchedQueued))
+		return data.trainGate?.unmatchedActive ? "可能停滞 · 占槽未匹配" : "可能停滞 · 排队未匹配";
+	if (data.trainGate?.unmatchedActive) return data.trainGate.unmatchedActive + " 趟占槽未匹配";
+	if (unmatchedQueued) return unmatchedQueued + " 趟排队未匹配";
+	const run = stalled ?? flights[0];
+	const suffix = data.trainIncomplete ? "*" : "";
+	if (run) return states[run.status] + " " + progress(run) + suffix;
+	const latest = data.trains[0];
+	if (!latest) return data.trainIncomplete ? "未知" : "暂无";
+	return "最近" + states[latest.status] + " " + latest.target.slice(0, 7) + suffix;
 }
 const labels = [
 	"CPU",
@@ -217,8 +237,10 @@ const labels = [
 	"Cache warm",
 	"其余活跃 · 24h",
 	"其余活跃 · 7d",
+	"高负载并发",
 	"全量 · 运行 / 排队",
-	"列车",
+	"列车 · 占槽 / 在途",
+	"列车状态",
 ];
 function gb(bytes: number) {
 	return Number((bytes / 1024 ** 3).toFixed(1));
@@ -236,6 +258,7 @@ function DeviceColumn({
 }) {
 	const { message, data } = useActivity(device, "summary");
 	const r = data?.resources;
+	const load = data && workload(data);
 	const stale = r && data.sampledAt - r.sampledAtEpochMs > 15000;
 	const count = (value?: number) =>
 		(device.pending && data?.projectCount !== 0) ||
@@ -254,14 +277,17 @@ function DeviceColumn({
 		count(stats?.warm),
 		count(stats?.day),
 		count(stats?.week),
+		load?.total ?? "—",
 		data ? data.active + " / " + data.queued + (data.incomplete ? "*" : "") : "—",
-		data ? brief(data) : "—",
+		load ? load.occupied + " / " + load.inFlight : "—",
+		data && load ? brief(data, load) : "—",
 	];
 	return (
 		<button
 			type="button"
 			aria-pressed={selected}
 			aria-label={"查看" + device.name + "测试与列车"}
+			aria-description={labels.map((label, i) => label + " " + metrics[i]).join("，")}
 			onClick={onSelect}
 			className={cn(
 				"grid min-w-0 cursor-pointer grid-cols-2 rounded-md border text-left tabular-nums hover:bg-surface-3 @lg:w-44 @lg:shrink-0 @lg:grid-cols-1",
@@ -276,11 +302,20 @@ function DeviceColumn({
 				<span
 					key={labels[i]}
 					className={cn(
-						"flex h-8 items-center justify-between gap-1 border-t border-border/60 px-2 @lg:h-7 @lg:justify-end",
+						"flex h-8 min-w-0 items-center justify-between gap-1 border-t border-border/60 px-2 @lg:h-7 @lg:justify-end",
 						i === metrics.length - 1 && "col-span-full",
+						i === metrics.length - 1 &&
+							Boolean(
+								load?.stalled ||
+									data?.trainGate?.unmatchedActive ||
+									load?.unmatchedQueued ||
+									data?.trainIncomplete,
+							) &&
+							"text-status-orange",
 						stale && i < 3 && "text-status-orange",
 						i === 3 && Boolean(stats?.running) && "text-status-blue",
 						i === 4 && Boolean(stats?.warm) && "text-status-green",
+						labels[i] === "高负载并发" && "bg-status-blue/5 font-semibold text-status-blue",
 					)}
 				>
 					<span className="text-[10px] text-text-tertiary @lg:hidden">{labels[i]}</span>
@@ -312,6 +347,7 @@ export function DeviceComparison({
 	const counts = useMemo(() => deviceTaskCounts(projects ?? [], now, localId), [projects, now, localId]);
 	return (
 		<div className="space-y-1">
+			<h3 className="font-medium">设备负载与高负载工作</h3>
 			<div className="flex min-w-0 flex-col gap-2 overflow-x-auto @lg:flex-row">
 				<div className="sticky left-0 z-10 hidden shrink-0 rounded border border-transparent bg-surface-2 text-text-secondary @lg:block">
 					<div className="flex h-9 items-center font-medium">各设备运行状况</div>
@@ -332,7 +368,8 @@ export function DeviceComparison({
 				))}
 			</div>
 			<p className="text-[10px] text-text-tertiary">
-				其余活跃含等待与中断，7 天包含近 24 小时。* 表示数据不完整，— 表示未知。
+				高负载并发按占槽的全量测试和列车计数。在途按监督登记，含等待和可能停滞的列车。 其余活跃含等待与中断，7
+				天包含近 24 小时。* 表示数据不完整，— 表示未知。
 			</p>
 		</div>
 	);
@@ -343,11 +380,13 @@ function Train({
 	now,
 	expanded,
 	project,
+	gateKnown,
 }: {
 	run: TrainActivity;
 	now: number;
 	expanded: boolean;
 	project?: string;
+	gateKnown?: boolean;
 }) {
 	const [open, setOpen] = useState(expanded);
 	return (
@@ -359,6 +398,17 @@ function Train({
 			<summary className="flex cursor-pointer flex-wrap items-center gap-2 px-2 py-2">
 				<ChevronDown size={13} className={open ? "" : "-rotate-90"} />
 				<strong className={tone(run.status)}>{states[run.status]}</strong>
+				{run.ended === null && (
+					<span className="text-text-secondary">
+						{run.gateState === "active"
+							? "占槽中"
+							: run.gateState === "queued"
+								? "等待资源"
+								: gateKnown
+									? "未观察到占槽"
+									: "占槽未知"}
+					</span>
+				)}
 				<span className="max-w-40 truncate">{project}</span>
 				<code>{run.target.slice(0, 8)}</code>
 				<span>{progress(run)} 节点</span>
@@ -441,6 +491,105 @@ function History({ device, projectName }: { device: ActivityDevice; projectName:
 	);
 }
 
+const unavailableReasons: Record<RuntimeProjectUnavailableReason, string> = {
+	project_path_missing: "项目目录不存在",
+	project_path_not_directory: "项目路径不是目录",
+	project_path_access_could_not_be_verified: "无法访问项目目录",
+	git_work_tree_unavailable: "工作树不可用",
+	owning_peer_kanban_instance_unreachable: "设备离线",
+	owning_peer_kanban_instance_access_denied: "权限已失效",
+	owning_peer_kanban_instance_reported_error: "设备读取失败",
+};
+
+function FullTests({
+	data,
+	project,
+	onNavigate,
+}: {
+	data: DeviceActivity;
+	project: (id: string) => RuntimeProjectSummary | undefined;
+	onNavigate: () => void;
+}) {
+	const host = useCrossProjectRecentlyActiveTaskSwitcherHostContext();
+	const [open, setOpen] = useState(false);
+	const counts = data.active + " 运行 · " + data.queued + " 排队" + (data.incomplete ? "*" : "");
+	if (!data.tests.length)
+		return (
+			<p className="flex flex-wrap justify-between gap-1 text-text-secondary">
+				<span>{data.incomplete ? "未识别到全量测试" : "暂无全量测试"}</span>
+				<span>{counts}</span>
+			</p>
+		);
+	return (
+		<div className="space-y-1">
+			<button
+				type="button"
+				aria-expanded={open}
+				onClick={() => setOpen(!open)}
+				className="flex min-h-9 w-full cursor-pointer flex-wrap items-center gap-1 rounded-md border border-border px-2 text-left hover:bg-surface-3"
+			>
+				<ChevronDown size={13} className={open ? "" : "-rotate-90"} />
+				<span className="font-medium">全量测试</span>
+				<span className="ml-auto text-text-secondary">{counts}</span>
+			</button>
+			{open && (
+				<>
+					{[...data.tests]
+						.sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+						.map((test) => {
+							const task = test.task;
+							const owner = task && project(task.workspaceId);
+							const entry =
+								task &&
+								owner?.crossProjectTaskSwitcherEntries?.find(
+									(e) => e.taskId === task.taskId && e.createdAt === task.createdAt,
+								);
+							return (
+								<div key={test.runId} className="flex flex-wrap items-center gap-2 rounded bg-surface-1 p-2">
+									<span className={test.position ? "text-status-orange" : "text-status-blue"}>
+										{test.position ? "排队 #" + test.position : "运行中"}
+									</span>
+									{owner && task && owner.availability?.status !== "unavailable" ? (
+										<button
+											type="button"
+											className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1 truncate text-status-blue hover:underline"
+											onClick={() => {
+												onNavigate();
+												host?.onOpenTaskInProject(owner.id, task.taskId, task.createdAt);
+											}}
+										>
+											<span className="truncate">
+												{owner.name} · {task.taskId} {entry?.title ?? task.title}
+											</span>
+											<ExternalLink size={11} className="shrink-0" />
+										</button>
+									) : task ? (
+										<span className="min-w-0 break-words">
+											{owner && owner.name + " · "}
+											{task.taskId} {task.title} · 暂不可打开（
+											{owner?.availability?.status === "unavailable"
+												? unavailableReasons[owner.availability.reason]
+												: "尚未匹配到项目"}
+											）
+										</span>
+									) : (
+										<span>未关联任务 · {test.runId.slice(0, 8)}</span>
+									)}
+									<span className="text-text-secondary">
+										{test.pool} · {test.suite === "incremental" ? "断点续跑 · " : ""}
+										{stageNames[test.stage]}
+									</span>
+									<span className="ml-auto">{duration(data.sampledAt - test.since)}</span>
+								</div>
+							);
+						})}
+					{data.queued > 0 && <p className="text-text-tertiary">序号包含同池其他工作，可能随优先级调整。</p>}
+				</>
+			)}
+		</div>
+	);
+}
+
 export function TestAndTrainDetails({
 	device = local,
 	onNavigate,
@@ -450,6 +599,7 @@ export function TestAndTrainDetails({
 }) {
 	const host = useCrossProjectRecentlyActiveTaskSwitcherHostContext();
 	const { message, data } = useActivity(device, "detail");
+	const load = data && workload(data);
 	const [history, setHistory] = useState(false);
 	const project = (id: string) =>
 		host?.projects.find(
@@ -465,55 +615,46 @@ export function TestAndTrainDetails({
 			aria-label={device.name + "全量测试与列车"}
 		>
 			<h3 className="flex flex-wrap items-center justify-between gap-1 font-medium">
-				<span>{device.name} · 单任务全量测试</span>
-				<span className="text-text-secondary">
-					{data ? data.active + " 运行 · " + data.queued + " 排队" : message}
-				</span>
+				<span className="min-w-0 truncate">{device.name} · 高负载并发</span>
+				{load ? <strong className="text-base text-status-blue">{load.total}</strong> : <span>{message}</span>}
 			</h3>
-			{data && (
+			{data && load && (
 				<>
-					{data.incomplete && <p className="text-status-orange">部分占槽工作无法识别，统计不完整</p>}
-					{data.tests.map((test) => {
-						const task = test.task;
-						const owner = task && project(task.workspaceId);
-						const entry =
-							task &&
-							owner?.crossProjectTaskSwitcherEntries?.find(
-								(e) => e.taskId === task.taskId && e.createdAt === task.createdAt,
-							);
-						return (
-							<div key={test.runId} className="flex flex-wrap items-center gap-2 rounded bg-surface-1 p-2">
-								<span className={test.position ? "text-status-orange" : "text-status-blue"}>
-									{test.position ? "排队 #" + test.position : "运行中"}
-								</span>
-								{owner && task && owner.availability?.status !== "unavailable" ? (
-									<button
-										type="button"
-										className="inline-flex min-w-0 cursor-pointer items-center gap-1 truncate text-status-blue hover:underline"
-										onClick={() => {
-											onNavigate();
-											host?.onOpenTaskInProject(owner.id, task.taskId, task.createdAt);
-										}}
-									>
-										<span className="truncate">
-											{owner.name} · {task.taskId} {entry?.title ?? task.title}
-										</span>
-										<ExternalLink size={11} />
-									</button>
-								) : (
-									<span>未关联任务</span>
-								)}
-								<span className="text-text-secondary">
-									{test.pool} · {test.suite === "incremental" ? "断点续跑 · " : ""}
-									{stageNames[test.stage]}
-								</span>
-								<span className="ml-auto">{duration(data.sampledAt - test.since)}</span>
-							</div>
-						);
-					})}
-					{data.queued > 0 && <p className="text-text-tertiary">序号包含同池其他工作，可能随优先级调整。</p>}
-					<h3 className="font-medium">
-						{data.trains.some((run) => run.ended === null) ? "在途列车" : "最近完结列车"}
+					<div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-text-secondary">
+						<span>列车占槽 {load.occupied}</span>
+						<span>
+							全量运行 {data.active}
+							{data.incomplete && "*"}
+						</span>
+						<span className="ml-auto text-[10px] text-text-tertiary">
+							采样于 {new Date(data.sampledAt).toLocaleTimeString("zh-CN")}
+						</span>
+					</div>
+					<p className="text-[10px] text-text-tertiary">
+						仅计占用测试资源的列车和独立全量测试，排队不计。可见时每 10 秒更新。
+					</p>
+					{!data.trainGate && <p className="text-text-secondary">此版本未提供列车占槽数据，并发总数未知。</p>}
+					{data.incomplete && <p className="text-status-orange">部分资源记录不可用，* 仅列出已识别的工作。</p>}
+					<FullTests data={data} project={project} onNavigate={onNavigate} />
+					{data.trainGate && data.trainGate.queued > 0 && (
+						<p className="text-status-orange">
+							{data.trainGate.queued} 趟列车等待资源
+							{load.unmatchedQueued > 0 && "，其中 " + load.unmatchedQueued + " 趟未匹配到在途记录"}
+						</p>
+					)}
+					{data.trainGate && data.trainGate.unmatchedActive > 0 && (
+						<p className="text-status-orange">
+							{data.trainGate.unmatchedActive} 趟列车仍占槽，未匹配到在途记录，已计入并发。
+						</p>
+					)}
+					<h3 className="flex flex-wrap items-center justify-between gap-1 font-medium">
+						<span>
+							{load.flights.length
+								? "在途列车 " + load.inFlight + " 趟"
+								: data.trains.length
+									? "最近完结列车"
+									: "列车"}
+						</span>
 					</h3>
 					{data.trainIncomplete && <p className="text-status-orange">部分列车记录不可用</p>}
 					{!data.trains.length && !data.trainIncomplete && <p className="text-text-tertiary">暂无列车记录</p>}
@@ -521,6 +662,7 @@ export function TestAndTrainDetails({
 						<Train
 							run={run}
 							expanded
+							gateKnown={Boolean(data.trainGate) && !data.incomplete}
 							key={run.workspaceId + run.runId}
 							now={data.sampledAt}
 							project={project(run.workspaceId)?.name}

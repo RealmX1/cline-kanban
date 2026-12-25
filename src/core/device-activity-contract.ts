@@ -23,6 +23,8 @@ export const trainEventSchema = z.object({
 	at: count,
 });
 export type TrainEvent = z.infer<typeof trainEventSchema>;
+const trainGateState = z.enum(["active", "queued"]);
+export type TrainGateState = z.infer<typeof trainGateState>;
 export const trainActivitySchema = z.object({
 	workspaceId: z.string(),
 	runId: z.string().regex(/^[\w.-]{1,128}$/),
@@ -30,6 +32,7 @@ export const trainActivitySchema = z.object({
 	started: count,
 	ended: count.nullable(),
 	status: z.enum(["running", "stalled", "already_green", "passed", "failed", "aborted"]),
+	gateState: trainGateState.optional(),
 	nodes: z
 		.array(
 			z.object({
@@ -73,6 +76,8 @@ export const deviceActivitySchema = z.object({
 	projectCount: count.optional(),
 	active: count,
 	queued: count,
+	// 旧端没有列车占槽观测，缺失时不可按零处理。
+	trainGate: z.object({ active: count, queued: count, unmatchedActive: count }).optional(),
 	incomplete: z.boolean(),
 	tests: z.array(fullTestActivitySchema),
 	trains: z.array(trainActivitySchema),

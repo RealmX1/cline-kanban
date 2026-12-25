@@ -2,30 +2,36 @@ import { createHash } from "node:crypto";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { deviceActivitySchema, type TrainActivity } from "../../../src/core/device-activity-contract";
 import {
 	resolveMainlineTestTrainRepoStateDirectory,
 	writeMainlineTrainRunRecord,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
 import { readTrainActivity } from "../../../src/mainline-test-train/train-activity";
 import { createTrainProgress, readTrainProgress } from "../../../src/mainline-test-train/train-progress";
-import { projectLiveTests } from "../../../src/server/device-activity";
+import { projectLiveTests, projectTrainGate, readDeviceActivity } from "../../../src/server/device-activity";
 import { findActiveOptInRootTestEnvironmentVariables } from "../../../src/validation-cache/shared-validation-receipt-store";
 import {
 	clearTestRunIdentity,
 	getHostTestResourceWaitEventsPath,
 	HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR,
 	identifyTestRun,
+	inspectHostTestResourceGateActivity,
 	STAGED_FULL_ROOT_TEST_PROJECTS,
 } from "../../utilities/host-test-resource-concurrency-gate";
 import { createTempDir } from "../../utilities/temp-dir";
 
 const board = vi.hoisted(() => vi.fn());
-vi.mock("../../../src/state/workspace-state", () => ({ loadWorkspaceBoardById: board }));
+vi.mock("../../../src/state/workspace-state", () => ({
+	loadWorkspaceBoardById: board,
+	listWorkspaceIndexEntries: async () => [],
+}));
 let temp: ReturnType<typeof createTempDir>;
 beforeEach(() => {
 	temp = createTempDir();
 });
 afterEach(() => {
+	vi.unstubAllEnvs();
 	temp.cleanup();
 	board.mockReset();
 });
@@ -245,6 +251,124 @@ it("三段沿用同一轮，过滤定向和列车，获槽优先，任务重建�
 		identifyTestRun("root", ["run", "test/a.test.ts"], { ...env, KANBAN_INCREMENTAL_FULL_SUITE: "1" })?.suite,
 	).toBe("incremental");
 });
+it("零等待、跨池交接及列车内部测试每趟只计一次，摘要与详情一致", async () => {
+	const since = new Date(100).toISOString();
+	const slot = (runId: string, position: number | null) => ({
+		pool: "heavy-test" as const,
+		since,
+		position,
+		testRun: { suite: "train" as const, stage: "root-tests", runId },
+	});
+	const web = { suite: "web" as const, stage: "web:test", runId: "a".repeat(32) };
+	const entries = [
+		slot("running", 1),
+		{ ...slot("running", null), pool: "typecheck" as const },
+		slot("running", null),
+		slot("running", 3),
+		slot("waiting", 2),
+		{ ...slot("", 2), testRun: web },
+		{ ...slot("", null), testRun: { ...web, runId: "b".repeat(32) } },
+		{ ...slot("", null), testRun: null },
+	];
+	for (const detail of [false, true]) {
+		const result = await projectLiveTests(entries, [], detail);
+		expect(result).toMatchObject({ active: 1, queued: 1, incomplete: false });
+		expect(result.tests).toHaveLength(detail ? 2 : 0);
+		expect([...result.waiting.keys()]).toEqual(["waiting"]);
+		expect([...result.trainSlots]).toEqual([
+			["running", "active"],
+			["waiting", "queued"],
+		]);
+	}
+	const partial = await projectLiveTests([slot("bad/id", null), { ...slot("", null), testRun: undefined }], [], false);
+	expect(partial.incomplete).toBe(true);
+	expect(partial.trainSlots.size).toBe(0);
+});
+
+it("设备查询汇总真实闸门文件，损坏条目只影响统计完整性，历史不携带当前占槽", async () => {
+	vi.stubEnv(HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR, temp.path);
+	const slot = join(temp.path, "heavy-test", "slots", "slot-0");
+	const queue = join(temp.path, "medium-test", "queue");
+	await mkdir(slot, { recursive: true });
+	await mkdir(queue, { recursive: true });
+	const read = (view: "summary" | "detail" | "history") => readDeviceActivity({ view, page: 0 }, null);
+	await writeFile(join(slot, "lease.json"), "{");
+	expect((await read("summary")).incomplete).toBe(true);
+	expect(inspectHostTestResourceGateActivity().busy).toBe(false);
+	await writeFile(
+		join(slot, "lease.json"),
+		JSON.stringify({
+			pid: process.pid,
+			acquiredAtIso: new Date().toISOString(),
+			testRun: { runId: "train-probe", suite: "train", stage: "triage" },
+		}),
+	);
+	await writeFile(join(queue, "ticket.json"), JSON.stringify({ pid: -1 }));
+	expect((await read("detail")).incomplete).toBe(true);
+	await writeFile(
+		join(queue, "ticket.json"),
+		JSON.stringify({
+			pid: process.pid,
+			enqueuedAtIso: new Date().toISOString(),
+			testRun: { runId: "a".repeat(32), suite: "web", stage: "web:test" },
+		}),
+	);
+	for (const view of ["summary", "detail"] as const) {
+		const data = await read(view);
+		expect(data).toMatchObject({
+			active: 0,
+			queued: 1,
+			incomplete: false,
+			trainGate: { active: 1, queued: 0, unmatchedActive: 1 },
+		});
+		expect(data.tests).toHaveLength(view === "summary" ? 0 : 1);
+		expect(JSON.stringify(data)).not.toContain("train-probe");
+	}
+	expect(await read("history")).not.toHaveProperty("trainGate");
+});
+
+it("占槽只看活租约，停滞、退出残留、被接替列车和最近完结分别处理", () => {
+	const run = (runId: string, status: TrainActivity["status"]): TrainActivity => ({
+		runId,
+		status,
+		workspaceId: "p",
+		started: 0,
+		ended: status === "passed" ? 100 : null,
+		target,
+		failures: 0,
+		nodes: [],
+		events: [],
+	});
+	const trains = [run("hung", "stalled"), run("crashed", "running"), run("replacement", "running")];
+	const slots = new Map([
+		["hung", "active"],
+		["retired", "active"],
+		["replacement", "queued"],
+	] as const);
+	const projected = projectTrainGate(trains, slots);
+	expect(projected.trainGate).toEqual({ active: 2, queued: 1, unmatchedActive: 1 });
+	expect(projected.trains.map((t) => t.gateState)).toEqual(["active", undefined, "queued"]);
+	const latest = [run("old", "passed")];
+	expect(projectTrainGate(latest, new Map()).trainGate.active).toBe(0);
+	expect(projectTrainGate(latest, new Map([["old", "active"]]))).toMatchObject({
+		trains: latest,
+		trainGate: { active: 1, unmatchedActive: 1 },
+	});
+	const data = deviceActivitySchema.parse({
+		...projected,
+		resources: null,
+		active: 0,
+		queued: 0,
+		incomplete: false,
+		trainIncomplete: true,
+		tests: [],
+		sampledAt: 200,
+		more: false,
+	});
+	expect(data.trains[0]?.gateState).toBe("active");
+	expect(JSON.stringify(data)).not.toContain("retired");
+});
+
 it("打包补测继承整轮归属，实际测试子进程不携带观测开关", () => {
 	const env = {
 		KANBAN_FULL_TEST_RUN_ID: "b".repeat(32),
