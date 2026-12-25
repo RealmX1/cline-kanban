@@ -12,10 +12,12 @@ const target = {
 };
 createRoot(document.body.appendChild(document.createElement("main"))).render(
 	<TooltipProvider>
-		<TaskMessageComposer
-			target={target}
-			isAgentTurnRunning={false}
-			terminalOverlay={{ isExpanded: true, onExpandedChange: () => {} }}
-		/>
+		<div className="absolute inset-x-2 bottom-8 flex flex-col">
+			<TaskMessageComposer
+				target={target}
+				isAgentTurnRunning={false}
+				terminalOverlay={{ isExpanded: true, onExpandedChange: () => {} }}
+			/>
+		</div>
 	</TooltipProvider>,
 );

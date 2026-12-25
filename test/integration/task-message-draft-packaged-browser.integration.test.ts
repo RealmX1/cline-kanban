@@ -143,6 +143,7 @@ it.skipIf(!packagedCliPath)(
 			await composer(desktop).waitFor();
 			expect(await composer(desktop).getAttribute("data-expanded")).toBe("true");
 			measurements.expandedHeightPx = (await composer(desktop).boundingBox())?.height;
+			await editor(desktop).hover();
 			await composer(desktop).getByRole("button", { name: "收起输入栏" }).click();
 			expect(await composer(desktop).getAttribute("data-expanded")).toBe("false");
 			measurements.collapsedHeightPx = (await composer(desktop).boundingBox())?.height;
@@ -228,6 +229,7 @@ it.skipIf(!packagedCliPath)(
 			await composer(desktop).getByText("这份草稿在另一处也改过").waitFor({ timeout: 40_000 });
 			expect(await editor(desktop).inputValue()).toBe("电脑上的改法。");
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-conflict.png") });
+			await editor(desktop).hover();
 			await composer(desktop).getByRole("button", { name: "两份接在一起" }).click();
 			await expect.poll(() => serverText("aaaa1")).toBe("电脑上的改法。\n\n手机上的改法。");
 
@@ -242,6 +244,7 @@ it.skipIf(!packagedCliPath)(
 			});
 			const singleDelivery = "这条只该送到一次。\n第二行\n第三行";
 			await editor(desktop).fill(singleDelivery);
+			await editor(desktop).hover();
 			await composer(desktop).getByRole("button", { name: "发送", exact: true }).click();
 			await composer(desktop).getByLabel("还没确认送达的消息").waitFor();
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-awaiting-confirmation.png") });
@@ -261,6 +264,7 @@ it.skipIf(!packagedCliPath)(
 				client(workspaceId).runtime.sendTaskSessionInput.mutate({ taskId: "aaaa1", text });
 			await writeToTerminal("终端里打了一半");
 			await editor(desktop).fill("来自输入栏的消息");
+			await editor(desktop).hover();
 			await composer(desktop).getByRole("button", { name: "发送", exact: true }).click();
 			await composer(desktop).getByText("终端输入框里有还没提交的内容").waitFor({ timeout: 30_000 });
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-terminal-occupied.png") });
@@ -270,6 +274,7 @@ it.skipIf(!packagedCliPath)(
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-returned-to-draft.png") });
 			expect(timesReceived(projectPath, "来自输入栏的消息")).toBe(0);
 			await writeToTerminal("\x03");
+			await editor(desktop).hover();
 			await composer(desktop).getByRole("button", { name: "发送", exact: true }).click();
 			await expect.poll(() => timesReceived(projectPath, "来自输入栏的消息"), { timeout: 60_000 }).toBe(1);
 			expect(receivedPrompts(projectPath).some(({ text }) => text.includes("终端里打了一半"))).toBe(false);
@@ -277,9 +282,11 @@ it.skipIf(!packagedCliPath)(
 
 			// 本轮结束后发：agent 这一轮没停之前不送。
 			await editor(desktop).fill("请保持运行");
+			await editor(desktop).hover();
 			await composer(desktop).getByRole("button", { name: "发送", exact: true }).click();
 			await expect.poll(() => timesReceived(projectPath, "请保持运行"), { timeout: 60_000 }).toBe(1);
 			await editor(desktop).fill("这一轮完了再看");
+			await editor(desktop).hover();
 			await composer(desktop).getByRole("button", { name: "本轮结束后发" }).click();
 			await composer(desktop).getByText("已排队，本轮结束后发").waitFor();
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-composer.png") });
@@ -304,6 +311,7 @@ it.skipIf(!packagedCliPath)(
 			expect(await editor(desktop).inputValue()).toBe("回收之后发出的消息");
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-session-reclaimed.png") });
 			expect(await readPid()).toBeNull();
+			await editor(desktop).hover();
 			await composer(desktop).getByRole("button", { name: "发送", exact: true }).click();
 			await expect.poll(() => timesReceived(otherProjectPath, "回收之后发出的消息"), { timeout: 90_000 }).toBe(1);
 			expect(receivedPrompts(otherProjectPath).at(-1)?.resumed).toBe(true);

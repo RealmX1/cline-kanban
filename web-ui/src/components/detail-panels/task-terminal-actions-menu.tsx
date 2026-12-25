@@ -1,5 +1,6 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { ListChecks } from "lucide-react";
+import * as Popover from "@radix-ui/react-popover";
+import { ClipboardList } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 
@@ -17,6 +18,7 @@ export function TaskTerminalActionsMenu({
 	isMoveToTrashLoading,
 	onMoveToValidation,
 	isMoveToValidationLoading,
+	showWhileInProgress,
 }: {
 	taskId: string;
 	taskColumnId: string;
@@ -28,6 +30,7 @@ export function TaskTerminalActionsMenu({
 	isMoveToTrashLoading: boolean;
 	onMoveToValidation?: () => void;
 	isMoveToValidationLoading: boolean;
+	showWhileInProgress?: boolean;
 }) {
 	const snapshot = useTaskWorkspaceSnapshotValue(taskId);
 	const [isOpen, setIsOpen] = useState(false);
@@ -36,17 +39,40 @@ export function TaskTerminalActionsMenu({
 		if (!hasAvailableTaskAction) setIsOpen(false);
 	}, [hasAvailableTaskAction]);
 	const showsGitActions = taskColumnId === "review" && (snapshot?.changedFiles ?? 0) > 0;
-	if (!hasAvailableTaskAction) return null;
+	const triggerClass =
+		"inline-flex h-7 w-7 shrink-0 select-none items-center justify-center rounded-md bg-surface-1/35 text-text-secondary opacity-65 hover:bg-surface-2 hover:text-text-primary hover:opacity-100 focus-visible:bg-surface-2 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent data-[state=open]:bg-surface-2 data-[state=open]:opacity-100 max-[769px]:h-11 max-[769px]:w-11";
+	if (!hasAvailableTaskAction) {
+		if (!showWhileInProgress || taskColumnId !== "in_progress") return null;
+		return (
+			<Popover.Root>
+				<Popover.Trigger asChild>
+					<button
+						type="button"
+						aria-label="任务操作"
+						aria-description="进入 Review 后可移至验证或结案"
+						title="进入 Review 后可移至验证或结案"
+						className={`${triggerClass} cursor-help text-text-tertiary`}
+					>
+						<ClipboardList size={16} aria-hidden />
+					</button>
+				</Popover.Trigger>
+				<Popover.Portal>
+					<Popover.Content
+						className="z-50 rounded border border-border-bright bg-surface-2 p-2 text-xs text-text-primary shadow-lg"
+						collisionPadding={8}
+						sideOffset={4}
+					>
+						进入 Review 后可移至验证或结案
+					</Popover.Content>
+				</Popover.Portal>
+			</Popover.Root>
+		);
+	}
 	return (
 		<DropdownMenu.Root open={isOpen} onOpenChange={setIsOpen}>
 			<DropdownMenu.Trigger asChild>
-				<button
-					type="button"
-					aria-label="任务操作"
-					className="inline-flex h-8 shrink-0 select-none items-center justify-center gap-1.5 rounded-md border border-border-bright bg-surface-2/80 px-2 text-xs text-text-primary hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent active:bg-surface-2 data-[state=open]:bg-surface-2 max-[769px]:h-11 max-[769px]:w-11 max-[769px]:px-0"
-				>
-					<ListChecks size={16} />
-					<span className="max-[769px]:hidden">任务操作</span>
+				<button type="button" aria-label="任务操作" title="任务操作" className={triggerClass}>
+					<ClipboardList size={16} aria-hidden />
 				</button>
 			</DropdownMenu.Trigger>
 			<DropdownMenu.Portal>
@@ -57,7 +83,7 @@ export function TaskTerminalActionsMenu({
 						setIsOpen(false);
 					}}
 					aria-label="任务操作"
-					side="top"
+					side={showWhileInProgress === undefined ? "top" : "bottom"}
 					align="end"
 					sideOffset={4}
 					collisionPadding={8}

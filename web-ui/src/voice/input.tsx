@@ -1,11 +1,14 @@
+import * as Popover from "@radix-ui/react-popover";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { TRPCClientError } from "@trpc/client";
-import { Mic, Square } from "lucide-react";
+import { Mic, Square, X } from "lucide-react";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { deviceName, voiceDevice } from "./device";
+import { useVoiceEngine, VoiceEngine } from "./engine";
+import { Replay, VoiceHistory } from "./history";
 import { maximumSeconds, startRecording } from "./record";
 import { type Clip, deleteClip, encodeAudio, lifetime, pendingClip, saveClip } from "./retry";
 import { cancelSpeech } from "./speech";
@@ -20,6 +23,8 @@ const errors = {
 	provider: "识别服务暂时不可用",
 };
 type Props = {
+	floating?: boolean;
+	onBusyChange?: (busy: boolean) => void;
 	workspaceId: string | null;
 	taskId?: string | null;
 	purpose: "task_message" | "cockpit_comment" | "chief_conversation";
@@ -38,7 +43,13 @@ type Correction = {
 	labels: Record<string, string>;
 };
 type Suggestion = Correction & { selected: string };
-type Transcript = { text: string; incomplete: boolean; accounted: boolean; corrections: Correction[] };
+type Transcript = {
+	historyId?: string | null;
+	text: string;
+	incomplete: boolean;
+	accounted: boolean;
+	corrections: Correction[];
+};
 const inFlight = new Set<string>();
 const ready = new Map<string, Transcript>();
 
@@ -48,6 +59,8 @@ export function VoiceInput(props: Props) {
 }
 
 function Recorder({
+	floating,
+	onBusyChange,
 	workspaceId,
 	taskId,
 	target,
@@ -58,7 +71,16 @@ function Recorder({
 	value,
 	originalLength,
 }: Props) {
+	const selectedEngine = useVoiceEngine();
+	const provider = purpose === "task_message" ? selectedEngine : "openai";
+	const [open, setOpen] = useState(false);
+	const [version, refreshHistory] = useState(0);
+	const [archivalWarning, setArchivalWarning] = useState("");
 	const [phase, setPhase] = useState<"idle" | "opening" | "live" | "processing">("idle");
+	useEffect(() => {
+		onBusyChange?.(open || phase !== "idle");
+		return () => onBusyChange?.(false);
+	}, [phase, open, onBusyChange]);
 	const [remaining, setRemaining] = useState(maximumSeconds);
 	const [error, setError] = useState("");
 	const [clip, setClip] = useState<Clip>();
@@ -130,7 +152,7 @@ function Recorder({
 	async function remove(record: Clip) {
 		ready.delete(record.id);
 		try {
-			await deleteClip(record.id);
+			if (!record.fromHistory) await deleteClip(record.id);
 		} catch {
 			if (!memoryOnly.current) {
 				setError("未能删除本机录音，请重试删除");
@@ -177,7 +199,20 @@ function Recorder({
 		current.current = next;
 		// 在用户能再次选中文字前同步落下光标，下一帧再移动会抢走刚做好的全选。
 		flushSync(() => write.current(next, result.text));
-		if (field.value === next) field.setSelectionRange(at + text.length, at + text.length);
+		if (field.value !== next) {
+			setError("草稿发生变化，请核对后再插入");
+			return;
+		}
+		field.setSelectionRange(at + text.length, at + text.length);
+		if (result.historyId) {
+			void getRuntimeTrpcClient(null)
+				.voice.markInserted.mutate({ target, id: result.historyId })
+				.then((marked) => {
+					if (!marked) setArchivalWarning("未能更新插入状态");
+					refreshHistory((n) => n + 1);
+				})
+				.catch(() => setArchivalWarning("未能更新插入状态"));
+		}
 		setChanges(suggestions);
 		setPreview(undefined);
 		setError(result.accounted ? "" : "已识别，但用量保存失败");
@@ -203,21 +238,25 @@ function Recorder({
 		}
 		inFlight.add(record.id);
 		active.current = true;
+		setPreview(undefined);
 		setPhase("processing");
 		setError("");
 		setClip(record);
 		try {
-			const saved = await saveClip(record).then(
-				() => true,
-				() => false,
-			);
+			const saved =
+				!record.fromHistory &&
+				(await saveClip(record).then(
+					() => true,
+					() => false,
+				));
 			if (!mounted.current) return;
 			memoryOnly.current = !saved;
 			setTemporary(!saved);
-			if (!navigator.onLine) throw new Error();
+			if (!navigator.onLine && provider === "openai") throw new Error();
 			const result = await getRuntimeTrpcClient(workspaceId).voice.transcribe.mutate(
 				{
-					provider: "openai",
+					provider,
+					...(record.archive ? { historyTarget: target } : {}),
 					purpose,
 					deviceId: voiceDevice(),
 					deviceName: deviceName(),
@@ -227,7 +266,7 @@ function Recorder({
 				{ context: { sendAsIndependentHttpRequest: true }, signal: AbortSignal.timeout(360_000) },
 			);
 			if (!mounted.current) {
-				if (result.ok) {
+				if (result.ok && !record.fromHistory) {
 					ready.set(record.id, result);
 					window.setTimeout(
 						() => ready.delete(record.id),
@@ -237,7 +276,23 @@ function Recorder({
 				return;
 			}
 			if (!result.ok) {
-				setError(`${errors[result.reason]}。也可用系统听写。`);
+				const message =
+					provider === "openvoice" && result.reason === "configuration"
+						? "未连接本机 OpenVoice，请检查模型服务"
+						: errors[result.reason];
+				setError(`${message}。也可用系统听写。`);
+				return;
+			}
+			if (record.archive) {
+				refreshHistory((n) => n + 1);
+				if (!result.historyId) {
+					setArchivalWarning("历史保存失败，请在离开前下载录音");
+					setDownload(record.audio);
+				} else setArchivalWarning("");
+			}
+			if (record.fromHistory && !result.incomplete) {
+				setPreview(result);
+				setError("已重新识别，请核对后插入。");
 				return;
 			}
 			if (result.incomplete) {
@@ -286,7 +341,14 @@ function Recorder({
 						return;
 					}
 					if (keep.current) setDownload(audio);
-					void recognize({ id: crypto.randomUUID(), target, expires: Date.now() + lifetime, audio });
+					void recognize({
+						id: crypto.randomUUID(),
+						target,
+						expires: Date.now() + lifetime,
+						audio,
+						provider,
+						archive: floating,
+					});
 				},
 			);
 		} catch (reason) {
@@ -322,15 +384,23 @@ function Recorder({
 	}
 
 	const recording = phase === "live" || phase === "opening";
-	return (
+	const lockPanel = recording || (phase === "processing" && !!clip?.fromHistory);
+	const controls = (
 		<div className="flex min-w-0 flex-wrap items-center gap-1 text-xs text-text-secondary">
+			{!floating && purpose === "task_message" && <VoiceEngine compact disabled={phase !== "idle"} />}
 			{!clip && (
 				<Button
 					size="sm"
 					variant={recording ? "primary" : "ghost"}
 					className="min-h-10 min-w-10"
 					aria-label={recording ? "停止录音" : "开始录音"}
-					title={recording ? "停止录音" : "说话转文字，录完送至 OpenAI，核对后再发送"}
+					title={
+						recording
+							? "停止录音"
+							: provider === "openvoice"
+								? "在看板主机识别"
+								: "说话转文字，录完送至 OpenAI，核对后再发送"
+					}
 					disabled={!recording && (disabled || phase !== "idle")}
 					icon={recording ? <Square size={15} /> : <Mic size={16} />}
 					onClick={() => (recording ? stop.current?.() : begin())}
@@ -341,7 +411,9 @@ function Recorder({
 							: "结束"
 						: phase === "opening"
 							? "取消"
-							: null}
+							: floating
+								? "开始录音"
+								: null}
 				</Button>
 			)}
 			{phase === "live" && (
@@ -361,6 +433,7 @@ function Recorder({
 					{error}
 				</span>
 			)}
+			{floating && clip && <Replay audio={clip.audio} />}
 			{clip && phase === "idle" && (
 				<>
 					{preview && (
@@ -371,9 +444,20 @@ function Recorder({
 							</Button>
 						</>
 					)}
-					<span>{temporary ? "存储不可用，仅当前页面可重试" : "仅本机暂存，最长 24 小时"}</span>
+					<span>
+						{clip.fromHistory
+							? "重新识别仅供核对，原录音仍保存在历史中"
+							: temporary
+								? "存储不可用，仅当前页面可重试"
+								: "浏览器暂存，最长 24 小时"}
+					</span>
 					<Button size="sm" disabled={disabled} onClick={() => void recognize(clip)}>
 						重试识别
+						{clip.provider && clip.provider !== provider
+							? provider === "openai"
+								? "（发送至 OpenAI）"
+								: "（本机）"
+							: ""}
 					</Button>
 					<Button
 						size="sm"
@@ -382,7 +466,7 @@ function Recorder({
 							void remove(clip);
 						}}
 					>
-						删除录音
+						{clip.fromHistory ? "结束核对" : preview?.historyId ? "清除暂存" : "删除录音"}
 					</Button>
 					<Button size="sm" onClick={() => setDownload(clip.audio)}>
 						保留 WAV
@@ -422,5 +506,109 @@ function Recorder({
 				</div>
 			)}
 		</div>
+	);
+	if (!floating)
+		return (
+			<>
+				{controls}
+				{archivalWarning && <p role="status">{archivalWarning}</p>}
+			</>
+		);
+	return (
+		<Popover.Root
+			open={open}
+			onOpenChange={(next) => {
+				if (lockPanel) return;
+				if (!next && clip?.fromHistory && phase === "idle") {
+					setError("");
+					void remove(clip);
+				}
+				setOpen(next);
+			}}
+		>
+			<Popover.Trigger asChild>
+				<Button
+					size="sm"
+					variant={recording ? "primary" : "ghost"}
+					aria-label="语音输入与历史"
+					title="语音输入与历史"
+					data-voice-active={
+						phase !== "idle" ||
+						clip ||
+						error ||
+						archivalWarning ||
+						(changes.length > 0 && value === current.current)
+							? ""
+							: undefined
+					}
+					className="h-7 w-7 max-[769px]:h-11 max-[769px]:w-11"
+					icon={recording ? <Square size={15} /> : <Mic size={16} />}
+				/>
+			</Popover.Trigger>
+			<Popover.Portal>
+				<Popover.Content
+					aria-label="语音输入与历史"
+					side="top"
+					align="end"
+					sideOffset={6}
+					collisionPadding={8}
+					onEscapeKeyDown={(e) => {
+						e.stopPropagation();
+						if (lockPanel) e.preventDefault();
+					}}
+					onInteractOutside={(e) => {
+						if (
+							lockPanel ||
+							e.target === textarea.current ||
+							(clip?.fromHistory &&
+								e.target instanceof Element &&
+								e.target.closest('[data-testid="task-message-composer"]'))
+						)
+							e.preventDefault();
+					}}
+					data-mobile-focus-view-idle-collapse-suspension=""
+					className="z-50 max-h-[var(--radix-popover-content-available-height)] w-96 max-w-[calc(100vw-1rem)] space-y-2 overflow-y-auto rounded-lg border border-border-bright bg-surface-1 p-3 text-xs text-text-primary shadow-lg"
+				>
+					<div className="flex items-center justify-between">
+						<strong>语音输入</strong>
+						<Popover.Close asChild>
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={lockPanel}
+								aria-label="关闭语音面板"
+								icon={<X size={14} />}
+							/>
+						</Popover.Close>
+					</div>
+					<VoiceEngine disabled={phase !== "idle"} />
+					<p className="text-text-secondary">
+						本会话的成功录音和转写保存在看板主机，直至手动删除。请核对后再发送。
+					</p>
+					{controls}
+					{archivalWarning && (
+						<p role="status" className="text-status-orange">
+							{archivalWarning}
+						</p>
+					)}
+					<VoiceHistory
+						target={target}
+						version={version}
+						disabled={!!clip || phase !== "idle" || !!disabled}
+						onRetry={(audio) =>
+							void recognize({
+								id: crypto.randomUUID(),
+								target,
+								audio,
+								expires: Date.now() + lifetime,
+								provider,
+								archive: true,
+								fromHistory: true,
+							})
+						}
+					/>
+				</Popover.Content>
+			</Popover.Portal>
+		</Popover.Root>
 	);
 }

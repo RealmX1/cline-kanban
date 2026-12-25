@@ -37,7 +37,7 @@ export function vocabulary(cards: Card[], decisions: string[], current?: string)
 			...titles,
 		]),
 	];
-	return { ids, keywords };
+	return { ids, keywords, localKeywords: [...recent.slice(0, 3).map((c) => c.id), ...terms, ...titles.slice(0, 2)] };
 }
 
 const digits: Record<string, string> = {
