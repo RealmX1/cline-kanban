@@ -55,7 +55,9 @@ export function useOverviewPeers(
 			const mergedExistingPeers = adminData.peers.map((peerStatus) => {
 				seenPeerIds.add(peerStatus.peer.persistentKanbanInstanceId);
 				const streamPeer = streamByPeerId.get(peerStatus.peer.persistentKanbanInstanceId);
-				if (!streamPeer) return peerStatus;
+				// 管理接口和项目推流可能先后到达。不同授权的可达性不能覆盖当前配对。
+				if (!streamPeer || (streamPeer.grantId && streamPeer.grantId !== peerStatus.peer.grantId))
+					return peerStatus;
 				return {
 					...peerStatus,
 					reachabilityStatus: streamPeer.reachabilityStatus,
@@ -126,12 +128,17 @@ export function PeerStatusOverview({
 	const [selectedId, setSelectedId] = useState("");
 	const [diagnostics, setDiagnostics] = useState(false);
 	const refreshAt = adminData.lastRefreshedAtEpochMs;
+	// 推流授权只用于使旧结果失效，查询始终由本机服务端按配对清单重新核验。
+	const streamGrants = new Map(
+		controller.topBarStatusSummary.peers.map((p) => [p.persistentKanbanInstanceId, p.grantId]),
+	);
 	const devices: ActivityDevice[] = [
 		{ id: "", name: "本机", refreshAt },
 		...displayedPeers.map(({ peer, reachabilityStatus }) => ({
 			id: peer.persistentKanbanInstanceId,
 			name: peer.displayName,
 			grantId: adminData.hasRefreshedSinceOpen ? peer.grantId : undefined,
+			streamGrantId: streamGrants.get(peer.persistentKanbanInstanceId),
 			refreshAt,
 			pending: reachabilityStatus === "unknown",
 			offline: reachabilityStatus === "unreachable",
@@ -332,7 +339,7 @@ export function PeerStatusOverview({
 				localId={adminData.overview?.identity.persistentKanbanInstanceId}
 			/>
 			<TestAndTrainDetails
-				key={selected.id + selected.grantId}
+				key={JSON.stringify([selected.id, selected.grantId, selected.streamGrantId])}
 				device={selected}
 				onNavigate={() => controller.setIsOpen(false)}
 			/>

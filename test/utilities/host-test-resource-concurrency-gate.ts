@@ -71,6 +71,8 @@ export interface HostTestResourceGateActivitySnapshot {
 }
 
 export interface InspectHostTestResourceGateActivityDeps {
+	/** 仅用于提示观测不完整。损坏的文件不证明进程存活，不能改变调度判忙。 */
+	onMalformedEntry?: () => void;
 	onLiveEntry?: (entry: {
 		pool: HostTestResourcePool;
 		testRun?: TestRunIdentity | null;
@@ -1824,7 +1826,11 @@ export function inspectHostTestResourceGateActivity(
 					);
 					continue;
 				}
-				if (readResult.status !== "ok" || !isValidQueueTicket(readResult.value)) continue;
+				if (readResult.status === "missing") continue;
+				if (readResult.status === "malformed" || !isValidQueueTicket(readResult.value)) {
+					deps?.onMalformedEntry?.();
+					continue;
+				}
 				tickets.push(readResult.value);
 				candidatePids.push(readResult.value.pid);
 			}
@@ -1848,7 +1854,11 @@ export function inspectHostTestResourceGateActivity(
 					);
 					continue;
 				}
-				if (readResult.status !== "ok" || !isValidLeaseRecord(readResult.value)) continue;
+				if (readResult.status === "missing") continue;
+				if (readResult.status === "malformed" || !isValidLeaseRecord(readResult.value)) {
+					deps?.onMalformedEntry?.();
+					continue;
+				}
 				leases.push(readResult.value);
 				candidatePids.push(readResult.value.pid);
 				if (
