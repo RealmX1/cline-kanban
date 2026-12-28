@@ -55,6 +55,9 @@ vi.mock("@trpc/client", () => ({
 			},
 		},
 		workspace: {
+			createBacklogTaskCardForPeerInstance: harness.recordTaskCardActionMutation(
+				"createBacklogTaskCardForPeerInstance",
+			),
 			getState: { query: async () => harness.boardStateForColumnSelection },
 			getTaskWorkspaceGitStatuses: {
 				query: async (input: unknown) => {
@@ -128,8 +131,6 @@ function expectedFormattedTaskRecord(column: string) {
 		baseRef: "main",
 		startInPlanMode: false,
 		taskAgentPermissionMode: "bypass_all_permission_prompts",
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		taskCommentEntries: [],
 		taskClosureSummary: null,
 		taskClosureOperationProgress: null,
@@ -285,6 +286,33 @@ describe("kanban task 写动词只调 taskCardAction.* 一次", () => {
 		});
 	});
 
+	it("旧实例建卡返回的设置隐藏退役字段，所属实例指纹保持原值", async () => {
+		try {
+			await activatePeerInstanceTaskTargetFromCommandOptions({
+				options: { instance: "ws-a", project: "cline-kanban" },
+				taskSubcommandPath: "create",
+				listPairedPeers: async () =>
+					[
+						{ persistentKanbanInstanceId: "bbbbbbbbbbbb", displayName: "ws-a" },
+					] as unknown as PairedPeerKanbanInstanceSummary[],
+			});
+			harness.responsesByProcedureName.createBacklogTaskCardForPeerInstance = {
+				ok: true,
+				taskId: "new01",
+				resolvedSettings: {
+					agentId: { value: "codex" },
+					autoReviewEnabled: { value: false },
+					autoReviewMode: { value: "commit" },
+				},
+				resolvedSettingsFingerprint: "previous",
+			};
+			const { output } = await runKanbanTaskCommand(["create", "--prompt", "test", "--start-in-plan-mode", "true"]);
+			expect(output).toMatchObject({ ok: true, resolvedSettingsFingerprint: "previous" });
+			expect((output as { resolvedSettings: unknown }).resolvedSettings).toEqual({ agentId: { value: "codex" } });
+		} finally {
+			resetActivePeerInstanceTaskTargetForTest();
+		}
+	});
 	it("task delete --instance：按 --task-id 与 --expect-task-incarnation 转发，拒绝缺代次或整列清空", async () => {
 		const fakePeers = [
 			{ persistentKanbanInstanceId: "bbbbbbbbbbbb", displayName: "ws-a" },
@@ -565,6 +593,33 @@ describe("kanban task 写动词只调 taskCardAction.* 一次", () => {
 	});
 });
 
+describe("Auto Review 参数退役", () => {
+	it.each(["create", "update"])("task %s 帮助不再展示旧参数，显式传入在任何写入前拒绝", async (commandName) => {
+		for (const args of [
+			["--auto-review-enabled"],
+			["--auto-review-enabled", "true"],
+			["--auto-review-enabled", "false"],
+			["--auto-review-mode", "pr"],
+		]) {
+			const program = new Command().exitOverride().configureOutput({ writeErr: () => {} });
+			registerTaskCommand(program);
+			const task = program.commands.find((c) => c.name() === "task");
+			expect(task?.commands.find((c) => c.name() === commandName)?.helpInformation()).not.toContain("--auto-review");
+			await expect(
+				program.parseAsync([
+					"node",
+					"kanban",
+					"task",
+					commandName,
+					...(commandName === "create"
+						? ["--prompt", "test", "--start-in-plan-mode", "true"]
+						: ["--task-id", "task-1"]),
+					...args,
+				]),
+			).rejects.toThrow(/Auto Review 已退役.*先到所属实例核对.*可能重复建卡/);
+		}
+	});
+});
 describe("Cline 专属命令参数退役", () => {
 	it.each(["create", "update"])("task %s 不再接受或宣传 --cline-model", async (commandName) => {
 		const program = new Command().exitOverride().configureOutput({ writeErr: () => {} });

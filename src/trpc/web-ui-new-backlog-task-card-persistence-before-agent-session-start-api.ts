@@ -3,6 +3,7 @@ import type {
 	RuntimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStartRequest,
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
+import { withoutRetiredAutoReview } from "../core/retired-auto-review";
 import type { TaskCreationRecord } from "../core/task-creation-record-contract";
 import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import type {
@@ -77,7 +78,7 @@ export async function persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessi
 					continue;
 				}
 				taskCardIdsInsertedByThisRequest.add(card.id);
-				newBacklogTaskCardsNotYetOnBoard.push(card);
+				newBacklogTaskCardsNotYetOnBoard.push(withoutRetiredAutoReview(card));
 			}
 			if (newBacklogTaskCardsNotYetOnBoard.length === 0) {
 				return { board: state.board, value: null, save: false };

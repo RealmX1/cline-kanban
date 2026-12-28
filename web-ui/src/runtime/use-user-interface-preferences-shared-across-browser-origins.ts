@@ -85,21 +85,6 @@ export function useTaskProjectAssignmentAutomaticAnalysisEnabledPreference(): [
 	return useUserInterfacePreference("taskProjectAssignmentAutomaticAnalysisEnabled", false);
 }
 
-/** 新建任务时「自动评审」默认是否开启。 */
-export function useNewTaskAutoReviewEnabledPreference(): [boolean, Dispatch<SetStateAction<boolean>>] {
-	return useUserInterfacePreference("newTaskAutoReviewEnabled", false);
-}
-
-/** 新建任务时自动评审的收尾方式（提交 / 开 PR）。 */
-export function useNewTaskAutoReviewModePreference(): [
-	NonNullable<RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins["newTaskAutoReviewMode"]>,
-	Dispatch<
-		SetStateAction<NonNullable<RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins["newTaskAutoReviewMode"]>>
-	>,
-] {
-	return useUserInterfacePreference("newTaskAutoReviewMode", "commit");
-}
-
 /** 新建任务对话框上那个主按钮记住的动作（仅创建并启动 / 启动并打开）。 */
 export function useTaskCreateDialogPrimaryStartActionPreference(): [
 	NonNullable<RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins["taskCreateDialogPrimaryStartAction"]>,

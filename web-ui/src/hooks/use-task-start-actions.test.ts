@@ -13,8 +13,6 @@ function createCard(id: string, prompt = "Do something"): BoardCard {
 		title: prompt,
 		prompt,
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		baseRef: "main",
 		createdAt: CARD_CREATED_AT,
 		updatedAt: Date.now(),

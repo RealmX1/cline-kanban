@@ -204,7 +204,7 @@ describe("taskCardAction commands through the runtime procedure", () => {
 				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI_WITHOUT_TASK_ENVIRONMENT,
 			);
 
-			// 页面：用户手势启动 web01；把 rev01 拖进 validation；auto review（commit 模式）把 web01 送进 Done。
+			// 页面：用户手势启动 web01；把 rev01 拖进 validation；手动将 web01 移入 Done。
 			const webStarted = await webUiPageCaller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({
 				taskId: "web01",
 				boardMutationInitiator: "web_ui_user_gesture",
@@ -226,7 +226,7 @@ describe("taskCardAction commands through the runtime procedure", () => {
 			).rejects.toMatchObject({ code: "BAD_REQUEST" });
 			const completionRequest = {
 				taskId: "web01",
-				boardMutationInitiator: "web_ui_client_automation_auto_review_commit_mode_completion" as const,
+				boardMutationInitiator: "web_ui_user_gesture" as const,
 				taskCommentToAppendWhenMovingIntoDone: {
 					taskCommentEntryId: "durable-completion-comment",
 					commentText: "  真实持久化\n确认完成  ",
@@ -353,10 +353,7 @@ describe("taskCardAction commands through the runtime procedure", () => {
 						"web01",
 						"task_card_moved_to_trash_column",
 						"web_ui_task_card_action_move_into_done",
-						{
-							kanbanActorKind: "kanban_web_ui_client_side_automation_with_verified_page_load_nonce",
-							boardMutationInitiator: "web_ui_client_automation_auto_review_commit_mode_completion",
-						},
+						webUserGestureActor,
 					],
 					[
 						"rev01",

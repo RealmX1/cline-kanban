@@ -8,7 +8,6 @@ import type {
 	RuntimeExternalWorkflowRunBinding,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskAgentSessionInitialization,
-	RuntimeTaskAutoReviewMode,
 	RuntimeTaskClineSettings,
 	RuntimeTaskCommentEntry,
 	RuntimeTaskCommitCoverageInCurrentDeployment,
@@ -27,7 +26,6 @@ import type {
 
 export type BoardColumnId = RuntimeBoardColumnId;
 
-export type TaskAutoReviewMode = RuntimeTaskAutoReviewMode;
 export type TaskImage = RuntimeTaskImage;
 export type TaskCommentEntry = RuntimeTaskCommentEntry;
 
@@ -59,8 +57,6 @@ export interface NewTaskFieldsForOwningPeerKanbanInstanceCreation {
 	baseRef: string;
 	startInPlanMode: boolean;
 	taskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled: boolean;
-	autoReviewMode: RuntimeTaskAutoReviewMode;
 	agentId?: RuntimeAgentId;
 	modelId?: string;
 	worktreeMode: RuntimeTaskWorktreeMode;
@@ -92,31 +88,6 @@ export interface TaskEditorSubmitOptions {
 	backlogTaskStartReadinessConditionsTextOverride?: string;
 }
 
-export const DEFAULT_TASK_AUTO_REVIEW_MODE: TaskAutoReviewMode = "commit";
-
-export function resolveTaskAutoReviewMode(mode: TaskAutoReviewMode | null | undefined): TaskAutoReviewMode {
-	if (mode === "pr") {
-		return mode;
-	}
-	return DEFAULT_TASK_AUTO_REVIEW_MODE;
-}
-
-export function getTaskAutoReviewActionLabel(mode: TaskAutoReviewMode | null | undefined): string {
-	const resolvedMode = resolveTaskAutoReviewMode(mode);
-	if (resolvedMode === "pr") {
-		return "PR";
-	}
-	return "commit";
-}
-
-export function getTaskAutoReviewCancelButtonLabel(mode: TaskAutoReviewMode | null | undefined): string {
-	const resolvedMode = resolveTaskAutoReviewMode(mode);
-	if (resolvedMode === "pr") {
-		return "Cancel Auto-PR";
-	}
-	return "Cancel Auto-commit";
-}
-
 export interface BoardCard {
 	backlogTaskCreationRepositoryBaseline?: RuntimeBoardCard["backlogTaskCreationRepositoryBaseline"];
 	backlogTaskStartReadinessReview?: RuntimeBoardCard["backlogTaskStartReadinessReview"];
@@ -137,8 +108,6 @@ export interface BoardCard {
 	prompt: string;
 	startInPlanMode: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: TaskAutoReviewMode;
 	images?: TaskImage[];
 	taskCommentEntries?: TaskCommentEntry[];
 	taskStickerEntries?: RuntimeTaskStickerEntry[];

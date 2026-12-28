@@ -26,7 +26,7 @@ export function selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcher
 
 // 跨项目切换面板一行的 git 元数据（ahead/behind、未提交改动）的唯一取数入口，两种来源对行组件透明：
 //   - 当前项目的行：推流有可用证据或明确说明工作树已删除 / 只有历史快照时优先，否则回落到轮询 store。
-//     All projects 下推流只探焦点任务与 auto-review 的 Review 列任务，其余行也靠轮询补齐。
+//     All projects 下推流只探焦点任务，其余行也靠轮询补齐。
 //   - 其他项目的行：读 use-cross-project-task-worktree-git-metadata-polling 轮询写入的复合键 store。
 // 只按 taskId 分键的推流 store 跨项目会撞号，所以「是不是当前项目」必须先判，不能两边都读再取一个。
 export function useTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntry(

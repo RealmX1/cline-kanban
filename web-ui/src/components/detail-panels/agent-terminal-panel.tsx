@@ -160,8 +160,6 @@ export interface AgentTerminalPanelProps {
 	isMoveToTrashLoading?: boolean;
 	onMoveToValidation?: () => void;
 	isMoveToValidationLoading?: boolean;
-	onCancelAutomaticAction?: () => void;
-	cancelAutomaticActionLabel?: string | null;
 	showMoveToTrash?: boolean;
 	showMoveToValidation?: boolean;
 	showPendingTaskActions?: boolean;
@@ -867,8 +865,6 @@ function AgentTerminalPanelLayout({
 	isMoveToTrashLoading = false,
 	onMoveToValidation,
 	isMoveToValidationLoading = false,
-	onCancelAutomaticAction,
-	cancelAutomaticActionLabel,
 	showMoveToTrash,
 	showMoveToValidation,
 	showPendingTaskActions,
@@ -1675,18 +1671,6 @@ function AgentTerminalPanelLayout({
 			>
 				{isStopping ? <Spinner size={14} /> : <Square size={14} />}
 			</button>
-			{cancelAutomaticActionLabel && onCancelAutomaticAction ? (
-				<button
-					type="button"
-					aria-label={cancelAutomaticActionLabel}
-					title={cancelAutomaticActionLabel}
-					onClick={onCancelAutomaticAction}
-					className="inline-flex h-7 max-w-32 shrink-0 items-center justify-center gap-1 rounded-sm px-1 text-xs text-text-secondary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent max-[769px]:hidden"
-				>
-					<X size={14} className="shrink-0" />
-					<span className="truncate max-[769px]:hidden">{cancelAutomaticActionLabel}</span>
-				</button>
-			) : null}
 		</div>
 	);
 	return (
@@ -2234,17 +2218,6 @@ function AgentTerminalPanelLayout({
 						showVirtualKeyInputBar && !lowerKeysExpanded ? "" : undefined
 					}
 				>
-					{headerInformationContent && cancelAutomaticActionLabel && onCancelAutomaticAction ? (
-						<button
-							type="button"
-							aria-label={cancelAutomaticActionLabel}
-							title={cancelAutomaticActionLabel}
-							onClick={onCancelAutomaticAction}
-							className="hidden h-11 w-11 shrink-0 items-center justify-center rounded-md border border-border-bright bg-surface-2/80 text-text-primary hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent max-[769px]:inline-flex"
-						>
-							<X size={16} />
-						</button>
-					) : null}
 					{showVirtualKeyInputBar && !lowerKeysExpanded ? (
 						<>
 							{terminalPaneViewMode === "split" ? (
@@ -2307,11 +2280,6 @@ function AgentTerminalPanelLayout({
 			) : null}
 			{messageComposer && terminalPaneViewMode === "context_only" ? (
 				<TaskMessageComposer key={serializeTaskMessageDraftKey(messageComposer.target)} {...messageComposer} />
-			) : null}
-			{!headerInformationContent && cancelAutomaticActionLabel && onCancelAutomaticAction ? (
-				<Button variant="default" onClick={onCancelAutomaticAction}>
-					{cancelAutomaticActionLabel}
-				</Button>
 			) : null}
 			{lastError ? (
 				<div

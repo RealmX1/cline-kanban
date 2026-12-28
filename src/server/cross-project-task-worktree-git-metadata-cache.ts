@@ -157,7 +157,6 @@ export function createCrossProjectTaskWorktreeGitMetadataCache(
 								baseRef: located.card.baseRef,
 								...(located.card.worktreeMode ? { worktreeMode: located.card.worktreeMode } : {}),
 								taskCardBoardColumnId: located.columnId,
-								taskCardAutoReviewEnabled: located.card.autoReviewEnabled === true,
 							},
 							current,
 							resolveEffectiveBaseRef,

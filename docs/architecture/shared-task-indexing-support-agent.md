@@ -42,7 +42,7 @@ kanban task append-comment --project-path /path/to/main-repository --task-id abc
 - 可选：`origin`（默认 `other`）、`evidence`、`source_task`、`existing_finding_task`、`creation_settings`。
 - task 引用必须含 `workUnitType: "kanban_board_card"`、`workspaceId`、`taskId`、`taskIncarnationCreatedAtEpochMs`。发现本身不伪造为 work unit。
 - `(workspaceId, work_item_key)` 是幂等键；同键不同工作项拒绝覆盖。来源字段不代替正文中的真实验证状态。
-- RVF 新卡只建 backlog，Plan 起步、关闭 auto-review、不启动会话、不 fork 父会话。通用工作项的 Plan 起步按项目默认或显式设置。
+- RVF 新卡只建 backlog，Plan 起步、不启动会话、不 fork 父会话。通用工作项的 Plan 起步按项目默认或显式设置。
 
 成功结果包含 `relation_candidates[]`、`decision`、`as_of`、`operation_id`，以及相应的 `created_task_id` / `linked_task_id`：
 

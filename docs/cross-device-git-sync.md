@@ -15,7 +15,7 @@ kanban cross-device-sync remote-first
 kanban cross-device-sync remote-first --enable-v1 <fingerprint> --legacy-writers-stopped
 ```
 
-新建工作树从本次刷新固定的 SHA 检出，专用引用 `refs/kanban-public-first/<指纹>/origin/main` 只接受快进。离线或关闭自动刷新时使用这个缓存并告警，无缓存则暂停。普通 Git fetch 不更新这份证据。卡片仍声明 main，历史归属和账本按有效引用区分。列车、自动结案及部署核实远端是否已接收候选。保留 Current checkout，人工 main 提交需从单独任务工作树复核。
+新建工作树从本次刷新固定的 SHA 检出，专用引用 `refs/kanban-public-first/<指纹>/origin/main` 只接受快进。离线或关闭自动刷新时使用这个缓存并告警，无缓存则暂停。普通 Git fetch 不更新这份证据。卡片仍声明 main，历史归属和账本按有效引用区分。列车及部署核实远端是否已接收候选。保留 Current checkout，人工 main 提交需从单独任务工作树复核。
 
 ### 已启用项目与新旧客户端
 
@@ -86,7 +86,7 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 4. publish 核对已验证的 candidate 和项目确认方式。命令重新检查历史、工作树和目标，证明是快进后以预期旧值为条件只更新 main。远端抢先前进时重新 prepare 并验证，不能复用旧摘要。
 5. 断网时检查 outcome。pending 表示本机 `refs/kanban-pending/` 引用保护候选，保留工作树。重启后在原工作树重新 prepare，若远端已包含提交则直接确认 integrated。若决定不发布或已改写提交，执行 `kanban cross-device-sync sync-task cancel --candidate <完整旧 SHA>`。取消会归档原引用以保留对象。进程意外退出后若仍有本机锁，先核对持有者和在途操作。
 
-本模式下内置 Commit 和自动评审只在任务中提交并准备交回，Open PR 和裸 Push 暂停。看板无法阻止外部 shell 使用已有凭据，必须在服务端限制写权限、强推和删除。回退前停止写入、确认没有待发布项和分叉且本机包含远端，再逐机移除协议配置。下文有关旧技能和本地回退的说明仅适用于未启用本模式的项目。
+本模式下独立 main 工作树的手动 Commit 只在任务中提交并准备交回，Open PR 和裸 Push 暂停。看板无法阻止外部 shell 使用已有凭据，必须在服务端限制写权限、强推和删除。回退前停止写入、确认没有待发布项和分叉且本机包含远端，再逐机移除协议配置。下文有关旧技能和本地回退的说明仅适用于未启用本模式的项目。
 
 ### 并行交回和测试列车
 

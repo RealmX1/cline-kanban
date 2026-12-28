@@ -150,7 +150,7 @@ function isWebUiBoardMutationInitiatorClientAutomation(
 
 //   rethrow_to_awaiting_caller_that_supplied_closure_or_owns_completion_flow = 调用方已经给过原因（数据过期才被拒）
 //       或调用方是 PDV 面板自己的完成流：失败原样抛给它，由它提示 / 重开自己的对话框，不再另弹一层；
-//   show_one_time_notice_because_move_was_automation_initiated = 浏览器端自动化（自动 review 完成、会话中断流转）
+//   show_one_time_notice_because_move_was_automation_initiated = 浏览器端自动化
 //       发起的移入：没人在场填原因，只提示一次，不弹框、不重试；
 //   open_board_level_closure_reason_dialog_for_user_gesture = 用户手势（按钮 / 拖拽）：打开看板级核对与原因结案流程。
 export type PostDeployVerificationDoneEntryGateRejectionHandlingForMoveIntoDone =

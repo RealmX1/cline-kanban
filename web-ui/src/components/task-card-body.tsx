@@ -114,7 +114,6 @@ import { useQueuedTaskPromptDeliveryProjectionsForTask } from "@/stores/queued-t
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
 import type { BoardCard as BoardCardModel, BoardColumnId, ReviewTaskWorkspaceSnapshot } from "@/types";
-import { getTaskAutoReviewCancelButtonLabel } from "@/types";
 import type { TaskCardMoveIntoDoneRequestHandler } from "@/types/task-card-move-into-done-request";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { formatPathForDisplay } from "@/utils/path-display";
@@ -182,7 +181,6 @@ export interface TaskCardBusinessProps {
 	onDeleteTask?: (taskId: string) => void;
 	onSaveTitle?: (taskId: string, title: string) => void;
 	onOpenTaskEditor?: (card: BoardCardModel) => void;
-	onCancelAutomaticAction?: (taskId: string) => void;
 	// Task Pinboard（置顶板）：请求置顶（由上层弹原因对话框，确认后才真正写盘）与直接取消置顶。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
@@ -317,7 +315,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 		onDeleteTask,
 		onSaveTitle,
 		onOpenTaskEditor,
-		onCancelAutomaticAction,
 		onRequestPinToTaskPinboard,
 		onUnpinFromTaskPinboard,
 		initiatives,
@@ -660,8 +657,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 		card.taskInitiativeId &&
 			!(initiatives ?? []).some((initiative) => initiative.initiativeId === card.taskInitiativeId),
 	);
-	const cancelAutomaticActionLabel =
-		!isTrashCard && card.autoReviewEnabled ? getTaskAutoReviewCancelButtonLabel(card.autoReviewMode) : null;
 	// 首启失败不锁定 Agent，已有对话的卡回到 Backlog 后仍显示会话 Agent。
 	const awaitingFirstLaunch =
 		columnId === "backlog" && isTaskCardMainSessionNeverSuccessfullyLaunched(card, sessionSummary);
@@ -1791,19 +1786,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
 						isClosed={isTrashCard}
 					/>
-					{cancelAutomaticActionLabel && onCancelAutomaticAction ? (
-						<Button
-							size="sm"
-							className="mt-2 self-start text-accent"
-							onMouseDown={stopEvent}
-							onClick={(event) => {
-								stopEvent(event);
-								onCancelAutomaticAction(card.id);
-							}}
-						>
-							{cancelAutomaticActionLabel}
-						</Button>
-					) : null}
 				</div>
 			</div>
 			{!historicalContext ? (

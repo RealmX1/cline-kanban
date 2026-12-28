@@ -17,6 +17,7 @@
 // 草稿是无法重建的原创内容。所以：写入先落镜像再发服务端（服务端失败也不丢用户刚打的字）；合并冲突
 // 由服务端把落败那份另存为副本（见 src/state/task-edit-draft-store.ts）；本地数据迁移后**不删**。
 
+import { runtimeTaskEditDraftSchema, serializeTaskEditDraftsByKey } from "@runtime-contract";
 import {
 	EMPTY_WORKSPACE_TASK_EDIT_DRAFTS_SNAPSHOT,
 	fetchWorkspaceTaskEditDrafts,
@@ -34,7 +35,6 @@ import {
 	removeLocalStorageItem,
 	writeLocalStorageItem,
 } from "@/storage/local-storage-store";
-import { runtimeTaskEditDraftSchema } from "../../../src/core/api-contract";
 
 /** 镜像里的键：升级前就是 `JSON.stringify([projectId, taskId])`，不能改。 */
 function buildBrowserLocalStorageMirrorKey(workspaceId: string, taskId: string): string {
@@ -79,7 +79,10 @@ function writeBrowserLocalStorageMirror(content: BrowserLocalStorageMirrorConten
 		removeLocalStorageItem(LocalStorageKey.TaskEditDrafts);
 		return;
 	}
-	writeLocalStorageItem(LocalStorageKey.TaskEditDrafts, JSON.stringify(content));
+	writeLocalStorageItem(
+		LocalStorageKey.TaskEditDrafts,
+		JSON.stringify({ ...content, drafts: serializeTaskEditDraftsByKey(content.drafts) }),
+	);
 }
 
 /** 这台浏览器上属于某个 workspace 的全部旧草稿——迁移的种子。 */

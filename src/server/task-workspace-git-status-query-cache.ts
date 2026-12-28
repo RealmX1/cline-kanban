@@ -222,7 +222,6 @@ export function createTaskWorkspaceGitStatusQueryCache(deps: {
 									baseRef: card.baseRef,
 									worktreeMode: card.worktreeMode,
 									taskCardBoardColumnId: columnId,
-									taskCardAutoReviewEnabled: card.autoReviewEnabled === true,
 								},
 								cachedBeforeProbe,
 								resolveEffectiveBaseRef,

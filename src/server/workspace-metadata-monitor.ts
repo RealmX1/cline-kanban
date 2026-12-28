@@ -39,9 +39,6 @@ interface CachedHomeGitMetadata {
 interface WorkspaceMetadataEntry {
 	workspacePath: string;
 	trackedTasks: TaskWorktreeGitMetadataProbeTarget[];
-	// Review 列里开了 auto-review 的卡（由 board 推出）：按焦点任务探测时也总要探，自动提交 / 自动 PR 要看
-	// 它们有没有未提交改动。
-	autoReviewTaskIdsInReviewColumn: ReadonlySet<string>;
 	// 每个订阅（一个状态流连接）声明的探测范围，键是 hub 分配的订阅 id。实际探测范围取并集。
 	probeScopeBySubscriberId: Map<string, RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient>;
 	pollTimer: NodeJS.Timeout | null;
@@ -89,28 +86,13 @@ export interface WorkspaceMetadataMonitor {
 	close: () => void;
 }
 
-function collectAutoReviewTaskIdsInReviewColumn(board: RuntimeBoardData): Set<string> {
-	const taskIds = new Set<string>();
-	for (const column of board.columns) {
-		if (column.id !== "review") {
-			continue;
-		}
-		for (const card of column.cards) {
-			if (card.autoReviewEnabled === true) {
-				taskIds.add(card.id);
-			}
-		}
-	}
-	return taskIds;
-}
-
 // 所有订阅声明的范围的并集。任一订阅要整个项目（含不声明的旧客户端）就探整个项目；没有订阅时（只剩保留的缓存）
 // 也按整个项目算——此时不轮询，只用来拼快照。
 function resolveTrackedTasksInProbeScope(entry: WorkspaceMetadataEntry): TaskWorktreeGitMetadataProbeTarget[] {
 	if (entry.probeScopeBySubscriberId.size === 0) {
 		return entry.trackedTasks;
 	}
-	const taskIdsInProbeScope = new Set<string>(entry.autoReviewTaskIdsInReviewColumn);
+	const taskIdsInProbeScope = new Set<string>();
 	for (const probeScope of entry.probeScopeBySubscriberId.values()) {
 		if (probeScope.workspaceMetadataProbeScopeKind === "all_tracked_task_worktrees_of_workspace") {
 			return entry.trackedTasks;
@@ -136,7 +118,6 @@ function collectTrackedTasks(board: RuntimeBoardData): TaskWorktreeGitMetadataPr
 				baseRef: card.baseRef,
 				...(card.worktreeMode ? { worktreeMode: card.worktreeMode } : {}),
 				taskCardBoardColumnId: column.id,
-				taskCardAutoReviewEnabled: card.autoReviewEnabled === true,
 			});
 		}
 	}
@@ -228,7 +209,6 @@ function createWorkspaceEntry(workspacePath: string): WorkspaceMetadataEntry {
 	return {
 		workspacePath,
 		trackedTasks: [],
-		autoReviewTaskIdsInReviewColumn: new Set<string>(),
 		probeScopeBySubscriberId: new Map<string, RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient>(),
 		evictionTimerAfterLastSubscriberDisconnected: null,
 		pollTimer: null,
@@ -387,7 +367,6 @@ export function createWorkspaceMetadataMonitor(
 		const existing = workspaces.get(input.workspaceId) ?? createWorkspaceEntry(input.workspacePath);
 		existing.workspacePath = input.workspacePath;
 		existing.trackedTasks = collectTrackedTasks(input.board);
-		existing.autoReviewTaskIdsInReviewColumn = collectAutoReviewTaskIdsInReviewColumn(input.board);
 		workspaces.set(input.workspaceId, existing);
 		return existing;
 	};
@@ -448,7 +427,6 @@ export function createWorkspaceMetadataMonitor(
 			return buildWorkspaceMetadataSnapshot({
 				...entry,
 				trackedTasks: collectTrackedTasks(board),
-				autoReviewTaskIdsInReviewColumn: collectAutoReviewTaskIdsInReviewColumn(board),
 				// 探测共享并集，投递只取本观看者范围；范围变化由 hub 定向补缓存快照。
 				probeScopeBySubscriberId: new Map([["initial-stream-snapshot", probeScope]]),
 			});

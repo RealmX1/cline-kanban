@@ -36,7 +36,7 @@ function Harness() {
 			taskDescription={taskDescription} onTaskDescriptionChange={setTaskDescription}
 			terminalAgentModelOverrideSettings={modelOverride} onTerminalAgentModelOverrideSettingsChange={setModelOverride}
 			startInPlanMode={plan} onStartInPlanModeChange={setPlan} taskAgentPermissionMode="ask_for_every_tool_use" onTaskAgentPermissionModeChange={() => {}}
-			taskConversationMode="operational" onTaskConversationModeChange={() => {}} autoReviewEnabled={false} onAutoReviewEnabledChange={() => {}} autoReviewMode="commit" onAutoReviewModeChange={() => {}}
+			taskConversationMode="operational" onTaskConversationModeChange={() => {}}
 			taskEditorMode={new URLSearchParams(location.search).get("mode") === "edit" ? "edit" : "create"} editingTaskId={new URLSearchParams(location.search).get("mode") === "edit" ? "ed150" : null}
  workspaceId="isolated-task-editor-project" branchRef="main" branchOptions={[{value:"main",label:"main"}]} onBranchRefChange={() => {}} worktreeMode="branch" onWorktreeModeChange={() => {}}
 			agents={[]} agentId={agentId} onAgentIdChange={setAgentId} onClineSettingsChange={() => {}} defaultAgentId="codex" taskCreationTargetProjectField={{taskCreationTargetProjectFieldPresentation:"target_project_selectable_in_board_scope",selectedTargetWorkspaceId:"isolated-task-editor-project",selectableProjects:[{workspaceId:"isolated-task-editor-project",projectName:"隔离测试项目"}],onSelectTargetWorkspaceId:() => {}}}

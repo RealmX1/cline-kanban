@@ -31,8 +31,6 @@ function createCard(overrides: Partial<BoardCardModel> = {}) {
 		title: "Review API changes",
 		prompt: "Review API changes",
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit" as const,
 		baseRef: "main",
 		// 创建至今固定 1 分钟 ⇒ Clock 段恒为 "1.0m"，不会与下面两颗的读数撞车。
 		createdAt: NOW - 60_000,

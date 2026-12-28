@@ -3,10 +3,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { z } from "zod";
 import type {
 	RuntimeTaskEditDraft,
 	WorkspaceTaskEditDraftMutation,
 	WorkspaceTaskEditDraftsSnapshot,
+} from "../../../src/core/api-contract";
+import {
+	runtimeTaskAutoReviewModeSchema,
+	runtimeTaskEditDraftSchema,
+	runtimeTaskEditDraftsResponseSchema,
 } from "../../../src/core/api-contract";
 
 // 草稿落在 ~/.cline/kanban/workspaces/<id> 之下，路径由 workspace-state 解析。测试把该解析点重定向到
@@ -34,8 +40,6 @@ function createDraft(
 		prompt: "",
 		images: [],
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		branchRef: "main",
 		savedAt: 0,
 		...overrides,
@@ -390,6 +394,49 @@ describe("task-edit-draft-store — 落盘", () => {
 		);
 	});
 
+	it("识别启动快照的旧运行时可回读新版落盘和应答中的当前草稿与冲突副本", async () => {
+		const oldDraft = runtimeTaskEditDraftSchema.extend({
+			autoReviewEnabled: z.boolean(),
+			autoReviewMode: runtimeTaskAutoReviewModeSchema,
+		});
+		const current = createDraft({
+			taskId: "one",
+			prompt: "保留正文",
+			savedAt: 20,
+			agentId: "codex",
+			taskAgentPermissionMode: "ask_for_every_tool_use",
+			taskAgentPermissionModeExplicitlySelected: true,
+			startupFieldsBeforeEdit: {
+				agentId: null,
+				terminalAgentModelOverrideSettings: null,
+				codexReasoningEffortOverride: "high",
+			},
+			terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "test" },
+		});
+		const older = { ...current, prompt: "旧稿", savedAt: 10 };
+		await mutateWorkspaceTaskEditDrafts(WORKSPACE_ID, { kind: "save_task_edit_draft", draft: current });
+		const snapshot = await mutateWorkspaceTaskEditDrafts(
+			WORKSPACE_ID,
+			{ kind: "merge_task_edit_drafts_migrated_from_browser_local_storage", drafts: [older] },
+			30,
+		);
+		const path = getWorkspaceTaskEditDraftsPath(WORKSPACE_ID);
+		const disk = JSON.parse(await readFile(path, "utf8"));
+		const response = runtimeTaskEditDraftsResponseSchema.parse({ ok: true, drafts: snapshot });
+		expect(response.drafts).toEqual(disk);
+		expect(oldDraft.parse(disk.draftsByTaskId.one)).toEqual({
+			...current,
+			autoReviewEnabled: false,
+			autoReviewMode: "commit",
+		});
+		expect(oldDraft.parse(disk.supersededDraftCopies[0].draft)).toEqual({
+			...older,
+			autoReviewEnabled: false,
+			autoReviewMode: "commit",
+		});
+		expect(await readWorkspaceTaskEditDraftsSnapshot(WORKSPACE_ID)).toEqual(snapshot);
+		expect(snapshot.draftsByTaskId.one).not.toHaveProperty("autoReviewEnabled");
+	});
 	it("写入后可读回", async () => {
 		const draft = createDraft({ taskId: "task-1", prompt: "存下来的", savedAt: 42 });
 		await mutateWorkspaceTaskEditDrafts(WORKSPACE_ID, { kind: "save_task_edit_draft", draft });
