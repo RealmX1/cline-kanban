@@ -135,8 +135,6 @@ export async function applyKanbanCliTaskBoardMutation(
 						ompAgentSessionTransportForNewTasks: fieldValues.ompAgentSessionTransportForNewTasks,
 						workspaceDefaultAgentIdForNewTasks: fieldValues.workspaceDefaultAgentIdForNewTasks,
 						taskAgentPermissionMode: fieldValues.taskAgentPermissionMode,
-						autoReviewEnabled: fieldValues.autoReviewEnabled,
-						autoReviewMode: fieldValues.autoReviewMode,
 						agentId: fieldValues.agentId,
 						taskAgentSessionInitialization: fieldValues.taskAgentSessionInitialization,
 						baseRef: fieldValues.baseRef,

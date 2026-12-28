@@ -18,8 +18,6 @@ function createTask(taskId: string, overrides: Partial<BoardCard> = {}): BoardCa
 		title: `Task ${taskId}`,
 		prompt: `Prompt ${taskId}`,
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		baseRef: "main",
 		createdAt: 1,
 		updatedAt: 1,

@@ -1,5 +1,6 @@
 import { TRPCClientError } from "@trpc/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey } from "@/state/task-editor-peer-kanban-instance-creation-idempotency-key";
 
 const client = vi.hoisted(() => ({
 	workspace: {
@@ -28,6 +29,64 @@ afterEach(() => {
 });
 
 describe("在另一台设备的项目里建卡（浏览器侧）", () => {
+	it.each([false, true])("重试升级前未确认建卡按原键查回，不重发旧设置 enabled=%s", async (enabled) => {
+		const project = `bbbbbbbbbbbb~retry${String(enabled)}`;
+		const prefix = { prompt: "旧卡", baseRef: "main", startInPlanMode: true };
+		const legacy = {
+			...prefix,
+			autoReviewEnabled: enabled,
+			autoReviewMode: enabled ? ("pr" as const) : ("commit" as const),
+			agentId: "codex" as const,
+		};
+		const previous = reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(project, legacy);
+		const requested = { ...prefix, agentId: "codex" as const };
+		const key = reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(project, requested);
+		expect(key).toEqual({ ...previous, legacyFingerprint: true });
+		client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus.query.mockResolvedValueOnce({
+			found: true,
+			taskId: "old01",
+			createdBacklogTaskCard: null,
+			taskIncarnationCreatedAtEpochMs: 1,
+		});
+		await expect(
+			createBacklogTaskCardOnOwningPeerKanbanInstance(project, { ...key, requested }),
+		).resolves.toMatchObject({ taskId: "old01" });
+		expect(client.workspace.createBacklogTaskCardForPeerInstance.mutate).not.toHaveBeenCalled();
+	});
+	it("旧键未查到结果时保留原键，绝不重投", async () => {
+		const project = "bbbbbbbbbbbb~unconfirmed";
+		const legacy = { ...request.requested, autoReviewEnabled: false, autoReviewMode: "commit" as const };
+		const key = reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(project, legacy);
+		client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus.query.mockResolvedValue({ found: false });
+		const retry = () => reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(project, request.requested);
+		await expect(
+			createBacklogTaskCardOnOwningPeerKanbanInstance(project, { ...retry(), requested: request.requested }),
+		).rejects.toThrow("未重新提交");
+		expect(retry().idempotencyKey).toBe(key.idempotencyKey);
+		expect(client.workspace.createBacklogTaskCardForPeerInstance.mutate).not.toHaveBeenCalled();
+	});
+	it("多份旧请求无法唯一匹配时停止，保留原键供人工核对", () => {
+		const project = "bbbbbbbbbbbb~ambiguous";
+		const old = [true, false].map((enabled) => ({
+			...request.requested,
+			autoReviewEnabled: enabled,
+			autoReviewMode: "pr" as const,
+		}));
+		const slot = "task-editor-pending-peer-instance-creation:bbbbbbbbbbbb~ambiguous:default";
+		// 用两次独立的旧提交构造同槽的两条记录，避免新版匹配逻辑提前合并它们。
+		const entries = old.flatMap((input) => {
+			localStorage.removeItem(slot);
+			reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(project, input);
+			return JSON.parse(localStorage.getItem(slot) ?? "[]") as unknown[];
+		});
+		expect(entries).toHaveLength(2);
+		const original = JSON.stringify(entries);
+		localStorage.setItem(slot, original);
+		expect(() => reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(project, request.requested)).toThrow(
+			"多份旧建卡请求",
+		);
+		expect(localStorage.getItem(slot)).toBe(original);
+	});
 	it("结果未确认时先按原键查：查到就是那张卡，不再发第二次", async () => {
 		client.workspace.createBacklogTaskCardForPeerInstance.mutate.mockRejectedValueOnce(
 			trpcErrorWithCode("BAD_GATEWAY"),

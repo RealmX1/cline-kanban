@@ -111,10 +111,6 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		(editing ? controller.setEditTaskConversationMode : controller.setNewTaskConversationMode)?.(
 			props.taskConversationMode,
 		);
-		(editing ? controller.setEditTaskAutoReviewEnabled : controller.setNewTaskAutoReviewEnabled)?.(
-			props.autoReviewEnabled,
-		);
-		(editing ? controller.setEditTaskAutoReviewMode : controller.setNewTaskAutoReviewMode)?.(props.autoReviewMode);
 		(editing ? controller.setEditTaskBranchRef : controller.setNewTaskBranchRef)?.(props.branchRef);
 		(editing ? controller.setEditTaskWorktreeMode : controller.setNewTaskWorktreeMode)?.(props.worktreeMode);
 		(editing ? controller.setEditTaskAgentId : controller.setNewTaskAgentId)?.(props.agentId);
@@ -236,12 +232,6 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 			onTaskConversationModeChange={
 				editing ? controller.setEditTaskConversationMode : controller.setNewTaskConversationMode
 			}
-			autoReviewEnabled={editing ? controller.editTaskAutoReviewEnabled : controller.newTaskAutoReviewEnabled}
-			onAutoReviewEnabledChange={
-				editing ? controller.setEditTaskAutoReviewEnabled : controller.setNewTaskAutoReviewEnabled
-			}
-			autoReviewMode={editing ? controller.editTaskAutoReviewMode : controller.newTaskAutoReviewMode}
-			onAutoReviewModeChange={editing ? controller.setEditTaskAutoReviewMode : controller.setNewTaskAutoReviewMode}
 			branchRef={editing ? controller.editTaskBranchRef : controller.newTaskBranchRef}
 			onBranchRefChange={editing ? controller.setEditTaskBranchRef : controller.setNewTaskBranchRef}
 			worktreeMode={editing ? controller.editTaskWorktreeMode : controller.newTaskWorktreeMode}

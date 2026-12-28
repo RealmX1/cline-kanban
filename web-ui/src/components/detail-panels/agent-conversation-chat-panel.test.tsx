@@ -1389,10 +1389,9 @@ describe("AgentConversationChatPanel", () => {
 		expect(onMoveToTrash).not.toHaveBeenCalled();
 	});
 
-	it("ACP 菜单保留合格 Git 操作，取消自动动作独立可见且不重建输入框", async () => {
+	it("ACP 菜单保留合格 Git 操作，不重建输入框", async () => {
 		const onCommit = vi.fn();
 		const onOpenPr = vi.fn();
-		const onCancelAutomaticAction = vi.fn();
 		setTaskWorkspaceSnapshot({
 			taskId: "task-1",
 			path: "/tmp/worktree",
@@ -1422,16 +1421,10 @@ describe("AgentConversationChatPanel", () => {
 					onOpenPr={onOpenPr}
 					onMoveToTrash={() => {}}
 					showMoveToTrash
-					onCancelAutomaticAction={onCancelAutomaticAction}
-					cancelAutomaticActionLabel="取消自动动作"
 				/>,
 			),
 		);
 		const composer = container.querySelector("textarea");
-		const cancelAutomaticAction = container.querySelector<HTMLButtonElement>('[aria-label="取消自动动作"]');
-		expect(cancelAutomaticAction).not.toBeNull();
-		await act(async () => cancelAutomaticAction!.click());
-		expect(onCancelAutomaticAction).toHaveBeenCalledTimes(1);
 		expect(container.querySelector("textarea")).toBe(composer);
 		for (const [label, callback] of [
 			["Commit", onCommit],
@@ -1446,33 +1439,6 @@ describe("AgentConversationChatPanel", () => {
 			expect(callback).toHaveBeenCalledTimes(1);
 			expect(container.querySelector("textarea")).toBe(composer);
 		}
-	});
-
-	it("ACP 仅有取消自动动作资格时仍保留默认入口和回调", async () => {
-		const onCancelAutomaticAction = vi.fn();
-		await act(async () =>
-			renderPanel(
-				root,
-				<AgentConversationChatPanel
-					taskId="task-1"
-					agentId="omp"
-					summary={createSummary("running", null, {
-						agentId: "omp",
-						sessionTransport: "acp_stdio_subprocess",
-					})}
-					onLoadMessages={async () => []}
-					taskColumnId="in_progress"
-					onCancelAutomaticAction={onCancelAutomaticAction}
-					cancelAutomaticActionLabel="取消自动动作"
-				/>,
-			),
-		);
-		const cancelAutomaticAction = container.querySelector<HTMLButtonElement>('[aria-label="取消自动动作"]');
-		expect(cancelAutomaticAction).not.toBeNull();
-		expect(container.querySelector('[aria-label="任务操作"]')).toBeNull();
-		expect(cancelAutomaticAction!.closest('[hidden], [role="menu"]')).toBeNull();
-		await act(async () => cancelAutomaticAction!.click());
-		expect(onCancelAutomaticAction).toHaveBeenCalledTimes(1);
 	});
 
 	it("shows only 结案任务 (no Validation) for validation-column cards", async () => {

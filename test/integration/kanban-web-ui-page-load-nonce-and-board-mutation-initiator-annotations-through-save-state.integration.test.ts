@@ -69,7 +69,7 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 			await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
 				board: createBoard({
 					backlog: [createCard("u0001", "edited by the user", 1_000)],
-					review: [createCard("r0002", "completed by auto review in PR mode", 2_000)],
+					review: [createCard("r0002", "existing Review card", 2_000)],
 				}),
 				sessions: {},
 			});
@@ -108,9 +108,7 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 					createCard("n0003", "created without an annotation", 3_000),
 				],
 				// 模拟旧页面同时提交过时的跨列位置和有效编辑。这里只构造协议标注，不假设自动审核会改标题。
-				validation: [
-					{ ...createCard("r0002", "completed by auto review in PR mode", 2_000), title: "updated PR title" },
-				],
+				validation: [{ ...createCard("r0002", "existing Review card", 2_000), title: "updated Review title" }],
 			});
 
 			// 1) runtime 不认识的 nonce（例如 runtime 重启过）：可重试错误，board 不写。
@@ -128,6 +126,20 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 				).runtime.issueKanbanWebUiPageLoadRequestOriginNonce();
 			expect(reacquired.kanbanWebUiPageLoadIssuedRequestOriginNonce).toMatch(/^[0-9a-f-]{36}$/u);
 
+			await expect(
+				createCallerWithWebUiPageLoadNonceStatus("verified").workspace.saveState({
+					board: nextBoard,
+					sessions: {},
+					expectedRevision: persisted.revision,
+					boardMutationInitiatorAnnotationsForTaskMutationEventCapture: [
+						{
+							taskId: "r0002",
+							annotatedBoardMutationKind: "task_card_moved_to_trash_column",
+							boardMutationInitiator: "web_ui_client_automation_auto_review_pull_request_mode_completion",
+						},
+					],
+				}),
+			).rejects.toThrow("自动评审已退役");
 			// 2) 带已签发 nonce 的整板保存：一次保存里三种发起方并存。
 			await createCallerWithWebUiPageLoadNonceStatus("verified").workspace.saveState({
 				board: nextBoard,
@@ -145,13 +157,13 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 						annotatedBoardMutationKind: "task_card_moved_between_non_trash_board_columns",
 						fromColumnId: "review",
 						toColumnId: "validation",
-						boardMutationInitiator: "web_ui_client_automation_auto_review_pull_request_mode_completion",
+						boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
 					},
 					{
 						taskId: "r0002",
 						annotatedBoardMutationKind: "task_card_field_value_changed",
 						changedCardFieldNames: ["title"],
-						boardMutationInitiator: "web_ui_client_automation_auto_review_pull_request_mode_completion",
+						boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
 					},
 				],
 			});
@@ -174,7 +186,7 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 						"task_card_field_value_changed",
 						{
 							kanbanActorKind: "kanban_web_ui_client_side_automation_with_verified_page_load_nonce",
-							boardMutationInitiator: "web_ui_client_automation_auto_review_pull_request_mode_completion",
+							boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
 						},
 					],
 					[
@@ -195,7 +207,7 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 			]);
 			const { board } = await loadWorkspaceState(repositoryPath);
 			expect(board.columns.find((c) => c.id === "review")?.cards).toMatchObject([
-				{ id: "r0002", title: "updated PR title" },
+				{ id: "r0002", title: "updated Review title" },
 			]);
 			expect(board.columns.find((c) => c.id === "validation")?.cards).toEqual([]);
 			// 标注只进账本，不随 board 落盘。

@@ -76,7 +76,7 @@ function Entrypoints({ workspaceId }: { workspaceId: string }) {
 			workspaceId={workspaceId} editorSessionWorkspaceId={workspaceId} prompt={card.prompt} onPromptChange={() => {}} images={[]} onImagesChange={() => {}}
 			onCreate={() => null} onCreateMultiple={() => []} startInPlanMode onStartInPlanModeChange={() => {}}
 			taskAgentPermissionMode="ask_for_every_tool_use" onTaskAgentPermissionModeChange={() => {}}
-			taskConversationMode="operational" onTaskConversationModeChange={() => {}} autoReviewEnabled={false} onAutoReviewEnabledChange={() => {}} autoReviewMode="commit" onAutoReviewModeChange={() => {}}
+			taskConversationMode="operational" onTaskConversationModeChange={() => {}}
 			branchRef="main" branchOptions={[{ value: "main", label: "main" }]} onBranchRefChange={() => {}} worktreeMode="branch" onWorktreeModeChange={() => {}}
 			agentId="codex" defaultAgentId="codex" agents={[]} onAgentIdChange={() => {}}
 		/>

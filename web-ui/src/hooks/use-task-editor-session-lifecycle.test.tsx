@@ -80,8 +80,6 @@ const originalTask: BoardCard = {
 	startInPlanMode: false,
 	taskAgentPermissionMode: "bypass_all_permission_prompts",
 	taskConversationMode: "operational",
-	autoReviewEnabled: false,
-	autoReviewMode: "commit",
 	worktreeMode: "branch",
 };
 function boardWithTask(task: BoardCard | null = originalTask): BoardData {
@@ -201,10 +199,6 @@ function SessionHarness({
 			}
 			taskConversationMode={editing ? editor.editTaskConversationMode : editor.newTaskConversationMode}
 			onTaskConversationModeChange={editing ? editor.setEditTaskConversationMode : editor.setNewTaskConversationMode}
-			autoReviewEnabled={editing ? editor.editTaskAutoReviewEnabled : editor.newTaskAutoReviewEnabled}
-			onAutoReviewEnabledChange={editing ? editor.setEditTaskAutoReviewEnabled : editor.setNewTaskAutoReviewEnabled}
-			autoReviewMode={editing ? editor.editTaskAutoReviewMode : editor.newTaskAutoReviewMode}
-			onAutoReviewModeChange={editing ? editor.setEditTaskAutoReviewMode : editor.setNewTaskAutoReviewMode}
 			workspaceId={editing ? editor.editTaskWorkspaceId : editor.taskCreationTargetWorkspaceId}
 			branchRef={editing ? editor.editTaskBranchRef : editor.newTaskBranchRef}
 			branchOptions={
@@ -367,8 +361,6 @@ describe("任务编辑会话的挂起、目标与迁移生命周期", () => {
 			latestEditor.setNewTaskStartInPlanMode(false);
 			latestEditor.setNewTaskAgentPermissionMode("ask_for_every_tool_use");
 			latestEditor.setNewTaskConversationMode("exploratory");
-			latestEditor.setNewTaskAutoReviewEnabled(true);
-			latestEditor.setNewTaskAutoReviewMode("pr");
 			latestEditor.setNewTaskWorktreeMode("inplace");
 			latestEditor.setNewTaskAgentId("codex");
 			latestEditor.setNewTaskAgentSessionInitialization({
@@ -397,8 +389,6 @@ describe("任务编辑会话的挂起、目标与迁移生命周期", () => {
 			newTaskStartInPlanMode: false,
 			newTaskAgentPermissionMode: "ask_for_every_tool_use",
 			newTaskConversationMode: "exploratory",
-			newTaskAutoReviewEnabled: true,
-			newTaskAutoReviewMode: "pr",
 			newTaskBranchRef: "master",
 			newTaskWorktreeMode: "inplace",
 			newTaskAgentId: "codex",
@@ -497,8 +487,6 @@ describe("任务编辑会话的挂起、目标与迁移生命周期", () => {
 						startInPlanMode: false,
 						taskConversationMode: "exploratory",
 						taskAgentPermissionMode: "bypass_all_permission_prompts",
-						autoReviewEnabled: false,
-						autoReviewMode: "commit",
 						branchRef: "main",
 						worktreeMode: "branch",
 						savedAt: 999,

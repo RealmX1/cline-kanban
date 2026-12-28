@@ -75,9 +75,8 @@ export interface TaskWorktreeGitMetadataProbeTarget {
 	taskId: string;
 	baseRef: string;
 	worktreeMode?: RuntimeTaskWorktreeMode;
-	// 卡片当前所在列与 auto-review 开关：决定兜底全量刷新走热档还是冷档。
+	// 卡片当前所在列：决定兜底全量刷新走热档还是冷档。
 	taskCardBoardColumnId: RuntimeBoardColumnId;
-	taskCardAutoReviewEnabled: boolean;
 }
 
 export interface CachedTaskWorkspaceMetadata {
@@ -115,7 +114,6 @@ function computeDeterministicFullRefreshJitterForIdleTaskWorktreeMs(taskId: stri
 /**
  * 一个 task worktree 当前该用的兜底全量刷新间隔。热档（10 秒）给可能有人正在改的 worktree：
  *   - 卡在 In Progress 列（agent 在跑）；
- *   - 卡在 Review 列且开了 auto-review（自动提交 / 自动 PR 要及时看到未提交改动）；
  *   - 最近一段时间内观察到过 worktree 变化。
  * 其余为冷档：60 秒 + 按 taskId 的确定性抖动。
  */
@@ -125,17 +123,11 @@ export function resolveGitMetadataFullRefreshIntervalForTaskWorktreeMs(input: {
 	nowMs: number;
 }): number {
 	const isTaskCardWithAgentPossiblyEditingWorktree = input.task.taskCardBoardColumnId === "in_progress";
-	const isAutoReviewTaskCardInReviewColumn =
-		input.task.taskCardBoardColumnId === "review" && input.task.taskCardAutoReviewEnabled;
 	const hasRecentlyObservedTaskWorktreeGitChange =
 		input.lastObservedTaskWorktreeGitChangeAtMs !== null &&
 		input.nowMs - input.lastObservedTaskWorktreeGitChangeAtMs <
 			TASK_WORKTREE_GIT_ACTIVITY_RECENCY_WINDOW_AFTER_LAST_OBSERVED_CHANGE_MS;
-	if (
-		isTaskCardWithAgentPossiblyEditingWorktree ||
-		isAutoReviewTaskCardInReviewColumn ||
-		hasRecentlyObservedTaskWorktreeGitChange
-	) {
+	if (isTaskCardWithAgentPossiblyEditingWorktree || hasRecentlyObservedTaskWorktreeGitChange) {
 		return GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_HOME_REPOSITORY_AND_ACTIVE_TASK_WORKTREE_MS;
 	}
 	return (

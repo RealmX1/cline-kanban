@@ -17,20 +17,11 @@ import {
 } from "@/stores/task-card-action-commands-in-flight-store";
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 
-// 看板入口（卡片按钮 / 服务端拒绝兜底 / 会话中断与自动 review 的自动流转）撞上 Post-Deploy Verification
+// 看板入口（卡片按钮 / 服务端拒绝兜底 / 会话中断流转）撞上 Post-Deploy Verification
 // 「结案」门禁时的行为。门禁唯一判据在服务端；这里钉住客户端预检与拒绝分流。
 
 const notifyErrorMock = vi.hoisted(() => vi.fn());
 const showAppToastMock = vi.hoisted(() => vi.fn());
-const capturedReviewAutoActionsOptions = vi.hoisted(() => ({
-	latest: null as null | {
-		requestMoveTaskToTrash: (
-			taskId: string,
-			fromColumnId: BoardColumnId,
-			options?: { skipWorkingChangeWarning?: boolean; boardMutationInitiator?: string },
-		) => Promise<void>;
-	},
-}));
 const moveTaskCardIntoDoneInWorkspaceMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/components/app-toaster", () => ({
@@ -48,11 +39,6 @@ vi.mock("@/runtime/task-card-action-query", () => ({
 	setTaskPinboardPinStateOfTaskCardInWorkspace: vi.fn(),
 	readTaskCardWithBoardColumnInWorkspace: vi.fn(),
 }));
-vi.mock("@/hooks/use-review-auto-actions", () => ({
-	useReviewAutoActions: (options: NonNullable<typeof capturedReviewAutoActionsOptions.latest>) => {
-		capturedReviewAutoActionsOptions.latest = options;
-	},
-}));
 
 const GATED_TASK_ID = "task-gated";
 
@@ -62,8 +48,6 @@ function createTask(taskId: string): BoardCard {
 		title: `Task ${taskId}`,
 		prompt: `Task ${taskId}`,
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		baseRef: "main",
 		createdAt: 1,
 		updatedAt: 1,
@@ -127,8 +111,6 @@ function succeedMoveIntoDone(): void {
 
 const NOOP_FETCH_TASK_WORKSPACE_INFO = async (): Promise<null> => null;
 const NOOP_SEND_TASK_SESSION_INPUT = async (): Promise<{ ok: boolean }> => ({ ok: true });
-const EMPTY_TASK_GIT_ACTION_LOADING_BY_TASK_ID = {};
-const NOOP_RUN_AUTO_REVIEW_GIT_ACTION = async (): Promise<boolean> => false;
 
 function HookHarness({
 	board,
@@ -162,8 +144,6 @@ function HookHarness({
 		sendTaskSessionInput: NOOP_SEND_TASK_SESSION_INPUT,
 		sendTaskChatMessage: NOOP_SEND_TASK_SESSION_INPUT,
 		readyForReviewNotificationsEnabled: false,
-		taskGitActionLoadingByTaskId: EMPTY_TASK_GIT_ACTION_LOADING_BY_TASK_ID,
-		runAutoReviewGitAction: NOOP_RUN_AUTO_REVIEW_GIT_ACTION,
 		postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck: activeGroup,
 		refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection: refreshPostDeployVerification,
 	});
@@ -186,7 +166,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 		showAppToastMock.mockReset();
 		moveTaskCardIntoDoneInWorkspaceMock.mockReset();
 		refreshPostDeployVerification.mockReset();
-		capturedReviewAutoActionsOptions.latest = null;
 		clearAllTaskCardActionCommandsInFlight();
 		resetPendingTaskCardCommandBoardOverlayStore();
 		succeedMoveIntoDone();
@@ -597,20 +576,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 			GATED_TASK_ID,
 		]);
 		expect(showAppToastMock).not.toHaveBeenCalled();
-	});
-
-	it("自动 review 完成后的自动结案：受门禁的卡不发起（不发命令）", async () => {
-		await renderHarness({
-			board: createBoardWithTaskInColumn(GATED_TASK_ID, "review"),
-			activeGroup: createActiveGroupWithTask(GATED_TASK_WITH_UNCHECKED_ITEM),
-		});
-		await act(async () => {
-			await capturedReviewAutoActionsOptions.latest?.requestMoveTaskToTrash(GATED_TASK_ID, "review", {
-				boardMutationInitiator: "web_ui_client_automation_auto_review_commit_mode_completion",
-			});
-		});
-		expect(moveTaskCardIntoDoneInWorkspaceMock).not.toHaveBeenCalled();
-		expect(showAppToastMock).toHaveBeenCalledTimes(1);
 	});
 
 	it.each([true, false])(

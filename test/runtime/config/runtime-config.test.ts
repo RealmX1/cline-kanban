@@ -680,15 +680,17 @@ describe.sequential("runtime-config auto agent selection", () => {
 			await withTemporaryEnv({ home: tempHome }, async () => {
 				const saved = await updateRuntimeConfig(tempProject, {
 					userInterfacePreferencesSharedAcrossBrowserOrigins: {
-						newTaskAutoReviewEnabled: true,
+						newPeerSessionStartInPlanMode: true,
 						workspaceOpenTargetPreferredApplicationId: "zed",
 						projectNumericSlotGroupAssignmentsBySlotNumber: { "3": "alpha" },
 						taskEditorSettingPresentationBySettingKey: { relations: "hidden" },
 					},
 				});
-				expect(saved.userInterfacePreferencesSharedAcrossBrowserOrigins.newTaskAutoReviewEnabled).toBe(true);
+				expect(saved.userInterfacePreferencesSharedAcrossBrowserOrigins.newPeerSessionStartInPlanMode).toBe(true);
 				// 这一组没传的字段必须仍是 null（尚未设定），而不是被填成某个默认值。
-				expect(saved.userInterfacePreferencesSharedAcrossBrowserOrigins.newTaskAutoReviewMode).toBeNull();
+				expect(
+					saved.userInterfacePreferencesSharedAcrossBrowserOrigins.taskCreateDialogPrimaryStartAction,
+				).toBeNull();
 
 				// 一次完全无关的更新不得顺手清掉这一组。
 				await updateRuntimeConfig(tempProject, { selectedAgentId: "codex" });
@@ -699,10 +701,8 @@ describe.sequential("runtime-config auto agent selection", () => {
 					taskConversationTranscriptDocumentVisibility: null,
 					taskConversationTranscriptKeepSubstantiveAnalysisInLevel0: null,
 					taskProjectAssignmentAutomaticAnalysisEnabled: null,
-					newPeerSessionStartInPlanMode: null,
 					newByTheWaySessionStartInPlanMode: null,
-					newTaskAutoReviewEnabled: true,
-					newTaskAutoReviewMode: null,
+					newPeerSessionStartInPlanMode: true,
 					taskCreateDialogPrimaryStartAction: null,
 					taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: {},
 					workspaceOpenTargetPreferredApplicationId: "zed",
@@ -776,7 +776,7 @@ describe.sequential("runtime-config auto agent selection", () => {
 				const otherProjectDirectory = join(isolatedProjectDirectory, "other-project");
 				mkdirSync(otherProjectDirectory);
 				await updateRuntimeConfig(otherProjectDirectory, {
-					userInterfacePreferencesSharedAcrossBrowserOrigins: { newTaskAutoReviewEnabled: true },
+					userInterfacePreferencesSharedAcrossBrowserOrigins: { newPeerSessionStartInPlanMode: true },
 				});
 				expect(
 					(await loadRuntimeConfig(otherProjectDirectory)).userInterfacePreferencesSharedAcrossBrowserOrigins

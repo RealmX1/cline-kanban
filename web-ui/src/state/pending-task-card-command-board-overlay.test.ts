@@ -181,7 +181,7 @@ describe("isPendingTaskCardCommandExpectedBoardEffectSatisfiedByBoard", () => {
 			taskId: "a",
 			expectedBoardEffect: {
 				pendingTaskCardCommandExpectedBoardEffectKind: "task_card_fields_patched",
-				taskCardFieldPatch: { title: "renamed", autoReviewEnabled: false },
+				taskCardFieldPatch: { title: "renamed", startInPlanMode: true },
 			},
 		};
 		expect(
@@ -192,7 +192,7 @@ describe("isPendingTaskCardCommandExpectedBoardEffectSatisfiedByBoard", () => {
 		).toBe(false);
 		expect(
 			isPendingTaskCardCommandExpectedBoardEffectSatisfiedByBoard(
-				board({ review: [card("a", { title: "renamed", autoReviewEnabled: false })] }),
+				board({ review: [card("a", { title: "renamed", startInPlanMode: true })] }),
 				renameEntry,
 			),
 		).toBe(true);

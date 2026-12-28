@@ -22,8 +22,6 @@ const card: BoardCard = {
 };
 const fetchTaskWorkspaceInfo = async () => null;
 const sendTaskInput = async () => ({ ok: true });
-const runAutoReviewGitAction = async () => false;
-const taskGitActionLoadingByTaskId = {};
 
 function CurrentProjectClosureHarness() {
 	const [board, setBoard] = useState(() => {
@@ -48,8 +46,6 @@ function CurrentProjectClosureHarness() {
 		sendTaskSessionInput: sendTaskInput,
 		sendTaskChatMessage: sendTaskInput,
 		readyForReviewNotificationsEnabled: false,
-		taskGitActionLoadingByTaskId,
-		runAutoReviewGitAction,
 	});
 	return (
 		<>

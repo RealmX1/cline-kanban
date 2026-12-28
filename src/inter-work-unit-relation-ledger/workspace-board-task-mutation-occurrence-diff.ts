@@ -175,6 +175,8 @@ export function diffWorkspaceBoardSnapshotsIntoTaskMutationOccurrences(
 			...Object.keys(nextEntry.fieldValueSha256ByFieldName),
 		]);
 		for (const fieldName of [...fieldNames].sort()) {
+			// 对账时旧快照仍可能含退役字段摘要。清理配置不构成用户编辑，不合成新事件。
+			if (fieldName === "autoReviewEnabled" || fieldName === "autoReviewMode") continue;
 			const fieldValueBeforeSha256 = previousEntry.fieldValueSha256ByFieldName[fieldName] ?? null;
 			const fieldValueAfterSha256 = nextEntry.fieldValueSha256ByFieldName[fieldName] ?? null;
 			if (fieldValueBeforeSha256 === fieldValueAfterSha256) {

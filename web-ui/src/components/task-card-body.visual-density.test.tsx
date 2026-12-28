@@ -34,8 +34,6 @@ function createCard(overrides: Partial<BoardCard> = {}): BoardCard {
 		updatedAt: NOW,
 		agentId: "claude",
 		pinnedToTaskPinboardAt: NOW - 60_000,
-		autoReviewEnabled: true,
-		autoReviewMode: "commit",
 		...overrides,
 	};
 }
@@ -82,7 +80,6 @@ function renderWithDensity(
 					card={createCard()}
 					columnId={columnId}
 					sessionSummary={createSummary()}
-					onCancelAutomaticAction={() => {}}
 					onUnpinFromTaskPinboard={() => {}}
 				/>
 			</TaskCardBodyVisualDensityProvider>,
@@ -101,7 +98,6 @@ function collectInformationItemsShown(host: HTMLElement): string[] {
 	if (host.querySelector("[data-task-card-corner-status-indicator=pinned]")) shown.push("pinned-marker");
 	if (host.querySelector("[data-task-directory]")) shown.push("directory");
 	if (host.textContent?.includes("Fix cache anchor for restored sessions")) shown.push("title");
-	if (host.textContent?.includes("Cancel")) shown.push("cancel-automatic-action");
 	return shown.sort();
 }
 
@@ -391,7 +387,6 @@ describe("TaskCardBody 的视觉密度", () => {
 		const compactItems = collectInformationItemsShown(renderWithDensity("compact_row_in_focus_view_left_column"));
 		expect(standardItems).toEqual([
 			"agent",
-			"cancel-automatic-action",
 			"created-at-pill",
 			"directory",
 			"pinned-marker",
@@ -401,7 +396,7 @@ describe("TaskCardBody 的视觉密度", () => {
 		expect(compactItems).toEqual(standardItems);
 	});
 
-	it("紧凑卡片共享摘要，取消自动动作在详情下方", () => {
+	it("紧凑卡片共享摘要且不显示旧自动操作", () => {
 		const host = renderWithDensity("compact_row_in_focus_view_left_column");
 		expect(host.querySelector(".-left-2")).toBeNull();
 		expect(host.querySelector(".kb-board-card-surface")?.className).not.toContain("border-border-bright");
@@ -417,7 +412,7 @@ describe("TaskCardBody 的视觉密度", () => {
 		const cancelButton = [...host.querySelectorAll("button")].find((button) =>
 			button.textContent?.includes("Cancel"),
 		);
-		expect(cancelButton?.className).toContain("text-accent");
+		expect(cancelButton).toBeUndefined();
 	});
 
 	it("标准卡片复用同一摘要，Agent 图标与标题同排", () => {

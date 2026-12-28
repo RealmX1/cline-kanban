@@ -29,6 +29,7 @@ import {
 	type RuntimeTaskLongRunningProgressSnapshotResponse,
 	runtimeAutomaticAgentFailureContinuationActionRequestSchema,
 } from "../core/api-contract";
+import { isIncompatibleGitAction, LEGACY_GIT_ACTION_MESSAGE } from "../core/retired-auto-review";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
 import { buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch } from "../core/task-card-field-patch-resolution";
 import {
@@ -657,15 +658,13 @@ async function persistResolvedTerminalAgentSessionModelOverrideSettingsOntoCard(
 					return { board: state.board, value: false, save: false };
 				}
 				// updateTask 里只有 terminalAgentModelOverrideSettings 之外的三态字段会「缺省即保留」；
-				// title / prompt / baseRef / startInPlanMode / autoReview* 不是三态，漏传就会被复位，
+				// title / prompt / baseRef / startInPlanMode 不是三态，漏传就会被复位，
 				// 故这几个必须从卡片原值显式回填。
 				const updated = updateTask(state.board, options.taskId, {
 					title: card.title,
 					prompt: card.prompt,
 					baseRef: card.baseRef,
 					startInPlanMode: card.startInPlanMode,
-					autoReviewEnabled: card.autoReviewEnabled === true,
-					autoReviewMode: card.autoReviewMode ?? "commit",
 					terminalAgentModelOverrideSettings: resolvedTerminalAgentModelOverrideSettings,
 				});
 				if (!updated.updated) {
@@ -5151,6 +5150,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
 					terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
 				};
+			if (isIncompatibleGitAction(input))
+				return {
+					ok: false,
+					summary: null,
+					error: LEGACY_GIT_ACTION_MESSAGE,
+					terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+				};
 			if (isRetiredRvfAutomaticMessageSource(input.source))
 				return {
 					ok: false,
@@ -6335,8 +6341,6 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 									baseRef: currentCard.baseRef,
 									startInPlanMode: currentCard.startInPlanMode,
 									taskAgentPermissionMode: currentCard.taskAgentPermissionMode,
-									autoReviewEnabled: currentCard.autoReviewEnabled === true,
-									autoReviewMode: currentCard.autoReviewMode ?? "commit",
 									ompAgentSessionTransport: body.targetSessionTransport,
 								});
 								if (!updated.updated) {

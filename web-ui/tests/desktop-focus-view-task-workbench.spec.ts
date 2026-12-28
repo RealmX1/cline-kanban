@@ -472,7 +472,7 @@ for (const width of [320, 360, 390, 599, 600, 768, 960]) {
 }
 
 for (const width of [320, 359, 360, 390]) {
-	test(`${width}px 返回看板与自动动作组合保留完整的手机导航及触控目标`, async ({ page }) => {
+	test(`${width}px 旧卡隐藏自动操作，保留完整的手机导航及触控目标`, async ({ page }) => {
 		await openWorkbench(page, width, 812, "compact&column=review&back_to_board&auto_review");
 		const header = page.locator("[data-mobile-focused-task-card-header]");
 		for (const button of await header.locator("button:visible").all()) {
@@ -488,22 +488,9 @@ for (const width of [320, 359, 360, 390]) {
 		if (width >= 360)
 			await expect(header.getByRole("button", { name: "展开资源占用明细", exact: true })).toBeVisible();
 		const cancelAutomaticAction = page.getByRole("button", { name: "Cancel Auto-commit", exact: true });
-		await expect(cancelAutomaticAction).toBeVisible();
-		const cancelBox = (await cancelAutomaticAction.boundingBox())!;
-		expect(cancelBox.width).toBeGreaterThanOrEqual(44);
-		expect(cancelBox.height).toBeGreaterThanOrEqual(44);
-		expect(cancelBox.x).toBeGreaterThanOrEqual(0);
-		expect(cancelBox.x + cancelBox.width).toBeLessThanOrEqual(width);
-		expect(cancelBox.y).toBeGreaterThanOrEqual(0);
-		expect(cancelBox.y + cancelBox.height).toBeLessThanOrEqual(812);
-		await cancelAutomaticAction.click();
-		expect(
-			await page.evaluate(() =>
-				(window as unknown as { readTaskActionInvocations: () => string[] }).readTaskActionInvocations(),
-			),
-		).toEqual(["cancel-automatic"]);
+		await expect(cancelAutomaticAction).toHaveCount(0);
 		await page.getByRole("button", { name: "展开下方按键栏", exact: true }).click();
-		await expect(cancelAutomaticAction).toBeVisible();
+		await expect(cancelAutomaticAction).toHaveCount(0);
 		await page.getByRole("button", { name: "收起下方按键栏", exact: true }).click();
 		await page.getByRole("button", { name: "终端工具与更多信息", exact: true }).click();
 		const tools = page.getByRole("dialog", { name: "终端工具与更多信息", exact: true });
@@ -518,25 +505,12 @@ for (const width of [320, 359, 360, 390]) {
 }
 
 for (const width of [320, 360]) {
-	test(`${width}px ACP 没有移列资格时默认保留取消自动动作`, async ({ page }) => {
+	test(`${width}px ACP 旧卡没有移列资格时不显示自动操作`, async ({ page }) => {
 		await openWorkbench(page, width, 812, "compact&acp&back_to_board&auto_review");
 		const cancelAutomaticAction = page.getByRole("button", { name: "Cancel Auto-commit", exact: true });
 		await expect(page.getByRole("button", { name: "任务操作", exact: true })).toHaveCount(0);
-		await expect(cancelAutomaticAction).toBeVisible();
-		const box = (await cancelAutomaticAction.boundingBox())!;
-		expect(box.width).toBeGreaterThanOrEqual(44);
-		expect(box.height).toBeGreaterThanOrEqual(44);
-		expect(box.x).toBeGreaterThanOrEqual(0);
-		expect(box.x + box.width).toBeLessThanOrEqual(width);
-		const composer = page.locator("textarea");
-		await expect(composer).toBeVisible();
-		expect(box.y + box.height).toBeLessThanOrEqual((await composer.boundingBox())!.y);
-		await cancelAutomaticAction.click();
-		expect(
-			await page.evaluate(() =>
-				(window as unknown as { readTaskActionInvocations: () => string[] }).readTaskActionInvocations(),
-			),
-		).toEqual(["cancel-automatic"]);
+		await expect(cancelAutomaticAction).toHaveCount(0);
+		await expect(page.locator("textarea")).toBeVisible();
 	});
 }
 
@@ -962,3 +936,22 @@ test("普通详情从后台核验打开旧正文，权威绑定出现时保留�
 	await expect(reader.getByText("权威绑定的正文")).toBeVisible();
 	expect(connections()).toBe(initialConnections);
 });
+
+for (const transport of ["terminal", "acp"]) {
+	test(`旧卡只保留手动 Git 快捷操作 · ${transport}`, async ({ page }) => {
+		await openWorkbench(page, 1080, 900, `column=review&auto_review&${transport}`);
+		await expect(page.getByRole("button", { name: /Cancel Auto-/ })).toHaveCount(0);
+		const readActions = () =>
+			page.evaluate(() =>
+				(window as unknown as { readTaskActionInvocations: () => string[] }).readTaskActionInvocations(),
+			);
+		expect(await readActions()).toEqual([]);
+		const menu = page.getByRole("button", { name: "任务操作", exact: true });
+		await menu.click();
+		await page.getByRole("menuitem", { name: "Commit", exact: true }).click();
+		await expect.poll(readActions).toEqual(["commit"]);
+		await menu.click();
+		await page.getByRole("menuitem", { name: "打开 PR", exact: true }).click();
+		await expect.poll(readActions).toEqual(["commit", "pr"]);
+	});
+}

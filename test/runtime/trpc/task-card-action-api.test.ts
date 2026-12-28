@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { runtimeTaskCardActionUpdateFieldValuesRequestSchema } from "../../../src/core/api-contract";
 import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system";
 
 // 保留真实 SQLite 互斥与 fsync，只把锁数据库绑定到 guarded runner 独占的测试目录。
@@ -1389,19 +1390,23 @@ describe("taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt �
 });
 
 describe("taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree", () => {
-	it("Remote-first 显式分支的自动评审不要求进入远端 main", async () => {
-		seedWorkspace(createBoard({ review: [createCard("release-task", { baseRef: "release/test" })] }));
-		const { api } = createApiForTest();
-		publicationMocks.publicMainRef.mockResolvedValueOnce("public-ref");
-		await api.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree(
-			WORKSPACE_SCOPE,
-			{
-				taskId: "release-task",
-				boardMutationInitiator: "web_ui_client_automation_auto_review_commit_mode_completion",
-			},
-			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+	it.each([
+		"web_ui_client_automation_auto_review_commit_mode_completion",
+		"web_ui_client_automation_auto_review_pull_request_mode_completion",
+	] as const)("拒绝旧网页的 %s，不归档、停会话或移动卡片", async (boardMutationInitiator) => {
+		seedWorkspace(
+			createBoard({ review: [createCard("release-task", { baseRef: "release/test", autoReviewEnabled: true })] }),
 		);
-		expect(readColumnTaskIds("trash")).toEqual(["release-task"]);
+		const { api, workspaceApi } = createApiForTest();
+		await expect(
+			api.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree(
+				WORKSPACE_SCOPE,
+				{ taskId: "release-task", boardMutationInitiator },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+			),
+		).rejects.toThrow("自动评审已退役");
+		expect(readColumnTaskIds("review")).toEqual(["release-task"]);
+		expect(workspaceApi.deleteWorktree).not.toHaveBeenCalled();
 	});
 	it("Remote-first 手动结案在归档与移动之前拒绝仍有待发布提交的任务", async () => {
 		seedWorkspace(createBoard({ review: [createCard("pending")] }));
@@ -2220,7 +2225,7 @@ describe("taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession",
 			resumedAgentSessionSummary: { taskId: "task-t" },
 			taskCardSnapshotAfterAction: {
 				boardColumnIdContainingTaskCard: "review",
-				taskCard: { autoReviewEnabled: false, autoReviewMode: "commit" },
+				taskCard: expect.not.objectContaining({ autoReviewEnabled: true }),
 			},
 		});
 	});
@@ -2252,7 +2257,7 @@ describe("taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession",
 		const reviewCardWhileRestoreIsPending = readBoard()
 			.columns.find((column) => column.id === "review")
 			?.cards.find((card) => card.id === "task-t");
-		expect(reviewCardWhileRestoreIsPending).toMatchObject({ autoReviewEnabled: false, autoReviewMode: "commit" });
+		expect(reviewCardWhileRestoreIsPending).not.toHaveProperty("autoReviewEnabled");
 
 		ensureWorktreeReleased.resolve();
 		const response = await restore;
@@ -2264,7 +2269,7 @@ describe("taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession",
 		]);
 	});
 
-	it("恢复失败移回 Done 时，自动 review 开关还原成恢复前的值（与浏览器旧路径失败时不动开关一致）", async () => {
+	it("恢复失败移回 Done 时，已退役配置不会复活（与浏览器旧路径失败时不动开关一致）", async () => {
 		seedWorkspace(createBoard({ trash: [createCard("task-t", { autoReviewEnabled: true, autoReviewMode: "pr" })] }));
 		const { api, runtimeApi } = createApiForTest();
 		runtimeApi.startTaskSession.mockResolvedValueOnce({ ok: false, summary: null, error: "no resumable session" });
@@ -2279,13 +2284,11 @@ describe("taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession",
 			taskCardRestoreFromDoneOutcome: "agent_session_resume_failed_so_task_card_was_moved_back_into_done",
 			taskCardSnapshotAfterAction: {
 				boardColumnIdContainingTaskCard: "trash",
-				taskCard: { autoReviewEnabled: true, autoReviewMode: "pr" },
 			},
 		});
+		expect(response.taskCardSnapshotAfterAction.taskCard).not.toHaveProperty("autoReviewEnabled");
 		expect(readBoard().columns.find((column) => column.id === "trash")?.cards[0]).toMatchObject({
 			id: "task-t",
-			autoReviewEnabled: true,
-			autoReviewMode: "pr",
 		});
 	});
 
@@ -3039,6 +3042,27 @@ describe("taskCardAction.updateTaskCardFieldValues", () => {
 		expect(harness.callOrder).toEqual(["boardWrite:kanban_cli_task_update"]);
 	});
 
+	it.each([
+		{
+			taskCardFieldUpdateInputKind: "three_state_task_card_field_value_patch",
+			taskCardFieldValuePatch: { autoReviewEnabled: false },
+		},
+		{
+			taskCardFieldUpdateInputKind: "kanban_cli_task_update_command_raw_arguments",
+			kanbanCliTaskCardFieldUpdateRawInput: { autoReviewMode: "pr" },
+		},
+	])("旧设置是唯一补丁时不刷新时间戳", async (taskCardFieldUpdate) => {
+		const original = createCard("task-r", { updatedAt: 42 });
+		seedWorkspace(createBoard({ review: [original] }));
+		const { api, broadcastRuntimeWorkspaceStateUpdated } = createApiForTest();
+		const result = await api.updateTaskCardFieldValues(
+			WORKSPACE_SCOPE,
+			runtimeTaskCardActionUpdateFieldValuesRequestSchema.parse({ taskId: "task-r", taskCardFieldUpdate }),
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+		);
+		expect(result.taskCardSnapshotAfterAction.taskCard.updatedAt).toBe(42);
+		expect(broadcastRuntimeWorkspaceStateUpdated).not.toHaveBeenCalled();
+	});
 	it("三态 patch：缺省保留、null 清除；改了会话初始化就一并清掉遗留 parentSessionId", async () => {
 		seedWorkspace(
 			createBoard({
@@ -3062,7 +3086,6 @@ describe("taskCardAction.updateTaskCardFieldValues", () => {
 				taskCardFieldUpdate: {
 					taskCardFieldUpdateInputKind: "three_state_task_card_field_value_patch",
 					taskCardFieldValuePatch: {
-						autoReviewEnabled: false,
 						taskAgentSessionInitialization: null,
 					},
 				},
@@ -3074,10 +3097,10 @@ describe("taskCardAction.updateTaskCardFieldValues", () => {
 		const updatedCard = response.taskCardSnapshotAfterAction.taskCard;
 		expect(updatedCard).toMatchObject({
 			agentId: "codex",
-			autoReviewEnabled: false,
-			autoReviewMode: "pr",
 			prompt: "prompt of task-r",
 		});
+		expect(updatedCard).not.toHaveProperty("autoReviewEnabled");
+		expect(updatedCard).not.toHaveProperty("autoReviewMode");
 		expect(updatedCard.clineSettings).toEqual({ providerId: "anthropic" });
 		expect(updatedCard.parentSessionId).toBeUndefined();
 		expect(updatedCard.taskAgentSessionInitialization).toBeUndefined();

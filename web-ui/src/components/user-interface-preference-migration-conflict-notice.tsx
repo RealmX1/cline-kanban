@@ -11,8 +11,6 @@ import { useUserInterfacePreferenceFieldsWhereServerAndBrowserDisagree } from "@
 
 // 契约字段名对用户没有意义，这里翻译成设置项在界面上的说法。
 const HUMAN_READABLE_LABEL_BY_PREFERENCE_FIELD_NAME: Record<string, string> = {
-	newTaskAutoReviewEnabled: "新任务的「自动评审」默认开关",
-	newTaskAutoReviewMode: "自动评审的收尾方式（提交 / PR）",
 	taskCreateDialogPrimaryStartAction: "新建任务对话框的主按钮动作",
 	workspaceOpenTargetPreferredApplicationId: "「在…中打开」的默认应用",
 	taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: "各终端 agent 上次选定的模型",

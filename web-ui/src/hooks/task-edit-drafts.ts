@@ -15,11 +15,9 @@ import type {
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 	RuntimeTaskWorktreeMode,
 } from "@/runtime/types";
-import type { BoardCard, TaskAutoReviewMode, TaskImage } from "@/types";
-import { resolveTaskAutoReviewMode } from "@/types";
+import type { BoardCard, TaskImage } from "@/types";
 
 // 与契约的 runtimeTaskEditDraftSchema 一一对应（store 就用那个 schema 校验磁盘/镜像数据）。
-// 这里保留一个本地 interface 只是为了让 web-ui 侧引用 TaskImage / TaskAutoReviewMode 这两个前端别名。
 export interface TaskEditDraft {
 	codexReasoningEffortOverride?: string;
 	taskTitleOverride?: string;
@@ -33,8 +31,6 @@ export interface TaskEditDraft {
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
 	taskAgentPermissionModeExplicitlySelected?: boolean;
 	startupFieldsBeforeEdit?: RuntimeTaskEditDraft["startupFieldsBeforeEdit"];
-	autoReviewEnabled: boolean;
-	autoReviewMode: TaskAutoReviewMode;
 	branchRef: string;
 	agentId?: RuntimeAgentId;
 	clineSettings?: RuntimeTaskClineSettings;
@@ -116,8 +112,6 @@ export function areTaskEditDraftFormValuesEqual(
 		Boolean(left.taskAgentPermissionModeExplicitlySelected) ===
 			Boolean(right.taskAgentPermissionModeExplicitlySelected) &&
 		left.codexReasoningEffortOverride === right.codexReasoningEffortOverride &&
-		left.autoReviewEnabled === right.autoReviewEnabled &&
-		left.autoReviewMode === right.autoReviewMode &&
 		left.branchRef === right.branchRef &&
 		(left.worktreeMode ?? "branch") === (right.worktreeMode ?? "branch") &&
 		left.agentId === right.agentId &&
@@ -244,8 +238,6 @@ export function isTaskEditDraftEqualToTask(draft: Omit<TaskEditDraft, "savedAt">
 			task.codexConfigurationPermissionSelectionSource === "profile"
 		) &&
 		draft.codexReasoningEffortOverride === task.codexReasoningEffortOverride &&
-		draft.autoReviewEnabled === (task.autoReviewEnabled === true) &&
-		draft.autoReviewMode === resolveTaskAutoReviewMode(task.autoReviewMode) &&
 		draft.branchRef === task.baseRef &&
 		draft.worktreeMode === (task.worktreeMode ?? "branch") &&
 		draft.agentId === task.agentId &&
