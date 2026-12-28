@@ -3,7 +3,7 @@ import { AgentConversationThinkingIndicator } from "@/components/detail-panels/a
 
 import { getRuntimeAgentCatalogEntry, resolveRuntimeAgentSessionTransportFromSummary } from "@runtime-agent-catalog";
 import { canAgentSessionTransportBeSwitched } from "@runtime-agent-session-transport-selection";
-import { BookmarkPlus, X } from "lucide-react";
+import { BookmarkPlus } from "lucide-react";
 import React, {
 	type ReactElement,
 	useCallback,
@@ -86,8 +86,6 @@ export interface AgentConversationChatPanelProps {
 	isMoveToTrashLoading?: boolean;
 	onMoveToValidation?: () => void;
 	isMoveToValidationLoading?: boolean;
-	onCancelAutomaticAction?: () => void;
-	cancelAutomaticActionLabel?: string | null;
 	showMoveToTrash?: boolean;
 	showMoveToValidation?: boolean;
 	// 由详情视图递增的「把键盘焦点接过去」请求信号，透传给 composer；key 不变就不重复抢焦。
@@ -139,8 +137,6 @@ export const AgentConversationChatPanel = React.forwardRef<
 		isMoveToTrashLoading = false,
 		onMoveToValidation,
 		isMoveToValidationLoading = false,
-		onCancelAutomaticAction,
-		cancelAutomaticActionLabel,
 		showMoveToTrash = false,
 		showMoveToValidation = false,
 		resolveConversationAnchor = null,
@@ -170,7 +166,6 @@ export const AgentConversationChatPanel = React.forwardRef<
 		showReviewActions,
 		showAgentProgressIndicator,
 		showActionFooter,
-		showCancelAutomaticAction,
 		handleSendText,
 		handleSendDraft,
 		handleCancelTurn,
@@ -188,8 +183,6 @@ export const AgentConversationChatPanel = React.forwardRef<
 		onOpenPr,
 		onMoveToTrash,
 		onMoveToValidation,
-		onCancelAutomaticAction,
-		cancelAutomaticActionLabel,
 		showMoveToTrash,
 		showMoveToValidation,
 	});
@@ -296,14 +289,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 			return;
 		}
 		container.scrollTop = container.scrollHeight;
-	}, [
-		isAutoScrollEnabled,
-		visibleMessages,
-		showAgentProgressIndicator,
-		showActionFooter,
-		showReviewActions,
-		showCancelAutomaticAction,
-	]);
+	}, [isAutoScrollEnabled, visibleMessages, showAgentProgressIndicator, showActionFooter, showReviewActions]);
 
 	useEffect(() => {
 		setComposerError(null);
@@ -463,20 +449,8 @@ export const AgentConversationChatPanel = React.forwardRef<
 					/>
 					{showAgentProgressIndicator ? <AgentConversationThinkingIndicator /> : null}
 				</div>
-				{!isReadOnly && (showActionFooter || showCancelAutomaticAction) ? (
+				{!isReadOnly && showActionFooter ? (
 					<div className="absolute bottom-[max(0.5rem,env(safe-area-inset-bottom))] right-[max(0.5rem,env(safe-area-inset-right))] z-20 flex flex-col items-end gap-1">
-						{showCancelAutomaticAction ? (
-							<button
-								type="button"
-								aria-label={cancelAutomaticActionLabel ?? undefined}
-								title={cancelAutomaticActionLabel ?? undefined}
-								onClick={onCancelAutomaticAction}
-								className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md border border-border-bright bg-surface-2/80 px-2 text-xs text-text-primary hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent max-[769px]:h-11 max-[769px]:w-11 max-[769px]:px-0"
-							>
-								<X size={16} />
-								<span className="max-[769px]:hidden">{cancelAutomaticActionLabel}</span>
-							</button>
-						) : null}
 						<TaskTerminalActionsMenu
 							key={JSON.stringify([workspaceId, taskId, taskColumnId, summary?.runtimeSessionIncarnationId])}
 							taskId={taskId}

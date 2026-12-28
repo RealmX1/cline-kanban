@@ -41,8 +41,6 @@ const interruptedSummary: RuntimeTaskSessionSummary = {
 };
 const fetchTaskWorkspaceInfo = async () => null;
 const sendTaskInput = async () => ({ ok: true });
-const runAutoReviewGitAction = async () => false;
-const taskGitActionLoadingByTaskId = {};
 
 function Harness() {
 	const [board, setBoard] = useState(() => {
@@ -70,8 +68,6 @@ function Harness() {
 		sendTaskSessionInput: sendTaskInput,
 		sendTaskChatMessage: sendTaskInput,
 		readyForReviewNotificationsEnabled: false,
-		taskGitActionLoadingByTaskId,
-		runAutoReviewGitAction,
 	});
 	return (
 		<main className="min-h-dvh bg-surface-0 p-4 text-text-primary">

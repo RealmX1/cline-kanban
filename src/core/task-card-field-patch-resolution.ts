@@ -154,8 +154,6 @@ export function buildRuntimeUpdateTaskInputFromKanbanCliTaskCardFieldUpdateRawIn
 		startInPlanMode: rawInput.startInPlanMode ?? currentTaskCard.startInPlanMode,
 		taskAgentPermissionMode: rawInput.taskAgentPermissionMode,
 		codexReasoningEffortOverride: rawInput.codexReasoningEffortOverride,
-		autoReviewEnabled: rawInput.autoReviewEnabled ?? currentTaskCard.autoReviewEnabled === true,
-		autoReviewMode: rawInput.autoReviewMode ?? currentTaskCard.autoReviewMode ?? "commit",
 		agentId: rawInput.agentId,
 		taskAgentSessionInitialization: nextTaskAgentSessionInitialization,
 		parentSessionId: rawInput.parentSessionId,
@@ -165,7 +163,7 @@ export function buildRuntimeUpdateTaskInputFromKanbanCliTaskCardFieldUpdateRawIn
 }
 
 // 三态 patch 与卡片**最新**现值合并成 updateTask 的完整输入（规则见 api-contract 的 runtimeTaskCardFieldValuePatchSchema）。
-// updateTask 里 title / prompt / startInPlanMode / autoReview* / baseRef 不是三态字段（漏传即复位），所以这里一律从现值回填；
+// updateTask 里 title / prompt / startInPlanMode / baseRef 不是三态字段（漏传即复位），所以这里一律从现值回填；
 // 其余字段 updateTask 本身就按「undefined 保留、null 清除」处理，原样下传。
 export function buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch(
 	currentTaskCard: RuntimeBoardCard,
@@ -182,8 +180,6 @@ export function buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch
 		startInPlanMode: patch.startInPlanMode ?? currentTaskCard.startInPlanMode,
 		taskAgentPermissionMode: patch.taskAgentPermissionMode,
 		codexReasoningEffortOverride: patch.codexReasoningEffortOverride,
-		autoReviewEnabled: patch.autoReviewEnabled ?? currentTaskCard.autoReviewEnabled === true,
-		autoReviewMode: patch.autoReviewMode ?? currentTaskCard.autoReviewMode ?? "commit",
 		// updateTask 的 images 只有两态（undefined 保留 / 数组覆盖，空数组 = 清空），null 折成空数组。
 		images: patch.images === undefined ? undefined : (patch.images ?? []),
 		taskCommentEntries: patch.taskCommentEntries,

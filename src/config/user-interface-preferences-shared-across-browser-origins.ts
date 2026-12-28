@@ -21,8 +21,6 @@ export const USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHI
 		newByTheWaySessionStartInPlanMode: null,
 		taskProjectAssignmentAutomaticAnalysisEnabled: null,
 		taskEditorSettingPresentationBySettingKey: {},
-		newTaskAutoReviewEnabled: null,
-		newTaskAutoReviewMode: null,
 		taskCreateDialogPrimaryStartAction: null,
 		taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: {},
 		workspaceOpenTargetPreferredApplicationId: null,
@@ -83,8 +81,6 @@ export function normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins(
 		taskProjectAssignmentAutomaticAnalysisEnabled:
 			parseNullableField("taskProjectAssignmentAutomaticAnalysisEnabled") ?? null,
 		taskEditorSettingPresentationBySettingKey: parseNullableField("taskEditorSettingPresentationBySettingKey") ?? {},
-		newTaskAutoReviewEnabled: parseNullableField("newTaskAutoReviewEnabled"),
-		newTaskAutoReviewMode: parseNullableField("newTaskAutoReviewMode"),
 		taskCreateDialogPrimaryStartAction: parseNullableField("taskCreateDialogPrimaryStartAction"),
 		taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: normalizeStringKeyedStringRecord(
 			record.taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey,
@@ -113,8 +109,6 @@ export function hasNoUserInterfacePreferenceSharedAcrossBrowserOriginsSet(
 		preferences.newByTheWaySessionStartInPlanMode == null &&
 		preferences.taskProjectAssignmentAutomaticAnalysisEnabled == null &&
 		Object.keys(preferences.taskEditorSettingPresentationBySettingKey ?? {}).length === 0 &&
-		preferences.newTaskAutoReviewEnabled === null &&
-		preferences.newTaskAutoReviewMode === null &&
 		preferences.taskCreateDialogPrimaryStartAction === null &&
 		Object.keys(preferences.taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey).length === 0 &&
 		preferences.workspaceOpenTargetPreferredApplicationId === null &&
@@ -154,8 +148,6 @@ export function areUserInterfacePreferencesSharedAcrossBrowserOriginsEqual(
 			left.taskEditorSettingPresentationBySettingKey ?? {},
 			right.taskEditorSettingPresentationBySettingKey ?? {},
 		) &&
-		left.newTaskAutoReviewEnabled === right.newTaskAutoReviewEnabled &&
-		left.newTaskAutoReviewMode === right.newTaskAutoReviewMode &&
 		left.taskCreateDialogPrimaryStartAction === right.taskCreateDialogPrimaryStartAction &&
 		left.workspaceOpenTargetPreferredApplicationId === right.workspaceOpenTargetPreferredApplicationId &&
 		areStringKeyedStringRecordsEqual(
@@ -245,12 +237,6 @@ export function mergeUserInterfacePreferencesSharedAcrossBrowserOriginsUpdate(
 			...current.taskEditorSettingPresentationBySettingKey,
 			...updates?.taskEditorSettingPresentationBySettingKey,
 		},
-		newTaskAutoReviewEnabled:
-			updates?.newTaskAutoReviewEnabled === undefined
-				? current.newTaskAutoReviewEnabled
-				: updates.newTaskAutoReviewEnabled,
-		newTaskAutoReviewMode:
-			updates?.newTaskAutoReviewMode === undefined ? current.newTaskAutoReviewMode : updates.newTaskAutoReviewMode,
 		taskCreateDialogPrimaryStartAction:
 			updates?.taskCreateDialogPrimaryStartAction === undefined
 				? current.taskCreateDialogPrimaryStartAction

@@ -27,8 +27,6 @@ function createCard() {
 		title: "Review API changes",
 		prompt: "Review API changes",
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit" as const,
 		baseRef: "main",
 		createdAt: NOW - 60_000,
 		updatedAt: NOW,

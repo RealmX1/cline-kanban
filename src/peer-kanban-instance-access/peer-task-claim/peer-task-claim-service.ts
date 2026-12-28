@@ -251,8 +251,6 @@ const PORTABLE_TASK_CARD_FIELD_NAMES = [
 	"codexReasoningEffortOverride",
 	"codexReasoningEffortFollowsNativeConfiguration",
 	"codexConfigurationPermissionSelectionSource",
-	"autoReviewEnabled",
-	"autoReviewMode",
 	"images",
 	"taskCommentEntries",
 	"taskStickerEntries",

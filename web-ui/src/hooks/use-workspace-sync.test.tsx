@@ -36,8 +36,6 @@ function createBoard(taskId: string): BoardData {
 						title: `Prompt ${taskId}`,
 						prompt: `Prompt ${taskId}`,
 						startInPlanMode: false,
-						autoReviewEnabled: false,
-						autoReviewMode: "commit",
 						baseRef: "main",
 						createdAt: 1,
 						updatedAt: 1,

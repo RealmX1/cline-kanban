@@ -60,8 +60,6 @@ export const USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHI
 		taskEditorSettingPresentationBySettingKey: {},
 		newPeerSessionStartInPlanMode: null,
 		newByTheWaySessionStartInPlanMode: null,
-		newTaskAutoReviewEnabled: null,
-		newTaskAutoReviewMode: null,
 		taskCreateDialogPrimaryStartAction: null,
 		taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: {},
 		workspaceOpenTargetPreferredApplicationId: null,
@@ -144,17 +142,6 @@ const BROWSER_LOCAL_STORAGE_MIRROR_POLICY_BY_PREFERENCE_FIELD: Record<
 		PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
 	newPeerSessionStartInPlanMode: PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
 	newByTheWaySessionStartInPlanMode: PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
-	newTaskAutoReviewEnabled: defineMirrorCodec<"newTaskAutoReviewEnabled">({
-		localStorageMirrorKey: LocalStorageKey.TaskAutoReviewEnabled,
-		// 升级前是 useBooleanLocalStorageValue：serializer 为 String(value)、deserializer 为 value === "true"。
-		readFromMirrorText: (mirrorText) => (mirrorText === "true" ? true : mirrorText === "false" ? false : null),
-		writeToMirrorText: (value) => (value === null ? null : String(value)),
-	}),
-	newTaskAutoReviewMode: defineMirrorCodec<"newTaskAutoReviewMode">({
-		localStorageMirrorKey: LocalStorageKey.TaskAutoReviewMode,
-		readFromMirrorText: (mirrorText) => (mirrorText === "commit" || mirrorText === "pr" ? mirrorText : null),
-		writeToMirrorText: (value) => value,
-	}),
 	taskCreateDialogPrimaryStartAction: defineMirrorCodec<"taskCreateDialogPrimaryStartAction">({
 		localStorageMirrorKey: LocalStorageKey.TaskCreatePrimaryStartAction,
 		readFromMirrorText: (mirrorText) =>
@@ -216,8 +203,6 @@ function readFieldFromBrowserLocalStorageMirror<TFieldName extends UserInterface
 
 export function readAllUserInterfacePreferenceValuesFromBrowserLocalStorage(): UserInterfacePreferenceValuesReadFromBrowserLocalStorage {
 	return {
-		newTaskAutoReviewEnabled: readFieldFromBrowserLocalStorageMirror("newTaskAutoReviewEnabled"),
-		newTaskAutoReviewMode: readFieldFromBrowserLocalStorageMirror("newTaskAutoReviewMode"),
 		taskCreateDialogPrimaryStartAction: readFieldFromBrowserLocalStorageMirror("taskCreateDialogPrimaryStartAction"),
 		workspaceOpenTargetPreferredApplicationId: readFieldFromBrowserLocalStorageMirror(
 			"workspaceOpenTargetPreferredApplicationId",

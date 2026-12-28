@@ -11,8 +11,6 @@ export enum LocalStorageKey {
 	DailyWorkProgressTokenUsageHeatmapMeasure = "kanban.daily-work-progress-token-usage-heatmap-measure.v1",
 	DailyWorkProgressTokenUsageWindow = "kanban.daily-work-progress-token-usage-window.v1",
 	DailyWorkProgressTokenUsageDeviceScope = "kanban.daily-work-progress-token-usage-device-scope.v1",
-	TaskAutoReviewEnabled = "kanban.task-auto-review-enabled",
-	TaskAutoReviewMode = "kanban.task-auto-review-mode",
 	TaskEditDrafts = "kanban.task-edit-drafts.v1",
 	AgentRaisedPendingUserDecisionAnswerDrafts = "kanban.agent-raised-pending-user-decision-answer-drafts.v1",
 	TaskCreateTerminalAgentModelSelections = "kanban.task-create-terminal-agent-model-selections.v1",

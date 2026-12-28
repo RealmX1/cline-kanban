@@ -30,7 +30,6 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 	initiatives,
 	onSetTaskInitiative,
 	onSetTaskShelvingState,
-	onCancelAutomaticTaskAction,
 	moveToTrashLoadingById,
 	moveToReviewLoadingById,
 }: {
@@ -54,7 +53,6 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 	| "initiatives"
 	| "onSetTaskInitiative"
 	| "onSetTaskShelvingState"
-	| "onCancelAutomaticTaskAction"
 	| "moveToTrashLoadingById"
 	| "moveToReviewLoadingById"
 >): CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion | null {
@@ -80,7 +78,6 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 							initiatives,
 							onSetTaskInitiative,
 							onSetTaskShelvingState,
-							onCancelAutomaticTaskAction,
 							moveToTrashLoadingById,
 							moveToReviewLoadingById,
 						},
@@ -93,7 +90,6 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 			isDisplayedBoardHydratedForCurrentProject,
 			moveToTrashLoadingById,
 			moveToReviewLoadingById,
-			onCancelAutomaticTaskAction,
 			onDeleteTask,
 			onEditTask,
 			onMoveToReviewTask,

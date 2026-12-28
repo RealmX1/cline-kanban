@@ -16,12 +16,10 @@ import {
 	resolvePostDeployVerificationDoneEntryGateRejectionHandlingForMoveIntoDone,
 } from "@/components/post-deploy-verification/post-deploy-verification-done-entry-gate-precheck";
 import type { TaskPinboardPinReasonDialogRequest } from "@/components/task-pinboard-pin-reason-dialog";
-import type { TaskGitAction } from "@/git-actions/build-task-git-action-prompt";
 import {
 	type PostDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone,
 	usePostDeployVerificationDoneEntryClosureDialogForBoardMovesIntoDone,
 } from "@/hooks/use-post-deploy-verification-done-entry-closure-dialog-for-board-moves-into-done";
-import { useReviewAutoActions } from "@/hooks/use-review-auto-actions";
 import {
 	type TaskCommentBeforeMoveIntoDoneController,
 	useTaskCommentBeforeMoveIntoDone,
@@ -33,7 +31,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskWorkspaceInfoResponse,
 } from "@/runtime/types";
-import { disableTaskAutoReview, findCardSelection, getTaskColumnId } from "@/state/board-state";
+import { findCardSelection, getTaskColumnId } from "@/state/board-state";
 import { waitForNewTaskCardPersistedByRuntimeBeforeAgentSessionStart } from "@/state/new-backlog-task-cards-awaiting-runtime-persistence-before-agent-session-start";
 import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import {
@@ -46,7 +44,6 @@ import {
 	setTaskInitiativeMembershipOfTaskCardThroughRuntime,
 	setTaskPinboardPinStateOfTaskCardThroughRuntime,
 	startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime,
-	updateTaskCardFieldValuesThroughRuntime,
 } from "@/state/task-card-action-commands-for-any-workspace";
 import { beginTaskAgentSessionStartRequestInFlight } from "@/stores/task-agent-session-start-request-in-flight-store";
 import { clearTaskWorkspaceInfo, setTaskWorkspaceInfo } from "@/stores/workspace-metadata-store";
@@ -64,11 +61,6 @@ import {
 	requestBrowserNotificationPermission,
 } from "@/utils/notification-permission";
 import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
-
-interface TaskGitActionLoadingStateLike {
-	commitSource: string | null;
-	prSource: string | null;
-}
 
 interface SelectedBoardCard {
 	card: BoardCard;
@@ -94,8 +86,6 @@ interface UseBoardInteractionsInput {
 	sendTaskSessionInput: UseTaskSessionsResult["sendTaskSessionInput"];
 	sendTaskChatMessage: UseTaskSessionsResult["sendTaskChatMessage"];
 	readyForReviewNotificationsEnabled: boolean;
-	taskGitActionLoadingByTaskId: Record<string, TaskGitActionLoadingStateLike>;
-	runAutoReviewGitAction: (taskId: string, action: TaskGitAction) => Promise<boolean>;
 	// 统一任务视图的「移入 Validation 后跳到同分区邻项」：操作前捕获，成功后调用；null = 不跳。
 	captureSameSectionNeighborFocusNavigationAfterValidationMove?: (taskId: string) => (() => void) | null;
 	// Post-Deploy Verification「结案」门禁的客户端预检数据：当前项目的活跃部署组（App 持有的唯一
@@ -150,7 +140,6 @@ export interface UseBoardInteractionsResult {
 	handleCancelDeleteTask: () => void;
 	handleConfirmDeleteTask: () => void;
 	deleteTaskTarget: BoardCard | null;
-	handleCancelAutomaticTaskAction: (taskId: string) => void;
 	// Task Pinboard：点 pin → 打开原因对话框；确认后才真正写盘。unpin 不经对话框，直接生效。
 	handleRequestPinTaskToTaskPinboard: (taskId: string) => void;
 	handleRequestEditTaskPinboardPinReason: (taskId: string) => void;
@@ -182,8 +171,6 @@ export function useBoardInteractions({
 	sendTaskSessionInput,
 	sendTaskChatMessage,
 	readyForReviewNotificationsEnabled,
-	taskGitActionLoadingByTaskId,
-	runAutoReviewGitAction,
 	captureSameSectionNeighborFocusNavigationAfterValidationMove,
 	postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck = null,
 	refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection,
@@ -525,40 +512,8 @@ export function useBoardInteractions({
 		],
 	);
 
-	// 自动 review 完成后的自动结案：受 PDV 门禁（有未勾项）的卡不发起，只提示一次；
-	// 自动 review 每次只尝试一次（见 use-review-auto-actions 的在途登记），因此不会重试刷屏。
-	const requestMoveTaskToTrashSkippingPostDeployVerificationGatedTaskCards = useCallback(
-		async (
-			taskId: string,
-			fromColumnId: BoardColumnId,
-			options?: { skipWorkingChangeWarning?: boolean; boardMutationInitiator?: WebUiBoardMutationInitiator },
-		): Promise<void> => {
-			if (
-				doesPostDeployVerificationDoneEntryGateRequireClosureReasonsForTask(
-					latestBoardInteractionStateRef.current
-						.postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck,
-					taskId,
-				)
-			) {
-				showOneTimeNoticeForAutomationSkippingPostDeployVerificationGatedTaskCard(taskId);
-				return;
-			}
-			await requestMoveTaskToTrash(taskId, fromColumnId, options);
-		},
-		[requestMoveTaskToTrash, showOneTimeNoticeForAutomationSkippingPostDeployVerificationGatedTaskCard],
-	);
-
-	useReviewAutoActions({
-		board,
-		sessions,
-		taskGitActionLoadingByTaskId,
-		runAutoReviewGitAction,
-		requestMoveTaskToTrash: requestMoveTaskToTrashSkippingPostDeployVerificationGatedTaskCards,
-		resetKey: currentProjectId,
-	});
-
 	// 从 Done 恢复走 taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession：服务端移回 review → ensure
-	// worktree → 续跑会话，任一步失败把卡移回 Done（浏览器不再自己撤回乐观移列），成功后关掉自动 review 动作。
+	// worktree → 续跑会话，任一步失败把卡移回 Done（浏览器不再自己撤回乐观移列）。
 	const restoreTaskCardFromDoneInCurrentProject = useCallback(
 		async (taskId: string, options?: { insertAtIndexWithinReviewBoardColumn?: number }): Promise<void> => {
 			if (!currentProjectId) {
@@ -1294,27 +1249,6 @@ export function useBoardInteractions({
 		setSelectedTaskId,
 	]);
 
-	const handleCancelAutomaticTaskAction = useCallback(
-		(taskId: string) => {
-			const { board } = latestBoardInteractionStateRef.current;
-			if (!currentProjectId || findCardSelection(board, taskId)?.card.autoReviewEnabled !== true) {
-				return;
-			}
-			void updateTaskCardFieldValuesThroughRuntime({
-				workspaceId: currentProjectId,
-				taskId,
-				taskCardFieldValuePatch: { autoReviewEnabled: false },
-				currentProjectBoardForOptimisticOverlay: board,
-				optimisticBoardTransformation: (currentBoard) => disableTaskAutoReview(currentBoard, taskId),
-			}).then((result) => {
-				if (result.taskCardActionCommandExecutionOutcome === "command_failed") {
-					notifyError(`Could not cancel the automatic action: ${result.commandFailureMessage}`);
-				}
-			});
-		},
-		[currentProjectId],
-	);
-
 	const openTaskPinboardPinReasonDialog = useCallback(
 		(taskId: string, isEditingExistingPin: boolean) => {
 			const { board } = latestBoardInteractionStateRef.current;
@@ -1452,7 +1386,6 @@ export function useBoardInteractions({
 		handleCancelDeleteTask,
 		handleConfirmDeleteTask,
 		deleteTaskTarget,
-		handleCancelAutomaticTaskAction,
 		handleRequestPinTaskToTaskPinboard,
 		handleRequestEditTaskPinboardPinReason,
 		handleCancelTaskPinboardPinReason,

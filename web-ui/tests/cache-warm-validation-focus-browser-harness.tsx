@@ -94,7 +94,7 @@ function Harness() {
 		board, setBoard: setBoardA, sessions, setSessions, selectedCard: null, selectedTaskId, currentProjectId,
 		setSelectedTaskId, setIsGitHistoryOpen: setGitHistoryOpen,
 		fetchTaskWorkspaceInfo: async () => null, sendTaskSessionInput: async () => ({ ok: true }),
-		readyForReviewNotificationsEnabled: false, taskGitActionLoadingByTaskId: {}, runAutoReviewGitAction: async () => false,
+		readyForReviewNotificationsEnabled: false,
 		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 	});
 	const { crossProjectRecentlyActiveTaskSwitcherHost: host } = useCrossProjectRecentlyActiveTaskSwitcherHost({

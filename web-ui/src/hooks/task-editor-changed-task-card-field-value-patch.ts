@@ -8,7 +8,7 @@ import type {
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 	RuntimeTaskWorktreeMode,
 } from "@/runtime/types";
-import type { BoardCard, TaskAutoReviewMode, TaskImage } from "@/types";
+import type { BoardCard, TaskImage } from "@/types";
 
 // 编辑对话框点保存时，表单里的全部字段值（baseRef 已按默认分支补齐、prompt 已 trim）。
 export interface TaskEditorSubmittedTaskCardFieldValues {
@@ -23,8 +23,6 @@ export interface TaskEditorSubmittedTaskCardFieldValues {
 	// 旧 profile 占位值与表单显示的档位可以相同。用户再次点选该档位时，保存必须把它写成任务的显式权限。
 	taskAgentPermissionModeExplicitlySelected?: boolean;
 	taskConversationMode: RuntimeTaskConversationMode;
-	autoReviewEnabled: boolean;
-	autoReviewMode: TaskAutoReviewMode;
 	baseRef: string;
 	worktreeMode: RuntimeTaskWorktreeMode;
 	agentId: RuntimeAgentId | undefined;
@@ -44,7 +42,7 @@ function areOptionalStructuredFieldValuesEqual(left: unknown, right: unknown): b
  * 不进 patch，服务端在锁内保留别人的新值；以保存时的卡片为基准则会把编辑器里的旧值当作改动写回去。
  * 表单从草稿铺出来时，草稿与卡片不同的字段照样进 patch——那正是用户要保存的内容。
  *
- * 卡片上缺省、表单里补了默认值的字段（会话模式、自动 review、worktree 模式）与卡片「不同」，照发：
+ * 卡片上缺省、表单里补了默认值的字段（会话模式、worktree 模式）与卡片「不同」，照发：
  * 改动前浏览器整卡覆盖时也会把这些默认值写成显式值，这里保持同样的落盘结果。
  * 权限只有用户明确选择时才写入。名称同样与铺表单时的值比较；未修改时不发，保留服务端并发改名。
  */
@@ -85,12 +83,6 @@ export function buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEdi
 	}
 	if (submitted.taskConversationMode !== seed.taskConversationMode) {
 		patch.taskConversationMode = submitted.taskConversationMode;
-	}
-	if (submitted.autoReviewEnabled !== seed.autoReviewEnabled) {
-		patch.autoReviewEnabled = submitted.autoReviewEnabled;
-	}
-	if (submitted.autoReviewMode !== seed.autoReviewMode) {
-		patch.autoReviewMode = submitted.autoReviewMode;
 	}
 	if (submitted.baseRef !== seed.baseRef) {
 		patch.baseRef = submitted.baseRef;

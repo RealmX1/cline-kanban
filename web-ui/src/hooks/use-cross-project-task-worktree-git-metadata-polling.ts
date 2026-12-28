@@ -26,7 +26,7 @@ export interface TaskWorktreeGitMetadataPollCandidateInProject {
 }
 
 // 要轮询的条目：不在 Backlog（还没有 worktree）的全部条目，**含当前项目**。All projects 下状态流只探焦点任务
-//（与 auto-review 的 Review 列任务），当前项目其余行的 git 状态也得靠这里。
+//，当前项目其余行的 git 状态也得靠这里。
 export function selectCrossProjectTaskSwitcherEntriesNeedingWorktreeGitMetadataPoll(
 	entriesInProjects: readonly TaskWorktreeGitMetadataPollCandidateInProject[],
 ): Array<{ workspaceId: string; taskId: string }> {

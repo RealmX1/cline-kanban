@@ -1414,6 +1414,17 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			vi.spyOn(terminalManager, "submitTaskChatInputWhenReady").mockReturnValue(
 				createSummary({ ...persisted, sessionTransport: "pty_terminal" }),
 			);
+			const blocked = await api.sendTaskChatMessage(
+				workspaceScope,
+				{
+					taskId: persisted.taskId,
+					text: "commit",
+					deliveryOrigin: { messageType: "task_action", sourceLabel: "commit" },
+				},
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+			);
+			expect(blocked.error).toContain("刷新");
+			expect(startPty).not.toHaveBeenCalled();
 			const sent = await api.sendTaskChatMessage(
 				workspaceScope,
 				{ taskId: persisted.taskId, text: "按新通道继续" },
@@ -4927,8 +4938,8 @@ describe("createRuntimeApi resumed claude session model", () => {
 		expect(updatedCard?.prompt).toBe("Implement task");
 		expect(updatedCard?.baseRef).toBe("main");
 		expect(updatedCard?.startInPlanMode).toBe(true);
-		expect(updatedCard?.autoReviewEnabled).toBe(true);
-		expect(updatedCard?.autoReviewMode).toBe("pr");
+		expect(updatedCard?.autoReviewEnabled).toBeUndefined();
+		expect(updatedCard?.autoReviewMode).toBeUndefined();
 	});
 
 	it("keeps the card override when the transcript cannot answer", async () => {

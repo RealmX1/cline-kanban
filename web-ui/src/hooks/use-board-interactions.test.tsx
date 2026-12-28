@@ -1,7 +1,6 @@
 import { act, type Dispatch, type ReactElement, type SetStateAction, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import { useBoardInteractions } from "@/hooks/use-board-interactions";
 import type { UseTaskSessionsResult } from "@/hooks/use-task-sessions";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
@@ -15,6 +14,7 @@ import {
 } from "@/stores/pending-task-card-command-board-overlay-store";
 import { getTaskAgentSessionStartRequestInFlightPhase } from "@/stores/task-agent-session-start-request-in-flight-store";
 import { clearAllTaskCardActionCommandsInFlight } from "@/stores/task-card-action-commands-in-flight-store";
+import { resetWorkspaceMetadataStore, setTaskWorkspaceSnapshot } from "@/stores/workspace-metadata-store";
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 
 const notifyErrorMock = vi.hoisted(() => vi.fn());
@@ -132,18 +132,12 @@ vi.mock("@/state/new-backlog-task-cards-awaiting-runtime-persistence-before-agen
 	waitForNewTaskCardPersistedByRuntimeBeforeAgentSessionStart: waitForNewTaskCardPersistedByRuntimeMock,
 }));
 
-vi.mock("@/hooks/use-review-auto-actions", () => ({
-	useReviewAutoActions: () => ({}) as ReturnType<typeof useBoardInteractions>,
-}));
-
 function createTask(taskId: string, prompt: string, createdAt: number): BoardCard {
 	return {
 		id: taskId,
 		title: prompt,
 		prompt,
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		baseRef: "main",
 		createdAt,
 		updatedAt: createdAt,
@@ -223,7 +217,6 @@ function createBoardWithReviewTaskIds(
 
 const NOOP_FETCH_WORKSPACE_INFO = async (): Promise<null> => null;
 const NOOP_SEND_TASK_INPUT = async (): Promise<{ ok: boolean }> => ({ ok: true });
-const NOOP_RUN_AUTO_REVIEW = async (): Promise<boolean> => false;
 
 interface HookSnapshot {
 	handleAddReviewComments: (taskId: string, text: string) => Promise<void>;
@@ -320,8 +313,6 @@ function HookHarness({
 		sendTaskSessionInput,
 		sendTaskChatMessage,
 		readyForReviewNotificationsEnabled: false,
-		taskGitActionLoadingByTaskId: {},
-		runAutoReviewGitAction: NOOP_RUN_AUTO_REVIEW,
 		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 	});
 
@@ -470,6 +461,59 @@ describe("useBoardInteractions", () => {
 		};
 	}
 
+	it.each(["commit", "pr"])("旧 %s 卡交棒后从有改动到干净，全程不派发、不自动结案", async (mode) => {
+		const board = createBoard();
+		const card = { ...createTask("old01", "旧任务", 1), autoReviewEnabled: true, autoReviewMode: mode };
+		const review = board.columns.find((column) => column.id === "review");
+		if (!review) throw new Error("缺少 Review 列");
+		review.cards.push(card);
+		const send = vi.fn(async () => ({ ok: true }));
+		const sessions = {
+			old01: createRunningSession("old01", {
+				state: "awaiting_review",
+				turnOwner: "user",
+				liveness: "live",
+				userTurnKind: "review",
+				reviewReason: "hook",
+			}),
+		};
+		try {
+			for (const changedFiles of [3, 3, 0]) {
+				await act(async () => {
+					setTaskWorkspaceSnapshot({
+						taskId: "old01",
+						path: "/tmp/old01",
+						branch: "old01",
+						isDetached: false,
+						headCommit: "abc",
+						baseCommit: null,
+						commitsAheadOfBaseRef: null,
+						commitsBehindBaseRef: null,
+						changedFiles,
+						additions: 0,
+						deletions: 0,
+					});
+					root.render(
+						<HookHarness
+							board={{ ...board }}
+							setBoard={() => {}}
+							initialSessions={sessions}
+							sendTaskChatMessage={send}
+						/>,
+					);
+				});
+				await act(async () => {
+					await vi.advanceTimersByTimeAsync(650);
+				});
+			}
+			expect(send).not.toHaveBeenCalled();
+			expect(
+				taskCardActionQueryMocks.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeInWorkspace,
+			).not.toHaveBeenCalled();
+		} finally {
+			resetWorkspaceMetadataStore();
+		}
+	});
 	it("仅填入保持草稿，显式发送经过统一消息出口", async () => {
 		const sendTaskSessionInput = vi
 			.fn<UseTaskSessionsResult["sendTaskSessionInput"]>()
@@ -880,8 +924,6 @@ describe("useBoardInteractions", () => {
 				sendTaskSessionInput: NOOP_SEND_TASK_INPUT,
 				sendTaskChatMessage: NOOP_SEND_TASK_INPUT,
 				readyForReviewNotificationsEnabled: false,
-				taskGitActionLoadingByTaskId: {},
-				runAutoReviewGitAction: NOOP_RUN_AUTO_REVIEW,
 			});
 
 			useEffect(() => {

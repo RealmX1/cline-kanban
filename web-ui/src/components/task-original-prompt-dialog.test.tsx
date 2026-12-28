@@ -13,8 +13,6 @@ function createTask(overrides?: Partial<BoardCard>): BoardCard {
 		title: "Fix the bug",
 		prompt: MULTILINE_PROMPT,
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		baseRef: "main",
 		createdAt: 1,
 		updatedAt: 1,

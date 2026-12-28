@@ -6,7 +6,6 @@ import {
 	addTaskToColumn,
 	addTaskToColumnWithResult,
 	BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION,
-	disableTaskAutoReview,
 	getTaskColumnId,
 	moveTaskToColumn,
 	normalizeBoardData,
@@ -128,7 +127,6 @@ describe("board state", () => {
 		let board = addTaskToColumnWithRuntimeAllocatedTaskIdStandIn(createInitialBoardData(), "review", {
 			title: "Initial title",
 			prompt: "Task A",
-			autoReviewEnabled: true,
 			baseRef: "main",
 			worktreeMode: "inplace",
 			taskAgentSessionInitialization,
@@ -139,11 +137,9 @@ describe("board state", () => {
 		}
 
 		board = updateTaskTitle(board, task.id, "Updated title").board;
-		board = disableTaskAutoReview(board, task.id).board;
 
 		expect(board.columns.find((column) => column.id === "review")?.cards[0]).toMatchObject({
 			title: "Updated title",
-			autoReviewEnabled: false,
 			worktreeMode: "inplace",
 			taskAgentSessionInitialization,
 		});
@@ -552,28 +548,6 @@ describe("board state", () => {
 		expect(getTaskColumnId(normalized, "a")).toBe("in_progress");
 	});
 
-	it("disables auto-review settings for a task", () => {
-		let board = createInitialBoardData();
-		board = addTaskToColumnWithRuntimeAllocatedTaskIdStandIn(board, "review", {
-			prompt: "Task A",
-			autoReviewEnabled: true,
-			autoReviewMode: "commit",
-			baseRef: "main",
-		});
-		const task = board.columns.find((column) => column.id === "review")?.cards[0];
-		expect(task).toBeDefined();
-		if (!task) {
-			throw new Error("Expected review task to exist");
-		}
-
-		const disabled = disableTaskAutoReview(board, task.id);
-		expect(disabled.updated).toBe(true);
-
-		const updatedTask = disabled.board.columns.find((column) => column.id === "review")?.cards[0];
-		expect(updatedTask?.autoReviewEnabled).toBe(false);
-		expect(updatedTask?.autoReviewMode).toBe("commit");
-	});
-
 	it("updates only the task title", () => {
 		let board = createInitialBoardData();
 		board = addTaskToColumnWithRuntimeAllocatedTaskIdStandIn(board, "backlog", {
@@ -622,46 +596,6 @@ describe("board state", () => {
 			providerId: "openrouter",
 			modelId: "openai/gpt-5.4",
 			reasoningEffort: "low",
-		});
-	});
-
-	it("preserves model fields when disabling auto-review", () => {
-		let board = createInitialBoardData();
-		board = addTaskToColumnWithRuntimeAllocatedTaskIdStandIn(board, "review", {
-			prompt: "Task with model",
-			autoReviewEnabled: true,
-			autoReviewMode: "commit",
-			agentId: "codex",
-			clineSettings: {
-				providerId: "my-provider",
-				modelId: "my-model",
-				reasoningEffort: "high",
-			},
-			baseRef: "main",
-		});
-		const task = board.columns.find((column) => column.id === "review")?.cards[0];
-		expect(task).toBeDefined();
-		if (!task) {
-			throw new Error("Expected review task to exist");
-		}
-		task.clineSettings = { providerId: "my-provider", modelId: "my-model", reasoningEffort: "high" };
-		expect(task.agentId).toBe("codex");
-		expect(task.clineSettings).toEqual({
-			providerId: "my-provider",
-			modelId: "my-model",
-			reasoningEffort: "high",
-		});
-
-		const disabled = disableTaskAutoReview(board, task.id);
-		expect(disabled.updated).toBe(true);
-
-		const updatedTask = disabled.board.columns.find((column) => column.id === "review")?.cards[0];
-		expect(updatedTask?.autoReviewEnabled).toBe(false);
-		expect(updatedTask?.agentId).toBe("codex");
-		expect(updatedTask?.clineSettings).toEqual({
-			providerId: "my-provider",
-			modelId: "my-model",
-			reasoningEffort: "high",
 		});
 	});
 });
@@ -760,12 +694,11 @@ describe("task conversation mode（蓝图 §A.1）", () => {
 		expect(cleared.board.columns[0]?.cards[0]?.taskConversationMode).toBeUndefined();
 	});
 
-	it("updateTaskTitle / disableTaskAutoReview 等部分重建路径保留模式声明", () => {
+	it("updateTaskTitle保留模式声明", () => {
 		let board = createInitialBoardData();
 		board = addTaskToColumnWithRuntimeAllocatedTaskIdStandIn(board, "review", {
 			title: "Initial title",
 			prompt: "Task A",
-			autoReviewEnabled: true,
 			baseRef: "main",
 			taskConversationMode: "exploratory",
 		});
@@ -775,7 +708,6 @@ describe("task conversation mode（蓝图 §A.1）", () => {
 		}
 
 		board = updateTaskTitle(board, task.id, "Updated title").board;
-		board = disableTaskAutoReview(board, task.id).board;
 
 		expect(board.columns.find((column) => column.id === "review")?.cards[0]?.taskConversationMode).toBe(
 			"exploratory",
@@ -783,10 +715,30 @@ describe("task conversation mode（蓝图 §A.1）", () => {
 	});
 });
 
+it.each(["commit", "pr", "move_to_done", "move_to_trash"])("水合旧卡时忽略退役配置 %s", (mode) => {
+	const original = {
+		id: "abcde",
+		title: "旧任务",
+		baseRef: "main",
+		prompt: "正文",
+		createdAt: 1,
+		updatedAt: 2,
+		autoReviewEnabled: true,
+		autoReviewMode: mode,
+	};
+	const board = normalizeBoardData({ columns: [{ id: "review", title: "Review", cards: [original] }] });
+	const card = board?.columns.find((c) => c.id === "review")?.cards[0];
+	expect(card).toMatchObject({ id: "abcde", prompt: "正文", updatedAt: 2 });
+	expect(card).not.toHaveProperty("autoReviewEnabled");
+	expect(card).not.toHaveProperty("autoReviewMode");
+});
 describe("normalizeBoardData 的白名单铁律（水合后的 board 会被整板 saveState 回盘）", () => {
 	// 服务端卡片 schema 的每个字段都填上非缺省值。新增字段时 typecheck 会先在
 	// BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION 处失败；登记后把它也填进这里。
 	const fullyPopulatedRuntimeBoardCard: Required<RuntimeBoardCard> = {
+		// 旧数据仍可读取，水合时不再透传这两个字段。
+		autoReviewEnabled: true,
+		autoReviewMode: "pr",
 		backlogTaskStartReadinessConditionsText: "依赖落地后",
 		taskDeliveryObjectivePhases: [
 			{
@@ -910,8 +862,6 @@ describe("normalizeBoardData 的白名单铁律（水合后的 board 会被整�
 		prompt: "Carry every field through normalization",
 		startInPlanMode: true,
 		taskAgentPermissionMode: "auto_approve_file_edits_only",
-		autoReviewEnabled: true,
-		autoReviewMode: "pr",
 		images: [{ id: "image-1", data: "aGVsbG8=", mimeType: "image/png", name: "screenshot.png" }],
 		taskCommentEntries: [{ taskCommentEntryId: "comment-1", commentText: "note", createdAt: 10, updatedAt: 11 }],
 		pinnedToTaskPinboardAt: 1_700_000_000_000,

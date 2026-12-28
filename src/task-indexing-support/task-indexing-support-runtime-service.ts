@@ -200,7 +200,6 @@ export function createTaskIndexingSupportRuntimeService(deps: TaskIndexingSuppor
 									prompt: item.prompt,
 									baseRef: baseRef.baseRef,
 									startInPlanMode,
-									autoReviewEnabled: false,
 									agentId,
 									workspaceDefaultAgentIdForNewTasks: config.selectedAgentId,
 									ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,

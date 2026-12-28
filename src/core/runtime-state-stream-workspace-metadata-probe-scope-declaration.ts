@@ -16,7 +16,7 @@ export interface WorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab {
 /**
  * 这个标签页连到 `workspaceId` 时要声明的范围：只有焦点任务。两种项目范围都由统一任务视图
  * （docs/viewing-system-scope-grouping-and-activity-window.md）列任务，行上的 git 状态走按需轮询
- * （只轮询展开着的分区），不靠状态流逐卡探整个项目；auto-review 要的 Review 列任务由服务端自己并上。
+ * （只轮询展开着的分区），不靠状态流逐卡探整个项目。
  */
 export function resolveWorkspaceMetadataProbeScopeDeclaredForWorkspace(
 	inputs: WorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,

@@ -8,7 +8,8 @@ import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/c
 import type { PeerTaskReleaseStatus } from "../../../src/core/peer-task-claim-protocol-contract";
 import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { TaskContinuationOnOtherKanbanInstanceAfterPeerTaskRelease } from "../../../src/inter-work-unit-relation-ledger/task-continued-on-other-kanban-instance-after-peer-task-release-event-recording";
-import { peerTaskReleaseFrozenWorktreeIndexPathFor } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-material-store";
+import { issuePeerKanbanInstanceAccessGrant } from "../../../src/peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import * as releaseMaterials from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-material-store";
 import {
 	createPeerTaskReleaseService,
 	stripCredentialsFromRemoteUrl,
@@ -304,7 +305,7 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 		expect(
 			await canVerifyAgainstFrozenWorktreeIndex({
 				worktreePath,
-				frozenWorktreeIndexPath: peerTaskReleaseFrozenWorktreeIndexPathFor(claimId),
+				frozenWorktreeIndexPath: releaseMaterials.peerTaskReleaseFrozenWorktreeIndexPathFor(claimId),
 				expectedWorktreeTree: evidence.worktreeTree ?? "",
 			}),
 		).toBe(true);
@@ -393,6 +394,102 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 		await restartedAgain.recoverPending();
 		expect(continuationRecordings).toHaveLength(4);
 		await restartedAgain.close();
+	});
+
+	it.each(["启动恢复", "最终确认"])("%s遇到旧版冻结的自动评审卡时解除围栏，允许重新认领", async (stage) => {
+		const { scope, service, sourceTask, readCard, waitForPhase, evidenceOf } = await scenario({
+			withoutWorktree: true,
+		});
+		const { grant } = await issuePeerKanbanInstanceAccessGrant({
+			accessorDisplayName: "M2",
+			permissionLevel: "operate",
+		});
+		const origin = originOf(grant.grantId);
+		const freeze = async (claimId: string) => {
+			await service.request(scope, origin, {
+				items: [{ claimId, sourceTask, busyStrategy: "interrupt", transferMode: "card_only" }],
+				prerequisiteHaveCommits: [],
+			});
+			return waitForPhase(grant.grantId, claimId, "frozen");
+		};
+		const claimId = randomUUID();
+		// 在生成清单之前模拟旧版本写入，保留真实材料摘要和回读证据。
+		const write = releaseMaterials.writePeerTaskReleaseMaterialBuffer;
+		const legacy = vi
+			.spyOn(releaseMaterials, "writePeerTaskReleaseMaterialBuffer")
+			.mockImplementation((id, bytes) => {
+				if (id !== claimId || !bytes.toString("utf8").startsWith('{"boardColumnId":')) return write(id, bytes);
+				const snapshot = JSON.parse(bytes.toString("utf8"));
+				snapshot.card.autoReviewEnabled = true;
+				return write(id, Buffer.from(JSON.stringify(snapshot)));
+			});
+		const frozen = await freeze(claimId).finally(() => legacy.mockRestore());
+		const claimedTaskOnPeerInstance = { workspaceId: "target", taskId: "tgt01", taskIncarnationCreatedAtEpochMs: 5 };
+		if (stage === "启动恢复") {
+			// 入口可能早于异步恢复开放。此时既不能下载分块，也不能拿到用于流式下载的文件。
+			const blob = frozen.manifest?.blobs.find((item) => item.kind === "task_card_snapshot");
+			if (!blob) throw new Error("没有卡片快照");
+			const input = { claimId, blobSha256: blob.sha256 };
+			await expect(service.readMaterialBlob(scope, origin, { ...input, offset: 1, length: 128 })).rejects.toThrow(
+				"自动评审",
+			);
+			await expect(service.resolveMaterialBlobForStream(scope, origin, input)).rejects.toThrow("自动评审");
+			await service.recoverPending();
+			expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+		}
+		const response = await service.commit(scope, origin, {
+			claimId,
+			readbackEvidence: evidenceOf(frozen),
+			claimedTaskOnPeerInstance,
+		});
+		expect(response).toMatchObject({ outcome: "aborted", message: expect.stringMatching(/自动评审.*请重新认领/) });
+		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+		expect(
+			getWorkspaceTaskExecutionFenceRegistry(scope.workspaceId).readTaskExecutionFence(sourceTask.taskId),
+		).toBeNull();
+		const retry = randomUUID();
+		const retryFrozen = await freeze(retry);
+		const card = retryFrozen.manifest?.blobs.find((item) => item.kind === "task_card_snapshot");
+		if (!card) throw new Error("没有重新冻结的卡片快照");
+		const request = { claimId: retry, blobSha256: card.sha256 };
+		const chunk = await service.readMaterialBlob(scope, origin, { ...request, offset: 0, length: card.byteLength });
+		expect(JSON.parse(Buffer.from(chunk.dataBase64, "base64").toString("utf8")).card).not.toHaveProperty(
+			"autoReviewEnabled",
+		);
+		await expect(service.resolveMaterialBlobForStream(scope, origin, request)).resolves.toMatchObject({
+			byteLength: card.byteLength,
+		});
+		const retried = await service.commit(scope, origin, {
+			claimId: retry,
+			readbackEvidence: evidenceOf(retryFrozen),
+			claimedTaskOnPeerInstance,
+		});
+		expect(retried.outcome).toBe("released");
+		await service.close();
+	});
+
+	it("冻结快照丢失时不能跳过退役开关核对，也不能让来源卡一直被占用", async () => {
+		const { scope, service, sourceTask, readCard, waitForPhase, evidenceOf } = await scenario({
+			withoutWorktree: true,
+		});
+		const claimId = randomUUID();
+		await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId, sourceTask, busyStrategy: "interrupt", transferMode: "card_only" }],
+			prerequisiteHaveCommits: [],
+		});
+		const frozen = await waitForPhase("grant-1", claimId, "frozen");
+		await releaseMaterials.removePeerTaskReleaseMaterial(claimId);
+		const response = await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidenceOf(frozen),
+			claimedTaskOnPeerInstance: { workspaceId: "target", taskId: "tgt01", taskIncarnationCreatedAtEpochMs: 5 },
+		});
+		expect(response).toMatchObject({
+			outcome: "aborted",
+			message: expect.stringContaining("无法核对冻结的卡片快照"),
+		});
+		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+		await service.close();
 	});
 
 	it("冻结之后来源工作树被改动：提交时中止并解除围栏", async () => {

@@ -963,7 +963,7 @@ export function isSessionInterruptedMidWork(facets: Pick<SessionFacets, "livenes
 // 决策型「真正需要用户或 Orchestrator 评审/作答」判据（facet 权威，单一真相源）：
 // 与 isSessionInterruptedMidWork 严格互斥，涵盖正常完工交棒（review）及四类模态待答
 // （question / plan_review / permission / needs_input），彻底排除 error / interrupted / failed。
-// 驱动 in_progress → review 自动流转、review 计数叠加、Cache warm · your turn 归属及 auto-review 门禁。
+// 驱动 in_progress → review 自动流转、review 计数叠加、Cache warm · your turn 归属。
 export function isSessionReadyForUserOrOrchestratorReview(facets: SessionFacets): boolean {
 	return (
 		facets.turnOwner === "user" &&

@@ -14,17 +14,14 @@ import type {
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 	RuntimeTaskWorktreeMode,
 } from "@/runtime/types";
-import {
-	type BoardCard,
-	type BoardColumn,
-	type BoardColumnId,
-	type BoardData,
-	type CardSelection,
-	DEFAULT_TASK_AUTO_REVIEW_MODE,
-	resolveTaskAutoReviewMode,
-	type TaskAutoReviewMode,
-	type TaskCommentEntry,
-	type TaskImage,
+import type {
+	BoardCard,
+	BoardColumn,
+	BoardColumnId,
+	BoardData,
+	CardSelection,
+	TaskCommentEntry,
+	TaskImage,
 } from "@/types";
 import {
 	backlogTaskCreationRepositoryBaselineSchema,
@@ -55,8 +52,6 @@ export interface TaskDraft {
 	prompt: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: TaskAutoReviewMode;
 	images?: TaskImage[];
 	taskCommentEntries?: TaskCommentEntry[];
 	agentId?: RuntimeAgentId;
@@ -72,7 +67,7 @@ export interface TaskDraft {
 	taskAgentSessionInitialization?: RuntimeTaskAgentSessionInitialization;
 	// 会话模式声明（蓝图 §A.1）。create：缺省 = operational（undefined 不落字段）。
 	// updateTask 三态（与域层 RuntimeUpdateTaskInput 对齐）：不提 = 保留卡上原值；null = 清除回缺省；
-	// 具体值 = 覆盖。部分重建 draft 的调用点（改标题、取消自动提交等）不提它即不碰。
+	// 具体值 = 覆盖。部分重建 draft 的调用点（改标题等）不提它即不碰。
 	taskConversationMode?: RuntimeTaskConversationMode | null;
 	baseRef: string;
 	worktreeMode?: RuntimeTaskWorktreeMode;
@@ -268,8 +263,6 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	codexReasoningEffortOverride: true,
 	codexReasoningEffortFollowsNativeConfiguration: true,
 	codexConfigurationPermissionSelectionSource: true,
-	autoReviewEnabled: true,
-	autoReviewMode: true,
 	images: true,
 	taskCommentEntries: true,
 	taskStickerEntries: true,
@@ -296,8 +289,7 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	createdAt: true,
 	updatedAt: true,
 	taskDescriptionLastUpdatedAt: true,
-} as const satisfies Record<keyof RuntimeBoardCard, true>;
-
+} as const satisfies Record<Exclude<keyof RuntimeBoardCard, "autoReviewEnabled" | "autoReviewMode">, true>;
 function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 	if (!rawCard || typeof rawCard !== "object") {
 		return null;
@@ -487,10 +479,6 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 		card.codexConfigurationPermissionSelectionSource === "task_local"
 			? { codexConfigurationPermissionSelectionSource: card.codexConfigurationPermissionSelectionSource }
 			: {}),
-		autoReviewEnabled: typeof card.autoReviewEnabled === "boolean" ? card.autoReviewEnabled : false,
-		autoReviewMode: resolveTaskAutoReviewMode(
-			typeof card.autoReviewMode === "string" ? (card.autoReviewMode as TaskAutoReviewMode) : undefined,
-		),
 		images: normalizeTaskImages(card.images),
 		taskCommentEntries: normalizeTaskCommentEntries(card.taskCommentEntries),
 		taskClosureSummary: taskClosureRecordSchema.safeParse(card.taskClosureSummary).data,
@@ -638,8 +626,6 @@ export function addTaskToColumnWithResult(
 			startInPlanMode: draft.startInPlanMode,
 			taskAgentPermissionMode: draft.taskAgentPermissionMode,
 			codexReasoningEffortOverride: draft.codexReasoningEffortOverride,
-			autoReviewEnabled: draft.autoReviewEnabled,
-			autoReviewMode: draft.autoReviewMode,
 			images: draft.images,
 			taskCommentEntries: draft.taskCommentEntries,
 			agentId: draft.agentId,
@@ -716,7 +702,7 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 	}
 	const shouldUpdateTaskAgentSessionInitialization = Object.hasOwn(draft, "taskAgentSessionInitialization");
 	const shouldUpdateWorktreeMode = Object.hasOwn(draft, "worktreeMode");
-	// updateTask 是全量覆盖语义，而不少调用点（例如取消自动提交）只重建了部分 draft。
+	// updateTask 是全量覆盖语义，而不少调用点（例如改标题）只重建了部分 draft。
 	// 用 Object.hasOwn 区分「显式改成 undefined」与「压根没提」，否则那些调用点会把权限档清零。
 	const shouldUpdateTaskAgentPermissionMode = Object.hasOwn(draft, "taskAgentPermissionMode");
 	// 会话模式同款三态（TaskDraft 注释）：不提 = 保留；null = 清除回缺省；具体值 = 覆盖。
@@ -779,8 +765,6 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 				codexReasoningEffortOverride: Object.hasOwn(draft, "codexReasoningEffortOverride")
 					? draft.codexReasoningEffortOverride
 					: card.codexReasoningEffortOverride,
-				autoReviewEnabled: Boolean(draft.autoReviewEnabled),
-				autoReviewMode: resolveTaskAutoReviewMode(draft.autoReviewMode ?? DEFAULT_TASK_AUTO_REVIEW_MODE),
 				images: nextImages,
 				taskCommentEntries:
 					draft.taskCommentEntries === undefined
@@ -829,28 +813,6 @@ export function updateTaskTitle(
 		title,
 		prompt: selection.card.prompt,
 		startInPlanMode: selection.card.startInPlanMode,
-		autoReviewEnabled: selection.card.autoReviewEnabled,
-		autoReviewMode: selection.card.autoReviewMode,
-		images: selection.card.images,
-		agentId: selection.card.agentId,
-		clineSettings: selection.card.clineSettings,
-		terminalAgentModelOverrideSettings: selection.card.terminalAgentModelOverrideSettings,
-		codexReasoningEffortOverride: selection.card.codexReasoningEffortOverride,
-		baseRef: selection.card.baseRef,
-	});
-}
-
-export function disableTaskAutoReview(board: BoardData, taskId: string): { board: BoardData; updated: boolean } {
-	const selection = findCardSelection(board, taskId);
-	if (!selection) {
-		return { board, updated: false };
-	}
-
-	return updateTask(board, taskId, {
-		prompt: selection.card.prompt,
-		startInPlanMode: selection.card.startInPlanMode,
-		autoReviewEnabled: false,
-		autoReviewMode: DEFAULT_TASK_AUTO_REVIEW_MODE,
 		images: selection.card.images,
 		agentId: selection.card.agentId,
 		clineSettings: selection.card.clineSettings,

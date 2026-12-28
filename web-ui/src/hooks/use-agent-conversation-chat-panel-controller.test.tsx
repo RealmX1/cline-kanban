@@ -20,7 +20,6 @@ interface HookSnapshot {
 	showReviewActions: boolean;
 	showAgentProgressIndicator: boolean;
 	showActionFooter: boolean;
-	showCancelAutomaticAction: boolean;
 	setDraft: (draft: string) => void;
 	handleSendDraft: (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]) => Promise<boolean>;
 }
@@ -124,7 +123,6 @@ function HookHarness({
 	const handleCommit = useCallback(() => {}, []);
 	const handleOpenPr = useCallback(() => {}, []);
 	const handleMoveToTrash = useCallback(() => {}, []);
-	const handleCancelAutomaticAction = useCallback(() => {}, []);
 	const state = useAgentConversationChatPanelController({
 		taskId: "task-1",
 		summary,
@@ -136,8 +134,6 @@ function HookHarness({
 		onCommit: handleCommit,
 		onOpenPr: handleOpenPr,
 		onMoveToTrash: handleMoveToTrash,
-		onCancelAutomaticAction: handleCancelAutomaticAction,
-		cancelAutomaticActionLabel: "Cancel auto review",
 		showMoveToTrash: true,
 	});
 
@@ -152,7 +148,6 @@ function HookHarness({
 			showReviewActions: state.showReviewActions,
 			showAgentProgressIndicator: state.showAgentProgressIndicator,
 			showActionFooter: state.showActionFooter,
-			showCancelAutomaticAction: state.showCancelAutomaticAction,
 			setDraft: state.setDraft,
 			handleSendDraft: state.handleSendDraft,
 		});
@@ -267,7 +262,6 @@ describe("useAgentConversationChatPanelController", () => {
 		expect(requireSnapshot(latestSnapshot).showReviewActions).toBe(true);
 		expect(requireSnapshot(latestSnapshot).showAgentProgressIndicator).toBe(true);
 		expect(requireSnapshot(latestSnapshot).showActionFooter).toBe(true);
-		expect(requireSnapshot(latestSnapshot).showCancelAutomaticAction).toBe(true);
 	});
 
 	// Stage 3 余区：canCancel / showAgentProgressIndicator 的 `state==="running"` 读 → facet 真相源

@@ -233,9 +233,9 @@ describe("共享任务索引经 CLI、tRPC、API fixture、board 与关系账本
 			expect(cards.find((card) => card.id === "rvf01")?.taskCommentEntries ?? []).toHaveLength(0);
 			expect(cards.find((card) => card.id === created.created_task_id)).toMatchObject({
 				startInPlanMode: true,
-				autoReviewEnabled: false,
 			});
 			expect(cards.find((card) => card.id === created.created_task_id)).not.toHaveProperty("parentSessionId");
+			expect(cards.find((card) => card.id === created.created_task_id)).not.toHaveProperty("autoReviewEnabled");
 			const readApi = createWorkUnitRelationReadApi({
 				readRecordedInterWorkUnitRelationProjection:
 					readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,

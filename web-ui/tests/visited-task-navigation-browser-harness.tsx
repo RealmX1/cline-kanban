@@ -208,10 +208,6 @@ function Harness() {
 					onTaskAgentPermissionModeChange={() => {}}
 					taskConversationMode="operational"
 					onTaskConversationModeChange={() => {}}
-					autoReviewEnabled={false}
-					onAutoReviewEnabledChange={() => {}}
-					autoReviewMode="commit"
-					onAutoReviewModeChange={() => {}}
 					branchRef="main"
 					branchOptions={[{ value: "main", label: "main" }]}
 					onBranchRefChange={() => {}}

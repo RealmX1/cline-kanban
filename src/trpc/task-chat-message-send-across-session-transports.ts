@@ -1,5 +1,6 @@
 import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
 import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
+import { isIncompatibleGitAction, LEGACY_GIT_ACTION_MESSAGE } from "../core/retired-auto-review";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
 import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../core/runtime-bound-kanban-cli-executable";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
@@ -146,6 +147,13 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 			terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
 		};
 	const origin = input.deliveryOrigin;
+	if (isIncompatibleGitAction(input))
+		return {
+			ok: false,
+			summary: null,
+			error: LEGACY_GIT_ACTION_MESSAGE,
+			terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+		};
 	if (origin?.messageType === "task_action" && (await publicMainRef(workspaceScope.workspacePath))) {
 		// 统一看板会给标签添加设备及发起人前缀。仅接受已知的提交动作，旧模板正文一律不透传。
 		const action = origin.sourceLabel?.split(" · ").at(-1);
