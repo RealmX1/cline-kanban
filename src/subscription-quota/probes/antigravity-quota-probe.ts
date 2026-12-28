@@ -469,6 +469,7 @@ export function parseAntigravityUsageStdout(input: {
 
 export interface ProbeAntigravityQuotaOptions {
 	agyBinary?: string;
+	onDeviceObservation?: (observation: SubscriptionQuotaRawAccountObservation) => void;
 	/** 设备展示保留用量缺失的模型组，预测服务仍只接收有读数的池。 */
 	forDeviceDisplay?: boolean;
 	samplingInstanceId: string;
@@ -577,6 +578,16 @@ export async function probeAntigravityQuotaReadOnly(
 					},
 				],
 			};
+		}
+		if (options.onDeviceObservation && !options.signal?.aborted) {
+			const display = parseAntigravityUsageStdout({
+				stdout,
+				forDeviceDisplay: true,
+				sampledAtEpochMs: nowEpochMs,
+				samplingInstanceId: options.samplingInstanceId,
+				accountFingerprint,
+			});
+			if (display) options.onDeviceObservation(display);
 		}
 		return parsed;
 	} catch (error) {
