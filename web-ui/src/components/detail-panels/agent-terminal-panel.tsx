@@ -2146,11 +2146,9 @@ function AgentTerminalPanelLayout({
 										: "bottom-0 inset-x-0",
 									messageComposer && "right-1",
 									messageComposer &&
-										((showVirtualKeyInputBar && !lowerKeysExpanded) ||
-											Boolean(
-												headerInformationContent && cancelAutomaticActionLabel && onCancelAutomaticAction,
-											)) &&
-										(terminalPaneViewMode === "split" && !lowerKeysExpanded
+										showVirtualKeyInputBar &&
+										!lowerKeysExpanded &&
+										(terminalPaneViewMode === "split"
 											? "max-[769px]:right-[calc(4.25rem+env(safe-area-inset-right))]"
 											: "max-[769px]:right-[calc(3.5rem+env(safe-area-inset-right))]"),
 								)}
