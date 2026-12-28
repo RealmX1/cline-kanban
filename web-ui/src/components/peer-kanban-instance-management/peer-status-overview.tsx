@@ -1,5 +1,5 @@
 import { AlertTriangle, RefreshCw } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { useDeviceUsage } from "@/components/peer-kanban-instance-management/device-account-usage";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -125,6 +125,27 @@ export function PeerStatusOverview({
 		}
 	};
 
+	const usageSection = useRef<HTMLElement>(null);
+	const target = controller.focusTarget;
+	const consumed = useRef<typeof target>(null);
+	useEffect(() => {
+		if (
+			!target?.deviceUsageId ||
+			consumed.current === target ||
+			!adminData.hasRefreshedSinceOpen ||
+			(!usage.ready && !adminData.errorMessage)
+		)
+			return;
+		const section = usageSection.current;
+		if (!section) return;
+		const el =
+			Array.from(section.querySelectorAll<HTMLElement>("[data-usage-device]")).find(
+				(e) => e.dataset.usageDevice === target.deviceUsageId,
+			) ?? section;
+		consumed.current = target;
+		el.focus({ preventScroll: true });
+		el.scrollIntoView?.({ block: "start" });
+	}, [target, adminData.hasRefreshedSinceOpen, adminData.errorMessage, usage.ready]);
 	const [selectedId, setSelectedId] = useState("");
 	const [diagnostics, setDiagnostics] = useState(false);
 	const refreshAt = adminData.lastRefreshedAtEpochMs;
@@ -343,22 +364,41 @@ export function PeerStatusOverview({
 				device={selected}
 				onNavigate={() => controller.setIsOpen(false)}
 			/>
-			<h3 className="font-medium text-text-secondary">设备用量</h3>
-			<div className="grid gap-3 @2xl:grid-cols-2 @4xl:grid-cols-3">
-				<div className="min-w-0 rounded-md border border-border bg-surface-2 p-3">
-					<strong>本机{adminData.overview && ` · ${adminData.overview.identity.displayName}`}</strong>
-					{usage.render()}
-				</div>
-				{displayedPeers.map(({ peer }) => (
-					<div
-						key={peer.persistentKanbanInstanceId}
-						className="min-w-0 rounded-md border border-border bg-surface-2 p-3"
-					>
-						<strong>{peer.displayName}</strong>
-						{usage.render(peer.persistentKanbanInstanceId)}
+			<section ref={usageSection} tabIndex={-1} aria-label="设备用量" className="space-y-3 pt-2 outline-none">
+				<div className="sticky top-0 z-10 flex flex-wrap items-baseline justify-between gap-2 bg-surface-1 py-2">
+					<h3 className="text-sm font-semibold text-text-primary">设备用量</h3>
+					<div className="flex flex-wrap items-center gap-3 text-[11px] text-text-secondary">
+						<span className="inline-flex items-center gap-1.5">
+							<span className="h-1.5 w-4 rounded bg-accent" />
+							已用额度
+						</span>
+						<span className="inline-flex items-center gap-1.5">
+							<span className="h-3 w-0.5 bg-white" />
+							已过时间
+						</span>
+						<span className="inline-flex items-center gap-1.5">
+							<span className="size-2 rotate-45 bg-amber-300" />
+							预计期末已用
+						</span>
 					</div>
+				</div>
+				{[
+					{ id: "local", name: adminData.overview ? `本机 · ${adminData.overview.identity.displayName}` : "本机" },
+					...displayedPeers.map(({ peer }) => ({ id: peer.persistentKanbanInstanceId, name: peer.displayName })),
+				].map((device) => (
+					<article
+						tabIndex={-1}
+						key={device.id}
+						data-usage-device={device.id}
+						className="min-w-0 scroll-mt-16 rounded-lg border border-border bg-surface-2 px-4 pb-1 focus:border-accent focus:outline-none"
+					>
+						<h4 className="py-3 text-sm font-semibold text-text-primary [overflow-wrap:anywhere]">
+							{device.name}
+						</h4>
+						{usage.render(device.id)}
+					</article>
 				))}
-			</div>
+			</section>
 		</section>
 	);
 }

@@ -42,6 +42,7 @@ import {
 	useNonModalFloatingFormWindowHost,
 } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationCenter } from "@/components/notification-center";
+import { DevicePaceIndicator } from "@/components/peer-kanban-instance-management/device-pace-indicator";
 import { PeerKanbanInstanceManagementDialog } from "@/components/peer-kanban-instance-management/peer-kanban-instance-management-dialog";
 import { TopBarPeerKanbanInstanceStatusControl } from "@/components/peer-kanban-instance-management/top-bar-peer-kanban-instance-status-control";
 import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
@@ -2522,6 +2523,9 @@ export default function App(): ReactElement {
 							}
 							postDeployVerificationPendingCount={postDeployVerificationPendingCount}
 							onOpenPostDeployVerification={handleOpenPostDeployVerification}
+							devicePaceControl={
+								<DevicePaceIndicator controller={peerKanbanInstanceManagement} isMobile={isMobile} />
+							}
 							peerInstanceStatusControl={
 								<TopBarPeerKanbanInstanceStatusControl
 									controller={peerKanbanInstanceManagement}

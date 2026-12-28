@@ -52,17 +52,28 @@ export const deviceAccountUsageSchema = z.object({
 		.optional(),
 	monitor: deviceUsageMonitorSchema.optional(),
 });
-export type DeviceAccountUsage = z.infer<typeof deviceAccountUsageSchema>;
+// 仅浏览器总览有本实例算出的预测。对端输入仍经原白名单解析。
+const pace = z
+	.object({
+		percentPerHour: z.number().finite().nonnegative(),
+		expectedUsedPercent: z.number().min(0).max(100),
+		exhaustsAtEpochMs: time.nullable(),
+	})
+	.optional();
+const overviewAccount = deviceAccountUsageSchema.extend({ shortPace: pace, weeklyPace: pace });
+export type DeviceAccountUsage = z.infer<typeof overviewAccount>;
 export const MAX_LOCAL_DEVICE_USAGE_ROWS = 64;
 export const localDeviceUsageSchema = z.array(deviceAccountUsageSchema).max(MAX_LOCAL_DEVICE_USAGE_ROWS);
+const overviewRows = z.array(overviewAccount).max(MAX_LOCAL_DEVICE_USAGE_ROWS);
 export const deviceUsageOverviewSchema = z.object({
-	local: localDeviceUsageSchema,
+	local: overviewRows,
 	peers: z.array(
 		z.object({
 			instanceId: z.string(),
+			displayName: z.string().optional(),
 			grantId: z.string(),
 			status: z.enum(["available", "unsupported", "unreachable", "access_denied", "peer_reported_error"]),
-			accounts: localDeviceUsageSchema,
+			accounts: overviewRows,
 		}),
 	),
 });

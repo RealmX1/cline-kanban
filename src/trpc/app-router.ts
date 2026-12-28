@@ -1209,7 +1209,7 @@ export interface RuntimeTrpcContext {
 	>;
 	readDeviceActivity?: (query: DeviceActivityQuery) => Promise<DeviceActivity>;
 	deviceUsageApi?: {
-		getOverview: () => Promise<DeviceUsageOverview>;
+		getOverview: (sampleOnDemand: boolean) => Promise<DeviceUsageOverview>;
 		readLocal: (input?: { sampleOnDemand?: boolean }) => DeviceAccountUsage[] | Promise<DeviceAccountUsage[]>;
 		checkClaudeActivity: ClaudeAccountUsageMonitorService["checkLocalActivity"];
 	};
@@ -6806,10 +6806,13 @@ const deviceActivityPeerRouter = t.router({
 		}),
 });
 const deviceUsageRouter = t.router({
-	getOverview: quotaHumanOperatorAdminProcedure.output(deviceUsageOverviewSchema).query(({ ctx }) => {
-		if (!ctx.deviceUsageApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-		return ctx.deviceUsageApi.getOverview();
-	}),
+	getOverview: quotaHumanOperatorAdminProcedure
+		.input(z.object({ sampleOnDemand: z.boolean().optional() }).optional())
+		.output(deviceUsageOverviewSchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.deviceUsageApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.deviceUsageApi.getOverview(input?.sampleOnDemand ?? true);
+		}),
 });
 const pairedUsageReader = peerKanbanInstanceIngressGuardedBaseProcedure.use(({ ctx, next }) => {
 	if (

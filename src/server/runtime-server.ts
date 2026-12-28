@@ -233,6 +233,8 @@ import {
 } from "../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
 import { createAntigravityDeviceUsageReader } from "../subscription-quota/antigravity-device-account-usage";
+import { createDeviceUsagePaceReader } from "../subscription-quota/device-usage-pace";
+import { probeAntigravityQuotaReadOnly } from "../subscription-quota/probes/antigravity-quota-probe";
 import { resolveSubscriptionQuotaControlPlaneRootPath } from "../subscription-quota/quota-control-plane-storage";
 import { SubscriptionQuotaForecastService } from "../subscription-quota/subscription-quota-forecast-service";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
@@ -1564,6 +1566,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		samplingInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 	});
 	const subscriptionQuotaForecastService = new SubscriptionQuotaForecastService({
+		probes: {
+			probeAntigravity: (options) =>
+				probeAntigravityQuotaReadOnly({ ...options, onDeviceObservation: readAntigravityUsage.observe }),
+		},
 		localInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 		localInstanceDisplayName: persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
 		disableAutomaticBackgroundPolling:
@@ -1599,6 +1605,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			),
 			...(await readAntigravityUsage(input?.sampleOnDemand === true)),
 		].slice(0, MAX_LOCAL_DEVICE_USAGE_ROWS);
+	const readUsageOverview = createDeviceUsagePaceReader((sampleOnDemand) =>
+		getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand }), sampleOnDemand),
+	);
 
 	// Claude Code / Codex 的模型 token 用量：每 5 分钟增量读 transcript / rollout，写累计快照进 journal。
 	// Codex rollout 里的 rate_limits 通过内存回调直通独立的订阅配额控制面，不再写入通用诊断日志。
@@ -3131,7 +3140,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			dispatchedWorkMonitoringApi: dispatchedWorkMonitoringService.api,
 			readDeviceActivity: (query) => readDeviceActivity(query, resources),
 			deviceUsageApi: {
-				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
+				getOverview: readUsageOverview,
 				readLocal: readDeviceUsage,
 				checkClaudeActivity: claudeAccountUsageMonitorService.checkLocalActivity,
 			},
