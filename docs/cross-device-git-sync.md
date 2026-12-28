@@ -45,7 +45,16 @@ kanban cross-device-sync remote-first --enable-v1 <fingerprint> --legacy-writers
 - **本机路径例外**：只要求命中行原样保留、次数不增。这类值通常都在行内，又大量存在于既有测试和文档。
 - **绝不复用**：私钥头、高危令牌前缀、私有仓地址、二进制，以及一处命中本身就跨行的写法。
 
-诊断里的 `preexistingOnBase` 为 true，表示命中行或片段在基线里出现过，这次拦截通常是因为附近有改动。处理办法是把示例改写成不命中规则的写法，或把改动挪到 10 行以外且用空行隔开。
+诊断里的 `preexistingOnBase` 为 true，只表示命中行或片段在基线里出现过。修改过的文件里即使只有基线已有的高危令牌前缀，仍须清除。暂存预检和提交链检查会优先列出该文件的高危命中，再列出其他未获豁免的命中，合计至多 20 条。
+
+测试文件也可能误放真实凭据。目录、变量名和注释里的 mock 或 fake 都不能证明值无效。测试脱敏时使用纯占位字符，在用例运行时生成样例，并同时断言保留了脱敏标记、移除了样例值。下面的写法会在测试执行时构造请求头。
+
+```ts
+const sample = "x".repeat(24);
+const header = `Bearer ${sample}`;
+```
+
+不要把真实凭据拆开写进源码。若环境禁用了 Git hooks，提交前在任务目录运行 `kanban cross-device-sync check-publication --staged`，提交后、发起交回前再运行 `kanban cross-device-sync check-publication` 核对完整提交链。追加删除提交无法清除历史命中。
 
 这样做的取舍：
 

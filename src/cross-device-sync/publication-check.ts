@@ -291,7 +291,19 @@ function formatSafeDiagnosticSuffix(diagnostics: readonly PublicationCheckDiagno
 	const first = diagnostics[0];
 	if (!first) return "。";
 	const location = first.path ? `${first.path}${first.line ? `:${first.line}` : ""}，` : "";
-	return `（${location}规则 ${first.ruleId}）。`;
+	let suffix = `（${location}规则 ${first.ruleId}）。`;
+	if (first.field !== "blob" && first.field !== "staged_blob") return suffix;
+	if (diagnostics.some((item) => item.ruleId === "private_key_or_token_prefix" && item.preexistingOnBase)) {
+		suffix += "文件有改动，基线已有的私钥或令牌前缀也须清除。";
+	}
+	if (
+		diagnostics.some(
+			(item) => item.ruleId === "private_key_or_token_prefix" || item.ruleId === "credential_assignment_or_bearer",
+		)
+	) {
+		suffix += "若为模拟凭据，请在测试运行时生成无效占位值，勿使用真实凭据。";
+	}
+	return suffix;
 }
 
 async function inspectGit(repoPath: string, args: string[], env: NodeJS.ProcessEnv = inspectGitEnv()) {
@@ -463,30 +475,27 @@ async function inspectBlobEntry(options: {
 	// 基线旧文件若不可读或含二进制/私有远端引用，仅视为不可用作豁免（beforeText = null），绝不掩盖新文件的真实违规规则与行号。
 	const beforeText = original !== null ? await readTrustedBaselineBlobText(repoPath, original, secrets) : null;
 
-	if (hardHits.length > 0) {
-		const diagnostics: PublicationCheckDiagnostic[] = hardHits
-			.map((hit) => ({
-				commit,
-				field,
-				path,
-				line: hit.line,
-				ruleId: hit.ruleId,
-				preexistingOnBase: beforeText?.includes(hit.matchedText) ?? false,
-			}))
-			.sort((left, right) => Number(left.preexistingOnBase) - Number(right.preexistingOnBase))
-			.slice(0, MAX_DIAGNOSTICS);
-		throw new PublicationCheckError(
-			`${prefix}含敏感信息或不可检查内容，${action}${formatSafeDiagnosticSuffix(diagnostics)}`,
-			diagnostics,
+	// 高危命中不参与豁免。保留其诊断优先级，同时列出同文件的其他问题，避免修完后才发现下一处。
+	const diagnostics: PublicationCheckDiagnostic[] = hardHits
+		.map((hit) => ({
+			commit,
+			field,
+			path,
+			line: hit.line,
+			ruleId: hit.ruleId,
+			preexistingOnBase: beforeText?.includes(hit.matchedText) ?? false,
+		}))
+		.sort((left, right) => Number(left.preexistingOnBase) - Number(right.preexistingOnBase))
+		.slice(0, MAX_DIAGNOSTICS);
+	if (heuristicHits.length && diagnostics.length < MAX_DIAGNOSTICS) {
+		const remaining = findUnexemptedHeuristicHits(
+			beforeText === null ? [] : scanHeuristicMatches(beforeText, sourceCode),
+			heuristicHits,
 		);
+		for (const hit of remaining.slice(0, MAX_DIAGNOSTICS - diagnostics.length)) {
+			diagnostics.push({ commit, field, path, ...hit });
+		}
 	}
-
-	const diagnostics: PublicationCheckDiagnostic[] = findUnexemptedHeuristicHits(
-		beforeText === null ? [] : scanHeuristicMatches(beforeText, sourceCode),
-		heuristicHits,
-	)
-		.slice(0, MAX_DIAGNOSTICS)
-		.map((hit) => ({ commit, field, path, ...hit }));
 	if (diagnostics.length > 0) {
 		throw new PublicationCheckError(
 			`${prefix}含敏感信息或不可检查内容，${action}${formatSafeDiagnosticSuffix(diagnostics)}`,
