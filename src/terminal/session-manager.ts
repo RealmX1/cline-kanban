@@ -134,6 +134,8 @@ import type {
 	RuntimeTaskConversationSessionMetadata,
 	RuntimeTaskHookActivity,
 	RuntimeTaskImage,
+	RuntimeTaskInterruptionEvidence,
+	RuntimeTaskInterruptionKind,
 	RuntimeTaskSessionLiveness,
 	RuntimeTaskSessionReviewReason,
 	RuntimeTaskSessionState,
@@ -181,7 +183,9 @@ import {
 } from "../core/prompt-draft-user-prompt-matching";
 import {
 	applySessionFacets,
+	buildTaskInterruptionEvidence,
 	canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission,
+	currentTaskInterruptionEvidence,
 	deriveAgentResponseGenerationStopSignalConfidence,
 	deriveSessionFacetsFromLegacyState,
 	isAgentOutputQuiet as evaluateAgentOutputQuiet,
@@ -205,6 +209,7 @@ import {
 	areSubmittedPromptTextsEqualForReceiptConfirmation,
 	listNormalizedSubmittedPromptTextCandidatesForAgentReceiptMatching,
 } from "../core/submitted-prompt-text-receipt-equality";
+import { classifyTaskInterruptionError } from "../core/task-interruption-message";
 
 function doesNativeSubmittedPromptTextMatchExpectedSha256(
 	nativeSubmittedPromptText: string,
@@ -406,10 +411,14 @@ import type { PtyMaintenanceCompactionHost } from "./pty-idle-compaction-executo
 import { type PtyExitEvent, PtySession } from "./pty-session";
 import { reduceSessionTransition, type SessionTransitionEvent } from "./session-state-machine";
 import type { StashTaskTerminalInputBoxIntoPromptLibraryRequest } from "./stash-task-terminal-input-box-into-prompt-library";
+import { recordTaskInterruptionFailureMessage } from "./task-interruption-journal";
+import { extractTaskInterruptionErrorLine } from "./task-interruption-message";
 import {
 	deriveTaskSessionAutoRestartDecision,
 	describeTaskSessionAutoRestartCircuitBreak,
 	doesTaskSessionStartOriginCountAsHumanInterventionClearingAutoRestartCircuitBreak,
+	isImmediateStartupErrorExitCode,
+	MINIMUM_PTY_LIFETIME_TO_COUNT_AS_HEALTHY_TASK_SESSION_START_MS,
 	pruneAutoRestartTimestampsToRollingHour,
 	selectLastNonEmptyAgentTerminalOutputLine,
 	type TaskSessionAutoRestartCircuitBreakReason,
@@ -924,6 +933,8 @@ function settleActiveProgrammaticDeliveryOnlyWhenAwaitingSubmitConfirmation(
 
 interface SessionEntry {
 	summary: RuntimeTaskSessionSummary;
+	// 重试期间仍处于 agent 回合，仅暂存已归属的分类。重试换轮或出现下一次故障后失效。
+	retryingFailure?: { episodeId: string; lastErrorAtMs: number; evidence: RuntimeTaskInterruptionEvidence };
 	active: ActiveProcessState | null;
 	terminalStateMirror: TerminalStateMirror | null;
 	terminalStateMirrorRetirementCount: number;
@@ -1075,6 +1086,43 @@ function cloneSummary(summary: RuntimeTaskSessionSummary): RuntimeTaskSessionSum
 	};
 }
 
+function classifyUnexpectedPtyExit(
+	active: ActiveProcessState,
+	exitCode: number | null,
+	lifetimeMs: number,
+): RuntimeTaskInterruptionKind {
+	// 信号退出不能用来推断发起者。已有对话进展后，屏幕可能在展示用户的原话或旧报错。
+	if (active.establishedProgressInThisIncarnation || !isImmediateStartupErrorExitCode(exitCode)) return "process_exit";
+	// 仅复用该代启动输出，覆盖尚未 flush 就退出的最后一批。摘要不携带终端正文。
+	const output =
+		active.workspaceTrustBuffer || (active.outputReactionScanBuffer ?? "") + active.pendingOutputAnalysisText;
+	const error = extractTaskInterruptionErrorLine(output, { lastLineOnly: true });
+	const cause = error && classifyTaskInterruptionError(error);
+	if (cause) return cause;
+	return lifetimeMs < MINIMUM_PTY_LIFETIME_TO_COUNT_AS_HEALTHY_TASK_SESSION_START_MS ? "startup_exit" : "process_exit";
+}
+
+function automaticContinuationFailureEvidence(
+	entry: SessionEntry,
+	record: RuntimeAutomaticAgentFailureContinuation,
+): RuntimeTaskInterruptionEvidence {
+	const previous = currentTaskInterruptionEvidence(entry.summary);
+	if (previous && previous.kind !== "process_exit" && previous.kind !== "turn_failed") return previous;
+	const failure = entry.retryingFailure;
+	if (
+		failure?.episodeId === record.episodeId &&
+		failure.lastErrorAtMs === record.lastErrorAtMs &&
+		failure.evidence.runtimeSessionIncarnationId === record.runtimeSessionIncarnationId &&
+		failure.evidence.turnSequence === (entry.summary.agentResponseGenerationTurnSequence ?? 0)
+	)
+		return failure.evidence;
+	return buildTaskInterruptionEvidence(
+		entry.summary,
+		record.reason === "model_capacity" ? "model_capacity" : "connection_lost",
+		record.lastErrorAtMs,
+	);
+}
+
 function showForkPromptHint(entry: SessionEntry, hint: string): void {
 	const output = Buffer.from(`\r\n[kanban] ${hint}\r\n`, "utf8");
 	entry.terminalStateMirror ??= new TerminalStateMirror(120, 40);
@@ -1155,6 +1203,7 @@ function summaryClaimsRunningAgentProcess(summary: RuntimeTaskSessionSummary): b
 function reconcileSummaryWithUnrecoverableRunningAgentProcessClaim(
 	summary: RuntimeTaskSessionSummary,
 	logsReconciliation: boolean,
+	runtimeLossObservedAtMs?: number,
 ): RuntimeTaskSessionSummary {
 	if (!summaryClaimsRunningAgentProcess(summary)) {
 		return summary;
@@ -1174,6 +1223,10 @@ function reconcileSummaryWithUnrecoverableRunningAgentProcessClaim(
 			}),
 			pid: null,
 			reviewReason: "interrupted",
+			// 只有实际加载时确认本进程无法认领，跨项目只读投影不能制造新的中断时刻。
+			...(runtimeLossObservedAtMs !== undefined
+				? { interruptionEvidence: buildTaskInterruptionEvidence(summary, "runtime_lost", runtimeLossObservedAtMs) }
+				: {}),
 			exitCode: null,
 			connectionRetry: null,
 			activeBackgroundWork: null,
@@ -1392,7 +1445,7 @@ export function chooseTaskSessionSummaryForHostedSessionAdoption(input: {
 // 只读投影，每次 sessions.json 变化都会重读，记下来只会在诊断日志里刷出大量与 TUI 冻结无关的条目。
 export function reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(
 	summary: RuntimeTaskSessionSummary,
-	options: { logsReconciliation: boolean },
+	options: { logsReconciliation: boolean; runtimeLossObservedAtMs?: number },
 ): RuntimeTaskSessionSummary {
 	return reconcileSummaryWithUnrecoverableRunningAgentProcessClaim(
 		{
@@ -1430,6 +1483,7 @@ export function reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgent
 				resolveRuntimeAgentSessionTransportFromSummary(summary),
 		},
 		options.logsReconciliation,
+		options.runtimeLossObservedAtMs,
 	);
 }
 
@@ -1908,7 +1962,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 	private readonly summaryListeners = new Set<(summary: RuntimeTaskSessionSummary) => void>();
 	private readonly claudeCodeUserInterruptionProbeListeners = new Set<(summary: RuntimeTaskSessionSummary) => void>();
 	private readonly claudeCodeUserInterruptionProbeTimersByTaskId = new Map<string, ReturnType<typeof setTimeout>[]>();
-	private readonly terminalProcessesWithStopRequested = new WeakSet<ActiveProcessState>();
+	private readonly terminalProcessesWithStopRequested = new WeakMap<
+		ActiveProcessState,
+		"interrupted" | "system_stopped"
+	>();
 	private readonly terminalProcessesStoppedForInactivityReclamation = new WeakSet<ActiveProcessState>();
 	private readonly humanActivityReclamationDeferralLastLoggedAtByActiveProcess = new WeakMap<
 		ActiveProcessState,
@@ -2364,12 +2421,20 @@ export class TerminalSessionManager implements TerminalSessionService {
 								liveness: entry.active ? ("live" as const) : ("exited" as const),
 								userTurnKind: "error" as const,
 								reviewReason: "error" as const,
+								interruptionEvidence: automaticContinuationFailureEvidence(entry, record),
 							}
 						: {}),
 					...(ownsCurrentSession && record.phase === "executing" && !modalHeld
 						? { turnOwner: "agent" as const, liveness: "live" as const, userTurnKind: null, reviewReason: null }
 						: {}),
 				});
+				if (
+					!ownsCurrentSession ||
+					!isAutomaticAgentFailureContinuationActive(record) ||
+					record.phase === "executing" ||
+					record.episodeId !== entry.retryingFailure?.episodeId
+				)
+					delete entry.retryingFailure;
 				this.applyConnectionRetryState(
 					taskId,
 					ownsCurrentSession &&
@@ -5685,6 +5750,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			const awaitsHostedSessionAdoption = taskIdsAwaitingHostedSessionAdoption.has(taskId);
 			const hydratedSummary = reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(summary, {
 				logsReconciliation: !retired && !awaitsHostedSessionAdoption,
+				runtimeLossObservedAtMs: !retired && !awaitsHostedSessionAdoption ? now() : undefined,
 			});
 			if (retired) {
 				const stored = this.retiredHomeAgentSummaries.get(taskId);
@@ -8246,11 +8312,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 				session.stop({ force: true });
 				void launch.cleanup?.().catch(() => {});
 				const message = "无法确认复刻首条消息是否已被取走，已停止本次投递。请核对子会话，再次手动续接将不补发。";
-				updateSummary(entry, { warningMessage: message });
 				this.installFailureExplainingTerminalStateMirrorAndMarkTaskSessionFailed(
 					entry,
 					request,
 					terminalStateMirror,
+					message,
 					message,
 				);
 				throw new Error(message);
@@ -9302,14 +9368,35 @@ export class TerminalSessionManager implements TerminalSessionService {
 		clearTaskChatInputDeliveryContentionVisibility(currentEntry);
 		clearTaskChatInputDeliveryTimer(currentActive);
 		clearSubmitConfirmTimer(currentActive);
+		const observedAtMs = now();
+		const requestedStop = this.terminalProcessesWithStopRequested.get(currentActive);
+		const stopWasRequested = requestedStop !== undefined;
+		const interrupted = currentActive.session.wasInterrupted();
+		const priorInterruption = currentTaskInterruptionEvidence(currentEntry.summary);
+		const interruptionKind = interrupted
+			? (requestedStop ?? "interrupted")
+			: event.exitCode !== 0 && !stopWasRequested
+				? classifyUnexpectedPtyExit(
+						currentActive,
+						event.exitCode,
+						observedAtMs - currentActive.terminalSessionIncarnationSpawnedAtEpochMs,
+					)
+				: null;
 		discardPendingOutputAnalysis(currentActive);
-
-		const stopWasRequested = this.terminalProcessesWithStopRequested.has(currentActive);
 		const summary = this.applySessionEvent(currentEntry, {
 			type: "process.exit",
 			exitCode: event.exitCode,
-			interrupted: currentActive.session.wasInterrupted(),
+			interrupted,
 			preserveExistingUserTurn: stopWasRequested,
+			...(interruptionKind && (interrupted || !priorInterruption)
+				? {
+						interruptionEvidence: buildTaskInterruptionEvidence(
+							currentEntry.summary,
+							interruptionKind,
+							observedAtMs,
+						),
+					}
+				: {}),
 		});
 		// 任何 agent 的非零退出都留下退出前最后一屏（此前只有 Codex 有，Claude 等崩溃前屏幕上显示了什么事后无从得知）。
 		// 屏幕可能含 prompt 片段或命令里的凭据：截尾、逐行限长，再经同一套密钥脱敏，随 journal 的保留窗口老化。
@@ -9323,11 +9410,17 @@ export class TerminalSessionManager implements TerminalSessionService {
 			const exitEvidence = {
 				taskId,
 				agentId: summary.agentId,
+				observedAtMs,
+				// 等待续跑时失败证据暂存在进程条目中，续跑终止后才会回到摘要。
+				priorInterruptionObservedAtMs:
+					priorInterruption?.observedAtMs ?? currentEntry.retryingFailure?.evidence.observedAtMs ?? null,
 				workspaceId:
 					summary.codexNativeSessionControlEndpoint?.workspaceId ??
 					(currentEntry.restartRequest?.kind === "task"
-						? (currentEntry.restartRequest.request.workspaceId ?? null)
-						: null),
+						? currentEntry.restartRequest.request.workspaceId
+						: null) ??
+					this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId ??
+					null,
 				workspacePath: summary.workspacePath ?? null,
 				runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
 				agentNativeConversationSessionIdentity: identityAtExit ? { ...identityAtExit } : null,
@@ -9338,17 +9431,40 @@ export class TerminalSessionManager implements TerminalSessionService {
 			};
 			// 读取必须排在换代销毁镜像之前；持久日志继续复用有界轮转通道。
 			const capture = Promise.resolve(currentEntry.terminalStateMirror?.getScreenSnapshot())
-				.then((screen) => {
+				.then((screen) => (screen ? buildRedactedAbnormalExitTerminalTailText(screen.lines) : null))
+				.catch(() => null)
+				.then((terminalTailText) => {
 					appendDiagnosticEventToRotatingJsonlJournal("task-session-abnormal-exit", {
 						...exitEvidence,
-						terminalTailText: screen ? buildRedactedAbnormalExitTerminalTailText(screen.lines) : null,
+						terminalTailText,
 					});
+					// 没有信任/自动恢复缓冲的会话仍有终端镜像。只补本次退出末行的分类，
+					// 不保留额外正文，不改自动重启、facet 或时间，晚到的镜像不得影响另一代。
+					const evidence = summary.interruptionEvidence;
+					if (
+						!terminalTailText ||
+						!evidence ||
+						(evidence.kind !== "startup_exit" && evidence.kind !== "process_exit") ||
+						currentActive.establishedProgressInThisIncarnation ||
+						!isImmediateStartupErrorExitCode(event.exitCode) ||
+						this.entries.get(taskId) !== currentEntry ||
+						currentEntry.active ||
+						currentEntry.summary.interruptionEvidence !== evidence
+					)
+						return;
+					const line = extractTaskInterruptionErrorLine(terminalTailText, { lastLineOnly: true });
+					const kind = line && classifyTaskInterruptionError(line);
+					if (!kind) return;
+					const refined = updateSummary(
+						currentEntry,
+						{ interruptionEvidence: { ...evidence, kind } },
+						currentEntry.summary.updatedAt,
+					);
+					for (const listener of currentEntry.listeners.values()) listener.onState?.(cloneSummary(refined));
+					this.emitSummary(refined);
 				})
 				.catch(() => {
-					appendDiagnosticEventToRotatingJsonlJournal("task-session-abnormal-exit", {
-						...exitEvidence,
-						terminalTailText: null,
-					});
+					// 退出后的展示补证不影响进程退出收尾，个别终端监听者可能已断开。
 				});
 			this.pendingAbnormalExitEvidenceCaptureByTaskId.set(taskId, capture);
 			void capture.finally(() => {
@@ -11066,6 +11182,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.recordCodexNativeTurnVerificationPending(summaryBeforeRead, null, "native_failure_reason_unavailable");
 		}
 		const reason = classifyCodexNativeTurnRetryableFailureReason(observation.nativeTurnErrorMessage ?? "");
+		const evidence = buildTaskInterruptionEvidence(
+			entry.summary,
+			classifyTaskInterruptionError(observation.nativeTurnErrorMessage ?? "") ??
+				(reason === "model_capacity"
+					? "model_capacity"
+					: reason === "connection"
+						? "connection_lost"
+						: "turn_failed"),
+			observation.nativeTurnFinishedAtMs ?? observation.observedAtMs,
+		);
+		recordTaskInterruptionFailureMessage(
+			observation.workspaceId,
+			entry.summary,
+			observation.nativeTurnErrorMessage,
+			evidence,
+		);
 		const episodeOwnsObservedFailure =
 			episode &&
 			(episode.faultNativeTurnId === observation.nativeTurnId ||
@@ -11081,12 +11213,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 					!this.hasPendingProgrammaticTaskChatInputDelivery(taskId) &&
 					isCurrentCodexNativeAgentTurnExecutionObservation(summaryBeforeRead, entry.summary, observation),
 			);
-			if (
-				isAutomaticAgentFailureContinuationActive(
-					this.automaticFailureContinuationCoordinators.get(taskId)?.snapshot(),
+			const retrying = this.automaticFailureContinuationCoordinators.get(taskId)?.snapshot();
+			if (retrying && isAutomaticAgentFailureContinuationActive(retrying)) {
+				if (
+					retrying.faultNativeTurnId === observation.nativeTurnId &&
+					retrying.runtimeSessionIncarnationId === evidence.runtimeSessionIncarnationId
 				)
-			)
+					entry.retryingFailure = {
+						episodeId: retrying.episodeId,
+						lastErrorAtMs: retrying.lastErrorAtMs,
+						evidence,
+					};
 				return;
+			}
 		}
 		if (
 			this.entries.get(taskId) !== entry ||
@@ -11101,6 +11240,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			liveness: "live",
 			userTurnKind: "error",
 			reviewReason: "error",
+			interruptionEvidence: evidence,
 			codexNativeTurnVerificationPending: null,
 			parkedMainAgentTurnCompletion: null,
 		});
@@ -11685,6 +11825,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 					liveness: beforeFacets.liveness,
 					userTurnKind,
 					reviewReason,
+					...(userTurnKind === "interrupted" || userTurnKind === "error"
+						? {
+								interruptionEvidence: buildTaskInterruptionEvidence(
+									before,
+									userTurnKind === "interrupted" ? "interrupted" : "turn_failed",
+									domainEventTiming?.domainEventObservedAtEpochMs,
+								),
+							}
+						: {}),
 				},
 				undefined,
 				domainEventTiming,
@@ -11822,7 +11971,17 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 模态已被用户拒绝或中断：只改写人轴种类，不虚构新回合、输入接受或新的历史交棒。
 		const summary = updateSummary(
 			entry,
-			{ turnOwner: "user", liveness: facets.liveness, userTurnKind: "interrupted", reviewReason: "hook" },
+			{
+				turnOwner: "user",
+				liveness: facets.liveness,
+				userTurnKind: "interrupted",
+				reviewReason: "hook",
+				interruptionEvidence: buildTaskInterruptionEvidence(
+					entry.summary,
+					"user_interrupted",
+					input.interruptedAtMs,
+				),
+			},
 			undefined,
 			domainEventTiming,
 		);
@@ -13829,7 +13988,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		clearTaskChatInputDeliveryTimer(entry.active);
 		clearSubmitConfirmTimer(entry.active);
 		discardPendingOutputAnalysis(entry.active);
-		this.terminalProcessesWithStopRequested.add(entry.active);
+		// 同一入口也供交接等内部调用，不能断言是用户按了停止。
+		this.terminalProcessesWithStopRequested.set(entry.active, "interrupted");
 		const interruptedMidWork =
 			entry.restartRequest?.kind !== "shell" &&
 			entry.summary.agentId !== null &&
@@ -13896,7 +14056,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		this.pendingTaskChatInputDeliveryPlanByActiveProcess.delete(active);
 		clearSubmitConfirmTimer(active);
 		discardPendingOutputAnalysis(active);
-		this.terminalProcessesWithStopRequested.add(active);
+		this.terminalProcessesWithStopRequested.set(
+			active,
+			options?.exitReason === "inactivity_reclamation" ? "system_stopped" : "interrupted",
+		);
 		if (options?.exitReason === "inactivity_reclamation") {
 			this.terminalProcessesStoppedForInactivityReclamation.add(active);
 		}
@@ -14547,7 +14710,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			!this.terminalProcessesWithStopRequested.has(entry.active)
 		)
 			this.captureAntigravityStartupAtExit(entry, entry.active, false);
-		this.terminalProcessesWithStopRequested.add(entry.active);
+		this.terminalProcessesWithStopRequested.set(entry.active, "system_stopped");
 		const interruptedMidWork =
 			entry.restartRequest?.kind !== "shell" &&
 			entry.summary.agentId !== null &&
@@ -14603,6 +14766,25 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.active.hasLiveShellToolProcess = false;
 			if (transition.patch.liveness !== "live") {
 				entry.active.activeHookSubagentCount = 0;
+			}
+		}
+		if (event.type === "hook.to_review" || event.type === "agent.terminal-status-user-turn") {
+			const { userTurnKind } = transition.patch;
+			const observedAtMs = domainEventTiming?.domainEventObservedAtEpochMs;
+			if (userTurnKind === "interrupted") {
+				// Claude 的转录中断标记明确来自用户。Codex 的 interrupted 也可能由外部中止。
+				const byUser = entry.summary.agentId === "claude" && event.reviewReason === "hook";
+				transition.patch.interruptionEvidence = buildTaskInterruptionEvidence(
+					entry.summary,
+					byUser ? "user_interrupted" : "interrupted",
+					observedAtMs,
+				);
+			} else if (userTurnKind === "error" && !transition.patch.agentTurnFailureReportedByHarness) {
+				transition.patch.interruptionEvidence = buildTaskInterruptionEvidence(
+					entry.summary,
+					"turn_failed",
+					observedAtMs,
+				);
 			}
 		}
 		const updatedSummary = updateSummary(
@@ -15378,6 +15560,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		request: StartTaskSessionRequest,
 		terminalStateMirror: TerminalStateMirror,
 		failureMessage: string,
+		warningMessage: string | null = null,
 	): void {
 		const failureExplanation = Buffer.from(`\r\n[kanban] ${failureMessage}\r\n`, "utf8");
 		terminalStateMirror.applyOutput(failureExplanation);
@@ -15388,6 +15571,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 				pid: null,
 				agentId: request.agentId,
 			}),
+			interruptionEvidence: buildTaskInterruptionEvidence(
+				entry.summary,
+				classifyTaskInterruptionError(failureMessage) ?? "startup_failed",
+			),
 			agentId: request.agentId,
 			workspacePath: request.cwd,
 			pid: null,
@@ -15395,6 +15582,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			lastOutputAt: null,
 			reviewReason: "error",
 			exitCode: null,
+			warningMessage,
 			lastHookAt: null,
 			latestHookActivity: null,
 			// 现在的错误是没启动成功，不再是上一轮的触限等错误。
@@ -15406,6 +15594,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 				? { taskConversationSessionMetadata: request.taskConversationSessionMetadata }
 				: {}),
 		});
+		recordTaskInterruptionFailureMessage(
+			request.workspaceId ?? this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId,
+			summary,
+			failureMessage,
+		);
 		// 只写镜像不够：镜像只服务**之后**才挂上来的 viewer（restore 快照）。启动那一刻已经开着面板的人
 		// （新任务恰恰如此——卡片一进 In Progress 面板就挂上了）收不到这句话，看到的是一块空终端，
 		// 面板只能猜成「会话随上一个运行时没了」。与 refresh banner / 熔断说明同一做法：镜像 + 当前监听者都给。

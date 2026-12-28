@@ -191,6 +191,7 @@ export default defineConfig({
 				"../src/core/agent-conversation-activity-observation.ts",
 			),
 			"@runtime-session-activity": resolve(__dirname, "../src/core/session-activity.ts"),
+			"@runtime-task-interruption": resolve(__dirname, "../src/core/task-interruption.ts"),
 			"@runtime-state-stream-workspace-metadata-probe-scope-declaration": resolve(
 				__dirname,
 				"../src/core/runtime-state-stream-workspace-metadata-probe-scope-declaration.ts",

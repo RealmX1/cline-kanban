@@ -39,11 +39,15 @@ import {
 	type ReclaimedTaskSessionDeliveryWakeCause,
 } from "../core/prior-agent-conversation-resumption";
 import {
+	buildTaskInterruptionEvidence,
+	currentTaskInterruptionEvidence,
 	deriveAgentResponseGenerationStopSignalConfidence,
 	isParkedAwaitingDispatchedBackgroundWork,
 	isReclamationDeadlineStillCurrentForSession,
 	resolveSessionFacets,
 } from "../core/session-activity";
+import { taskInterruptionLabels } from "../core/task-interruption";
+import { classifyTaskInterruptionError } from "../core/task-interruption-message";
 import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
 	type TaskPeerInstanceOwnershipTransferExecutionBlock,
@@ -75,6 +79,8 @@ import {
 import { persistHandedToHarnessSystemPromptSnapshot } from "../state/workspace-state";
 import { buildKanbanTaskAgentSessionWorkUnitIdentityEnvironment } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
 import { PreLaunchGateRejectedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
+import { recordTaskInterruptionFailureMessage } from "../terminal/task-interruption-journal";
+import { sanitizeTaskInterruptionMessage } from "../terminal/task-interruption-message";
 import { ensureTaskScratchDirectory } from "../workspace/task-scratch-directory";
 import {
 	AcpClientConnectionRuntime,
@@ -342,11 +348,12 @@ export class AcpTaskSessionService {
 				if (!context) {
 					return;
 				}
-				this.recordAbnormalSelfExitDiagnosticEvidence(taskId, context, detail);
+				const stderr = sanitizeTaskInterruptionMessage(detail.stderrDiagnostics, "stderr");
+				this.recordAbnormalSelfExitDiagnosticEvidence(taskId, context, detail, stderr);
 				this.registry.emitSummary(
 					applyAcpConnectionClosed(context, {
 						exitCode: detail.exitCode,
-						errorMessage: buildAgentTerminationDiagnostic(detail),
+						errorMessage: buildAgentTerminationDiagnostic(detail, stderr ?? ""),
 					}),
 				);
 			},
@@ -855,7 +862,7 @@ export class AcpTaskSessionService {
 				restorePreviousStartRequest();
 				throw error;
 			}
-			this.emitSummary(this.recordTaskFailure(request.taskId, request.agentId, error));
+			this.emitSummary(this.recordTaskFailure(request.taskId, request.agentId, error, "startup_failed"));
 		} finally {
 			if (this.activePreLaunchTokenByTaskId.get(request.taskId) === runtimeSessionIncarnationId) {
 				this.activePreLaunchTokenByTaskId.delete(request.taskId);
@@ -1053,6 +1060,7 @@ export class AcpTaskSessionService {
 			return this.getSummary(taskId);
 		const summary = updateAcpSummary(entry, {
 			...deriveAcpFacetPatch("interrupted", null, { pid: connection.pid, agentId: connection.agentId }),
+			interruptionEvidence: buildTaskInterruptionEvidence(entry.summary, "interrupted"),
 			...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 			reviewReason: null,
 		});
@@ -1091,6 +1099,7 @@ export class AcpTaskSessionService {
 			return this.getSummary(taskId);
 		const summary = updateAcpSummary(entry, {
 			...deriveAcpFacetPatch("interrupted", null, { pid: connection.pid, agentId: connection.agentId }),
+			interruptionEvidence: buildTaskInterruptionEvidence(entry.summary, "interrupted"),
 			...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 			reviewReason: null,
 		});
@@ -1109,6 +1118,13 @@ export class AcpTaskSessionService {
 		this.connectionRuntime.disposeTaskConnection(taskId);
 		const summary = updateAcpSummary(entry, {
 			...deriveAcpFacetPatch("interrupted", null, { pid: null, agentId: entry.summary.agentId ?? "omp" }),
+			interruptionEvidence: buildTaskInterruptionEvidence(
+				{
+					runtimeSessionIncarnationId: null,
+					agentResponseGenerationTurnSequence: entry.summary.agentResponseGenerationTurnSequence,
+				},
+				"interrupted",
+			),
 			...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 			pid: null,
 			runtimeSessionIncarnationId: null,
@@ -1290,6 +1306,7 @@ export class AcpTaskSessionService {
 							...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 							pid: null,
 							reviewReason: "interrupted",
+							interruptionEvidence: buildTaskInterruptionEvidence(entry.summary, "system_stopped"),
 						}),
 					);
 				}
@@ -1642,7 +1659,7 @@ export class AcpTaskSessionService {
 						},
 					}),
 				);
-			this.emitSummary(this.recordTaskFailure(taskId, connection.agentId, error));
+			this.emitSummary(this.recordTaskFailure(taskId, connection.agentId, error, "turn_failed"));
 		} finally {
 			if (this.promptTurnAwaitingProtocolEvidenceByTaskId.get(taskId) === pending)
 				this.finishTrackingPromptTurn(taskId);
@@ -1803,20 +1820,50 @@ export class AcpTaskSessionService {
 		return this.buildUpdateContext(taskId);
 	}
 
-	private recordTaskFailure(taskId: string, agentId: RuntimeAgentId, error: unknown): RuntimeTaskSessionSummary {
+	private recordTaskFailure(
+		taskId: string,
+		agentId: RuntimeAgentId,
+		error: unknown,
+		fallback: "startup_failed" | "turn_failed",
+	): RuntimeTaskSessionSummary {
 		const entry = this.registry.ensureEntry(taskId, agentId);
 		const message = error instanceof Error ? error.message : String(error);
+		// enrichAcpStartupError 会在固定的启动说明后附上累计 stderr。不要把无关日志当作启动原因。
+		const requiresLogin =
+			fallback === "startup_failed" &&
+			/^[\w./-]+ requires authentication before it can start an ACP session\./u.test(message);
+		const reason = requiresLogin
+			? message.split("\n\n", 1)[0]
+			: fallback === "startup_failed" && /^Failed to start the [\w./-]+ ACP session:/u.test(message)
+				? message.split(/\n\n[\w./-]+ stderr:\n/u, 1)[0]
+				: message;
+		const kind = requiresLogin ? "authentication" : (classifyTaskInterruptionError(reason) ?? fallback);
+		// 失败可能附带整个请求。告警槽会随摘要广播，错误正文只允许在单卡详情中按需查证。
+		const warningMessage = `ACP ${taskInterruptionLabels[kind]}`;
 		this.emitMessage(
 			taskId,
-			appendAcpMessage(entry, createAcpMessage(taskId, "system", message, { messageKind: "error", source: "acp" })),
+			appendAcpMessage(
+				entry,
+				createAcpMessage(taskId, "system", warningMessage, { messageKind: "error", source: "acp" }),
+			),
 		);
-		return updateAcpSummary(entry, {
+		const summary = updateAcpSummary(entry, {
 			...deriveAcpFacetPatch("failed", "error", { pid: null, agentId }),
+			interruptionEvidence: buildTaskInterruptionEvidence(entry.summary, kind),
 			...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
+			agentId,
+			exitCode: null,
+			agentTurnFailureReportedByHarness: null,
 			pid: null,
 			reviewReason: "error",
-			warningMessage: message,
+			warningMessage,
 		});
+		recordTaskInterruptionFailureMessage(
+			this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId,
+			summary,
+			reason,
+		);
+		return summary;
 	}
 
 	// ACP 子进程自己退出（非零退出码或被信号杀死）时，把 stderr 尾部写进与 PTY 会话同一个 journal 通道。
@@ -1825,12 +1872,14 @@ export class AcpTaskSessionService {
 		taskId: string,
 		context: AcpSessionUpdateContext,
 		detail: AcpConnectionClosedDetail,
+		stderr: string | null,
 	): void {
 		if (detail.exitCode === 0 && detail.terminationSignal === null) return;
 		const summary = context.entry.summary;
 		appendDiagnosticEventToRotatingJsonlJournal("task-session-abnormal-exit", {
 			taskId,
 			agentId: context.agentId,
+			priorInterruptionObservedAtMs: currentTaskInterruptionEvidence(summary)?.observedAtMs ?? null,
 			sessionTransport: "acp_stdio_subprocess",
 			workspaceId: this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId ?? null,
 			workspacePath: summary.workspacePath ?? null,
@@ -1841,9 +1890,7 @@ export class AcpTaskSessionService {
 			pid: context.pid ?? null,
 			exitCode: detail.exitCode,
 			signal: detail.terminationSignal,
-			stderrTailText: detail.stderrDiagnostics.trim()
-				? redactSecretShapedSubstringsInCommandLineText(detail.stderrDiagnostics.slice(-16_000))
-				: null,
+			stderrTailText: stderr?.slice(-16_000) ?? null,
 		});
 	}
 
@@ -1904,8 +1951,10 @@ export function buildAcpPromptBlocks(text: string, images?: RuntimeTaskImage[]):
 
 // 只有「退出码 0 且没被信号杀掉」才算正常收场。被信号杀死时退出码是 null，
 // 若只看退出码就会把「进程被外部干掉」读成「agent 正常干完了」。
-function buildAgentTerminationDiagnostic(detail: AcpConnectionClosedDetail): string | null {
-	const trimmedStderrDiagnostics = detail.stderrDiagnostics.trim();
+function buildAgentTerminationDiagnostic(
+	detail: AcpConnectionClosedDetail,
+	trimmedStderrDiagnostics: string,
+): string | null {
 	if (detail.terminationSignal !== null) {
 		return appendStderrDiagnostics(
 			`The agent process was terminated by signal ${detail.terminationSignal}.`,

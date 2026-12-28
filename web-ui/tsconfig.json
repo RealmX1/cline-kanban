@@ -67,6 +67,7 @@
       ],
       "@runtime-agent-conversation-activity-observation": ["../src/core/agent-conversation-activity-observation.ts"],
       "@runtime-session-activity": ["../src/core/session-activity.ts"],
+      "@runtime-task-interruption": ["../src/core/task-interruption.ts"],
       "@runtime-state-stream-workspace-metadata-probe-scope-declaration": ["../src/core/runtime-state-stream-workspace-metadata-probe-scope-declaration.ts"],
       "@runtime-trpc": ["../src/trpc/app-router.ts"],
       "@runtime-shortcuts": ["../src/config/shortcut-utils.ts"],

@@ -19,6 +19,7 @@ import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/d
 import { CrossProjectTaskSwitcherAgentStartupProgressStatusNotice } from "@/components/detail-panels/cross-project-task-switcher-agent-startup-progress-status-notice";
 import { CrossProjectTaskSwitcherRowAgentAndTitle } from "@/components/detail-panels/cross-project-task-switcher-row-agent-and-title";
 import { CrossProjectTaskSwitcherRowSummaryMetadata } from "@/components/detail-panels/cross-project-task-switcher-row-summary-metadata";
+import { hasTaskInterruptionNotice, TaskInterruptionNotice } from "@/components/detail-panels/task-interruption-notice";
 import { TaskCardPeerInstanceOwnershipTransferNotice } from "@/components/peer-task-claim/task-card-peer-instance-ownership-transfer-notice";
 import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
 import { TaskCardBody, type TaskCardBodyCrossProjectTaskSwitcherRowElements } from "@/components/task-card-body";
@@ -82,9 +83,11 @@ function buildTaskCardBodyCrossProjectTaskSwitcherRowElements(
 		projectName: rowContext.projectName,
 		isKeptExpandedInList: rowContext.inListExpansionState === "kept_expanded_in_list",
 		isPassiveRowWithoutActivation: rowContext.onActivateRow === undefined,
-		agentStartupProgressStatusNotice: (
-			<CrossProjectTaskSwitcherAgentStartupProgressStatusNotice entryInProject={entryInProject} />
-		),
+		interruptionNotice:
+			rowContext.sectionId !== "peer_moved_out" && hasTaskInterruptionNotice(entryInProject.entry)
+				? entryInProject
+				: undefined,
+		statusNotices: <CrossProjectTaskSwitcherAgentStartupProgressStatusNotice entryInProject={entryInProject} />,
 		summaryMetadata: (
 			<CrossProjectTaskSwitcherRowSummaryMetadata
 				entryInProject={entryInProject}
@@ -197,6 +200,9 @@ function ExpandedTaskCardUnavailableFallback({
 			</div>
 			<div data-task-card-status-notices="" className="mt-1 flex flex-wrap gap-1 empty:hidden">
 				<CrossProjectTaskSwitcherAgentStartupProgressStatusNotice entryInProject={entryInProject} />
+				{rowContext.sectionId !== "peer_moved_out" ? (
+					<TaskInterruptionNotice entryInProject={entryInProject} />
+				) : null}
 				{/* 「已迁出」条目读不到卡（来源设备离线、读失败）时，仍按条目里的迁出状态给出「已迁到 X」与跳往接续卡。 */}
 				{isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entryInProject.entry) ? (
 					<TaskCardPeerInstanceOwnershipTransferNotice

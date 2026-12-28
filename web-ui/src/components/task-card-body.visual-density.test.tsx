@@ -123,6 +123,113 @@ afterEach(() => {
 });
 
 describe("TaskCardBody 的视觉密度", () => {
+	it.each([
+		"focused_task_card_copy_in_mobile_detail_header",
+		"task_card_copy_in_related_task_preview",
+		"task_card_copy_in_post_deploy_verification_panel_entry",
+	] as const)("%s：没有列表条目时也按同一主会话识别已回收，保留真实输出并移除红色错误占位", (renderRole) => {
+		const at = Date.parse("2026-11-05T03:00:00Z");
+		const summary: RuntimeTaskSessionSummary = {
+			...createSummary(),
+			sessionTransport: "pty_terminal",
+			runtimeSessionIncarnationId: "proc-a",
+			agentResponseGenerationTurnSequence: 3,
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "error",
+			reviewReason: "error",
+			pid: null,
+			exitCode: 143,
+			startedAt: at - 1000,
+			lastAgentConversationUserHandoffObservation: {
+				turnSequence: 3,
+				observedAtMs: at,
+				signalConfidence: "harness_turn_complete",
+			},
+			currentAgentProcessUserTurnIdleRetentionStarted: {
+				turnSequence: 3,
+				stoppedAt: at,
+				signalConfidence: "harness_turn_complete",
+			},
+			agentSessionRuntimeReclamationOutcome: {
+				sessionTransport: "pty_terminal",
+				runtimeSessionIncarnationId: "proc-a",
+				reclamationTrigger: "response_generation_grace_period_expired",
+				attemptedAt: at + 300_000,
+				completedAt: at + 301_000,
+				rootProcessExitConfirmed: true,
+				descendantProcessesExitConfirmed: true,
+				survivingDescendantPids: [],
+				usedForcefulEscalation: false,
+				releasedResources: ["pty"],
+				failureReason: null,
+				nextRetryAt: null,
+			},
+		};
+		const show = (sessionSummary: RuntimeTaskSessionSummary) =>
+			act(() =>
+				root.render(
+					<TaskCardBody
+						renderRole={renderRole}
+						card={createCard({ createdAt: at - 5000 })}
+						columnId="review"
+						taskCardWorkspaceIdForCrossProjectGitMetadataPolling="project-a"
+						sessionSummary={sessionSummary}
+					/>,
+				),
+			);
+		show(summary);
+		expect(container.querySelector("[data-task-card-idle-reclaimed-notice]")?.textContent).toBe("已回收");
+		expect(container.querySelector("[data-task-card-interrupted-notice]")).toBeNull();
+		expect(container.textContent).not.toContain("Encountered an error");
+		show({
+			...summary,
+			latestHookActivity: {
+				activityText: null,
+				finalMessage: "本轮已交付",
+				toolName: null,
+				toolInputSummary: null,
+				hookEventName: "stop",
+				notificationType: null,
+				source: "claude",
+			},
+		});
+		expect(container.querySelector("[data-task-card-session-activity]")?.textContent).toContain("本轮已交付");
+		expect(container.querySelector("[data-task-card-session-activity] span")?.getAttribute("title")).toBe("已回收");
+	});
+
+	it("无 hook 文本时保留 Cursor 原生会话未建立提示", () => {
+		act(() =>
+			root.render(
+				<TaskCardBody
+					renderRole="focused_task_card_copy_in_mobile_detail_header"
+					card={createCard({ agentId: "cursor" })}
+					columnId="in_progress"
+					taskCardWorkspaceIdForCrossProjectGitMetadataPolling="project-a"
+					sessionSummary={{
+						...createSummary(),
+						agentId: "cursor",
+						turnOwner: "user",
+						liveness: "exited",
+						userTurnKind: "error",
+						reviewReason: "error",
+						pid: null,
+						exitCode: 1,
+						agentNativeConversationPersistenceObservation: {
+							persistenceStatus: "conversation_never_established_in_agent_native_store",
+							nativeSessionId: null,
+							workingDirectoryPath: "/isolated/task-1",
+							suspectedBlockingCause: null,
+							observedAt: NOW,
+						},
+					}}
+				/>,
+			),
+		);
+		expect(container.querySelector("[data-task-card-interrupted-notice]")?.textContent).toBe("异常退出 · 1");
+		expect(container.textContent).toContain("对话从未建立，无法续跑");
+	});
+
 	it.each(["standard_bordered_task_card", "compact_row_in_focus_view_left_column"] as const)(
 		"%s：元信息在标题之前，接受提示独立于时间药丸",
 		(visualDensity) => {

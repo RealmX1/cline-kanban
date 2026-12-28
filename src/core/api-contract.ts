@@ -1273,6 +1273,47 @@ export const runtimeAgentTurnFailureReportedByHarnessSchema = z.object({
 });
 export type RuntimeAgentTurnFailureReportedByHarness = z.infer<typeof runtimeAgentTurnFailureReportedByHarnessSchema>;
 
+// 原文仅由当前任务的详情查询按需返回，常驻摘要与跨项目广播只携带结构化分类。
+export const runtimeTaskInterruptionKindSchema = z.enum([
+	"rate_limit",
+	"model_capacity",
+	"authentication",
+	"billing",
+	"server_error",
+	"startup_failed",
+	"startup_exit",
+	"resume_timeout",
+	"routing_timeout",
+	"connection_timeout",
+	"connection_lost",
+	"session_missing",
+	"user_interrupted",
+	"system_stopped",
+	"interrupted",
+	"process_exit",
+	"runtime_lost",
+	"turn_failed",
+	"idle_reclaimed",
+	"reclamation_unverified",
+	"reclamation_failed",
+	"unknown",
+]);
+export type RuntimeTaskInterruptionKind = z.infer<typeof runtimeTaskInterruptionKindSchema>;
+export const runtimeTaskInterruptionEvidenceSchema = z.object({
+	kind: runtimeTaskInterruptionKindSchema,
+	observedAtMs: z.number(),
+	runtimeSessionIncarnationId: z.string().nullable(),
+	turnSequence: z.number().int().nonnegative(),
+});
+export type RuntimeTaskInterruptionEvidence = z.infer<typeof runtimeTaskInterruptionEvidenceSchema>;
+export const runtimeTaskInterruptionSchema = runtimeTaskInterruptionEvidenceSchema.extend({
+	conversationSessionId: z.string(),
+	observedAtMs: z.number().nullable(),
+	exitCode: z.number().nullable(),
+	label: z.string(),
+});
+export type RuntimeTaskInterruption = z.infer<typeof runtimeTaskInterruptionSchema>;
+
 // 恢复一个落盘会话只负责重建上下文，绝不等价于开始新一轮生成。PTY agent 恢复期间用这条
 // 加性 sidecar 把「恢复历史」与「用户显式继续」分开：只有 UserPromptSubmit / BeforeAgent 这类
 // 货真价实的用户提交才能解除守卫。旧 sessions.json 缺字段时按 inactive 处理。
@@ -1815,6 +1856,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	connectionRetry: runtimeTaskConnectionRetrySchema.nullable().optional(),
 	automaticAgentFailureContinuation: runtimeAutomaticAgentFailureContinuationSchema.nullable().optional(),
 	agentTurnFailureReportedByHarness: runtimeAgentTurnFailureReportedByHarnessSchema.nullable().optional(),
+	interruptionEvidence: runtimeTaskInterruptionEvidenceSchema.nullable().optional(),
 	restorationContinuationGuardState: runtimeTaskSessionRestorationContinuationGuardStateSchema.optional(),
 	// 程序化投递被人类输入框占用而挂起时的可见性 sidecar（加性、nullable + optional，仅内存态）。
 	// present = 此刻确实有投递在等这个终端的输入框；null = 没有任何投递在等（绝大多数时刻）。
@@ -2939,6 +2981,7 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
 	// 上一轮因错误停下时 harness 报告的错误类型原文（agentTurnFailureReportedByHarness.failureType）。
 	agentTurnFailureType: z.string().optional(),
+	interruption: runtimeTaskInterruptionSchema.optional(),
 	// 停止证明和所属执行处置齐备时，投影独立的后台等待分组。
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
 	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
@@ -3077,6 +3120,7 @@ export const runtimeProjectSummarySchema = z.object({
 			acceptsPeerFileTransfers: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
 			supportsTaskVisualizationRead: z.boolean().optional(),
+			supportsTaskInterruptionDetails: z.boolean().optional(),
 			supportsTaskEvidenceSearch: z.boolean().optional(),
 			supportsTaskEvidenceFilter: z.boolean().optional(),
 			// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时为 null/undefined）。
@@ -6739,6 +6783,23 @@ export const runtimeTaskIncidentHistoryResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimeTaskIncidentHistoryResponse = z.infer<typeof runtimeTaskIncidentHistoryResponseSchema>;
+
+export const runtimeTaskInterruptionDetailsRequestSchema = runtimeTaskInterruptionSchema
+	.pick({ conversationSessionId: true, runtimeSessionIncarnationId: true, turnSequence: true })
+	.extend({ taskId: z.string().min(1), createdAt: z.number(), observedAtMs: z.number().nullable().optional() });
+export type RuntimeTaskInterruptionDetailsRequest = z.infer<typeof runtimeTaskInterruptionDetailsRequestSchema>;
+export const runtimeTaskInterruptionDetailsSchema = runtimeTaskInterruptionSchema
+	.pick({ label: true, observedAtMs: true, exitCode: true })
+	.extend({
+		explanation: z.string(),
+		signal: z.string().nullable(),
+		phase: z.string().nullable(),
+		raw: z.string().nullable(),
+		source: z.string().nullable(),
+		truncated: z.boolean(),
+		unavailableReason: z.string().nullable(),
+	});
+export type RuntimeTaskInterruptionDetails = z.infer<typeof runtimeTaskInterruptionDetailsSchema>;
 
 // 运行时进程内的诊断留存计数：`kanban diagnostics retention` 跑在独立 CLI 进程里，读不到运行时的内存，
 // 因此由运行时经本机只读 procedure 交出。只对本机开放（不进对端分类表）。计数随进程重启清零。

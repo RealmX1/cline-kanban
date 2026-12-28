@@ -374,6 +374,7 @@ describe("退出、闲置回收与重启对账写点语义", () => {
 			userTurnKind: "review",
 		});
 		expect(requireSummary(manager, "reclaim-review").reviewReason).toBe("hook");
+		expect(requireSummary(manager, "reclaim-review").interruptionEvidence).toBeUndefined();
 
 		// 正在工作中的 agent 回合被 stopTaskSession 停止 → 显式标为 interrupted。
 		await manager.startTaskSession({
@@ -392,6 +393,18 @@ describe("退出、闲置回收与重启对账写点语义", () => {
 			userTurnKind: "interrupted",
 		});
 		expect(requireSummary(manager, "stop-mid-work").reviewReason).toBe("interrupted");
+		expect(requireSummary(manager, "stop-mid-work").interruptionEvidence?.kind).toBe("interrupted");
+
+		await manager.startTaskSession({
+			taskId: "runtime-shutdown",
+			agentId: "claude",
+			binary: "claude",
+			args: [],
+			cwd: "/tmp/runtime-shutdown",
+			prompt: "执行工作",
+		});
+		manager.markInterruptedAndStopAll();
+		expect(requireSummary(manager, "runtime-shutdown").interruptionEvidence?.kind).toBe("system_stopped");
 	});
 
 	it("冷重启丢进程后 agent 回合记为 interrupted，但重启前落盘的真实 Stop hook 仍可将其恢复为 exited/review", () => {
@@ -425,6 +438,7 @@ describe("退出、闲置回收与重启对账写点语义", () => {
 			userTurnKind: "interrupted",
 		});
 
+		expect(requireSummary(manager, "lost-agent").interruptionEvidence?.kind).toBe("runtime_lost");
 		const recovered = manager.recordRecoveredHistoricalHookReviewLifecycleEvent("lost-agent", {
 			runtimeSessionIncarnationId: "inc-before-restart",
 			agentTurnSequence: 1,
@@ -433,6 +447,7 @@ describe("退出、闲置回收与重启对账写点语义", () => {
 		});
 		expect(recovered).not.toBeNull();
 		if (!recovered) throw new Error("预期历史 Stop hook 恢复成功");
+		expect(recovered.interruptionEvidence).toBeNull();
 		expect(resolveSessionFacets(recovered)).toEqual({
 			turnOwner: "user",
 			liveness: "exited",
@@ -866,6 +881,10 @@ describe("RVF 回归锁：空闲扫描后台豁免、Antigravity 长响应/乱�
 			executionStatus: "finished",
 		});
 		const after = requireSummary(manager, "codex-native-int");
+		expect(after.interruptionEvidence).toMatchObject({
+			kind: "interrupted",
+			runtimeSessionIncarnationId: incarnation,
+		});
 		expect(resolveSessionFacets(after)).toEqual({
 			turnOwner: "user",
 			liveness: "live",

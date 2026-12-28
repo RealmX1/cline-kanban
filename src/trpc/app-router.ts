@@ -239,6 +239,8 @@ import type {
 	RuntimeTaskFileIdentityRequest,
 	RuntimeTaskIncidentHistoryRequest,
 	RuntimeTaskIncidentHistoryResponse,
+	RuntimeTaskInterruptionDetails,
+	RuntimeTaskInterruptionDetailsRequest,
 	RuntimeTaskIsParkedAwaitingDispatchedBackgroundWorkRequest,
 	RuntimeTaskIsParkedAwaitingDispatchedBackgroundWorkResponse,
 	RuntimeTaskMainSessionPlanResponse,
@@ -567,6 +569,8 @@ import {
 	runtimeTaskImageSchema,
 	runtimeTaskIncidentHistoryRequestSchema,
 	runtimeTaskIncidentHistoryResponseSchema,
+	runtimeTaskInterruptionDetailsRequestSchema,
+	runtimeTaskInterruptionDetailsSchema,
 	runtimeTaskIsParkedAwaitingDispatchedBackgroundWorkRequestSchema,
 	runtimeTaskIsParkedAwaitingDispatchedBackgroundWorkResponseSchema,
 	runtimeTaskMainSessionPlanResponseSchema,
@@ -1543,6 +1547,10 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskIncidentHistoryRequest,
 		) => Promise<RuntimeTaskIncidentHistoryResponse>;
+		getTaskInterruptionDetails: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskInterruptionDetailsRequest,
+		) => Promise<RuntimeTaskInterruptionDetails>;
 		releaseDeferredRestorationHarnessNotificationsIntoTaskSession: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeDeferredRestorationHarnessNotificationsRequest,
@@ -4038,6 +4046,10 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.query(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.getTaskIncidentHistory(ctx.workspaceScope, input);
 		}),
+	getTaskInterruptionDetails: workspaceProcedure
+		.input(runtimeTaskInterruptionDetailsRequestSchema)
+		.output(runtimeTaskInterruptionDetailsSchema)
+		.query(({ ctx, input }) => ctx.runtimeApi.getTaskInterruptionDetails(ctx.workspaceScope, input)),
 	// 运行时进程内的诊断留存计数（写失败、下限突破、镜像停用原因等）：只读、只对本机开放。
 	getDiagnosticRetentionProcessCounters: localInstanceAdministrationProcedure
 		.output(runtimeDiagnosticRetentionProcessCountersSchema)
@@ -4636,7 +4648,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 	// 浏览器建卡后、放行 agent 启动前调用：卡片落盘不再依赖 120ms 防抖的整板保存赢下 revision 竞争（cf427）。
 	persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart: workspaceProcedure
 		.input(runtimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStartRequestSchema)
-		.output(runtimeWorkspaceStateResponseSchema)
+		.output(runtimeWorkspaceStateResponseSchema.transform(projectWorkspaceStateForBrowser))
 		.mutation(async ({ ctx, input }) => {
 			for (const card of input.newBacklogTaskCardsCreatedFromWebUi) {
 				assertOutboundWorkingAgentPromptQuotaBlind(ctx, card.prompt);

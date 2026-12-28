@@ -4,16 +4,22 @@
 // 任何 agent 产出的假 running。
 // 用 test double 顶掉连接运行时：本用例要的是「连接迟迟不返回」这个时间窗，与真实 agent 子进程无关。
 import { describe, expect, it, vi } from "vitest";
+import type { AcpConnectionRuntimeHandlers } from "../../../src/acp-client-session/acp-client-connection-runtime";
 
 const acpClientConnectionRuntimeTestDouble = vi.hoisted(() => ({
+	handlers: null as AcpConnectionRuntimeHandlers | null,
 	startTaskConnection: vi.fn(),
 	getConnection: vi.fn(() => null),
 }));
 
 vi.mock("../../../src/acp-client-session/acp-client-connection-runtime", () => ({
 	AcpClientConnectionRuntime: class {
+		constructor(handlers: AcpConnectionRuntimeHandlers) {
+			acpClientConnectionRuntimeTestDouble.handlers = handlers;
+		}
 		startTaskConnection = acpClientConnectionRuntimeTestDouble.startTaskConnection;
 		getConnection = acpClientConnectionRuntimeTestDouble.getConnection;
+		isReplayingPersistedConversationHistory = () => false;
 		disposeTaskConnection = () => {};
 		disposeAllTaskConnections = () => {};
 	},
@@ -250,6 +256,49 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 		await startedSession;
 	});
 
+	it("新一代门禁前失败不沿用旧进程的退出码或失败证据", async () => {
+		const { service } = startServiceWithSummaryRecorder();
+		acpClientConnectionRuntimeTestDouble.startTaskConnection.mockResolvedValueOnce(
+			createIdentityTestConnection("native-1"),
+		);
+		await service.startTaskSession(buildStartRequest({ prompt: "" }));
+		acpClientConnectionRuntimeTestDouble.handlers?.onConnectionClosed(TASK_ID, {
+			closeIntent: "exited_on_its_own",
+			exitCode: 1,
+			terminationSignal: null,
+			stderrDiagnostics: "[info] starting worker\n(node:123) Warning: unrelated\nError: connection lost",
+		});
+		expect(service.getSummary(TASK_ID)).toMatchObject({
+			exitCode: 1,
+			interruptionEvidence: { kind: "connection_lost" },
+		});
+		const messages = JSON.stringify(service.listMessages(TASK_ID));
+		expect(messages).toContain("Error: connection lost");
+		expect(messages).not.toMatch(/starting worker|unrelated/);
+		acpClientConnectionRuntimeTestDouble.startTaskConnection.mockRejectedValueOnce(new Error("connection timed out"));
+		const failed = await service.startTaskSession(buildStartRequest({ beforeAgentProcessLaunch: async () => {} }));
+		expect(failed).toMatchObject({
+			exitCode: null,
+			warningMessage: "ACP 连接超时",
+			interruptionEvidence: { kind: "connection_timeout" },
+		});
+	});
+
+	it("ACP 启动鉴权指引不被附带 stderr 中无关的连接错误误分类", async () => {
+		const { service } = startServiceWithSummaryRecorder();
+		const guidance =
+			"omp requires authentication before it can start an ACP session. Run `omp` in a terminal once to sign in, then start the task again.";
+		acpClientConnectionRuntimeTestDouble.startTaskConnection.mockRejectedValueOnce(
+			new Error(`${guidance}\n\nError: connection lost`),
+		);
+		const failed = await service.startTaskSession(buildStartRequest());
+		expect(failed).toMatchObject({
+			warningMessage: "ACP 认证失败",
+			interruptionEvidence: { kind: "authentication" },
+		});
+		expect(JSON.stringify(service.listMessages(TASK_ID))).not.toMatch(/connection lost|requires authentication/);
+	});
+
 	it("续跑重开连接起不来时落到 failed/error，而不是停在假的 awaiting_review", async () => {
 		const { service } = startServiceWithSummaryRecorder();
 		const { settleAsFailed } = createPendingTaskConnection();
@@ -268,7 +317,7 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 			turnOwner: "user",
 			userTurnKind: "error",
 			reviewReason: "error",
-			warningMessage: "omp was not found on PATH",
+			warningMessage: "ACP 启动失败",
 		});
 	});
 });

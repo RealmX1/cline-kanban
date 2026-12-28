@@ -11,8 +11,9 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeWorkspaceStateResponse,
 } from "../../src/core/api-contract";
+import { projectWorkspaceStateForBrowser } from "../../src/core/browser-task-session-summary-projection";
 import { resolveCreationStartupSettings } from "../../src/core/creation-startup-settings";
-import { applySessionFacets } from "../../src/core/session-activity";
+import { applySessionFacets, mergeSummaryWithFacets } from "../../src/core/session-activity";
 import * as fileReadObservation from "../../src/diagnostics/daily-work-progress-collection-cost-recorder";
 import { LockedFileSystem, lockedFileSystem } from "../../src/fs/locked-file-system";
 import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "../../src/server/persisted-task-session-facts-cache-for-unloaded-projects";
@@ -449,6 +450,83 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			turnOwner: "user",
 			userTurnKind: "error",
 			agentTurnFailureReportedByHarness,
+		});
+	});
+	it.each([1, null])(
+		"整板回传旧 ACP 失败分类时保留盘上原件，新回合不恢复旧告警（startedAt=%s）",
+		async (startedAt) => {
+			const initial = await saveInitialSnapshot();
+			const warningMessage = "Error: connection lost";
+			const failed = mergeSummaryWithFacets(session(20), {
+				sessionTransport: "acp_stdio_subprocess",
+				startedAt,
+				turnOwner: "user",
+				liveness: "failed",
+				userTurnKind: "error",
+				reviewReason: "error",
+				agentResponseGenerationTurnSequence: 2,
+				warningMessage,
+			});
+			await savePersistedWorkspaceSessionsById(workspaceId, { "task-1": failed }, initial.revision);
+			const browser = projectWorkspaceStateForBrowser(await loadWorkspaceState(repositoryPath));
+			const incoming = browser.sessions["task-1"];
+			if (!incoming) throw new Error("缺少 ACP 测试会话");
+			expect(incoming.warningMessage).toBe("ACP 原因未知");
+			const saved = await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: withCard(browser.board, "重命名"),
+				sessions: browser.sessions,
+				expectedRevision: browser.revision,
+			});
+			expect((await loadPersistedWorkspaceSessionsById(workspaceId))["task-1"]?.warningMessage).toBe(warningMessage);
+			await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: saved.board,
+				sessions: { "task-1": { ...incoming, agentResponseGenerationTurnSequence: 3 } },
+				expectedRevision: saved.revision,
+			});
+			expect((await loadPersistedWorkspaceSessionsById(workspaceId))["task-1"]?.warningMessage).toBe("ACP 原因未知");
+		},
+	);
+	it("滞后快照还原 hook 终态时同步保留中断原因与所属轮次", async () => {
+		const initial = await saveInitialSnapshot();
+		const runtimeSessionIncarnationId = "runtime-incarnation-1";
+		const stale = applySessionFacets({
+			...session(10),
+			state: "running",
+			runtimeSessionIncarnationId,
+			agentResponseGenerationTurnSequence: 1,
+		});
+		const interruptionEvidence = {
+			kind: "user_interrupted" as const,
+			runtimeSessionIncarnationId,
+			turnSequence: 2,
+			observedAtMs: 40,
+		};
+		const interrupted: RuntimeTaskSessionSummary = {
+			...stale,
+			state: "awaiting_review",
+			turnOwner: "user",
+			userTurnKind: "interrupted",
+			reviewReason: "hook",
+			agentResponseGenerationTurnSequence: 2,
+			lastAppliedHookReviewLifecycleEventDelivery: {
+				deliveryIdempotencyKey: "stop-2",
+				capturedAtEpochMs: 40,
+				runtimeSessionIncarnationId,
+			},
+			interruptionEvidence,
+		};
+		await savePersistedWorkspaceSessionsById(workspaceId, { "task-1": interrupted }, initial.revision);
+		const current = await loadWorkspaceState(repositoryPath);
+		await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+			board: current.board,
+			sessions: { "task-1": stale },
+			expectedRevision: current.revision,
+		});
+		expect((await loadWorkspaceState(repositoryPath)).sessions["task-1"]).toMatchObject({
+			turnOwner: "user",
+			userTurnKind: "interrupted",
+			agentResponseGenerationTurnSequence: 2,
+			interruptionEvidence,
 		});
 	});
 	it("带同一完成回执的合法人工审阅更新仍然保留", async () => {

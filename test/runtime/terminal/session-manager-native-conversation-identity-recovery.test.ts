@@ -294,6 +294,58 @@ describe("任务会话的原生身份补证恢复", () => {
 		},
 	);
 
+	it("PTY 准备失败清理旧告警与退出码，只在本次失败记录保留脱敏原因", async () => {
+		const taskId = "launch-failure-after-exit";
+		const { manager } = createManager({
+			...createAwaitingIdentitySummary(),
+			taskId,
+			agentId: "claude",
+			taskConversationSessionMetadata: undefined,
+			taskConversationSessionNativeIdentityRecovery: undefined,
+			warningMessage: "上代退出未就绪",
+			exitCode: 1,
+		});
+		const exampleValue = "x".repeat(16);
+		prepareLaunch.mockRejectedValueOnce(new Error(`connection timed out secret=${exampleValue}`));
+		await expect(
+			manager.startTaskSession({
+				taskId,
+				workspaceId: "project-1",
+				agentId: "claude",
+				binary: "isolated-fixture-agent",
+				args: [],
+				cwd: isolatedHome,
+				prompt: "启动",
+			}),
+		).rejects.toThrow("connection timed out");
+		const summary = manager.getSummary(taskId);
+		expect(summary).toMatchObject({
+			exitCode: null,
+			warningMessage: null,
+			interruptionEvidence: { kind: "connection_timeout" },
+		});
+		expect(JSON.stringify(summary)).not.toContain(exampleValue);
+		await waitForPendingDiagnosticEventJournalWrites();
+		const journal = await readFile(getDiagnosticEventJournalActiveFilePath("task-session-abnormal-exit"), "utf8");
+		const record = journal
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as Record<string, unknown>)
+			.filter((row) => row.taskId === taskId)
+			.at(-1);
+		expect(record).toMatchObject({
+			taskId,
+			workspaceId: "project-1",
+			exitCode: null,
+			runtimeSessionIncarnationId: summary?.runtimeSessionIncarnationId ?? null,
+			observedAtMs: summary?.interruptionEvidence?.observedAtMs,
+			turnSequence: summary?.agentResponseGenerationTurnSequence ?? 0,
+			failureMessage: expect.stringContaining("connection timed out"),
+		});
+		expect(record?.failureMessage).toContain("[REDACTED]");
+		expect(record?.failureMessage).not.toContain(exampleValue);
+	});
+
 	it("Claude 主会话非零退出同样留下最后一屏，屏幕里的密钥形态子串先脱敏", async () => {
 		const summary: RuntimeTaskSessionSummary = {
 			...createAwaitingIdentitySummary(),
@@ -302,7 +354,9 @@ describe("任务会话的原生身份补证恢复", () => {
 			taskConversationSessionMetadata: undefined,
 			taskConversationSessionNativeIdentityRecovery: undefined,
 		};
-		const { manager, spawnedProcesses } = createManager(summary);
+		const { manager, spawnedProcesses } = createManager(summary, undefined, {
+			automaticFailureContinuationWorkspaceId: "adopted-project",
+		});
 		manager.attach(summary.taskId, { onState: vi.fn(), onOutput: vi.fn() });
 		await manager.startTaskSession({
 			taskId: summary.taskId,
@@ -313,7 +367,8 @@ describe("任务会话的原生身份补证恢复", () => {
 			cwd: isolatedHome,
 			prompt: "",
 		});
-		spawnedProcesses[0].triggerOutput("API Error: 529 overloaded Authorization: Bearer sk-live-secret-token\r\n");
+		const exampleKey = `sk-${"x".repeat(24)}`;
+		spawnedProcesses[0].triggerOutput(`API Error: 529 overloaded Authorization: Bearer ${exampleKey}\r\n`);
 		spawnedProcesses[0].triggerExit(1);
 		await vi.waitFor(async () => {
 			await waitForPendingDiagnosticEventJournalWrites();
@@ -329,10 +384,13 @@ describe("任务会话的原生身份补证恢复", () => {
 				.find((candidate) => candidate.taskId === summary.taskId);
 			expect(record).toMatchObject({
 				agentId: "claude",
+				workspaceId: "adopted-project",
 				exitCode: 1,
+				priorInterruptionObservedAtMs: null,
 				terminalTailText: expect.stringContaining("API Error: 529 overloaded"),
 			});
-			expect(record?.terminalTailText).not.toContain("sk-live-secret-token");
+			expect(record?.terminalTailText).toContain("Bearer [REDACTED]");
+			expect(record?.terminalTailText).not.toContain(exampleKey);
 		});
 	});
 

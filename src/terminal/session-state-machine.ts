@@ -1,4 +1,5 @@
 import type {
+	RuntimeTaskInterruptionEvidence,
 	RuntimeTaskSessionLiveness,
 	RuntimeTaskSessionReviewReason,
 	RuntimeTaskSessionState,
@@ -30,7 +31,13 @@ export type SessionTransitionEvent =
 	  }
 	| { type: "hook.to_in_progress" }
 	| { type: "agent.prompt-ready" }
-	| { type: "process.exit"; exitCode: number | null; interrupted: boolean; preserveExistingUserTurn?: boolean };
+	| {
+			type: "process.exit";
+			exitCode: number | null;
+			interrupted: boolean;
+			preserveExistingUserTurn?: boolean;
+			interruptionEvidence?: RuntimeTaskInterruptionEvidence;
+	  };
 
 export interface SessionTransitionResult {
 	changed: boolean;
@@ -174,6 +181,7 @@ export function reduceSessionTransition(
 					reviewReason: reason,
 					exitCode: event.exitCode,
 					pid: null,
+					...(event.interruptionEvidence ? { interruptionEvidence: event.interruptionEvidence } : {}),
 					...buildFacetPatch(summary, exitState, { reviewReason: reason, pid: null }),
 				},
 				clearAttentionBuffer: false,

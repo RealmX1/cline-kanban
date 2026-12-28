@@ -227,6 +227,7 @@ import {
 	getTaskColumnId,
 	updateTask,
 } from "../core/task-board-mutations";
+import { resolveTaskInterruption, unclaimedAgentTurnInterruption } from "../core/task-interruption";
 import {
 	doesConversationSessionBelongToTask,
 	projectConversationSessionMetadataForMainSessionBinding,
@@ -239,6 +240,7 @@ import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from 
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
 import type { TaskSessionStartOrigin } from "../diagnostics/pty-session-spawn-attribution-probe";
 import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
+import { readTaskInterruptionDetails } from "../diagnostics/task-interruption-details";
 import {
 	measureTaskSessionStartupPhase,
 	recordTaskSessionStartDiagnostic,
@@ -5468,6 +5470,70 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					kanbanRequestOriginActorEvidence,
 				});
 			}
+		},
+		getTaskInterruptionDetails: async (scope, input) => {
+			// 悬停不能触发会话恢复。仅看已加载实例和同一次持久快照，不以调用方给的会话 ID 寻址。
+			const readCurrentInterruption = async () => {
+				const { board, sessions } = await loadPersistedWorkspaceStateById(scope.workspaceId);
+				const card = findWorkspaceBoardCard(board, input.taskId);
+				if (!card || card.createdAt !== input.createdAt) return null;
+				const id = resolveMainTaskConversationSessionId(card);
+				if (id !== input.conversationSessionId) return null;
+				const live = resolvePreferredTaskSessionSummary(
+					deps.peekScopedAcpTaskSessionService?.(scope)?.getSummary(id),
+					deps.peekScopedTerminalManager?.(scope)?.getSummary(id),
+				);
+				const summary = resolveTaskChatMessageTargetConversationSessionSummary(
+					card,
+					sessions,
+					id,
+					() => live ?? null,
+				);
+				if (!summary) return null;
+				const { removedTaskSessionIdsOwnedByOtherWorkspaces } = removeTaskSessionSummariesOwnedByOtherWorkspaces({
+					workspaceId: scope.workspaceId,
+					workspaceRepositoryPath: scope.workspacePath,
+					taskWorktreesHomePath: getTaskWorktreesHomePath(),
+					sessions: { [id]: summary },
+				});
+				if (removedTaskSessionIdsOwnedByOtherWorkspaces.length > 0) return null;
+				const current =
+					live ??
+					reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(summary, {
+						logsReconciliation: false,
+					});
+				const interruption =
+					!live && resolveSessionFacets(summary).turnOwner === "agent"
+						? unclaimedAgentTurnInterruption(summary)
+						: resolveTaskInterruption(current);
+				if (
+					!interruption ||
+					(input.observedAtMs !== undefined && input.observedAtMs !== interruption.observedAtMs) ||
+					interruption.runtimeSessionIncarnationId !== input.runtimeSessionIncarnationId ||
+					interruption.turnSequence !== input.turnSequence
+				)
+					return null;
+				return { summary: current, interruption };
+			};
+			const conflict = () => new TRPCError({ code: "CONFLICT", message: "任务或中断状态已变化，请刷新后重试。" });
+			const current = await readCurrentInterruption();
+			if (!current) throw conflict();
+			const result = await readTaskInterruptionDetails(
+				scope.workspaceId,
+				input,
+				current.summary,
+				current.interruption,
+			);
+			// 查档期间可能换主会话、复用短 ID 或续跑，过时的原文不能交给新一轮。
+			const latest = await readCurrentInterruption();
+			if (
+				!latest ||
+				latest.interruption.kind !== current.interruption.kind ||
+				latest.interruption.observedAtMs !== current.interruption.observedAtMs ||
+				latest.interruption.exitCode !== current.interruption.exitCode
+			)
+				throw conflict();
+			return result;
 		},
 		// 任务告警与失败档案：只读分页。档案读不出时如实报错，不伪装成「没有告警」。
 		getTaskIncidentHistory: async (workspaceScope, input) => {

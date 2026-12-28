@@ -1183,7 +1183,8 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 			const status = await restarted.getStatus(test.source, request);
 			expect(status?.startCompleted).toBe(false);
 			expect(status?.phase).toBe("waiting_for_evidence");
-			expect(status?.lastError).toContain("连接尚未启动");
+			expect(status?.lastError).toBe("ACP 启动失败");
+			expect(status?.lastError).not.toContain("连接尚未启动");
 			await assertStartupVisible();
 			expect(test.start).toHaveBeenCalledTimes(1);
 		} finally {
