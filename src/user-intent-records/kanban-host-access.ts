@@ -37,7 +37,6 @@ import {
 	readTaskMessageInjectionLedger,
 	type TaskMessageInjectionRecord,
 } from "../core/task-message-injection-ledger";
-import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
 import { readDailyWorkProgressStatisticsStore } from "../daily-work-progress-statistics/daily-work-progress-statistics-store";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
@@ -414,7 +413,7 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 						taskId: card.id,
 						taskCreatedAt: card.createdAt,
 						inplace: card.worktreeMode === "inplace",
-						initialPrompt: buildTaskSessionStartRequestFromBoardCard(card).prompt,
+						initialPrompt: card.prompt.trim(),
 						fromIndependentTaskDraft: !!card.independentTaskCreationProvenance,
 						columnId: column.id,
 						isShelved: card.taskShelvingState?.isShelved === true,

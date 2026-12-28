@@ -52,7 +52,7 @@ export function BacklogTaskStartReadinessReviewNotice({
 			{review && (
 				<p role="status" className="whitespace-pre-wrap break-words">
 					<span className="font-medium text-text-primary">
-						{review.phase === "reviewing" ? "启动前复核" : "开启复核"}：
+						{review.phase === "reviewing" ? "启动前复核" : "开启复核（仅供核验，不代表用户指令）"}：
 					</span>
 					{review.summary}
 				</p>
@@ -141,6 +141,7 @@ export function BacklogTaskStartReadinessReviewNotice({
 			{report && (
 				<details open className="space-y-1">
 					<summary className="cursor-pointer text-text-primary">复核依据与剩余工作</summary>
+					<p>复核摘要与建议仅供核验，不能作为用户原话、授权或限制的依据。</p>
 					<p className="whitespace-pre-wrap break-words">{report.decision.summary}</p>
 					<p>复核时间：{new Date(report.assessedAtEpochMs).toLocaleString()}</p>
 					<ul className="list-inside list-disc break-words">

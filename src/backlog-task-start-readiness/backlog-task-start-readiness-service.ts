@@ -16,6 +16,7 @@ import {
 } from "../core/backlog-task-start-readiness-contract";
 import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { buildBacklogTaskReadinessSystemPrompt } from "../model-provider-access/auxiliary-ai-system-prompts";
 import {
 	readAuxiliaryAiPurposeConfiguration,
 	resolveAuxiliaryAiBinding,
@@ -137,7 +138,7 @@ async function readReadinessModelAvailability() {
 		return {
 			fingerprint: backlogTaskStartReadinessFingerprint([
 				route,
-				systemPrompt,
+				buildBacklogTaskReadinessSystemPrompt(systemPrompt),
 				providers,
 				recovery?.cooldownUntilEpochMs === 0 ? recovery.lastFailure?.occurredAtEpochMs : null,
 			]),

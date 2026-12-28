@@ -34,6 +34,7 @@ it.skipIf(!packagedCliPath)(
 			message: "建立浏览器基线",
 			authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
 		});
+		const systemPrompts: string[] = [];
 		const modelServer = createServer(async (request, response) => {
 			if (request.method === "HEAD") {
 				response.writeHead(200).end();
@@ -44,6 +45,7 @@ it.skipIf(!packagedCliPath)(
 			const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
 				messages: Array<{ role: string; content: string }>;
 			};
+			systemPrompts.push(body.messages.find((message) => message.role === "system")?.content ?? "");
 			const input = JSON.parse(body.messages.find((message) => message.role === "user")?.content ?? "{}") as {
 				task?: { backlogTaskStartReadinessConditionsText?: string };
 			};
@@ -165,8 +167,16 @@ it.skipIf(!packagedCliPath)(
 							{ env: h.environment, cwd: repository.repositoryPath, timeout: 30000 },
 						)
 					).stdout,
-				) as { started?: boolean; review?: { phase: string } };
-			expect((await cli(["assess-backlog-start-readiness"])).review?.phase).toBe("conditions_not_met");
+				) as {
+					started?: boolean;
+					review?: { phase: string };
+					reviewNotice?: string;
+					report?: { decision: { remainingWorkRevision: unknown } };
+				};
+			const assessment = await cli(["assess-backlog-start-readiness"]);
+			expect(assessment.review?.phase).toBe("conditions_not_met");
+			expect(assessment.reviewNotice).toContain("不能作为用户原话");
+			expect(systemPrompts.at(-1)).toContain("输入没有完整的用户决定历史");
 			expect(readFileSync(launchLog, "utf8")).toBe("");
 			expect((await cli(["start"])).started).toBe(false);
 			expect(
@@ -203,6 +213,17 @@ it.skipIf(!packagedCliPath)(
 				.toBe("部分完成，当前条件已满足");
 			runtime.kill("SIGINT");
 			expect(await waitForChildProcessExit(runtime, 15000)).toBe(true);
+			const custom = "旧模板：不得同步/提交/推送/部署。";
+			writeFileSync(
+				join(settingsRoot, "kanban-model-provider-settings.json"),
+				JSON.stringify({
+					auxiliaryAi: {
+						sharedRoute: { preferred: { modelProviderId: "deepseek", modelId: null }, fallback: null },
+						purposeRoutes: {},
+						systemPrompts: { backlog_task_start_readiness_assessment: custom },
+					},
+				}),
+			);
 			runtime = await h.startRuntime(repository.repositoryPath);
 			await page.reload();
 			await expect
@@ -210,17 +231,29 @@ it.skipIf(!packagedCliPath)(
 				.toBe(1);
 			await expect
 				.poll(() => readFileSync(deliveredInputLog, "utf8"), { timeout: 15000 })
-				.toContain("只补齐浏览器验收剩余边界");
+				.toContain("启动前复核提示（程序追加）");
+			expect(readFileSync(deliveredInputLog, "utf8")).not.toContain("只补齐浏览器验收剩余边界");
+			expect(systemPrompts.at(-1)).toContain("输入没有完整的用户决定历史");
+			expect(systemPrompts.at(-1)).toContain(custom);
+			expect(systemPrompts.at(-1)).not.toContain('"taskDescription"');
+			const reviewed = await cli(["get-backlog-start-readiness-report"]);
+			expect(reviewed.reviewNotice).toContain("不能作为用户原话");
+			expect(reviewed.report?.decision.remainingWorkRevision).toEqual({
+				currentExecutionInstructions: "只补齐浏览器验收剩余边界。",
+			});
 			expect(readFileSync(deliveredInputLog, "utf8")).toContain("保留原需求及来源");
 			const initialRevisionDeliveryCount =
-				readFileSync(deliveredInputLog, "utf8").split("只补齐浏览器验收剩余边界").length - 1;
+				readFileSync(deliveredInputLog, "utf8").split("启动前复核提示（程序追加）").length - 1;
 			await cli(["start"]);
-			expect(readFileSync(deliveredInputLog, "utf8").split("只补齐浏览器验收剩余边界").length - 1).toBe(
+			expect(readFileSync(deliveredInputLog, "utf8").split("启动前复核提示（程序追加）").length - 1).toBe(
 				initialRevisionDeliveryCount,
 			);
 			expect(readFileSync(launchLog, "utf8").split("\n").filter(Boolean)).toHaveLength(1);
 			await page.mouse.move(0, 0);
-			await page.getByRole("button", { name: "打开任务：[TEST]仅完成剩余边界", exact: true }).first().press("Enter");
+			await page
+				.getByRole("button", { name: "打开任务：[TEST]开启复核浏览器验收", exact: true })
+				.first()
+				.press("Enter");
 			await page.locator(`[data-verification-anchor="task-detail:${card.id}"]`).waitFor({ state: "visible" });
 			await page.setViewportSize({ width: 390, height: 844 });
 			await page.reload();
@@ -228,9 +261,10 @@ it.skipIf(!packagedCliPath)(
 			// 窄屏折叠标题可能被终端工具栏挤空，展开后在同一张手机卡片核对修订结果。
 			const header = page.locator("[data-mobile-focused-task-card-header]");
 			await header.getByRole("button", { name: "展开任务卡", exact: true }).click();
-			await header.getByText("[TEST]仅完成剩余边界", { exact: true }).waitFor({ state: "visible" });
+			await header.getByText("[TEST]开启复核浏览器验收", { exact: true }).waitFor({ state: "visible" });
 			await header.getByText("部分完成，当前条件已满足", { exact: false }).first().waitFor({ state: "visible" });
 			await header.getByRole("button", { name: "查看复核依据", exact: true }).click();
+			await page.getByText("复核摘要与建议仅供核验", { exact: false }).waitFor({ state: "visible" });
 			await page.getByText("只补齐浏览器验收剩余边界。", { exact: true }).waitFor({ state: "visible" });
 			await page.screenshot({ path: join(h.evidenceDirectory, "backlog-readiness-mobile.png") });
 			// 替身记录 PTY 收到的字节，未产生真实 harness 接受回执。

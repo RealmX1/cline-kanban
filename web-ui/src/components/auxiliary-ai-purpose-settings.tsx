@@ -319,6 +319,11 @@ export function AuxiliaryAiPurposeSettings({
 					onChange={(event) => patchPrompt(event.target.value)}
 				/>
 			</label>
+			{purpose === "backlog_task_start_readiness_assessment" && (
+				<p className="text-text-secondary">
+					运行时会在内置或自定义提示词后追加来源规则，防止将任务材料或复核建议误作用户指令。
+				</p>
+			)}
 			{purpose === "notification_assessment" && (
 				<p className="text-text-secondary">
 					可用变量 {["{{language}}", "{{spokenLengthLimit}}", "{{spokenRangeExample}}"].join("、")}

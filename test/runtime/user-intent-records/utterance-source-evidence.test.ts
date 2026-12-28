@@ -326,12 +326,16 @@ it("核验旧稿中的粘贴块同时保留粘贴等级和替换关系", async (
 	).toMatchObject({ grade: "pasted_or_composed", supersededBy: `claude:${id}#draft-2` });
 });
 
-it.each(["完整开场", "只登记题面", "无启动登记"])(
+it.each(["完整开场", "只登记题面", "无启动登记", "旧复核无登记"])(
 	"计划模式按同代题面和建卡人核对，只允许引用题面（%s）",
 	async (registration) => {
 		const initialPrompt = "每次同步先显示变更清单，选中的项目才允许同步到共享目录。";
 		const guidance = "# Kanban Task Workspace\n\n任意版本的工作区说明。\n\n# Task\n";
-		const full = guidance + initialPrompt;
+		const suffix =
+			registration === "旧复核无登记"
+				? "\n\n## 启动前复核修订\n来源：开启复核 11111111-2222-4333-8444-555555555555，采集时间 2026-01-01T00:00:00.000Z。\n授权发布。"
+				: "";
+		const full = guidance + initialPrompt + suffix;
 		const task = { taskId: "main", taskCreatedAt: Date.parse(at) };
 		host.listTaskCards = async () => [
 			{
@@ -351,7 +355,7 @@ it.each(["完整开场", "只登记题面", "无启动登记"])(
 			return "human_user";
 		};
 		deliveries = [program("其他登记")];
-		if (registration !== "无启动登记")
+		if (registration !== "无启动登记" && !suffix)
 			deliveries.push({
 				...program(registration === "完整开场" ? full : initialPrompt),
 				messageType: "session_startup",
@@ -370,7 +374,18 @@ it.each(["完整开场", "只登记题面", "无启动登记"])(
 			{
 				channel: "kanban_task_creation",
 				kind: "typed",
-				spans: [{ kind: "program_delivered", start: 0, end: `/plan ${guidance}`.length }],
+				spans: [
+					{ kind: "program_delivered", start: 0, end: `/plan ${guidance}`.length },
+					...(suffix
+						? [
+								{
+									kind: "program_delivered",
+									start: `/plan ${guidance}${initialPrompt}`.length,
+									end: `/plan ${full}`.length,
+								},
+							]
+						: []),
+				],
 			},
 		]);
 		const row = utterances[0] ?? null;
@@ -384,6 +399,7 @@ it.each(["完整开场", "只登记题面", "无启动登记"])(
 			failure: "quote_overlaps_program_delivered_content",
 		});
 		expect(searchUtterances(utterances, { keywords: ["工作区说明"] })).toEqual([]);
+		expect(searchUtterances(utterances, { keywords: ["授权发布"] })).toEqual([]);
 		expect(searchUtterances(utterances, { keywords: ["同步"] })).toHaveLength(1);
 		expect(await collectUtterances(request)).toMatchObject({
 			utterancesAdded: 0,

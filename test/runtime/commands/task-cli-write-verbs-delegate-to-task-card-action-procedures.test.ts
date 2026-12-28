@@ -535,6 +535,7 @@ describe("kanban task 写动词只调 taskCardAction.* 一次", () => {
 			ok: true,
 			started: false,
 			reason: "backlog_task_start_readiness_review_pending",
+			reviewNotice: expect.stringContaining("不能作为用户原话"),
 			message: "开启条件尚未满足。",
 		});
 		expect((unmet.output as Record<string, unknown>).next_action).toBeUndefined();

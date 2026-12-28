@@ -504,10 +504,12 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		const hasStartup = deliveries.some((delivery) => delivery.messageType === "session_startup");
 		// 侧会话可以有自己的启动登记，同时继承主会话缺登记的开场。两份证据各自核对。
 		const first = hasOpening ? parts[0]?.inputs[0] : undefined;
+		const normalizedTaskPrompt = item.card?.initialPrompt && host.normalizeDeliveryBody(item.card.initialPrompt);
 		const firstInputMatchesTaskPrompt =
-			!!item.card?.initialPrompt &&
+			!!normalizedTaskPrompt &&
 			!!first &&
-			matchesTaskPrompt(first, host.normalizeDeliveryBody(item.card.initialPrompt), item.card.taskCreatedAt);
+			!!item.card &&
+			matchesTaskPrompt(first, normalizedTaskPrompt, item.card.taskCreatedAt);
 		if (hasStartup || firstInputMatchesTaskPrompt) {
 			// 删卡后每日统计有时仍记着卡号及代次，照原身份查账本，不借用同号新卡。
 			const { workspaceId, task, kanbanSessionId } = item.session;
@@ -549,6 +551,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 				isKanbanSession: item.session.kanbanSessionId !== null,
 				deliveries,
 				firstInputMatchesTaskPrompt: part === parts[0] && firstInputMatchesTaskPrompt,
+				normalizedTaskPrompt,
 				otherSessionDeliveriesByBody,
 				sessionStartedAt,
 				taskCreatedByHumanUser,
