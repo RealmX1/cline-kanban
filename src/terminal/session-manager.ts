@@ -1601,7 +1601,7 @@ export function shouldSuppressTerminalScrollbackErasureForAgentLaunch(
 
 const TERMINAL_PROTOCOL_FRAME =
 	// biome-ignore lint/suspicious/noControlCharactersInRegex: 终端协议包含 ESC 和 BEL。
-	/\u001b\[(?:\??\d+;\d+R|[?>][\d;]*c|\??[\d;]+n|\?[\d;]+\$y|[\d;]+t|[IO]|<[\d;]+[Mm]|M[\x20-\xff]{3})|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001bP[^\u001b]*\u001b\\/;
+	/\u001b\[(?:\??\d+;\d+R|[?>][\d;]*c|\??[\d;]+n|\?[\d;]+\$y|\d+;[0-4]\$y|[\d;]+t|[IO]|<[\d;]+[Mm]|M[\x20-\xff]{3})|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001bP[^\u001b]*\u001b\\/;
 const TERMINAL_PROTOCOL_ONLY = new RegExp(`^(?:${TERMINAL_PROTOCOL_FRAME.source})+(?![\\s\\S])`);
 // 只允许完整的 Shift+Tab（CSI Z 或 Kitty 9;2u）与协议应答混排，不能夹带其他按键。
 const BACK_TAB = String.raw`\u001b\[Z|\u001b\[9;2(?:[:;][0-9:]*)?u`;
