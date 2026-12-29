@@ -8,7 +8,8 @@ export type Located<T> = T & { owner?: string };
 export type Target = Located<CockpitTarget> & { conflictId?: string };
 export type DetailItem = Located<CockpitItem>;
 type Directory = Awaited<ReturnType<typeof devices>>;
-type Source = { key?: string; page?: CockpitList; error?: string };
+type SourcePage = CockpitList & { cockpitHost?: { configured: boolean; browserOrigin?: string } };
+type Source = { key?: string; page?: SourcePage; error?: string };
 type Slice = { id: string; label: string; disabled?: boolean } & Source;
 type Inbox = Omit<CockpitList, "rows"> & { rows: Located<CockpitRow>[] };
 const empty: Directory = { local: "本机", peers: [], revision: 0 };
@@ -440,8 +441,11 @@ export function useInbox(
 					),
 		[loaded, key, slices, request, target],
 	);
+	// 切换分区时保留上次同一设备的握手声明；设备错误、停用、移除立即失效。
+	const host = enabled.find((p) => data[p.id]?.page?.cockpitHost?.configured);
 	return {
 		page,
+		host: host ? { label: host.label, browserOrigin: data[host.id]?.page?.cockpitHost?.browserOrigin } : undefined,
 		slices,
 		directoryReady,
 		toggleDevice,

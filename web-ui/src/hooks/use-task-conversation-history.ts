@@ -853,7 +853,9 @@ export function useTaskConversationHistory(input: {
 			}
 
 			await read(null, false, {
-				afterSnapshotCursor: supportsStableSnapshotCursor ? effectiveSnapshotHeadCursor : null,
+				// 共享缓存可能来自骨架阅读器；文件未追加也不能用空正文满足完整页请求。
+				afterSnapshotCursor:
+					supportsStableSnapshotCursor && input.detailLevel !== "full" ? effectiveSnapshotHeadCursor : null,
 				backgroundRefresh: hasCachedData,
 			});
 		};
@@ -877,6 +879,7 @@ export function useTaskConversationHistory(input: {
 		cacheKey,
 		enabled,
 		identity,
+		input.detailLevel,
 		input.taskConversationSessionId,
 		input.taskIncarnationCreatedAtEpochMs,
 		input.workspaceId,

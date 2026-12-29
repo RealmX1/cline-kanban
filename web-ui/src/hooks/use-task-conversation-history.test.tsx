@@ -364,6 +364,16 @@ describe("只读历史分页、SWR 缓存与离线按需加载", () => {
 		expect(captured.snapshotHeadCursor).toBe("head-v2");
 	});
 
+	it("从骨架切换为完整页时不能按旧游标跳过工具正文", async () => {
+		fetchPage.mockResolvedValueOnce({ ...page(""), snapshotHeadCursor: "skeleton-head", detailLevel: "skeleton" });
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" />));
+		expect(captured.snapshotHeadCursor).toBe("skeleton-head");
+		fetchPage.mockResolvedValueOnce({ ...page("工具提问"), snapshotHeadCursor: "full-head", detailLevel: "full" });
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="full" />));
+		expect(fetchPage.mock.calls.at(-1)?.[1]).not.toHaveProperty("afterSnapshotCursor");
+		expect(container.textContent).toBe("工具提问");
+	});
+
 	it.each(["project", "peer12345678~remote"])(
 		"%s 重开文档时用真实回复整体替换旧版 Claude 缓存",
 		async (workspaceId) => {

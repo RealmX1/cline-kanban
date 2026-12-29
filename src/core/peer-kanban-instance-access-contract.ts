@@ -293,6 +293,24 @@ export const peerKanbanInstanceIngressHandshakeRequestSchema = z.object({
 });
 export type PeerKanbanInstanceIngressHandshakeRequest = z.infer<typeof peerKanbanInstanceIngressHandshakeRequestSchema>;
 
+/** 只供本人浏览器打开看板。拒绝 URL 解析器折叠路径、移除凭据后才得到的 origin。 */
+export function isCockpitBrowserOrigin(raw: string): boolean {
+	if (!URL.canParse(raw)) return false;
+	const url = new URL(raw);
+	if (url.protocol !== "https:" || (raw !== url.origin && raw !== `${url.origin}/`)) return false;
+	const host = url.hostname.replace(/\.$/u, "");
+	return (
+		host !== "localhost" &&
+		!host.endsWith(".localhost") &&
+		!host.startsWith("127.") &&
+		host !== "0.0.0.0" &&
+		host !== "[::]" &&
+		host !== "[::ffff:0:0]" &&
+		host !== "[::1]" &&
+		!/^\[::(?:ffff:)?7f[0-9a-f]{2}:/u.test(host)
+	);
+}
+
 export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	owningPersistentKanbanInstanceId: persistentKanbanInstanceIdSchema,
 	owningDisplayName: z.string(),
@@ -308,6 +326,14 @@ export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	supportsTaskTopics: z.boolean().optional(),
 	supportsDeviceActivity: z.boolean().optional(),
 	supportsCockpit: z.boolean().optional(),
+	// 仅已配对驾驶舱清单请求。旧端忽略此字段，非法链接不妨碍其余能力协商。
+	cockpitHost: z
+		.object({
+			configured: z.boolean(),
+			browserOrigin: z.string().refine(isCockpitBrowserOrigin).optional().catch(undefined),
+		})
+		.optional()
+		.catch(undefined),
 	supportsDeviceAccountUsage: z.boolean().optional(),
 	// 不认识跨实例认领的所属实例不会报这个字段，也不会受理认领。
 	releasesTasksToPeerInstances: z.boolean().default(false),

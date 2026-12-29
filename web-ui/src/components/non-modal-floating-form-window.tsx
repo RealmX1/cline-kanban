@@ -46,7 +46,7 @@ export function clampNonModalFloatingFormWindowPosition(
 	};
 }
 
-function readFloatingFormVisualViewport(): FloatingFormVisualViewport {
+export function readFloatingFormVisualViewport(): FloatingFormVisualViewport {
 	const viewport = window.visualViewport;
 	return {
 		left: viewport?.offsetLeft ?? 0,

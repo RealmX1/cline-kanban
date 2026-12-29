@@ -446,3 +446,85 @@ test("项目暂时不可用时保留任务链接，重新检查成功后恢复�
 	await expect(page.locator(taskDetail)).toBeVisible();
 	await health.assertHealthy();
 });
+
+test("同页进驾驶舱，返回看板和浏览器后退均保留原卡与地址", async ({ page }) => {
+	const health = await isolateBrowser(page);
+	await page.routeWebSocket("**/api/runtime/ws*", (socket) => socket.send(initialSnapshot()));
+	const url = `/${projectId}?task=${taskId}&source=restore#board`;
+	await page.goto(url);
+	await expect(page.locator(taskDetail)).toBeVisible();
+	const entry = page.locator('[data-verification-anchor="cockpit-entry"]:visible').first();
+	await expect(entry).not.toHaveAttribute("target", "_blank");
+	await entry.click();
+	await expect(page.getByTestId("cockpit-header")).toBeVisible();
+	await expect(page).toHaveURL(/view=cockpit/);
+	await page.getByRole("link", { name: "返回看板" }).click();
+	await expect(page).toHaveURL(url);
+	await expect(page.locator(taskDetail)).toBeVisible();
+	await entry.click();
+	await page.goBack();
+	await expect(page).toHaveURL(url);
+	await expect(page.locator(taskDetail)).toBeVisible();
+	await health.assertHealthy();
+});
+
+test("驾驶舱弹出后复用原窗，双端刷新不重复创建，关闭后回到同页", async ({ page, context }) => {
+	const health = await isolateBrowser(page);
+	await page.routeWebSocket("**/api/runtime/ws*", (socket) => socket.send(initialSnapshot()));
+	await context.route("**/api/**", (route) =>
+		new URL(route.request().url()).pathname === "/api/passcode/status"
+			? route.fulfill({ json: { enabled: false, authenticated: true } })
+			: route.fulfill({ status: 503, body: "isolated" }),
+	);
+	await context.routeWebSocket("**/*", () => {});
+	const url = `/${projectId}?task=${taskId}`;
+	await page.goto(url);
+	const entry = page.locator('[data-verification-anchor="cockpit-entry"]:visible').first();
+	await entry.click();
+	const [child] = await Promise.all([
+		page.waitForEvent("popup"),
+		page.getByRole("button", { name: "弹出独立窗口" }).click(),
+	]);
+	await expect(page.locator(taskDetail)).toBeVisible();
+	await expect(child.getByTestId("cockpit-header")).toBeVisible();
+	await expect(child.getByRole("button", { name: "弹出独立窗口" })).toHaveCount(0);
+	for (const refresh of [false, true]) {
+		if (refresh) {
+			await child.reload();
+			await page.reload();
+		}
+		await expect(child.getByTestId("cockpit-header")).toBeVisible();
+		await child.evaluate(() => {
+			window.focus = () => {
+				document.body.dataset.focused = "yes";
+			};
+		});
+		await page.bringToFront();
+		await entry.click();
+		await expect(child.locator("body")).toHaveAttribute("data-focused", "yes");
+		await expect(page).toHaveURL(url);
+		expect(context.pages()).toHaveLength(2);
+	}
+	await child.evaluate(() => sessionStorage.setItem("chief-embedded-draft-v2", JSON.stringify({ text: "装帧讨论" })));
+	await child.evaluate(() => {
+		sessionStorage.setItem("cockpit.request.paper.one.open", "pending-local");
+		sessionStorage.setItem('cockpit.peer.["studio","book","one","open"]', "pending-peer");
+	});
+	await child.close({ runBeforeUnload: true });
+	await expect
+		.poll(() => page.evaluate(() => sessionStorage.getItem("chief-embedded-draft-v2")))
+		.toContain("装帧讨论");
+	expect(await page.evaluate(() => sessionStorage.getItem("cockpit.request.paper.one.open"))).toBe("pending-local");
+	expect(await page.evaluate(() => sessionStorage.getItem('cockpit.peer.["studio","book","one","open"]'))).toBe(
+		"pending-peer",
+	);
+	await entry.click();
+	await expect(page.getByTestId("cockpit-header")).toBeVisible();
+	await page.evaluate(() => {
+		window.open = () => null;
+	});
+	await page.getByRole("button", { name: "弹出独立窗口" }).click();
+	await expect(page.getByText(/浏览器拦截了独立窗口/)).toBeVisible();
+	await expect(page.getByTestId("cockpit-header")).toBeVisible();
+	await health.assertHealthy();
+});

@@ -47,12 +47,15 @@ async function isolated(
 		missingInstanceId?: boolean;
 		superseded?: boolean;
 		snapshot?: object | null;
-		customQuestion?: object;
+		customQuestion?: typeof longQuestion;
 		trial?: object;
 	} = {},
 ) {
 	let receipt: Record<string, unknown> | undefined;
 	const calls: string[] = [];
+	const questionRow = customQuestion
+		? { ...item, headline: customQuestion.questionMarkdown, conversationSessionId: "print", taskCreatedAt: 10 }
+		: item;
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/api/**", async (route) => {
 		if (!route.request().url().includes("/api/trpc/")) {
@@ -62,12 +65,46 @@ async function isolated(
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		const responses = req.calls.map(({ procedure, input }) => {
 			calls.push(procedure);
+			if (customQuestion && procedure === "runtime.getTaskConversationHistoryPage")
+				return {
+					result: {
+						data: {
+							availability: "available",
+							notice: null,
+							nextCursor: null,
+							messages: [
+								{
+									id: "brief",
+									role: "user",
+									content: "帮我比较上周印厂送来的三种纸，重点看看展柜里的效果。",
+									createdAt: 100,
+								},
+								{
+									id: "sample",
+									role: "assistant",
+									content: "三种样张都放在了二楼展区。靠窗一侧的亮面纸反光，暖白纸上的人像肤色偏黄。",
+									createdAt: 200,
+								},
+								{ id: "ask", role: "assistant", content: customQuestion.questionMarkdown, createdAt: 300 },
+								{
+									id: "latest",
+									role: "assistant",
+									content: "已将三种纸张的报价整理到打样记录中。",
+									createdAt: 400,
+								},
+							],
+						},
+					},
+				};
+			if (customQuestion && procedure === "cockpit.devices")
+				return { result: { data: { local: "画室", peers: [{ id: "press", label: "印厂" }] } } };
+			if (customQuestion && procedure === "cockpit.forward") return { result: { data: { status: "old" } } };
 			if (procedure === "chiefTrial.status") return { result: { data: trial ?? null } };
 			if (customQuestion && procedure === "cockpit.getItem")
 				return {
 					result: {
 						data: {
-							...item,
+							...questionRow,
 							source: "ask",
 							questionId: "question",
 							capabilities: ["answer", "hold", "returnQuestion", "noOpinion"],
@@ -132,7 +169,7 @@ async function isolated(
 					},
 				};
 			const section = input.section ?? "pending";
-			const rows = [item, notice].filter((r) => r.section === section);
+			const rows = [questionRow, notice].filter((r) => r.section === section);
 			const data =
 				procedure === "cockpit.listItems"
 					? {
@@ -405,7 +442,13 @@ test("从项目内的矛盾锚点核对历史版本并回到当前判断", async
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		if (
 			!req.calls.every((call) =>
-				["cockpit.listItems", "cockpit.getConflict", "cockpit.getItem"].includes(call.procedure),
+				[
+					"cockpit.listItems",
+					"cockpit.getConflict",
+					"cockpit.getItem",
+					"chiefConversation.snapshot",
+					"chiefTrial.status",
+				].includes(call.procedure),
 			)
 		)
 			return route.fallback();
@@ -414,8 +457,9 @@ test("从项目内的矛盾锚点核对历史版本并回到当前判断", async
 			req.isBatch,
 			req.calls.map(({ procedure, input }) => ({
 				result: {
-					data:
-						procedure === "cockpit.listItems"
+					data: procedure.startsWith("chief")
+						? null
+						: procedure === "cockpit.listItems"
 							? {
 									section: "conflicts",
 									counts: {
@@ -473,7 +517,8 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	await page.keyboard.press("Tab");
 	await expect(panel.locator(":focus")).toHaveCount(1);
 	await expect(panel.getByTestId("embedded-conversation")).toHaveCount(1);
-	await expect(panel.getByText("对话尚未接入", { exact: true })).toBeVisible();
+	await expect(panel.getByText("本机未配置全局 Agent。请在已配置的设备上打开驾驶舱。", { exact: true })).toBeVisible();
+	await expect(panel.getByRole("link", { name: /驾驶舱/ })).toHaveCount(0);
 	const shell = page.locator("#cockpit-chat");
 	await expect(shell).toHaveCount(1);
 	await shell.evaluate((e) => e.setAttribute("data-mounted", "once"));
@@ -492,8 +537,7 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	await expect(shell).toHaveCount(1);
 	await expect(field).toHaveValue("手工样张");
 	await page.setViewportSize({ width: 768, height: 1024 });
-	await expect(shell).toBeHidden();
-	await trigger.click();
+	await expect(shell).toBeVisible();
 	await page.getByRole("button", { name: "返回驾驶舱" }).click();
 	await expect(field).toHaveValue("手工样张");
 });
@@ -662,7 +706,7 @@ for (const [width, height] of [
 		await page.getByRole("button", { name: "自己写答案（可不选）" }).click();
 		const answer = page.getByRole("textbox", { name: "第 1 问回答" });
 		await answer.fill("先用半张纸做一次小样再选。");
-		await expect(page.getByRole("button", { name: "没意见，你们定" })).toBeDisabled();
+		await expect(page.getByRole("button", { name: "保留中立，你们定" })).toBeDisabled();
 		await page.getByRole("button", { name: "收起自由回答" }).click();
 		await expect(answer).toHaveCount(0);
 		await page.getByRole("button", { name: /查看自由回答/ }).click();
@@ -806,7 +850,9 @@ for (const outcome of ["offline", "conflict"] as const) {
 		if (outcome === "offline") {
 			await expect(page.getByText(/提交结果未知/)).toBeVisible();
 			await page.getByRole("button", { name: "刷新", exact: true }).click();
-			await expect(page.getByText(/印厂.*连接中断/)).toBeVisible();
+			await page.getByRole("button", { name: /设备连接异常/ }).click();
+			await expect(page.getByRole("dialog").getByText(/印厂.*连接中断/)).toBeVisible();
+			await page.keyboard.press("Escape");
 			await expect(page.getByText(/印厂.*结果未知/)).toBeVisible();
 			await local.click();
 			await expect(page.getByRole("heading", { name: item.headline })).toBeVisible();
@@ -882,7 +928,7 @@ test.describe("全局 Agent 语音", () => {
 				});
 			});
 			await page.goto(item.href);
-			if (width === 390) await page.getByRole("button", { name: "全局 Agent 对话" }).click();
+			await page.getByRole("button", { name: "全局 Agent 对话" }).click();
 			const panel = page.getByRole(width === 390 ? "dialog" : "complementary", { name: "全局 Agent 对话" });
 			const box = panel.getByRole("textbox", { name: "消息" });
 			await panel.getByRole("button", { name: "念给我听" }).click();
@@ -891,6 +937,10 @@ test.describe("全局 Agent 语音", () => {
 			await panel.getByRole("button", { name: "开始录音" }).click();
 			await expect(panel.getByText("保留本次 WAV 供下载")).toBeVisible();
 			await panel.getByRole("button", { name: "停止录音" }).click();
+			await expect(box).toHaveValue("Hi 语音校对");
+			await box.press("Escape");
+			await page.reload();
+			await page.getByRole("button", { name: "全局 Agent 对话" }).click();
 			await expect(box).toHaveValue("Hi 语音校对");
 			await box.press("Enter");
 			expect(sent).toBeUndefined();
@@ -903,3 +953,303 @@ test.describe("全局 Agent 语音", () => {
 		});
 	}
 });
+
+const sampleQuestion = {
+	...longQuestion,
+	questionMarkdown: `**首批展览画册的内页，三种打样纸中选哪一种？**
+
+这批画册只用于春季展览，首印两百册。**单册成本不能超过六十元**，周五前需要交付，改了印刷用纸要再等一天。以下比较均以同一批原稿和相同的装订工艺为准，封面与扉页暂时保持原样。
+
+上周在展厅检查的五个位置
+- 靠窗的长桌，午后有直射阳光
+- 二楼的玻璃展柜，顶灯无法转向
+- 入口的低矮展台，适合近距离阅读
+- 临时阅览区，观众可以在页边做注记
+- 出口书架，允许反复抽取样书
+
+上次展览中，有访客提到大幅跨页照片反光明显。策展人希望保留暗部细节，装帧团队更关心书脊和整体厚度。请结合现场的小样决定整本画册的用纸。`,
+	options: ["哑粉纸", "暖白纸", "亮面纸"].map((label, i) => ({ optionId: String(i), label })),
+	recommendation: { optionId: "0", reason: "顶灯下反光少，暗部层次也较清楚，交期还有一天余量。" },
+	dimensions: ["展厅效果", "成本与工期"].map((name, i) => ({
+		name,
+		options: [
+			{ optionId: "0", pro: i ? "每册五十八元" : "不易反光", con: i ? "需再等一天" : "颜色略浅" },
+			{ optionId: "1", pro: i ? "印厂有现货" : "适合做笔记", con: i ? "接近预算上限" : "白色略偏暖" },
+			{ optionId: "2", pro: i ? "成本最低" : "黑色层次丰富", con: i ? "需重新校色" : "顶灯下有反光" },
+		],
+	})),
+};
+for (const [width, height] of [
+	[1440, 900],
+	[1280, 720],
+	[1100, 768],
+	[390, 844],
+] as const) {
+	test(`首屏排版 ${width}`, async ({ page }) => {
+		await page.setViewportSize({ width, height });
+		await isolated(page, { customQuestion: sampleQuestion, trial: { mode: "off", deliveries: [], reports: [] } });
+		await page.goto(item.href);
+		const table = page.getByTestId("question-comparison");
+		const detail = page.locator("article").first();
+		await expect(detail.locator("h1")).toHaveText("首批展览画册的内页，三种打样纸中选哪一种？");
+		await expect(detail.locator("h1")).toBeInViewport({ ratio: 1 });
+		await expect(detail.locator(".kb-markdown").getByText("单册成本不能超过六十元")).toBeInViewport({ ratio: 1 });
+		await expect(detail.getByText("提问方建议选哑粉纸。")).toBeInViewport({ ratio: 1 });
+		await expect(table).toBeInViewport({ ratio: 1 });
+		for (const option of sampleQuestion.options)
+			await expect(table.getByRole("radio", { name: option.label })).toBeInViewport({ ratio: 1 });
+		const footer = page.getByTestId("decision-actions");
+		const fixed =
+			height - (await footer.boundingBox())!.y + (await page.getByTestId("cockpit-header").boundingBox())!.height;
+		expect(fixed / height).toBeLessThanOrEqual(height === 720 ? 0.18 : 0.15);
+		if (width >= 1100) await expect(page.locator('[data-spotlight-message="true"]')).toBeInViewport();
+		const device = page.getByRole("button", { name: /设备连接异常/ });
+		await expect(device).toBeVisible();
+		await expect(page.getByRole("button", { name: "全局 Agent 对话" })).toHaveAttribute("title", /未启动/);
+		if (process.env.COCKPIT_SCREENSHOTS) {
+			await page.evaluate(() => document.fonts.ready);
+			await page.screenshot({ path: `${process.env.COCKPIT_SCREENSHOTS}/${width}.png` });
+		}
+		await device.click();
+		await expect(page.getByText(/版本过旧/)).toBeVisible();
+		await page.keyboard.press("Escape");
+		if (width < 1100) {
+			await page.getByRole("button", { name: "展开原会话" }).click();
+			await expect(page.locator('[data-spotlight-message="true"]')).toBeInViewport();
+		}
+	});
+}
+
+test("原会话能调宽收起，浮窗可键盘控制且始终让出提交区", async ({ page }) => {
+	await page.setViewportSize({ width: 1280, height: 720 });
+	await isolated(page, { customQuestion: sampleQuestion, trial: { mode: "off", deliveries: [], reports: [] } });
+	await page.goto(item.href);
+	const reader = page.getByRole("complementary", { name: "原会话" });
+	const handle = reader.getByRole("button", { name: "调整原会话宽度" });
+	const initial = await reader.boundingBox();
+	await handle.press("ArrowLeft");
+	expect((await reader.boundingBox())!.width).toBeGreaterThan(initial!.width);
+	await page.getByRole("button", { name: "收起原会话" }).click();
+	await page.reload();
+	await expect(page.getByRole("button", { name: "展开原会话" })).toBeVisible();
+	const trigger = page.getByRole("button", { name: "全局 Agent 对话" });
+	await trigger.press("Enter");
+	const chat = page.locator("#cockpit-chat");
+	await expect(chat.getByRole("button", { name: "启动", exact: true })).toBeVisible();
+	const before = (await chat.boundingBox())!;
+	await page.keyboard.press("Shift+Tab");
+	await expect(chat.getByRole("button", { name: "移动全局 Agent 窗口" })).toBeFocused();
+	await page.keyboard.press("ArrowLeft");
+	expect((await chat.boundingBox())!.x).toBeLessThan(before.x);
+	const resize = chat.getByRole("button", { name: "调整全局 Agent 窗口大小" });
+	await resize.press("ArrowRight");
+	await resize.press("ArrowUp");
+	const moved = (await chat.boundingBox())!;
+	expect(moved.width).toBeGreaterThan(before.width);
+	expect(moved.height).toBeLessThan(before.height);
+	const submit = page.getByRole("button", { name: "提交回答" });
+	await expect(submit).toBeInViewport({ ratio: 1 });
+	expect(moved.y + moved.height).toBeLessThan((await submit.boundingBox())!.y);
+	await page.keyboard.press("Escape");
+	await expect(trigger).toBeFocused();
+	await page.getByRole("radio", { name: "哑粉纸" }).check();
+	await submit.click({ trial: true });
+	await page.reload();
+	await trigger.click();
+	await expect(chat).toBeVisible();
+	expect(await chat.boundingBox()).toEqual(moved);
+	const grip = (await chat.getByRole("button", { name: "移动全局 Agent 窗口" }).boundingBox())!;
+	await page.mouse.move(grip.x + 10, grip.y + 10);
+	await page.mouse.down();
+	await page.mouse.move(1279, 719);
+	await page.mouse.up();
+	const dragged = (await chat.boundingBox())!;
+	expect(dragged.x + dragged.width).toBeLessThanOrEqual(1280);
+	expect(dragged.y + dragged.height).toBeLessThan((await submit.boundingBox())!.y);
+	await chat.getByRole("button", { name: "收起", exact: true }).click();
+	await page.getByRole("button", { name: "展开原会话" }).click();
+	expect((await reader.boundingBox())!.width).toBeGreaterThan(initial!.width);
+});
+
+test("跨端原会话只读，定位不到提示最新，换回事项保留回答", async ({ page }) => {
+	await page.setViewportSize({ width: 1440, height: 900 });
+	const calls = await isolated(page, { customQuestion: sampleQuestion });
+	const owner = "printshop";
+	const remote = {
+		...item,
+		itemId: "d".repeat(32),
+		headline: "纸张的克重？",
+		conversationSessionId: "side",
+		taskCreatedAt: 100,
+		href: `/?view=cockpit&item=${"d".repeat(32)}&occ=${id}&rev=${id}`,
+		question: "纸张的克重？",
+	};
+	await page.route("**/api/trpc/cockpit.devices**", (route) =>
+		route.fulfill({ json: { result: { data: { local: "画室", peers: [{ id: owner, label: "工坊" }] } } } }),
+	);
+	await page.route("**/api/trpc/cockpit.forward**", async (route) => {
+		const req = readIsolatedRuntimeTrpcRequest(route);
+		const request = req.calls[0]?.input.request as { name: string };
+		const data =
+			request.name === "getItem"
+				? remote
+				: request.name === "listItems"
+					? {
+							section: "pending",
+							counts: { pending: 1 },
+							rows: [remote],
+							projects: ["studio"],
+							sources: [],
+							offset: 0,
+							nextOffset: null,
+							complete: true,
+							version: id,
+							generation: "one",
+							protocol: 1,
+						}
+					: [];
+		await route.fulfill({
+			json: {
+				result: {
+					data: {
+						status: "ok",
+						data,
+						cockpitHost: { configured: true, browserOrigin: "https://print.example:9044/" },
+					},
+				},
+			},
+		});
+	});
+	let received = "";
+	await page.route("**/api/trpc/runtime.getTaskConversationHistoryPage**", async (route) => {
+		const req = readIsolatedRuntimeTrpcRequest(route);
+		if (req.calls[0]?.input.taskConversationSessionId !== "side") return route.fallback();
+		received = route.request().headers()["x-kanban-workspace-id"] ?? "";
+		await fulfillIsolatedRuntimeTrpcRequest(route, req.isBatch, [
+			{
+				result: {
+					data: {
+						availability: "available",
+						messages: [{ id: "one", createdAt: 1, role: "assistant", content: "工坊样张已寄出" }],
+						nextCursor: null,
+						notice: null,
+					},
+				},
+			},
+		]);
+	});
+	await page.goto(item.href);
+	await page.getByRole("button", { name: "自己写答案（可不选）" }).click();
+	const box = page.getByRole("textbox", { name: "第 1 问回答" });
+	await box.fill("先查纸样");
+	await page.getByRole("button", { name: /纸张的克重/ }).click();
+	await expect(page.getByText("工坊样张已寄出")).toBeVisible();
+	await expect(page.getByText(/已转到最新记录/)).toBeVisible();
+	expect(received).toBe(`${owner}~studio`);
+	await page.getByRole("button", { name: "全局 Agent 对话" }).click();
+	await expect(page.getByRole("link", { name: /打开 工坊 驾驶舱/ })).toHaveAttribute(
+		"href",
+		"https://print.example:9044/?view=cockpit",
+	);
+	await page.keyboard.press("Escape");
+	await page.getByRole("button", { name: /首批展览/ }).click();
+	await expect(box).toHaveValue("先查纸样");
+	await expect(page.locator('[data-spotlight-message="true"]')).toBeVisible();
+	expect(calls.some((c) => /start|resume|send/i.test(c))).toBe(false);
+});
+
+test("编号与加粗保留，工具提问能向前翻页定位，阅读器底部可操作", async ({ page }) => {
+	await page.setViewportSize({ width: 1280, height: 720 });
+	const questionMarkdown = `1. **保留 A？还是 B？**\n\n${"印刷说明。".repeat(110)}\n\n不能延误交期。`;
+	await isolated(page, { customQuestion: { ...sampleQuestion, questionMarkdown } });
+	const reads: unknown[] = [];
+	await page.route("**/api/trpc/runtime.getTaskConversationHistoryPage**", async (route) => {
+		const request = readIsolatedRuntimeTrpcRequest(route);
+		const input = request.calls[0]!.input;
+		reads.push([input.cursor, input.detailLevel]);
+		const older = !!input.cursor;
+		const messages = older
+			? [
+					{
+						id: "call",
+						role: "tool",
+						createdAt: 10,
+						meta: { toolRole: "call", toolName: "exec" },
+						content: JSON.stringify({ question: questionMarkdown }),
+					},
+				]
+			: Array.from({ length: 18 }, (_, i) => ({
+					id: String(i),
+					role: "assistant",
+					content: `第 ${i} 张印刷材料已经确认。`,
+					createdAt: 100 + i,
+				}));
+		await fulfillIsolatedRuntimeTrpcRequest(route, request.isBatch, [
+			{
+				result: { data: { availability: "available", messages, nextCursor: older ? null : "older", notice: null } },
+			},
+		]);
+	});
+	await page.goto(item.href);
+	await expect(page.locator("article h1")).toHaveText("1. 保留 A？还是 B？");
+	await expect(page.locator("article").getByText("不能延误交期。", { exact: true }).first()).toBeInViewport();
+	await expect(page.locator('[data-spotlight-message="true"]')).toBeInViewport();
+	expect(reads).toEqual([
+		[null, "full"],
+		["older", "full"],
+	]);
+	await page.getByRole("button", { name: "返回最新", exact: true }).click();
+	await expect(page.getByRole("button", { name: "返回最新", exact: true })).toHaveCount(0);
+});
+
+test("试用操作立即可见，外部启动和停止同步到收起的小窗", async ({ page }) => {
+	const trial = { mode: "off", deliveries: [], reports: [], busy: false };
+	await isolated(page, { trial });
+	const trigger = page.getByRole("button", { name: "全局 Agent 对话" });
+	await page.route("**/api/trpc/chiefConversation.waitForChange**", () => {});
+	await page.route("**/api/trpc/chiefConversation.snapshot**", async (route) => {
+		const req = readIsolatedRuntimeTrpcRequest(route);
+		const data =
+			trial.mode === "off"
+				? null
+				: {
+						generation: "running",
+						messages: [],
+						opening: { decisions: [], gaps: [] },
+						gaps: [],
+						cursor: 1,
+						writable: true,
+					};
+		await fulfillIsolatedRuntimeTrpcRequest(route, req.isBatch, [{ result: { data } }]);
+	});
+	await page.goto(item.href);
+	await expect(trigger).toHaveAttribute("title", /未启动/);
+	trial.mode = "active";
+	await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+	await expect(page.getByRole("button", { name: "紧急停写" })).toBeVisible();
+	await expect(trigger).toHaveAttribute("title", /空闲/);
+	trial.mode = "off";
+	await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+	await expect(trigger).toHaveAttribute("title", /未启动/);
+});
+for (const width of [390, 1440]) {
+	test(`三种全局 Agent 形象可切换并保留 ${width}`, async ({ page }) => {
+		await page.setViewportSize({ width, height: 844 });
+		await isolated(page);
+		await page.goto(item.href);
+		const trigger = page.getByRole("button", { name: "全局 Agent 对话" });
+		await expect(trigger.locator("svg")).toHaveAttribute("data-avatar", "pilot");
+		await trigger.click();
+		const menu = page.getByRole("button", { name: "更换全局 Agent 形象" });
+		for (const [name, key] of [
+			["夜航鸮", "owl"],
+			["星环", "orbit"],
+		] as const) {
+			await menu.click();
+			await page.getByRole("menuitemradio", { name }).click();
+			await expect(menu.locator("svg").first()).toHaveAttribute("data-avatar", key);
+		}
+		await page.reload();
+		await expect(trigger.locator("svg")).toHaveAttribute("data-avatar", "orbit");
+	});
+}

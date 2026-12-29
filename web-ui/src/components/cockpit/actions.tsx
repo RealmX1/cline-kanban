@@ -46,6 +46,9 @@ export function clearAnswerDrafts() {
 function unsaved(edit: Edit) {
 	return edit.status !== "saved" && edit.status !== "remote";
 }
+export function hasUnsavedAnswers() {
+	return Array.from(drafts.values()).some((group) => group.latest && unsaved(group.latest));
+}
 function expireSaved(key: string, group: Group) {
 	if (group.listeners.size || (group.latest && unsaved(group.latest))) return;
 	window.clearTimeout(group.expiry);
@@ -199,16 +202,21 @@ function Answers({
 	const submit = (
 		<Button
 			variant="primary"
-			className="ml-auto min-h-11 flex-1 px-2 @min-[424px]:flex-none @min-[560px]:px-4"
+			className="ml-auto min-h-8 @min-[424px]:min-h-11 flex-1 px-2 @min-[424px]:flex-none @min-[560px]:px-4"
 			disabled={!complete || disabled || refreshing}
 			onClick={() => onSubmit(answers)}
-			icon={<CheckCircle2 className="hidden @min-[345px]:@max-[424px]:block @min-[560px]:block" size={16} />}
+			icon={
+				<CheckCircle2
+					className="hidden [@media(min-height:834px)]:@min-[345px]:@max-[424px]:block @min-[560px]:block"
+					size={16}
+				/>
+			}
 		>
 			提交回答
 		</Button>
 	);
 	const bar = (
-		<div className="flex min-w-0 flex-wrap items-center gap-1.5 @min-[424px]:flex-nowrap @min-[560px]:gap-2">
+		<div className="flex min-w-0 flex-wrap items-center gap-1 @min-[424px]:flex-nowrap [@media(max-height:833px)]:flex-nowrap [@media(max-height:833px)]:@max-[424px]:focus-within:flex-wrap! [@media(max-height:833px)]:@max-[424px]:[&>button]:min-h-11 [@media(max-height:833px)]:@max-[424px]:[&>button]:flex-none [@media(max-height:833px)]:@max-[424px]:[&>button]:px-1 [@media(max-height:833px)]:@max-[424px]:[&>button]:text-xs @min-[560px]:gap-2">
 			{controls?.(answers)}
 			{submit}
 		</div>
@@ -427,9 +435,14 @@ export function CockpitActions({
 	);
 	const later = (capabilities.includes("hold") || capabilities.includes("reschedule")) && (
 		<Button
-			className="min-h-11 flex-1 px-1.5 @min-[424px]:flex-none @min-[560px]:px-3"
+			className="min-h-8 @min-[424px]:min-h-11 flex-1 px-1.5 @min-[424px]:flex-none @min-[560px]:px-3"
 			disabled={disabled}
-			icon={<CalendarClock className="hidden @min-[345px]:@max-[424px]:block @min-[560px]:block" size={16} />}
+			icon={
+				<CalendarClock
+					className="hidden [@media(min-height:834px)]:@min-[345px]:@max-[424px]:block @min-[560px]:block"
+					size={16}
+				/>
+			}
 			onClick={() => setMode("hold")}
 		>
 			{held ? "改时间" : "稍后再定"}
@@ -438,11 +451,16 @@ export function CockpitActions({
 	const controls = (answers: Answer[]) =>
 		compact ? null : (
 			<>
-				{annotation && <div className="flex min-w-0 basis-full @min-[424px]:flex-1">{annotation}</div>}
+				{annotation && (
+					<div className="flex min-w-0 basis-full @min-[424px]:flex-1 [@media(max-height:833px)]:flex-1 @max-[424px]:focus-within:basis-full!">
+						{annotation}
+					</div>
+				)}
 				{later}
 				{capabilities.includes("noOpinion") && (
 					<Button
-						className="min-h-11 flex-[1.22] px-1 @min-[424px]:flex-none @min-[560px]:px-3"
+						aria-label="保留中立，你们定"
+						className="min-h-8 @min-[424px]:min-h-11 flex-[1.22] px-1 @min-[424px]:flex-none @min-[560px]:px-3"
 						title={
 							answers.some((a) => a.selectedOptionIds.length || a.freeformText?.trim())
 								? "请先清除选择和自由回答，选项评论将一并送出"
@@ -461,7 +479,7 @@ export function CockpitActions({
 							})
 						}
 					>
-						没意见，你们定
+						保留中立<span className="[@media(max-height:833px)]:@max-[424px]:sr-only">，你们定</span>
 					</Button>
 				)}
 			</>

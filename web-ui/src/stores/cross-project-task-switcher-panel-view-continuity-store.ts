@@ -13,6 +13,7 @@ import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-sectio
  */
 export interface CrossProjectTaskSwitcherPanelViewContinuityRecord {
 	panelScrollTopPx: number;
+	boardScrollLeftPx: number;
 	// 同一任务跨过渡壳重挂载时只恢复滚动；真正切换任务时才重新定位。
 	focusedTaskEntryKeyLastRevealedInPanel: string | null;
 	showsAllPinnedEntries: boolean;
@@ -29,6 +30,7 @@ export interface CrossProjectTaskSwitcherPanelViewContinuityRecord {
 const INITIAL_CROSS_PROJECT_TASK_SWITCHER_PANEL_VIEW_CONTINUITY_RECORD: CrossProjectTaskSwitcherPanelViewContinuityRecord =
 	{
 		panelScrollTopPx: 0,
+		boardScrollLeftPx: 0,
 		focusedTaskEntryKeyLastRevealedInPanel: null,
 		showsAllPinnedEntries: false,
 		crossProjectTaskSwitcherEntryKeysKeptExpandedInListAsFullTaskCardByUser: [],
@@ -50,6 +52,7 @@ export function writeCrossProjectTaskSwitcherPanelViewContinuity(
 	patch: Partial<CrossProjectTaskSwitcherPanelViewContinuityRecord>,
 ): void {
 	// 损坏的滚动值一旦入记忆，重挂载时会被原样还原回 DOM，直接拒写。
+	if (patch.boardScrollLeftPx !== undefined && !isUsableScrollTopPx(patch.boardScrollLeftPx)) return;
 	if (patch.panelScrollTopPx !== undefined && !isUsableScrollTopPx(patch.panelScrollTopPx)) {
 		return;
 	}

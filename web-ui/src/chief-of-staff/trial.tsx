@@ -12,7 +12,8 @@ type Action = Parameters<Api["act"]["mutate"]>[0]["action"];
 type Target = Pick<TaskMessageDraftTarget, "taskId" | "workspaceId" | "taskCreatedAtEpochMs">;
 
 const changed = "chief-trial-changed";
-function useTrial(target?: Target) {
+export function useTrial(target?: Target) {
+	const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
 	const [view, setView] = useState<View | null>(null);
 	const [pending, setPending] = useState<Action | null>(null);
 	const [left, setLeft] = useState<string[]>([]);
@@ -43,6 +44,7 @@ function useTrial(target?: Target) {
 				return read();
 			});
 			if (id !== serial.current) return false;
+			setStatus("ready");
 			failures.current = 0;
 			watching.current = next !== null;
 			if (taskId && next?.mode === "ended") {
@@ -55,6 +57,8 @@ function useTrial(target?: Target) {
 			return next !== null;
 		} catch {
 			// 失联保留当前画面。只恢复读取，不自动重试写请求。
+			if (id !== serial.current) return false;
+			setStatus("error");
 			failures.current++;
 			return watching.current || failures.current <= 3;
 		}
@@ -113,7 +117,7 @@ function useTrial(target?: Target) {
 			window.dispatchEvent(new Event(changed));
 		}
 	};
-	return { view, pending, error, act, refresh, left };
+	return { view, pending, error, act, refresh, left, status };
 }
 
 export const trialManaged = "这张卡由全局 Agent 管理";
@@ -158,7 +162,11 @@ export function TrialTaskNotice({ target }: { target: TaskMessageDraftTarget }) 
 }
 
 export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
-	const { view, pending, error, act } = useTrial();
+	return <TrialControls trial={useTrial()} expanded={expanded} />;
+}
+
+export function TrialControls({ trial, expanded }: { trial: ReturnType<typeof useTrial>; expanded?: boolean }) {
+	const { view, pending, error, act } = trial;
 	if (!view) return expanded ? <p className="px-4 py-2 text-sm text-text-secondary">暂未接入全局 Agent 试用</p> : null;
 	const { mode } = view;
 	const paused = mode === "paused";
@@ -282,7 +290,7 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 				</div>
 			)}
 			{view.deliveries.length > 0 && (
-				<details className="mt-1 text-xs text-status-orange" open>
+				<details className="mt-1 text-xs text-status-orange" open={expanded}>
 					<summary>未送出或待核对的消息（{view.deliveries.length}）</summary>
 					<ul>
 						{view.deliveries.map((message, i) => (
