@@ -216,8 +216,6 @@ CLI timeout and runtime connection env vars (`KANBAN_CLI_HARD_TIMEOUT_MS`, `KANB
 Current agent mappings:
 
 These are external agent/file-hook names where the agent config requires them.
-They are distinct from Cline SDK plugin runtime hooks such as `beforeRun`,
-`beforeTool`, `afterTool`, and `afterRun`.
 
 The authoritative wiring lives in `src/terminal/agent-session-adapters.ts` (per-agent
 adapters) and `src/terminal/kimi-hook-config.ts` (Kimi's TOML hooks) — update this list

@@ -12,6 +12,10 @@
 
 PTY 面板的工具和阅读模式头部共用上方状态；ACP 对话面板的通道工具也跟随该状态，消息与 composer 不折叠。
 
+## Focus View 分区卡头与滚动落点
+
+同一分区有随列表滚动的行内卡头，也有 `FocusViewGroupHeaderRails` 渲染的吸附卡头。两处的状态与交互必须同步。计算滚动落点时以 [stage-header-rail-geometry.ts](../web-ui/src/components/detail-panels/stage-header-rail-geometry.ts) 为准。
+
 ## 虚拟双 ESC
 
 `Esc Esc` 按钮按两次独立按键投递：立即发送一个裸 ESC，100ms 后发送第二个。不能把两个 ESC 拼成一条输入：Codex 0.163.0 的 crossterm 解析器会把同批两个 ESC 合并为一个按键事件。其余虚拟键仍只投递一步。

@@ -51,6 +51,8 @@ thread graph 的 fork 作业；身份只服务于按 id 续跑。见 `docs/agent
 
 ## 3b. 启动参数快照（fork 重放用）
 
+启动时把 fork 参数写入会话摘要的 `agentSessionForkReplayLaunchArguments`。
+
 核心包 fork 出的分身要逐字复用主会话的启动参数，因此 `launchArgvTemplate` 的三项一律**在启动那一刻快照**，
 绝不在作业触发时重算：唯一可靠的真相是「启动那一刻真正传出去的 argv」。`--append-system-prompt` 的文案是
 仓库代码的一部分，会随版本改（B.1 就改过一次），旧会话用新代码重算出来的值与它实际在跑的那份根本不是一

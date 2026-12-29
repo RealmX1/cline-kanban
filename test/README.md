@@ -27,6 +27,8 @@ node -p 'process.execPath'
 
 ## 宿主测试资源并发闸门与受影响检查（Tier 1）
 
+根项目的 `npm test` 通过宿主并发闸门运行 `test:guarded`，包括 AST 策略检查和防止误改宿主仓的 mutation canary。禁止直接运行 `npx vitest`。根 Vitest 排除 `web-ui/**` 和 `packages/**`，Web UI 用 `npm run web:test` 或 `npm --prefix web-ui run e2e`，桌面壳用 `npm --prefix packages/desktop run typecheck` 和 `npm --prefix packages/desktop run test`。
+
 为防止多 worktree / 同机多 Kanban 实例并发全量测试把宿主压至高负载假红，根测试、`web:test` 与 `typecheck`/`web:typecheck` 默认接入宿主机共享并发闸门（`test/utilities/host-test-resource-concurrency-gate.ts`，POSIX 锁根 `/tmp/cline-kanban-host-test-gate-<uid>/`）：
 
 - `heavy-test`（默认容量 `1`，`KANBAN_TEST_HEAVY_SLOT_LIMIT`）：全量根测试套件（`check:full` / `test:full`）、`runtime-integration-serial` 与未限定/宽范围集成测试；独占持有期间设置 `KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE=1`；
