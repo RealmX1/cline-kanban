@@ -15,7 +15,6 @@ import {
 	assertBacklogTaskStartInputStillCurrent,
 	assertBacklogTaskStartNotStoppedAtLaunchBoundary,
 	BacklogTaskStartReadinessRuntimeClosingError,
-	isBacklogTaskReadinessRevisionFromReport,
 	observeBacklogTaskInitialLaunchReceipt,
 	prepareBacklogTaskStartReadiness,
 } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
@@ -98,7 +97,10 @@ import {
 import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/task-main-session-handover-contract";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { pinTaskToTaskPinboard, unpinTaskFromTaskPinboard } from "../core/task-pinboard-pinning";
-import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
+import {
+	BACKLOG_REMAINING_WORK_NOTICE,
+	buildTaskSessionStartRequestFromBoardCard,
+} from "../core/task-session-start-request-from-board-card";
 import { isTaskCardShelved, setTaskCardShelvingState } from "../core/task-shelving-state";
 import { applyTaskStickerEntryMutationToTaskCard } from "../core/task-sticker-entry-mutation";
 import { buildTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
@@ -1766,30 +1768,17 @@ export function createTaskCardActionApi(
 					)
 						throw new TRPCError({ code: "CONFLICT", message: "试用卡需复核或修订，原题未更改。" });
 					if (readinessOperation && readinessWorktree?.ok) {
-						const revision = report?.decision.remainingWorkRevision;
-						if (report && revision && !isBacklogTaskReadinessRevisionFromReport(found.taskCard, report)) {
-							const updated = updateTask(
-								state.board,
-								input.taskId,
-								buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch(found.taskCard, {
-									title: revision.title,
-									taskDescription: revision.taskDescription,
-								}),
-							);
-							boardBeforeMovement = updated.board;
-							const revised = boardBeforeMovement.columns
-								.flatMap((column) => column.cards)
-								.find((card) => card.id === input.taskId);
-							if (!revised) throw new Error("复核修订目标不存在。");
-							revised.backlogTaskStartReadinessExecutionRevision = {
-								operationId: report.operationId,
-								assessedAtEpochMs: report.assessedAtEpochMs,
-								currentExecutionInstructions: revision.currentExecutionInstructions,
-								revisedTaskFingerprint: fingerprintBacklogTaskStartReadinessInput(revised),
-							};
-							found = { ...found, taskCard: revised };
-						} else if (!revision && found.taskCard.backlogTaskStartReadinessExecutionRevision) {
-							const revised = { ...found.taskCard, backlogTaskStartReadinessExecutionRevision: undefined };
+						// 模型建议仅留在报告中，卡片只投影程序提示。兼容旧客户端读取必填字段。
+						const revision = report?.decision.remainingWorkRevision
+							? {
+									operationId: report.operationId,
+									assessedAtEpochMs: report.assessedAtEpochMs,
+									currentExecutionInstructions: BACKLOG_REMAINING_WORK_NOTICE,
+									revisedTaskFingerprint: fingerprintBacklogTaskStartReadinessInput(found.taskCard),
+								}
+							: undefined;
+						if (!isDeepStrictEqual(revision, found.taskCard.backlogTaskStartReadinessExecutionRevision)) {
+							const revised = { ...found.taskCard, backlogTaskStartReadinessExecutionRevision: revision };
 							boardBeforeMovement = {
 								...state.board,
 								columns: state.board.columns.map((column) =>
@@ -1970,10 +1959,14 @@ export function createTaskCardActionApi(
 				const launchCard = trialStart
 					? { ...foundAfterMovement.taskCard, prompt: trialStart.prompt }
 					: foundAfterMovement.taskCard;
+				const launchHints = {
+					agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn,
+					currentReadinessOperationId: readinessOperation?.review.operationId,
+				};
 				const started = await startTaskSessionReportingFailure(
 					workspaceScope,
 					launchCard,
-					{ agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn },
+					launchHints,
 					"Could not start task session.",
 					readinessOperation
 						? async (launchingSummary, launchContext) => {
@@ -2026,7 +2019,7 @@ export function createTaskCardActionApi(
 								readinessOperation.review.phase = "launching";
 								readinessOperation.launchingSessionSnapshot = launchingSummary;
 								const rawInitialPromptText = (
-									buildTaskSessionStartRequestFromBoardCard(launchCard).prompt ?? ""
+									buildTaskSessionStartRequestFromBoardCard(launchCard, launchHints).prompt ?? ""
 								).trim();
 								const handedStartupPromptText = launchContext?.startupPromptTextAsHandedToAgent?.trim() ?? "";
 								readinessOperation.launchedWithoutInitialPrompt =
