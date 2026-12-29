@@ -200,6 +200,28 @@ describe("kanban task 写动词只调 taskCardAction.* 一次", () => {
 		vi.unstubAllEnvs();
 		process.exitCode = undefined;
 	});
+	it("进展命令留给运行时生成 ID 并透传重放及下一步参数", async () => {
+		vi.stubEnv("KANBAN_PROJECT_PATH", "/fake/repo");
+		vi.stubEnv("KANBAN_TASK_ID", "task-1");
+		harness.responsesByProcedureName.recordCurrentTaskProgress = {
+			ok: true,
+			summary: null,
+			progressEntryId: "old",
+			currentProgressEntryId: "now",
+			replayed: true,
+		};
+		const result = await runKanbanTaskCommand(["record-current-task-progress", "--text", "记录验证"]);
+		expect(harness.taskCardActionRequests).toEqual([
+			{ procedureName: "recordCurrentTaskProgress", input: { progressText: "记录验证" } },
+		]);
+		expect(result.output).toMatchObject({
+			progressEntryId: "old",
+			replayed: true,
+			currentProgressEntryId: "now",
+			replayNotice: expect.stringContaining("没有新增"),
+			nextProgressArguments: { "--previous-entry-id": "now", "--previous-outcome": ["completed", "abandoned"] },
+		});
+	});
 	it("增量进展 CLI 将简介、上一项结果、幂等身份与概况版本交给运行时处理", async () => {
 		vi.stubEnv("KANBAN_PROJECT_PATH", "/fake/repo");
 		vi.stubEnv("KANBAN_TASK_ID", "task-1");

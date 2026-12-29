@@ -1683,7 +1683,7 @@ export const runtimeAgentWorkProgressEntrySchema = z.object({
 export type RuntimeAgentWorkProgressEntry = z.infer<typeof runtimeAgentWorkProgressEntrySchema>;
 export const runtimeRecordCurrentTaskProgressRequestSchema = z
 	.object({
-		progressEntryId: z.string().trim().min(1).max(200),
+		progressEntryId: z.string().trim().min(1).max(200).optional(),
 		progressText: z.string().trim().min(1).max(160),
 		progressEntryOutcome: z.enum(["in_progress", "completed", "abandoned"]).optional(),
 		previousProgressEntryId: z.string().min(1).max(200).optional(),

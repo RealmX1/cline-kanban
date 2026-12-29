@@ -78,6 +78,49 @@ function addOmpSystemFile(root: string) {
 }
 
 describe("系统提示词的新会话预览", () => {
+	it.each([
+		["codex", "-c developer_instructions", "看板指导", false],
+		["codex", "-c developer_instructions", "续接时的显式值", true],
+		["codex", "config.toml · developer_instructions", "看板指导", true],
+		["omp", "Oh My Pi 原生文件 /fixture/APPEND_SYSTEM.md", null, true],
+	] as const)("按启动快照判断 %s 的追加覆盖 %s %s", async (harness, source, text, expected) => {
+		persistCardFixture(
+			{ worktreeMode: "inplace", baseRef: "" },
+			runtimeTaskSessionSummarySchema.parse({
+				taskId: task.conversationSessionId,
+				agentId: harness,
+				workspacePath: scope.workspacePath,
+				pid: null,
+				startedAt: 1,
+				updatedAt: 2,
+				lastOutputAt: null,
+				reviewReason: null,
+				exitCode: 0,
+				lastHookAt: null,
+				latestHookActivity: null,
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "review",
+				taskConversationMode: "operational",
+				sessionSystemPromptSnapshot: {
+					harness,
+					kanbanGuidance: "看板指导",
+					guidanceTemplate: "看板指导",
+					usesCustomGuidance: true,
+					extraAppend: null,
+					generatedGuidance: [],
+					base: { status: "unrecorded", source: null, text: null },
+					append: { status: "handed_to_harness", source, text },
+					replayNativeBase: null,
+					replayCodexExplicitAppend: null,
+				},
+			}),
+		);
+		const result = await readSystemPromptEditor({ harness, task }, scope);
+		expect(result.recordedLaunch?.append.source).toBe(source);
+		expect(Boolean(result.recordedLaunch?.explicitAppendOverride)).toBe(expected);
+	});
+
 	it("checks only global native sources when opened from instance settings", async () => {
 		vi.spyOn(process, "cwd").mockReturnValue(scope.workspacePath);
 		try {

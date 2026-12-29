@@ -1351,7 +1351,14 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeRecordCurrentTaskProgressRequest,
 			evidence: KanbanRequestOriginActorEvidence,
-		) => Promise<RuntimeTaskSessionInputResponse & { taskMetadataReviewReminder: string }>;
+		) => Promise<
+			RuntimeTaskSessionInputResponse & {
+				taskMetadataReviewReminder: string;
+				progressEntryId: string;
+				replayed: boolean;
+				currentProgressEntryId: string | null;
+			}
+		>;
 		getTaskLongRunningProgressSnapshot: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskLongRunningProgressSnapshotRequest,
@@ -3679,7 +3686,12 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeRecordCurrentTaskProgressRequestSchema)
 		.output(
 			runtimeTaskSessionInputResponseSchema
-				.extend({ taskMetadataReviewReminder: z.string() })
+				.extend({
+					taskMetadataReviewReminder: z.string(),
+					progressEntryId: z.string(),
+					replayed: z.boolean(),
+					currentProgressEntryId: z.string().nullable(),
+				})
 				.transform(projectRuntimeTaskSessionActionResponse),
 		)
 		.mutation(({ ctx, input }) =>

@@ -3689,8 +3689,8 @@ export function registerTaskCommand(program: Command): void {
 		.description("为当前会话增量记录进展，可同时核对更新任务名称与独立简介。")
 		.requiredOption("--text <text>", "当前进展（最多 160 字）。")
 		.option("--outcome <outcome>", "新条目结果：in_progress | completed | abandoned，默认 in_progress。")
-		.option("--progress-entry-id <id>", "幂等条目身份；重试必须复用。")
-		.option("--previous-entry-id <id>", "上一条当前进展身份。")
+		.option("--progress-entry-id <id>", "默认自动生成，原样重试复用。需要独立记录相同请求时显式指定新 ID。")
+		.option("--previous-entry-id <id>", "当前进展身份，取上次回执的 currentProgressEntryId。")
 		.option("--previous-outcome <outcome>", "上一条结果：completed | abandoned。")
 		.option("--outcome-explanation <text>", "完成或放弃原因。")
 		.option("--title <text>", "核对后的任务名称。")
@@ -3702,7 +3702,7 @@ export function registerTaskCommand(program: Command): void {
 		.option("--implementation-started", "声明已获准开始实施；必须提供 title 与 description。")
 		.option(
 			"--expected-task-updated-at <epoch-ms>",
-			"更新概况时，提供最近一次 task get 返回的 task.updatedAt。",
+			"更新概况或交付目标时，照抄 task get-current-task 返回的 task.updatedAt（并发版本，毫秒）。",
 			Number,
 		)
 		.option("--verbose", "输出完整原始 summary 对象（默认仅返回紧凑确认摘要）。")
@@ -3731,7 +3731,7 @@ export function registerTaskCommand(program: Command): void {
 						? (JSON.parse(options.deliveryObjectiveMutationsJson) as unknown[])
 						: undefined;
 					const response = await createRuntimeTrpcClient(workspaceId).runtime.recordCurrentTaskProgress.mutate({
-						progressEntryId: options.progressEntryId ?? randomUUID(),
+						progressEntryId: options.progressEntryId,
 						progressText: options.text,
 						progressEntryOutcome: options.outcome,
 						previousProgressEntryId: options.previousEntryId,

@@ -19,6 +19,7 @@ import { operateCodexConversationStorage } from "../codex-conversation-storage/c
 import { assertRuntimeAgentIsNotRetired, CLINE_AGENT_RETIRED_EXECUTION_ERROR } from "../core/agent-catalog";
 import {
 	advanceAgentWorkProgress,
+	findCurrentAgentWorkProgress,
 	preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot,
 } from "../core/agent-work-progress";
 import {
@@ -93,6 +94,7 @@ import { readCreationAgentDefaultModel } from "../terminal/creation-agent-defaul
 import { NonRetryableAgentSessionLaunchPreparationError } from "../terminal/non-retryable-agent-session-launch-preparation-error";
 import { PtyAgentProcessConfirmedNotSpawnedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
 import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
+import { resolveProgressRequest } from "./agent-work-progress-request";
 import type { createWorkUnitRelationReadApi } from "./work-unit-relation-read-api";
 // Coordinates the runtime-side TRPC handlers used by the browser.
 // This is the main backend entrypoint for sessions, settings, git, and
@@ -1715,12 +1717,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						code: "FORBIDDEN",
 						message: "旁支会话只能维护自己的进展，任务概况与交付目标由主会话维护。",
 					});
-				const fingerprint = createHash("sha256")
-					.update(JSON.stringify([input, nativeId, conversationId]))
-					.digest("hex");
+				const { request, fingerprint } = resolveProgressRequest(input, card, summary);
+				const progressEntryId = request.progressEntryId;
 				let entries: ReturnType<typeof advanceAgentWorkProgress>;
 				try {
-					entries = advanceAgentWorkProgress(summary, input, fingerprint, Date.now());
+					entries = advanceAgentWorkProgress(summary, request, fingerprint, Date.now());
 				} catch (error) {
 					throw new TRPCError({
 						code: "CONFLICT",
@@ -1728,7 +1729,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					});
 				}
 				if (entries === summary.agentWorkProgressEntries)
-					return { board: state.board, value: summary, save: false };
+					return { board: state.board, value: { summary, progressEntryId, replayed: true }, save: false };
 				const hasCardUpdate =
 					input.taskTitle !== undefined ||
 					input.taskDescription !== undefined ||
@@ -1736,7 +1737,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				if (hasCardUpdate && input.expectedTaskCardUpdatedAt !== card.updatedAt)
 					throw new TRPCError({
 						code: "CONFLICT",
-						message: "任务概况已被其他操作更新；请读取最新值，保留后来的修改后再更新。",
+						message:
+							"任务概况已被其他操作更新，请用 task get-current-task 读取最新 task.updatedAt，保留后来的修改后再提交。",
 					});
 				let nextPhases: RuntimeTaskDeliveryObjectivePhase[] | undefined;
 				if (input.deliveryObjectiveMutations?.length) {
@@ -1797,16 +1799,24 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					};
 				}
 				const next = { ...summary, agentWorkProgressEntries: entries };
-				return { board, sessions: { ...state.sessions, [conversationId]: next }, value: next };
+				return {
+					board,
+					sessions: { ...state.sessions, [conversationId]: next },
+					value: { summary: next, progressEntryId, replayed: false },
+				};
 			});
-			const entries = result.value.agentWorkProgressEntries ?? [];
+			const entries = result.value.summary.agentWorkProgressEntries ?? [];
 			const summary = acp.getSummary(conversationId)
 				? acp.applyCurrentWorkProgress(conversationId, entries)
 				: terminal.applyCurrentWorkProgress(conversationId, entries);
 			if (result.saved) await deps.broadcastRuntimeWorkspaceStateUpdated?.(scope.workspaceId, scope.workspacePath);
 			return {
 				ok: true,
-				summary: summary ?? result.value,
+				summary: summary ?? result.value.summary,
+				progressEntryId: result.value.progressEntryId,
+				replayed: result.value.replayed,
+				currentProgressEntryId:
+					findCurrentAgentWorkProgress(summary ?? result.value.summary)?.progressEntryId ?? null,
 				taskMetadataReviewReminder:
 					"若已批准目标、范围或方案有变化，请按需同步 Task Name 与独立 Description；不因换阶段机械改名。",
 			};

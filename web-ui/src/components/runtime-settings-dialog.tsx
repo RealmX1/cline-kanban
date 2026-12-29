@@ -2268,6 +2268,7 @@ function RuntimeSettingsDialogForm({
 							</Button>
 						</div>
 						<TaskPromptComposer
+							markdown
 							key={selectedPromptVariant}
 							workspaceId={workspaceId}
 							value={selectedPromptValue}

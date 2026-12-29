@@ -2860,6 +2860,7 @@ export function TaskEditorDialogForm({
 												</label>
 
 												<TaskPromptComposer
+													markdown
 													key={`task-prompt-composer-${editorSessionWorkspaceId}-${editingTaskId}-${composerResetKey}`}
 													value={promptDraft}
 													onValueChange={setPromptDraft}
