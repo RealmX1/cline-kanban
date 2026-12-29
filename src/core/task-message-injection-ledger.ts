@@ -30,6 +30,7 @@ import {
 	type CodexNativePromptDeliveryEvidence,
 	type CodexNativePromptDeliveryOperation,
 	codexNativePromptDeliveryOperationSchema,
+	type InjectionLedgerTerminalDeliveryReceipt,
 } from "./api-contract";
 
 export const TASK_MESSAGE_INJECTION_LEDGER_FILENAME = "task-message-injections.json";
@@ -201,7 +202,11 @@ export function isTaskMessageInjectionRecordPossiblyDelivered(
 	// 旧原因保留，只有持久写前意图可证明一次被取代或断开的发送可能已发生。
 	if (reason === "superseded_by_later_delivery" || reason === "session_ended_before_delivery") {
 		const operation = record.codex_native_prompt_delivery_operation;
-		return !!record.claude_inbox_delivery || (!!operation && operation.sendPhase !== "registered");
+		return (
+			record.submission_may_have_started === true ||
+			!!record.claude_inbox_delivery ||
+			(!!operation && operation.sendPhase !== "registered")
+		);
 	}
 	// 独立原生回合的失败也会在提交前（预检）判出，只有记着「提交可能已开始」的才可能已送达。
 	if (
@@ -685,6 +690,8 @@ export async function sweepStalePendingTaskMessageInjectionsAfterRuntimeRestart(
 	ledgerPath: string;
 	nowIso: string;
 	stalePendingThresholdMs: number;
+	// 只读快照，不得在账本锁内写队列。停机超过整个预算时，队列可能还保有准确的过期或交付证据。
+	readQueuedReceipt?: (record: TaskMessageInjectionRecord) => Promise<InjectionLedgerTerminalDeliveryReceipt | null>;
 }): Promise<StalePendingTaskMessageInjectionSweepResult> {
 	const nowMs = Date.parse(input.nowIso);
 	return await withTaskMessageInjectionLedgerLock(input.ledgerPath, async (records) => {
@@ -712,10 +719,14 @@ export async function sweepStalePendingTaskMessageInjectionsAfterRuntimeRestart(
 				continue;
 			}
 			sweptCount += 1;
+			const receipt = record.agent_idle_gated_queue_entry_id ? await input.readQueuedReceipt?.(record) : null;
 			sweptRecords.push(
 				applyTerminalDeliveryOutcomeToRecord(record, {
-					status: "delivery_failed",
-					failureReason: "runtime_restarted_before_confirmation",
+					status: receipt?.status ?? "delivery_failed",
+					failureReason: receipt ? (receipt.reason ?? undefined) : "runtime_restarted_before_confirmation",
+					failureDetail: receipt?.failureNote,
+					submissionMayHaveStarted: receipt?.submissionMayHaveStarted,
+					codexNativePromptDeliveryEvidence: receipt?.codexNativePromptDeliveryEvidence,
 					nowIso: input.nowIso,
 				}),
 			);

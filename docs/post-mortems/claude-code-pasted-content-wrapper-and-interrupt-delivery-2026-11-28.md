@@ -36,7 +36,7 @@ Codex 的程序化投递走原生 `turn/start`，用协议接受证据确认；�
 - 表达：Queue 的未确认送达改用黄色说明，并按投递方式解释；徽标只有确定失败才显示红色。CLI 增加 `submission_may_have_started` / `next_action`；`message-cancel` 对可能已送达的失败报 `delivery_outcome_unconfirmed`。
 - 人工补投去重：排队的程序化长消息（≥80 字符）发送前，与入队后未归属的人工输入做全文、子串、近似匹配，命中则不再发送。
 - 中断：转录中断标记之后若没有 hook 或活动，就把回合交还用户（`hook` + `interrupted`），门控随即放行。
-- Queue 投递记录不再只保留 24h：离开热文件的条目进入只追加历史（详见 `.plan/docs/queued-task-prompt-delivery-semantics.md` § 3）。
+- Queue 投递记录不再只保留 24h：离开热文件的条目进入只追加历史（详见 `docs/queued-task-prompt-delivery-semantics.md` § 3）。
 
 ## 不在本次范围
 

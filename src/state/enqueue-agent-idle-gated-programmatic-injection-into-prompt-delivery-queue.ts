@@ -5,7 +5,11 @@
 // 不做成浏览器也能发的 mutation 意图：程序化条目要与账本记录成对出现，只能由 runtime 在建账本记录的同一次调用里
 // 排（见 src/trpc/agent-idle-gated-programmatic-task-chat-message-enqueue.ts）。
 
-import type { QueuedTaskPromptDeliveryEntry, WorkspaceQueuedTaskPromptDeliverySnapshot } from "../core/api-contract";
+import type {
+	QueuedTaskPromptDeliveryEntry,
+	QueuedTaskPromptDeliveryProgrammaticInjectionLedgerReceiptLink,
+	WorkspaceQueuedTaskPromptDeliverySnapshot,
+} from "../core/api-contract";
 import {
 	getTaskEntries,
 	isQueuedTaskPromptDeliveryQueueCapacityExhaustedForTask,
@@ -23,6 +27,7 @@ export type AgentIdleGatedProgrammaticInjectionEnqueueOutcome =
 	| "refused_queue_capacity_exhausted";
 
 export interface AgentIdleGatedProgrammaticInjectionEnqueueInput {
+	waitTarget?: QueuedTaskPromptDeliveryProgrammaticInjectionLedgerReceiptLink["waitTarget"];
 	taskConversationSessionReportOrigin?: QueuedTaskPromptDeliveryEntry["taskConversationSessionReportOrigin"];
 	taskId: string;
 	workspaceTaskId?: string | null;
@@ -84,6 +89,7 @@ export function applyAgentIdleGatedProgrammaticInjectionEnqueue(
 		humanReconfirmedAfterRuntimeRestartAtEpochMs: null,
 		custodianRuntimeProcessInstanceId: getThisRuntimeProcessInstanceId(),
 		programmaticInjectionLedgerReceiptLink: {
+			waitTarget: input.waitTarget,
 			injectionLedgerIdempotencyKey: input.injectionLedgerIdempotencyKey,
 			...(input.injectionLedgerTaskId ? { injectionLedgerTaskId: input.injectionLedgerTaskId } : {}),
 			injectionSource: input.injectionSource,

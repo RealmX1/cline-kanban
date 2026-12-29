@@ -4005,9 +4005,9 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 	workspaceTaskId: z.string().nullable().optional(),
 	// 非 null = 这条是**程序化投递**（`kanban task message --deliver-when-agent-idle`，例：RVF 决策点边界标记），
 	// 在注入账本（task-message-injections.json，跨仓契约）里有一条同 key 的四态回执记录。null / 缺省 = 人排的。
-	// 语义与人排的条目有三处刻意不同（详见 .plan/docs/queued-task-prompt-delivery-semantics.md 的程序化一节）：
+	// 语义与人排的条目有三处刻意不同（详见 docs/queued-task-prompt-delivery-semantics.md 的程序化一节）：
 	//   - 一次定终身：交给终端投递之后的回执就是终态，**绝不**回队首等下一轮（调用方有自己的重试与 key）；
-	//   - 不跨重启：托管实例死了就落 settled_failed，不盖「等人确认」的章（那是给人看的）；
+	//   - 重启后尚未交给传输层的消息保留原截止，核实原会话和资格后继续等待，无需人工确认；
 	//   - 永不合并：正文要逐字发出，合并开关在它两侧都不生效。
 	// expiresAt 对它而言就是调用方给的「最多等 agent 空闲多久」的截止时刻。
 	requiredNativeIndependentUserTurnSessionId: z.string().min(1).optional(),
@@ -4040,6 +4040,16 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 			// 只用于 Queue 显示的来源标签（例：来自其他实例的消息显示来源设备与发起方）。
 			// 与 injectionSource 分开：后者承载后台让位语义，不能拿显示文字去改它。缺省时显示 injectionSource。
 			injectionSourceDisplayLabel: z.string().optional(),
+			// 入队时的投递目标。重启接管后须重新核对，兼容没有快照的旧条目。
+			waitTarget: z
+				.object({
+					taskCreatedAt: z.number().optional(),
+					addressedMainSession: z.boolean(),
+					runtimeSessionIncarnationId: z.string().optional(),
+					nativeSessionId: z.string().optional(),
+				})
+				.optional(),
+			resumedAfterRuntimeRestartAt: z.number().optional(),
 			// 条目落终态那一刻要镜像进账本的回执。只有出队引擎拿到真实终端回执时才写；其余落定路径
 			// （取消 / 过期 / 重启 / 撂下）的回执由落定后的 deliveryState 推出来，见
 			// src/core/queued-programmatic-injection-ledger-receipt-mirroring.ts。

@@ -140,8 +140,8 @@
 	},
 	"src/state/queued-task-prompt-delivery-history-archive.ts#QUEUED_TASK_PROMPT_DELIVERY_HISTORY_RECORD_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "527857c00495fcd4276219705294a7d1877281398f0e73481672d84a4820add3",
-		"compatibleChangeReason": "入队条目仅增加可选的语音原文和拼接标记，旧端忽略新增字段，既有条目缺省值及定稿投递语义不变。"
+		"shapeSha256": "e05bdccfec6a64f096a1d8151014abcfb46b6ba6db13c087abe3e76d268365a5",
+		"compatibleChangeReason": "排队条目保留可选的人工放行时间和语音原文、拼接标记，程序消息账本链接增加可选的入队目标 waitTarget 和重启接管时间 resumedAfterRuntimeRestartAt。旧端忽略新增字段，新版能读取缺省的旧记录，历史归档的正文、终态与定稿投递语义不变。"
 	},
 	"src/state/workspace-state.ts#INDEX_VERSION": {
 		"version": 1,
