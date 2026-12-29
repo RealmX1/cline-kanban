@@ -19,6 +19,8 @@ interface GitCommandResult {
 }
 
 export interface RunGitOptions {
+	maxBufferBytes?: number;
+	signal?: AbortSignal;
 	trimStdout?: boolean;
 	env?: NodeJS.ProcessEnv;
 	timeoutMs?: number;
@@ -44,7 +46,8 @@ export async function runGit(cwd: string, args: string[], options: RunGitOptions
 		const execution = execFileAsync("git", fullArgs, {
 			cwd,
 			encoding: "utf8",
-			maxBuffer: GIT_MAX_BUFFER_BYTES,
+			signal: options.signal,
+			maxBuffer: options.maxBufferBytes ?? GIT_MAX_BUFFER_BYTES,
 			env: options.env || createGitProcessEnv(),
 			...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 		});
@@ -88,7 +91,7 @@ export async function runGit(cwd: string, args: string[], options: RunGitOptions
 				: `\n processLevelFailure=${processLevelFailure.kind} errorCode=${processLevelFailure.errorCode ?? "(none)"} signal=${processLevelFailure.signal ?? "(none)"}`;
 		const errorMessage = `Failed to run Git Command: \n Command: \n ${command} \n ${stderr || message}${processLevelFailureSuffix}`;
 		const exitCode = normalizeProcessExitCode(candidate.code);
-		if (processLevelFailure !== null) {
+		if (processLevelFailure !== null && !(options.signal?.aborted && candidate.code === "ABORT_ERR")) {
 			reportGitCommandProcessLevelFailure(processLevelFailure, { cwd, args, message });
 		}
 

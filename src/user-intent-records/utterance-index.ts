@@ -231,7 +231,11 @@ export async function appendUtterances(storage: RecordsStorage, utterances: read
 		byMonth.set(yearMonth, bucket);
 	}
 	for (const [yearMonth, bucket] of byMonth)
-		await appendRecordLines(recordsPaths.utteranceMonthFile(storage.rootDirectory, yearMonth), bucket);
+		await appendRecordLines(
+			recordsPaths.utteranceMonthFile(storage.rootDirectory, yearMonth),
+			bucket,
+			storage.rootDirectory,
+		);
 }
 
 /** 发现某条不是用户亲手输入时，追加一条撤销，原记录不改不删。 */
@@ -243,9 +247,11 @@ export async function retractUtterance(storage: RecordsStorage, utteranceId: str
 		reason,
 		retractedAt: storage.now().toISOString(),
 	};
-	await appendRecordLines(recordsPaths.utteranceMonthFile(storage.rootDirectory, yearMonthOf(null, storage.now())), [
-		record,
-	]);
+	await appendRecordLines(
+		recordsPaths.utteranceMonthFile(storage.rootDirectory, yearMonthOf(null, storage.now())),
+		[record],
+		storage.rootDirectory,
+	);
 }
 
 export interface UtteranceSearchQuery {

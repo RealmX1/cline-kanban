@@ -43,11 +43,15 @@ export function createCockpitBackfill(warn: (message: string) => void) {
 	async function progress(status: z.infer<typeof progressSchema>["status"]) {
 		try {
 			await ensureRecordsRoot(storage);
-			await writeJsonFileAtomic(cockpitProgressPath(storage), {
-				v: 1,
-				status,
-				checkedAt: storage.now().toISOString(),
-			});
+			await writeJsonFileAtomic(
+				cockpitProgressPath(storage),
+				{
+					v: 1,
+					status,
+					checkedAt: storage.now().toISOString(),
+				},
+				storage.rootDirectory,
+			);
 		} catch {
 			warn("无法保存驾驶舱补读状态。");
 		}

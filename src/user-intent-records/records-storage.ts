@@ -19,8 +19,8 @@ const DIRECTORY_MODE = 0o700;
 const FILE_MODE = 0o600;
 
 /**
- * 存储访问的环境。只有「读了再写」的操作（发号、升版本、答复）才需要锁；
- * 单纯追加靠 O_APPEND、整行分块写入与下面的换行保护。
+ * 存储访问的环境。「读了再写」的操作（发号、升版本、答复）先拿业务文件锁。
+ * 最内层的快照锁只包住实际写入。追加仍保留整行分块与换行保护。
  */
 export interface RecordsStorage {
 	rootDirectory: string;
@@ -411,6 +411,18 @@ async function takeOverStaleLockFile(lockFilePath: string, judgedStale: Observed
 	return true;
 }
 
+export async function isRecordsLockActive(path: string) {
+	const observed = await observeLockFile(path + ".lock");
+	return (
+		observed !== null &&
+		!(await isObservedLockFileStale(observed, Date.now(), {
+			staleAfterMs: LOCK_STALE_AFTER_MS,
+			readProcessStartedAt,
+			identitiesByLockContent: new Map(),
+		}))
+	);
+}
+
 /**
  * 用独占创建的锁文件做互斥。不用看板现成的写锁：那把锁依赖原生模块，
  * 锁库固定放在系统账号主目录下，不随隔离环境变，也不适合被每次工具调用都要跑的 hook 引入。
@@ -533,11 +545,16 @@ export async function readJsonFileIfPresent(path: string): Promise<unknown | nul
 	return JSON.parse(raw) as unknown;
 }
 
-export async function writeJsonFileAtomic(path: string, payload: unknown): Promise<void> {
+/** 业务锁（依据、决定等）在外，快照锁在内。子目录的写入须显式传台账根目录。 */
+export function withSnapshotLock<T>(root: string, operation: () => Promise<T>): Promise<T> {
+	return withRecordsFileLock(join(root, ".snapshot"), operation);
+}
+
+export async function writeJsonFileAtomic(path: string, payload: unknown, root = dirname(path)): Promise<void> {
 	await ensureRecordsDirectory(dirname(path));
 	const temporaryPath = `${path}.${process.pid}.${Date.now()}.${randomFileNameSuffix()}.tmp`;
 	await writeFile(temporaryPath, `${JSON.stringify(payload, null, 1)}\n`, { encoding: "utf8", mode: FILE_MODE });
-	await rename(temporaryPath, path);
+	await withSnapshotLock(root, () => rename(temporaryPath, path));
 }
 
 /** 一次底层写入最多带多少字节。 */
@@ -583,19 +600,25 @@ async function writeChunk(handle: FileHandle, chunk: Buffer): Promise<void> {
  * 不能把全部内容交给 writeFile：它会把大内容按固定大小切成多次 write，切口落在行中间。
  * 不保证的：一批记录在文件里连续（批量大于一块时中间可能夹着别人的行）；
  * 系统只收下半块、网络文件系统等不保证追加原子性的地方，行仍可能被写坏。
- * 这里不加文件锁：有的调用方已经拿着同一个文件的锁，再加会自己等自己。
+ * 不重复拿业务文件锁，快照锁覆盖一次追加的所有分块。
  */
-export async function appendRecordLines(path: string, records: readonly unknown[]): Promise<void> {
+export async function appendRecordLines(
+	path: string,
+	records: readonly unknown[],
+	root = dirname(path),
+): Promise<void> {
 	if (records.length === 0) return;
 	await ensureRecordsDirectory(dirname(path));
 	const chunks = groupRecordLinesIntoChunks(records);
-	const handle = await open(path, "a", FILE_MODE);
-	try {
-		for (const chunk of chunks) await writeChunk(handle, chunk);
-		await handle.datasync();
-	} finally {
-		await handle.close();
-	}
+	await withSnapshotLock(root, async () => {
+		const handle = await open(path, "a", FILE_MODE);
+		try {
+			for (const chunk of chunks) await writeChunk(handle, chunk);
+			await handle.datasync();
+		} finally {
+			await handle.close();
+		}
+	});
 }
 
 export interface RecordLinesReadResult {
@@ -639,6 +662,7 @@ export async function fileExists(path: string): Promise<boolean> {
 	}
 }
 
+/** 标记和依据记录共同受外层依据锁保护，快照也先拿该锁。 */
 export async function writeEmptyMarkerFile(path: string): Promise<void> {
 	await ensureRecordsDirectory(dirname(path));
 	const handle = await open(path, "a", FILE_MODE);

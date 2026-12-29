@@ -807,7 +807,7 @@ export async function collectConfirmedCockpitRecords(
 					if (outcome === "unavailable" || outcome === "invalid" || outcome === "conflict")
 						throw new Error(failure);
 					failure = "驾驶舱补读游标未能保存";
-					await writeJsonFileAtomic(path, record.cursor);
+					await writeJsonFileAtomic(path, record.cursor, storage.rootDirectory);
 					report[outcome]++;
 					if (outcome === "missing_instance" && report.missing_instance === 1) onMissingInstance?.();
 					return true;

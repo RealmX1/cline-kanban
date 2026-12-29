@@ -373,14 +373,20 @@ export async function writeGateMode(
 	changedBy: { taskId: string | null; reason: string },
 	now: Date,
 ): Promise<void> {
-	await writeJsonFileAtomic(recordsPaths.gateMode(rootDirectory), {
-		mode,
-		changedAt: now.toISOString(),
-		changedBy,
-	});
-	await appendRecordLines(recordsPaths.gateVerdicts(rootDirectory), [
-		{ v: 1, recordType: "gate_mode_changed", mode, at: now.toISOString(), changedBy },
-	]);
+	await writeJsonFileAtomic(
+		recordsPaths.gateMode(rootDirectory),
+		{
+			mode,
+			changedAt: now.toISOString(),
+			changedBy,
+		},
+		rootDirectory,
+	);
+	await appendRecordLines(
+		recordsPaths.gateVerdicts(rootDirectory),
+		[{ v: 1, recordType: "gate_mode_changed", mode, at: now.toISOString(), changedBy }],
+		rootDirectory,
+	);
 }
 
 export type GateOutcome = "allowed" | "blocked" | "would_block" | "error_allowed";
@@ -473,21 +479,25 @@ export interface GateEvaluationInput {
 async function recordVerdict(input: GateEvaluationInput, verdict: GateVerdict, startedAt: number, mode: GateMode) {
 	// 记不下来不能影响裁决，也不能让没人等的那次检查留下未处理的拒绝。
 	try {
-		await appendRecordLines(recordsPaths.gateVerdicts(input.rootDirectory), [
-			{
-				v: 1,
-				recordType: "gate_verdict",
-				at: input.now().toISOString(),
-				taskId: input.taskId,
-				commandKind: verdict.commandKind,
-				mode,
-				outcome: verdict.outcome,
-				blockReason: verdict.blockReason,
-				pendingReferences: verdict.pending.map((change) => change.dependedReference),
-				elapsedMs: Date.now() - startedAt,
-				error: verdict.error,
-			},
-		]);
+		await appendRecordLines(
+			recordsPaths.gateVerdicts(input.rootDirectory),
+			[
+				{
+					v: 1,
+					recordType: "gate_verdict",
+					at: input.now().toISOString(),
+					taskId: input.taskId,
+					commandKind: verdict.commandKind,
+					mode,
+					outcome: verdict.outcome,
+					blockReason: verdict.blockReason,
+					pendingReferences: verdict.pending.map((change) => change.dependedReference),
+					elapsedMs: Date.now() - startedAt,
+					error: verdict.error,
+				},
+			],
+			input.rootDirectory,
+		);
 	} catch {
 		// 见上。
 	}
