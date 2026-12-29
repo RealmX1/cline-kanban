@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll } from "vitest";
@@ -20,6 +20,16 @@ export const VITEST_ISOLATION_ENV_VAR_NAMES = {
 } as const;
 
 export const DEFAULT_ARCHIVE_CLOSERS_REGISTRY_SYMBOL = Symbol.for("cline-kanban.default-archive-closers");
+
+// 每个文件的 worker 与它启动的源码 CLI、打包 CLI 及其子进程必须争用同一把锁。
+// 预加载脚本与锁同寿命，不依赖 HOME 或可能被 fixture 清除的 KANBAN_* 变量。
+const lockKey = "cline-kanban.test-kernel-write-lock-directory";
+const lockRoot = realpathSync(mkdtempSync(join(tmpdir(), "kanban-test-kernel-locks-")));
+const lockPreload = join(lockRoot, "preload.cjs");
+writeFileSync(lockPreload, `globalThis[Symbol.for(${JSON.stringify(lockKey)})] = __dirname;\n`, { flag: "wx" });
+(globalThis as Record<symbol, string>)[Symbol.for(lockKey)] = lockRoot;
+const originalNodeOptions = process.env.NODE_OPTIONS;
+process.env.NODE_OPTIONS = `${originalNodeOptions ?? ""} --require ${JSON.stringify(lockPreload)}`.trim();
 
 // 测试进程绝不能往用户真实的 ~/.cline 运行目录写诊断事件。诊断 journal 正是排障时要读的数据，
 // 混进测试产生的伪记录（cwd=/repo 之类的假仓库路径）会直接误导事后分析。
@@ -80,4 +90,7 @@ afterAll(async () => {
 	rmSync(notificationArchiveTestRoot, { recursive: true, force: true });
 	rmSync(interWorkUnitRelationLedgerTestStorageRoot, { recursive: true, force: true });
 	rmSync(dispatchedWorkMonitoringTestStorageRoot, { recursive: true, force: true });
+	if (originalNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+	else process.env.NODE_OPTIONS = originalNodeOptions;
+	rmSync(lockRoot, { recursive: true, force: true });
 });

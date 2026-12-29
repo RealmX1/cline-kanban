@@ -880,7 +880,7 @@ async function main(): Promise<void> {
 			if (dim.dimension2ChangeRisk.highBlastRadiusMatches.length) blockers.push("high_blast_radius");
 			if (dim.dimension3SemanticConflictRisk.highRisk) blockers.push("high_semantic_conflict");
 			if (dim.dimension4UserProofRequirement.requireFull) blockers.push("require_full");
-			if (!dim.dimension5PlatformCoverage.covered) blockers.push("platform_gap");
+			if (!dim.dimension5PlatformCoverage.currentPlatformSupported) blockers.push("platform_gap");
 			if (!policy.enabled || corruptedReason || trainOutage === "integrity" || !affectedPlan.changedFiles.length)
 				blockers.push("missing_or_invalid_scope");
 			if ((latestRun?.status === "failed" || verifiedConditionalDecision) && !decision.conditionalValidationPreview)

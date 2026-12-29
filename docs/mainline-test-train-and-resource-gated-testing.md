@@ -44,7 +44,8 @@
   - 双轨解析前端依赖图：`web-ui/tsconfig.json` 完整依赖图驱动 `web:typecheck`，而 `web-ui/vitest.config.ts` 的 TypeScript AST 运行时别名 + `web-ui/src`/`vitest.setup.ts` 非类型相对导入图驱动 `web:test related`，彻底消除纯后端文件经纯类型 `@runtime-trpc` 误触 `web:test`；
   - 根项目先以 TypeScript AST 运行时反向依赖图（过滤 `import type`/`export type`，并识别 `vitest.config.ts` 全局 `setupFiles` 触发项与已删测试路径）估算 `precommit-safe` 扇出：未超预算（默认 60 文件，支持 `test/mainline-test-train-policy.json` `tier1MaxAffectedPrecommitFiles`、`KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES` 或 `--max-precommit-files`，`0` 表示不设上限）时走 `vitest related --project precommit-safe`；命中高扇出或全局 `setupFiles` 超预算时，按「直接改动实存测试（永不截断）→ 非枢纽聚焦依赖（阻断未改动高扇出枢纽穿透）→ 枢纽直接单测 → 其余传递依赖」收敛至预算上限并在汇总中明示溢出数；领域映射的集成测试在计划阶段按「并行（`runtime-integration-parallel`，走 `light-test`/`medium-test`）与可执行串行（`runtime-integration-serial`）」分开执行，并以严格 fail-closed AST 跳过当前环境/平台下全部用例必跳的 env-gated / 异平台串行测试（不排挤 20 文件上限、不入 `heavy-test`）；`web:test related` 保持精确关联执行；
   - 全局 `test/vitest-setup-diagnostic-event-journal-isolation.ts` 保持零 `src/**` 静态导入与零动态 `import()`，由两个默认 SQLite 档案库在同步实例化时主动登记进程级 closer，大幅消除 800+ 文件的 `setup` 开销。
-  - 比对 `test/mainline-test-train-policy.json` 输出 `highBlastRadiusMatches` 与 `platformSpecificMatches`。
+  - 根 `package.json` 以本次 merge-base 与工作树内容比较。仅修改脚本或描述等无关字段时，保留网页类型检查，由其他改动决定网页测试范围。依赖、引擎、模块解析或 Vite 和 Vitest 读取的根版本号变化，以及基准缺失、读取或解析失败，仍触发网页全量。交回规划器复用这项判断，列车和部署收据的输入保持原样。
+  - 结构化计划保留 `highBlastRadiusMatches`、`platformSpecificMatches` 和完整溢出清单。交回规划器提示高扇出和平台缺口，Tier 1 汇总报告超预算项。双方共同影响的补跑结果仍由交回规划器报告。
 - 配套慢测试分析工具：`npm run test:profile:slow`（`scripts/profile-vitest-slow-files.ts`）。
 
 ### 2.4 RVF 瘦身、席位不可用缓存与审核席硬拦截
@@ -94,7 +95,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
      - `dispatch_back_to_active_task`：本机活跃非 `Stop` 原卡的深层业务回归，先经只读资格预检实时核验权威 `Stop`/跨机围栏/列状态/搁置态，再经 `kanban task message --source cli --deliver-when-agent-idle --max-wait-for-agent-idle-ms 3600000 --idempotency-key <key>` 幂等回派；严格区分已确认送达（`delivered_*`）、排队待确认（`accepted_pending_submit_confirmation`，按冷却期幂等对账直至终态收敛）与拒绝/失败（`delivery_failed` 或缺失状态 fail-closed）；
      - `auto_fix_in_isolated_worktree`：浅层确定性故障或原卡已 `Done`/迁出/无活跃卡，先经只读 `kanban task list --include-moved-out` 按失败快照指纹去重（含已迁出对端实例的未结案卡，命中直接返回 `reused_existing` 绝不重复建卡；若上次建卡/启动半途失败滞留在 `backlog`/`in_progress` 且从未成功启动则仅补调 `task start`），未命中时按 `task create --preview` 取 `resolvedSettingsFingerprint` → `task create --expect-resolved-settings-fingerprint` 幂等创建 1 张 Monitor 修复卡，并按策略 `autoStartMonitorFixTask` 决定是否随即调用 `task start` 唤醒；
      - `escalate_to_user`：显式 `Stop` 卡、搁置/非活跃列卡、跨机远端深层回归、跨文件污染/抖动或状态不可读时，不自动建卡或派修，落盘清晰 `escalated` 升级回执防静默丢失与风暴。
-5. **多机 / 多 Kanban 实例边界**：每台物理机各自运行本地并发闸门与本机列车；跨机合入通过 `Kanban-Origin-*` trailer 保留来源 `instanceId / workspaceId / taskId`，异构 OS 平台路径由 `platformSpecificPathGlobs` 路由到对应平台验证或 CI 兜底。
+5. **多机 / 多 Kanban 实例边界**。每台物理机各自运行本地并发闸门与本机列车。跨机合入通过 `Kanban-Origin-*` trailer 保留来源 `instanceId / workspaceId / taskId`。命中 `platformSpecificPathGlobs` 时记录本机未覆盖的平台，照常选取受影响测试。例如在 macOS 上修改 Linux 专用代码，仍需 Linux 环境才能验证对应行为。路径本身不要求交回前全量，宿主未获列车支持、显式全量等原有条件仍生效。
 
 ## 4. Phase 2.1：契约快门分层、确定性验证规划器与防抖 Producer 闭环
 
