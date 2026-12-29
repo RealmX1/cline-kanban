@@ -119,7 +119,7 @@ function workspaceState(workspaceId: string, includesFocusedTask = false) {
 		},
 	};
 }
-async function openRealApp(page: Page, includesFocusedTask = false) {
+async function openRealApp(page: Page, includesFocusedTask = false, suggestAnotherProject = false) {
 	const errors: string[] = [];
 	const requests: Array<{ procedure: string; workspaceId: string; input: unknown }> = [];
 	let savedSettingPresentationPreferences: Record<string, string> = {};
@@ -215,6 +215,7 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 					...configuration,
 					userInterfacePreferencesSharedAcrossBrowserOrigins: {
 						...configuration.userInterfacePreferencesSharedAcrossBrowserOrigins,
+						...(suggestAnotherProject ? { taskProjectAssignmentAutomaticAnalysisEnabled: true } : {}),
 						taskEditorSettingPresentationBySettingKey: savedSettingPresentationPreferences,
 					},
 				};
@@ -375,8 +376,8 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 					operationId: input.operationId,
 					currentWorkspaceId: workspaceId,
 					inputFingerprint: "isolated",
-					suggestedWorkspaceId: null,
-					suggestedProjectName: null,
+					suggestedWorkspaceId: suggestAnotherProject ? backgroundProjectId : null,
+					suggestedProjectName: suggestAnotherProject ? "另一项目" : null,
 					rationale: "保留当前目标",
 					confidence: "high",
 					stablePromptPrefixSha256: "isolated",
@@ -531,6 +532,184 @@ for (const action of ["创建任务", "创建并启动"] as const) {
 		expect(fixture.errors).toEqual([]);
 	});
 }
+
+for (const firstFinishesFirst of [false, true]) {
+	test(`提交期间可另建同项目任务，${firstFinishesFirst ? "原窗先完成" : "新窗先完成"}互不干扰`, async ({ page }) => {
+		const fixture = await openRealApp(page);
+		const create = page.getByRole("button", { name: "新任务", exact: true }).first();
+		const dialogs = page
+			.getByRole("dialog")
+			.filter({ has: page.getByRole("button", { name: "关闭任务编辑器", exact: true }) });
+		const prompt = page.getByRole("textbox", { name: "任务正文", exact: true });
+		const submit = page.getByRole("button", { name: "创建任务", exact: true });
+		const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		let submissions = 0;
+		await page.route("**/api/trpc/taskEditorCreation.submit*", async (route) => {
+			const gate = gates[submissions++];
+			if (gate) await gate.promise;
+			await route.fallback();
+		});
+		const pending = () =>
+			page.evaluate(() =>
+				Object.keys(localStorage)
+					.filter((key) => key.startsWith("task-editor-pending-creation-submission:"))
+					.map((key) => JSON.parse(localStorage.getItem(key) ?? "{}").request),
+			);
+		try {
+			await create.click();
+			await prompt.fill("相同的任务正文");
+			await submit.click();
+			await expect.poll(() => submissions).toBe(1);
+			if (firstFinishesFirst) await page.keyboard.press("c");
+			else await create.click();
+			await expect(dialogs).toHaveCount(2);
+			await expect(prompt).toHaveValue("");
+			await prompt.fill("相同的任务正文");
+			await create.click();
+			await expect(dialogs).toHaveCount(2);
+			await expect(prompt).toHaveValue("相同的任务正文");
+			await submit.click();
+			await expect.poll(() => submissions).toBe(2);
+			const requests = await pending();
+			expect(requests).toHaveLength(2);
+			expect(new Set(requests.map((request) => request.submissionId)).size).toBe(2);
+			expect(new Set(requests.map((request) => request.newTaskCard.id)).size).toBe(2);
+			await create.click();
+			await expect(dialogs).toHaveCount(3);
+			await prompt.fill("第三张独立草稿");
+			gates[firstFinishesFirst ? 0 : 1]?.resolve();
+			await expect(dialogs).toHaveCount(2);
+			expect(await pending()).toHaveLength(1);
+			await expect(prompt).toBeFocused();
+			gates[firstFinishesFirst ? 1 : 0]?.resolve();
+			await expect(dialogs).toHaveCount(1);
+			await expect(prompt).toHaveValue("第三张独立草稿");
+			await expect(prompt).toBeFocused();
+			expect(await pending()).toHaveLength(0);
+			expect(submissions).toBe(2);
+			expect(fixture.errors).toEqual([]);
+		} finally {
+			for (const gate of gates) gate.resolve();
+		}
+	});
+}
+
+test("旧窗的迟到项目建议只在返回旧窗后显示", async ({ page }) => {
+	await openRealApp(page, false, true);
+	const gate = Promise.withResolvers<void>();
+	let analyzing = false;
+	await page.route("**/api/trpc/support.analyzeTaskProjectAssignment*", async (route) => {
+		analyzing = true;
+		await gate.promise;
+		await route.fallback();
+	});
+	const create = page.getByRole("button", { name: "新任务", exact: true }).first();
+	const prompt = page.getByRole("textbox", { name: "任务正文", exact: true });
+	try {
+		await create.click();
+		await prompt.fill("待分析的第一张任务");
+		await page.getByRole("button", { name: "创建任务", exact: true }).click();
+		await expect.poll(() => analyzing).toBe(true);
+		await create.click();
+		await prompt.fill("第二张任务");
+		gate.resolve();
+		await expect(page.getByText("等待确认项目归属…").first()).toBeVisible();
+		await expect(prompt).toBeFocused();
+		await expect(page.getByRole("button", { name: "保留原项目" })).toHaveCount(0);
+		await prompt.fill("");
+		await page.getByRole("button", { name: "关闭任务编辑器", exact: true }).last().click();
+		await expect(page.getByRole("button", { name: "关闭任务编辑器", exact: true })).toHaveCount(1);
+		await expect(page.getByRole("button", { name: "保留原项目" })).toHaveCount(0);
+		await page.getByRole("button", { name: "展开任务编辑器" }).press("Enter");
+		await expect(page.getByRole("dialog", { name: "项目归属建议" })).toContainText("待分析的第一张任务");
+		await page.getByRole("button", { name: "保留原项目" }).click();
+		await expect(page.getByRole("button", { name: "关闭任务编辑器", exact: true })).toHaveCount(0);
+	} finally {
+		gate.resolve();
+	}
+});
+test("旧窗保存失败不抢新草稿焦点，重试沿用原提交", async ({ page }) => {
+	const fixture = await openRealApp(page);
+	const create = page.getByRole("button", { name: "新任务", exact: true }).first();
+	const dialogs = page
+		.getByRole("dialog")
+		.filter({ has: page.getByRole("button", { name: "关闭任务编辑器", exact: true }) });
+	const prompt = page.getByRole("textbox", { name: "任务正文", exact: true });
+	const submit = page.getByRole("button", { name: "创建任务", exact: true });
+	const gate = Promise.withResolvers<void>();
+	const attempts: string[] = [];
+	await page.route("**/api/trpc/taskEditorCreation.submit*", async (route) => {
+		const payload = route.request().postDataJSON();
+		attempts.push((payload[0] ?? payload).submissionId);
+		if (attempts.length <= 3) {
+			await gate.promise;
+			await route.abort();
+		} else await route.fallback();
+	});
+	try {
+		await create.click();
+		await prompt.fill("原窗");
+		await submit.click();
+		await expect.poll(() => attempts.length).toBe(1);
+		await create.click();
+		await prompt.fill("正在写的新任务");
+		gate.resolve();
+		const first = dialogs.first();
+		await expect(first.getByRole("button", { name: "创建任务", exact: true })).toBeEnabled();
+		await expect(dialogs.last().getByRole("textbox", { name: "任务正文", exact: true })).toBeFocused();
+		await first.getByRole("button", { name: "创建任务", exact: true }).press("Enter");
+		await expect(dialogs).toHaveCount(1);
+		await expect(prompt).toHaveValue("正在写的新任务");
+		expect(attempts).toHaveLength(4);
+		expect(new Set(attempts).size).toBe(1);
+		expect(fixture.errors).toEqual([]);
+	} finally {
+		gate.resolve();
+	}
+});
+
+test("刷新后逐窗核验未确认提交，重投各自原请求", async ({ page }) => {
+	const fixture = await openRealApp(page);
+	const create = page.getByRole("button", { name: "新任务", exact: true }).first();
+	const original: string[] = [];
+	const gate = Promise.withResolvers<void>();
+	await page.route(
+		"**/api/trpc/taskEditorCreation.submit*",
+		async (route) => {
+			const payload = route.request().postDataJSON();
+			original.push((payload[0] ?? payload).submissionId);
+			await gate.promise;
+			await route.abort();
+		},
+		{ times: 2 },
+	);
+	try {
+		for (const prompt of ["待核验甲", "待核验乙"]) {
+			await create.click();
+			await page.getByRole("textbox", { name: "任务正文", exact: true }).fill(prompt);
+			await page.getByRole("button", { name: "创建任务", exact: true }).click();
+			await expect.poll(() => original.length).toBe(prompt === "待核验甲" ? 1 : 2);
+		}
+		await page.reload();
+		await create.click();
+		const retries = () => fixture.requests.filter((entry) => entry.procedure === "taskEditorCreation.submit");
+		await expect.poll(() => retries().length).toBe(2);
+		expect(
+			retries()
+				.map((entry) => (entry.input as { submissionId: string }).submissionId)
+				.sort(),
+		).toEqual(original.sort());
+		await expect(page.getByRole("button", { name: "关闭任务编辑器", exact: true })).toHaveCount(0);
+		expect(
+			await page.evaluate(() =>
+				Object.keys(localStorage).filter((key) => key.startsWith("task-editor-pending-creation-submission:")),
+			),
+		).toHaveLength(0);
+		expect(fixture.errors).toEqual([]);
+	} finally {
+		gate.resolve();
+	}
+});
 
 test("连续创建保留空白浮窗，关闭开关后再次创建正常关闭", async ({ page }) => {
 	const fixture = await openRealApp(page);

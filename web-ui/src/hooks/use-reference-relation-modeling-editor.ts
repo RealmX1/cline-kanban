@@ -31,7 +31,7 @@ function emptyDraft(): ReferenceRelationModelingEditorDraft {
 		creationTitle: "",
 	};
 }
-function browserDraftOwnerId() {
+export function browserDraftOwnerId() {
 	const key = "reference-relation-modeling-browser-tab-identity";
 	const existing = sessionStorage.getItem(key);
 	if (existing) return existing;
@@ -43,6 +43,7 @@ function browserDraftOwnerId() {
 export function useReferenceRelationModelingEditor(input: {
 	workspaceId: string | null;
 	taskId: string | null;
+	creationSessionId?: string;
 	taskIncarnationCreatedAtEpochMs?: number;
 	draftTaskTitle?: string;
 	draftTaskPrompt?: string;
@@ -54,7 +55,7 @@ export function useReferenceRelationModelingEditor(input: {
 		input.workspaceId !== null && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)
 			? input.workspaceId
 			: null;
-	const draftScopeId = `${input.taskId ?? "task-being-created"}:${ownerId}`;
+	const draftScopeId = `${input.taskId ?? "task-being-created"}:${ownerId}${input.creationSessionId ? `:${input.creationSessionId}` : ""}`;
 	const mirrorKey = `reference-relation-modeling:${input.workspaceId}:${draftScopeId}`;
 	const currentScopeRef = useRef(mirrorKey);
 	currentScopeRef.current = mirrorKey;

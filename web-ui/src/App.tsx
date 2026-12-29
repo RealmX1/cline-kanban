@@ -64,10 +64,6 @@ import type { TaskCreationDraftSeed } from "@/components/task-creation-draft-see
 import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import type { TaskCreationTargetProjectField } from "@/components/task-creation-target-project-field";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
-import {
-	TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
-	TASK_EDITOR_FLOATING_FORM_KIND,
-} from "@/components/task-editor-hosted-session";
 import { TaskLookupWorkbenchView } from "@/components/task-lookup-workbench-view";
 import { TaskPinboardPinReasonDialog } from "@/components/task-pinboard-pin-reason-dialog";
 import { TaskProjectAssignmentPreflightHost } from "@/components/task-project-assignment-preflight-host";
@@ -1199,6 +1195,7 @@ export default function App(): ReactElement {
 	// 说明原因——会话项目不可用的编辑器不打开，否则连改选本机项目的机会都没有。
 	const handleOpenCreateTaskInBoardScopeOnAvailableEditorSession = useCallback(
 		(defaultTargetWorkspaceId: string) => {
+			setTaskCreationDraftSeed(null);
 			const resolved = resolveTaskEditorSessionAndTargetForBoardScopeCreation(projects, defaultTargetWorkspaceId);
 			if (!resolved) {
 				notifyError("没有可用的项目可以建卡：所有项目此刻都不可用。");
@@ -1238,6 +1235,7 @@ export default function App(): ReactElement {
 	// 项目时同样优先本机的同仓库项目。
 	// EXPERIMENT_NODE: Board Scope 建卡默认目标项目取上下文项目，还是跨次记忆的上次所用项目
 	const handleOpenCreateTaskInCurrentScope = useCallback(() => {
+		setTaskCreationDraftSeed(null);
 		if (!isBoardScopeAllProjectsSelected) {
 			handleOpenCreateTaskPreferringLocalDevice();
 			return;
@@ -1784,16 +1782,10 @@ export default function App(): ReactElement {
 		moveToTrashLoadingById,
 		moveToReviewLoadingById,
 	});
-	// 常驻浮窗宿主下，Backlog 编辑窗按任务身份独立存在，可与新建任务窗并存；
-	// 仅已有存活的新建任务窗（单例会话）会与新种子冲突，须通过 hasOpenWindow 在点击时实时读取 windowsRef 防止多浮窗下状态失步。
+	// 预填只与仍可填写的创建窗冲突，不能用入口的 open 状态推断提交是否结束。
 	const isTaskCreationEditorOpenNow = () =>
-		floatingFormWindowHost
-			? isInlineTaskCreateOpen ||
-				floatingFormWindowHost.hasOpenWindow(
-					TASK_EDITOR_FLOATING_FORM_KIND,
-					TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
-				)
-			: isInlineTaskCreateOpen || editingTaskId !== null;
+		floatingFormWindowHost?.getTaskCreationSessions?.().some((session) => !session.isSubmitting()) ??
+		(isInlineTaskCreateOpen || editingTaskId !== null);
 	const handleCreateFollowUpTaskFromPostDeployVerificationChecklistItems = useCreatePostDeployVerificationFollowUpTask(
 		{
 			activeGroup: postDeployVerification.activeGroup,

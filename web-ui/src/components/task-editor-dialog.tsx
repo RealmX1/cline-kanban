@@ -9,7 +9,7 @@ import type { WebUiUserDecisionClientCharacteristics } from "@runtime-work-unit-
 import type { ReferenceRelationModelingDraft } from "@runtime-work-unit-relation-modeling-api-contract";
 import { ArrowBigUp, ArrowLeft, ChevronDown, Command, CornerDownLeft, List, Option, Plus, X } from "lucide-react";
 import type { Dispatch, ReactElement, SetStateAction } from "react";
-import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import { BacklogStartupAgentPicker } from "@/components/backlog-startup-agent-picker";
 import type { BranchSelectOption } from "@/components/branch-select-dropdown";
@@ -25,6 +25,10 @@ import {
 	useFloatingFormSubmissionProgress,
 } from "@/components/floating-form-submission-progress";
 import { NonModalFloatingFormWindow } from "@/components/non-modal-floating-form-window";
+import {
+	type NonModalFloatingFormOwnershipSnapshot,
+	useNonModalFloatingFormWindowSession,
+} from "@/components/non-modal-floating-form-window-host-provider";
 import { taskEditorProjectAssignmentAutomaticAnalysisSwitchAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import type { TaskTerminalAgentModelOverrideSettingsChangeOptions } from "@/components/task-agent-model-picker";
 import type { TaskAgentSessionInitializationIncompleteReason } from "@/components/task-agent-session-initialization-control";
@@ -45,6 +49,7 @@ import {
 	TaskEditorSettingPresentationProvider,
 } from "@/components/task-editor-setting-groups";
 import { TaskNameInputWithAiSuggestions } from "@/components/task-name-input-with-ai-suggestions";
+import { TaskProjectAssignmentDecisionDialog } from "@/components/task-project-assignment-preflight-host";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { TaskWorktreeModeControl } from "@/components/task-worktree-mode-control";
 import { Button } from "@/components/ui/button";
@@ -99,6 +104,7 @@ import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import {
 	rememberTaskProjectAssignmentAnalysisAccepted,
 	runTaskProjectAssignmentPreflight,
+	type TaskProjectAssignmentDecisionRequest,
 } from "@/state/task-project-assignment-preflight";
 import { subscribeToTaskVisualizationBrowserEvents } from "@/stores/task-visualization-browser-bridge";
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
@@ -317,7 +323,9 @@ export function TaskEditorDialogForm({
 	onOpenCreatedTaskWithRelations,
 	onTaskCreationCardPersisted,
 	taskCreationDraftSeed,
+	taskCreationSession,
 }: {
+	taskCreationSession?: NonModalFloatingFormOwnershipSnapshot["taskCreationSession"];
 	editingTaskSnapshot?: BoardCard | null;
 	openingRequestIdentity?: symbol;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -781,8 +789,19 @@ export function TaskEditorDialogForm({
 			onBranchRefChange(selectedTargetGit.defaultBranch ?? selectedTargetGit.branches[0]?.name ?? "");
 		}
 	}, [selectableTargetProjectField, selectedTargetGit, branchRef, onBranchRefChange]);
+
+	const creationSessionId = taskCreationSession?.id;
 	const submissionInFlightRef = useRef(false);
 	const batchSubmissionInFlightRef = useRef(false);
+	const recoveringCardSaveRef = useRef(taskCreationSession?.isSubmitting() ?? false);
+	// 入口直接读取本窗重入锁，批量的两项之间也不复用窗口。
+	useLayoutEffect(() => {
+		if (taskCreationSession)
+			taskCreationSession.isSubmitting = () =>
+				submissionInFlightRef.current ||
+				batchSubmissionInFlightRef.current ||
+				(!targetIsProjectOfAnotherKanbanInstance && recoveringCardSaveRef.current);
+	}, [taskCreationSession, targetIsProjectOfAnotherKanbanInstance]);
 	const editorDialogGenerationRef = useRef(Symbol("task-editor-generation"));
 	const submissionOperationTokenRef = useRef<symbol | null>(null);
 	const [isTaskEditorPersisting, setIsTaskEditorPersisting] = useState(false);
@@ -802,6 +821,7 @@ export function TaskEditorDialogForm({
 		processedSeedInitializationId !== taskCreationDraftSeed.initializationId;
 	const relationModeling = useReferenceRelationModelingEditor({
 		workspaceId: relationModelingWorkspaceId,
+		creationSessionId,
 		taskId: taskEditorMode === "edit" ? editingTaskId : null,
 		draftTaskTitle: taskName || "待创建任务",
 		draftTaskPrompt: promptDraft,
@@ -885,6 +905,29 @@ export function TaskEditorDialogForm({
 	const [isRelationAwareCreationInFlight, setIsRelationAwareCreationInFlight] = useState(false);
 	const [taskEditorOperationStatusText, setTaskEditorOperationStatusText] = useState<string | null>(null);
 	const submissionProgress = useFloatingFormSubmissionProgress();
+	const windowSession = useNonModalFloatingFormWindowSession();
+	const [assignmentDecision, setAssignmentDecision] = useState<TaskProjectAssignmentDecisionRequest | null>(null);
+	// 迟到的建议留在来源窗口，用户重新激活该窗后再展示选择。
+	const creationPreflight =
+		taskCreationSession && windowSession
+			? {
+					creationSessionId: JSON.stringify([taskCreationSession.workspaceId, creationSessionId]),
+					requestDecision: (request: Omit<TaskProjectAssignmentDecisionRequest, "resolve">) =>
+						new Promise<"keep" | "adopt" | "cancel">((resolve) => {
+							const currentStageLabel = "等待确认项目归属…";
+							setTaskEditorOperationStatusText(currentStageLabel);
+							submissionProgress.update({ currentStageLabel, detailSummary: request.title });
+							setAssignmentDecision({
+								...request,
+								resolve: (choice) => {
+									setAssignmentDecision(null);
+									resolve(choice);
+								},
+							});
+						}),
+				}
+			: {};
+
 	const clearSubmissionProgress = submissionProgress.clear;
 	useEffect(() => {
 		editorDialogGenerationRef.current = Symbol("task-editor-generation");
@@ -990,7 +1033,7 @@ export function TaskEditorDialogForm({
 			processedSeedInitializationId === seed.initializationId
 		)
 			return;
-		const pendingStorageKey = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId);
+		const pendingStorageKey = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId, creationSessionId);
 		const pendingSubmission = readPendingTaskEditorCreationSubmission(pendingStorageKey);
 		const hasPendingOrBatchRecovery =
 			Boolean(
@@ -1020,6 +1063,7 @@ export function TaskEditorDialogForm({
 		taskEditorMode,
 		targetIsProjectOfAnotherKanbanInstance,
 		taskCreationDraftSeed,
+		creationSessionId,
 		editorSessionWorkspaceId,
 		relationModelingWorkspaceId,
 		relationModeling.ready,
@@ -1035,6 +1079,9 @@ export function TaskEditorDialogForm({
 		initializeTaskCreationDraftFromSeed,
 	]);
 
+	// 宿主在其他窗口开关时也会重新生成关闭回调，不能因此取消当前请求的恢复。
+	const onOpenChangeRef = useRef(onOpenChange);
+	onOpenChangeRef.current = onOpenChange;
 	const pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef = useRef(new Set<string>());
 	const pendingSubmissionConnectionWasUnavailableRef = useRef(false);
 	// 建卡后立即启动：本机项目与另一台设备上的项目走同一个卡片动作（后者由本机 runtime 转发给所属实例执行）。
@@ -1134,7 +1181,11 @@ export function TaskEditorDialogForm({
 		};
 		// 指纹按真正发给所属实例的内容算（与所属实例按键核对的内容一致）：批量里前面的卡建好、列表缩短，
 		// 或刷新后从剩余列表恢复，都不会让同一张待确认的卡换键。
-		const creationKey = reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(qualifiedWorkspaceId, requested);
+		const creationKey = reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(
+			qualifiedWorkspaceId,
+			requested,
+			taskCreationSession ? JSON.stringify([taskCreationSession.workspaceId, creationSessionId]) : undefined,
+		);
 		const { idempotencyKey } = creationKey;
 		const response = await createBacklogTaskCardOnOwningPeerKanbanInstance(qualifiedWorkspaceId, {
 			...creationKey,
@@ -1293,12 +1344,16 @@ export function TaskEditorDialogForm({
 		const automaticProjectAssignmentAnalysisEnabledForThisSubmission =
 			readEffectiveUserInterfacePreferenceValue("taskProjectAssignmentAutomaticAnalysisEnabled") === true;
 		submissionOperationTokenRef.current = operationToken;
+		recoveringCardSaveRef.current = false;
 		submissionInFlightRef.current = true;
 		setIsRelationAwareCreationInFlight(true);
 		setRelationAwareCreationError(null);
 		const isCreationInProjectOfAnotherKanbanInstance =
 			taskEditorMode === "create" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(targetWorkspaceId);
-		const pendingStorageKey = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId ?? targetWorkspaceId);
+		const pendingStorageKey = taskEditorPendingCreationStorageKey(
+			editorSessionWorkspaceId ?? targetWorkspaceId,
+			creationSessionId,
+		);
 		const priorPending =
 			!isCreationInProjectOfAnotherKanbanInstance && taskEditorMode === "create"
 				? readPendingTaskEditorCreationSubmission(pendingStorageKey)
@@ -1389,6 +1444,7 @@ export function TaskEditorDialogForm({
 				? { workspaceId: priorPending.workspaceId, baseRef: priorPending.request.newTaskCard.baseRef }
 				: automaticProjectAssignmentAnalysisEnabledForThisSubmission
 					? await runTaskProjectAssignmentPreflight({
+							...creationPreflight,
 							workspaceId: targetWorkspaceId,
 							title: submittingTitle,
 							prompt: submittingPrompt,
@@ -1403,7 +1459,11 @@ export function TaskEditorDialogForm({
 					: { workspaceId: targetWorkspaceId, baseRef: branchRef };
 			if (!assignment) return false;
 			setTaskEditorOperationStatusText("正在保存任务…");
-			if (!batchProgress) {
+			if (batchProgress) {
+				submissionProgress.update({
+					currentStageLabel: `正在保存第 ${batchProgress.index + 1}/${batchProgress.total} 个任务…`,
+				});
+			} else {
 				submissionProgress.advanceStage("saving_card", {
 					currentStageLabel: taskEditorMode === "edit" ? "正在保存任务更改…" : "正在保存任务卡…",
 					diagnostics: { workspaceId: assignment.workspaceId, baseRef: assignment.baseRef },
@@ -1745,7 +1805,7 @@ export function TaskEditorDialogForm({
 			pendingCreationDraftHydratedForWorkspaceId === editorSessionWorkspaceId
 		)
 			return;
-		const key = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId);
+		const key = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId, creationSessionId);
 		const pending = readPendingTaskEditorCreationSubmission(key);
 		if (
 			pending &&
@@ -1807,6 +1867,7 @@ export function TaskEditorDialogForm({
 		open,
 		taskEditorMode,
 		editorSessionWorkspaceId,
+		creationSessionId,
 		targetIsProjectOfAnotherKanbanInstance,
 		relationModelingWorkspaceId,
 		relationModeling.ready,
@@ -1824,7 +1885,7 @@ export function TaskEditorDialogForm({
 		let cancelled = false;
 		let reading = false;
 		const generation = editorDialogGenerationRef.current;
-		const key = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId);
+		const key = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId, creationSessionId);
 
 		const reconcile = async () => {
 			if (reading || submissionInFlightRef.current) return;
@@ -1856,16 +1917,22 @@ export function TaskEditorDialogForm({
 			};
 			try {
 				const pending = readPendingTaskEditorCreationSubmission(key);
-				if (!pending) return;
+				if (!pending) {
+					recoveringCardSaveRef.current = false;
+					return;
+				}
 				const inputAtRead = latestSubmissionInputRef.current;
 				let status: TaskEditorCreationSubmissionStatus | null;
 				try {
 					status = await readTaskEditorCreationSubmissionStatus(pending.workspaceId, pending.request.submissionId);
 				} catch (error) {
+					recoveringCardSaveRef.current = false;
 					pendingSubmissionConnectionWasUnavailableRef.current = true;
 					throw error;
 				}
 				if (cancelled || editorDialogGenerationRef.current !== generation || submissionInFlightRef.current) return;
+				// 刷新后运行时仍在写卡时，固定轮询只查询；此窗也不能被当成下一张草稿。
+				recoveringCardSaveRef.current = status?.phase === "saving_card" && !status.cardPersisted;
 				if (pendingSubmissionConnectionWasUnavailableRef.current) {
 					pendingSubmissionConnectionWasUnavailableRef.current = false;
 					pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef.current.delete(pending.request.submissionId);
@@ -1985,13 +2052,13 @@ export function TaskEditorDialogForm({
 					if (remaining.length) return;
 					localStorage.removeItem(`${key}:remaining-batch-prompts`);
 					resetForCreateMore();
-					if (!pending.keepEditorOpenAfterBatchCompletion) onOpenChange(false);
+					if (!pending.keepEditorOpenAfterBatchCompletion) onOpenChangeRef.current(false);
 					return;
 				} else {
 					relationModeling.discard();
 					resetForCreateMore();
 				}
-				if (!pending.keepEditorOpenAfterPersistence) onOpenChange(false);
+				if (!pending.keepEditorOpenAfterPersistence) onOpenChangeRef.current(false);
 				if (pending.openTaskAfterPersistence && status.phase !== "identity_conflict")
 					onOpenCreatedTaskWithRelations?.(
 						pending.workspaceId,
@@ -2000,6 +2067,7 @@ export function TaskEditorDialogForm({
 					);
 			} catch (error) {
 				if (!cancelled) {
+					recoveringCardSaveRef.current = false;
 					const message = `正在核验原创建请求，输入已保留：${error instanceof Error ? error.message : String(error)}`;
 					setRelationAwareCreationError(message);
 					if (reconcileProgressStarted) {
@@ -2034,6 +2102,7 @@ export function TaskEditorDialogForm({
 		document.addEventListener("visibilitychange", resumeWhenVisible);
 		return () => {
 			cancelled = true;
+			recoveringCardSaveRef.current = false;
 			clearInterval(interval);
 			unsubscribe();
 			window.removeEventListener("online", resumeAfterDependencyRecovery);
@@ -2045,7 +2114,7 @@ export function TaskEditorDialogForm({
 		editorSessionWorkspaceId,
 		pendingCreationDraftHydratedForWorkspaceId,
 		onTaskCreationCardPersisted,
-		onOpenChange,
+		creationSessionId,
 		onOpenCreatedTaskWithRelations,
 		resetForCreateMore,
 	]);
@@ -2088,7 +2157,7 @@ export function TaskEditorDialogForm({
 		try {
 			const prompts = getValidPrompts();
 			const generation = editorDialogGenerationRef.current;
-			const batchStorageKey = `${taskEditorPendingCreationStorageKey(editorSessionWorkspaceId ?? targetWorkspaceId ?? "unavailable")}:remaining-batch-prompts`;
+			const batchStorageKey = `${taskEditorPendingCreationStorageKey(editorSessionWorkspaceId ?? targetWorkspaceId ?? "unavailable", creationSessionId)}:remaining-batch-prompts`;
 			const saveRemainingBatch = (remaining: string[]) =>
 				localStorage.setItem(
 					batchStorageKey,
@@ -2177,11 +2246,13 @@ export function TaskEditorDialogForm({
 		const snapshot = latestSubmissionInputRef.current;
 		const operationToken = Symbol("manual-task-project-analysis");
 		submissionOperationTokenRef.current = operationToken;
+		recoveringCardSaveRef.current = false;
 		submissionInFlightRef.current = true;
 		setIsRelationAwareCreationInFlight(true);
 		setTaskEditorOperationStatusText("正在分析项目归属…");
 		try {
 			const result = await runTaskProjectAssignmentPreflight({
+				...creationPreflight,
 				workspaceId: targetWorkspaceId,
 				title: taskName,
 				prompt: promptDraft,
@@ -2344,7 +2415,7 @@ export function TaskEditorDialogForm({
 	const handleConfirmDiscard = useCallback(() => {
 		setIsDiscardConfirmOpen(false);
 		if (taskEditorMode === "create" && editorSessionWorkspaceId) {
-			const key = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId);
+			const key = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId, creationSessionId);
 			localStorage.removeItem(`${key}:remaining-batch-prompts`);
 			const pending = readPendingTaskEditorCreationSubmission(key);
 			if (pending)
@@ -2380,6 +2451,7 @@ export function TaskEditorDialogForm({
 		relationModeling.discard,
 		taskEditorMode,
 		editorSessionWorkspaceId,
+		creationSessionId,
 		seedAwaitingDiscardConfirmation,
 		taskCreationDraftSeed,
 		initializeTaskCreationDraftFromSeed,
@@ -2518,7 +2590,9 @@ export function TaskEditorDialogForm({
 						<TaskWorktreeModeControl
 							value={worktreeMode}
 							onChange={onWorktreeModeChange}
-							idPrefix="task-create-worktree-mode"
+							idPrefix={
+								taskCreationSession ? `task-create-worktree-mode-${createMoreId}` : "task-create-worktree-mode"
+							}
 						/>
 					</div>
 				</>
@@ -2538,7 +2612,11 @@ export function TaskEditorDialogForm({
 						<TaskConversationModeControl
 							value={taskConversationMode}
 							onChange={onTaskConversationModeChange}
-							idPrefix="task-editor-conversation-mode"
+							idPrefix={
+								taskCreationSession
+									? `task-editor-conversation-mode-${createMoreId}`
+									: "task-editor-conversation-mode"
+							}
 						/>
 						{taskConversationMode === "exploratory" ? (
 							<p className="text-[11px] text-text-tertiary mt-1">
@@ -2606,6 +2684,9 @@ export function TaskEditorDialogForm({
 
 	return (
 		<>
+			{assignmentDecision && windowSession?.isActive ? (
+				<TaskProjectAssignmentDecisionDialog focusContainer request={assignmentDecision} />
+			) : null}
 			<NonModalFloatingFormWindow
 				verificationAnchor="task-editor-floating-window"
 				collapseControlLabel="任务编辑器"

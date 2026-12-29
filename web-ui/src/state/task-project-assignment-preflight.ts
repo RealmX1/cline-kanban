@@ -74,8 +74,10 @@ export function runTaskProjectAssignmentPreflight(input: {
 	prompt: string;
 	baseRef: string;
 	isStillCurrent?: () => boolean;
+	creationSessionId?: string;
+	requestDecision?: typeof requestDecision;
 }) {
-	const key = JSON.stringify([input.workspaceId, input.title, input.prompt, input.baseRef]);
+	const key = JSON.stringify([input.workspaceId, input.title, input.prompt, input.baseRef, input.creationSessionId]);
 	const previous = analysisRunsByInput.get(key);
 	if (previous) return previous;
 	const run = (async () => {
@@ -95,7 +97,12 @@ export function runTaskProjectAssignmentPreflight(input: {
 		if (input.isStillCurrent && !input.isStillCurrent()) return null;
 		if (!failureMessage && !analysis?.suggestedWorkspaceId)
 			return { workspaceId: input.workspaceId, baseRef: input.baseRef };
-		const choice = await requestDecision({ requestId: operationId, title: input.title, analysis, failureMessage });
+		const choice = await (input.requestDecision ?? requestDecision)({
+			requestId: operationId,
+			title: input.title || input.prompt.trim().slice(0, 60),
+			analysis,
+			failureMessage,
+		});
 		if (choice === "cancel" || (input.isStillCurrent && !input.isStillCurrent())) return null;
 		if (choice === "keep" || !analysis?.suggestedWorkspaceId)
 			return { workspaceId: input.workspaceId, baseRef: input.baseRef };
