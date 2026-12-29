@@ -6,6 +6,7 @@ import { getTaskWorktreePath } from "../workspace/task-worktree";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
+import { backupStatus, formatStatus } from "../user-intent-backup/service";
 import { readCockpitProgress } from "../user-intent-records/cockpit-backfill";
 import {
 	answerCurrentDecision,
@@ -96,6 +97,7 @@ import {
 	verifyQuoteAgainstUtterance,
 } from "../user-intent-records/utterance-index";
 import { createRuntimeTrpcClient, printJson, sendTaskMessageCommand, toTaskMessageCommandResult } from "./task";
+import { registerBackup } from "./user-intent-backup";
 
 const NOTIFICATION_SOURCE = "user-intent-records";
 // 对方正忙时在看板队列里最多等这么久；等不到就由巡检记成没送到。
@@ -563,6 +565,7 @@ export function registerUserIntentCommand(program: Command): void {
 			"User utterances, numbered and versioned decisions, per-task decision dependencies, and the check that runs before commit, push, publish and local deploy.",
 		);
 
+	registerBackup(userIntent);
 	userIntent
 		.command("collect")
 		.description(
@@ -1696,6 +1699,7 @@ export function registerUserIntentCommand(program: Command): void {
 					dependencyCount: dependencies.dependencies.length,
 					gateMode: await readGateMode(storage.rootDirectory),
 					lastCollection: coverage.lastRun,
+					backup: await backupStatus(storage.rootDirectory),
 					cockpit: await readCockpitProgress(storage),
 					unreadable: {
 						utteranceLines: index.unreadableLineCount,
@@ -1709,6 +1713,7 @@ export function registerUserIntentCommand(program: Command): void {
 						`记录目录：${summary.rootDirectory}`,
 						`原话 ${summary.utteranceCount} 条（撤销过 ${summary.retractedUtteranceCount} 条）；决定 ${summary.decisionCount} 条；依据登记 ${summary.dependencyCount} 条；拦截开关 ${summary.gateMode}`,
 						describeCockpitProgress(summary.cockpit),
+						formatStatus(summary.backup),
 						summary.lastCollection
 							? `上次收录会话转录的时间为 ${summary.lastCollection.finishedAt}，${summary.lastCollection.caughtUp ? "已追平" : "没追平"}`
 							: "还没有收录过",
