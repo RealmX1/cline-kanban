@@ -28,6 +28,8 @@ function setup() {
 		writeFileSync(join(root, file), data);
 	}
 	for (const file of [
+		"scripts/dependency-gate.mjs",
+		"scripts/hold-dependencies.mjs",
 		"scripts/run-resource-gated-command.ts",
 		"scripts/run-sync-tier1-with-contract-guards.ts",
 		"test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary.ts",

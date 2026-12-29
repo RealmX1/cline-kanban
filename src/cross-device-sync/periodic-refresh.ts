@@ -8,6 +8,7 @@
 import pLimit from "p-limit";
 import { isCrossDeviceAutoRefreshDisabledByEnvironment, readCrossDeviceSyncConfig } from "./config";
 import { fetchAllCoordinationRefs } from "./coordination";
+import type { MaintenanceSnapshot } from "./dependency-maintenance";
 import { type DeployFollowEvaluation, type DeployFollowTaskDispatcher, evaluateDeployFollow } from "./deploy-follow";
 import { resolveRepositoryGitIdentity } from "./git-refs";
 import {
@@ -27,6 +28,7 @@ export const CROSS_DEVICE_PERIODIC_REFRESH_INITIAL_DELAY_MS = 90_000;
 export interface CrossDeviceRefreshRecord {
 	repositoryKey: string;
 	autoDeployDisabled?: boolean;
+	maintenance?: MaintenanceSnapshot;
 	workspaceId: string;
 	checkedAtEpochMs: number;
 	result: BaseRefreshResult | null;
@@ -39,18 +41,21 @@ export interface CrossDeviceRefreshRecord {
 
 /** 区分已停用、已移除与暂时读不到。缺证提醒只依据同一轮的仓库集合和跟进结果。 */
 export function observedDeployFollow(records: readonly CrossDeviceRefreshRecord[], now: number) {
-	return records.map(({ repositoryKey, workspaceId, checkedAtEpochMs, deployFollow, autoDeployDisabled, error }) => ({
-		repositoryKey,
-		workspaceId,
-		checkedAtEpochMs,
-		candidate: deployFollow?.deployReadyOid ?? null,
-		missing:
-			error || now - checkedAtEpochMs > 2 * CROSS_DEVICE_PERIODIC_REFRESH_INTERVAL_MS
-				? null
-				: autoDeployDisabled
-					? []
-					: (deployFollow?.missingPeerEvidence ?? null),
-	}));
+	return records.map(
+		({ repositoryKey, workspaceId, checkedAtEpochMs, maintenance, deployFollow, autoDeployDisabled, error }) => ({
+			repositoryKey,
+			workspaceId,
+			checkedAtEpochMs,
+			maintenance: now - checkedAtEpochMs > 2 * CROSS_DEVICE_PERIODIC_REFRESH_INTERVAL_MS ? undefined : maintenance,
+			candidate: deployFollow?.deployReadyOid ?? null,
+			missing:
+				error || now - checkedAtEpochMs > 2 * CROSS_DEVICE_PERIODIC_REFRESH_INTERVAL_MS
+					? null
+					: autoDeployDisabled
+						? []
+						: (deployFollow?.missingPeerEvidence ?? null),
+		}),
+	);
 }
 
 export interface CoordinationSyncResult {
@@ -137,6 +142,7 @@ export interface CrossDevicePeriodicRefreshService {
 
 export function createCrossDevicePeriodicRefreshService(deps: {
 	listRepositories: () => Promise<Array<{ workspaceId: string; repoPath: string }>>;
+	checkDependencies?: (repo: string, groupIds: string[]) => Promise<MaintenanceSnapshot | undefined>;
 	checkConfiguration?: (repo: string, workspaceId: string, groupIds: string[]) => Promise<string | null>;
 	onRecord?: (record: CrossDeviceRefreshRecord) => void;
 	/** 读该项目当前部署的源提交（跟进 deploy-ready 用）；不提供时不评估跟进部署。 */
@@ -202,11 +208,28 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 				const config = await readCrossDeviceSyncConfig(repoPath, { requireReadable: true });
 				if (!config.autoRefresh) {
 					lastAlertByWorkspaceId.delete(workspaceId);
-					skipped.push({ ...record, autoDeployDisabled: true });
+					skipped.push({
+						...record,
+						autoDeployDisabled: true,
+						maintenance: { root: null, "web-ui": null, train: null },
+					});
 					continue;
 				}
 				record.autoDeployDisabled = !config.coordinationRemote || !config.autoDeploy;
-				record.result = await refreshLocalBaseFromPublicRemote({ repoPath, ownerLabel: "periodic-refresh" });
+				try {
+					record.result = await refreshLocalBaseFromPublicRemote({ repoPath, ownerLabel: "periodic-refresh" });
+				} finally {
+					// 拉取失败也须对账，交回和手工补装都可能独立改变现状。
+					record.maintenance = await deps
+						.checkDependencies?.(
+							repoPath,
+							group.map((member) => member.workspaceId),
+						)
+						.catch(() => {
+							deps.warn(`主仓依赖检查暂不可用 ${workspaceId}`);
+							return undefined;
+						});
+				}
 				if (config.coordinationRemote && (record.result.remoteTip || !(await publicMainRef(repoPath)))) {
 					record.coordination = await syncCoordinationState(repoPath, record.result.baseRef);
 					if (record.coordination.refs === "fetched" && record.result.baseRef && deps.readDeployedOid) {

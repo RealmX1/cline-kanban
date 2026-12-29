@@ -61,10 +61,7 @@ export async function refreshConfiguration(
 			return null;
 		throw new Error("缺少持久实例身份");
 	}
-	const path = join(target.commonDirectory, receiptName(target.project));
-	const receipt = await readFile(path, "utf8")
-		.then((data) => receiptSchema.parse(JSON.parse(data)))
-		.catch(() => null);
+	const { receipt, stillCurrent } = await configurationDeployment(target, groupIds, manual);
 	if (
 		!manual &&
 		!registered &&
@@ -74,17 +71,6 @@ export async function refreshConfiguration(
 		!(await isCoordinationPilot(repo).catch(() => true))
 	)
 		return null;
-	const stillCurrent = async () => {
-		const marker = await readDeployMarker({ requireValid: true }).catch(() => null);
-		return Boolean(
-			receipt &&
-				marker &&
-				groupIds.includes(receipt.workspaceId) &&
-				marker.deploymentId === receipt.deploymentId &&
-				marker.deployedSourceCommit === receipt.commit &&
-				(manual || receipt.entrypoint === RUNTIME_LOADED_ENTRYPOINT_SHA256),
-		);
-	};
 	const active = receipt && (await stillCurrent()) ? receipt : null;
 	return recordConfigurationCheck(
 		target,
@@ -97,4 +83,27 @@ export async function refreshConfiguration(
 			return inspectRequirements(repo, manual || config.autoRefresh, repair);
 		},
 	);
+}
+
+export async function configurationDeployment(
+	target: Awaited<ReturnType<typeof configurationTarget>>,
+	groupIds: string[],
+	manual = false,
+) {
+	const path = join(target.commonDirectory, receiptName(target.project));
+	const receipt = await readFile(path, "utf8")
+		.then((data) => receiptSchema.parse(JSON.parse(data)))
+		.catch(() => null);
+	const stillCurrent = async () => {
+		const marker = await readDeployMarker({ requireValid: true }).catch(() => null);
+		return Boolean(
+			receipt &&
+				marker &&
+				groupIds.includes(receipt.workspaceId) &&
+				marker.deploymentId === receipt.deploymentId &&
+				marker.deployedSourceCommit === receipt.commit &&
+				(manual || receipt.entrypoint === RUNTIME_LOADED_ENTRYPOINT_SHA256),
+		);
+	};
+	return { receipt, stillCurrent };
 }

@@ -21,7 +21,7 @@ const builtWebUiDirectoryPath = resolve(process.env.KANBAN_WEB_UI_BUILD_OUTPUT_D
  * and a spawn-helper binary that must live on disk, so it can't be bundled.
  * Everything else esbuild can inline.
  */
-const external = ["node-pty", "better-sqlite3", "@napi-rs/keyring", "sharp"];
+import external from "./runtime-externals.json" with { type: "json" };
 
 /** 仅固定打包运行模式；Kanban telemetry 在运行时读取配置。 */
 const define = {

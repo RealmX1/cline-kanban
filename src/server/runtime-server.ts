@@ -95,6 +95,7 @@ import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/tas
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import { refreshConfiguration } from "../cross-device-sync/configuration-delivery";
+import { maintainDeployedRepository } from "../cross-device-sync/dependency-maintenance";
 import { createKanbanCliDeployFollowTaskDispatcher } from "../cross-device-sync/deploy-follow-cli-dispatch";
 import { createCrossDevicePeriodicRefreshService } from "../cross-device-sync/periodic-refresh";
 import { createDailyWorkProgressStatisticsCollector } from "../daily-work-progress-statistics/daily-work-progress-statistics-collector";
@@ -645,6 +646,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const crossDevicePeriodicRefreshService = createCrossDevicePeriodicRefreshService({
 		listRepositories: () => listWorkspaceIndexEntries(),
 		readDeployedOid: readCurrentDeployedSourceCommitOfWorkspace,
+		checkDependencies: maintainDeployedRepository,
 		checkConfiguration: async (repo, workspaceId, groupIds) => {
 			const state = await refreshConfiguration(repo, workspaceId, groupIds);
 			return state

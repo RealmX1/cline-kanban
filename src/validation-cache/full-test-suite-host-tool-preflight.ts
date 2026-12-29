@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 export interface MissingFullTestSuiteHostTool {
 	tool: "python3" | "tmux" | "chromium" | "node_modules" | "coordination";
@@ -58,7 +59,30 @@ export function findMissingFullTestSuiteHostTools(options: {
 	return missing;
 }
 
-interface LockedPackage {
+/** 周期观察不能让外部工具的超时阻塞 runtime 事件循环。 */
+export async function probeMissingHostTools(repositoryPath: string) {
+	const env = { ...process.env, HOME: tmpdir(), USERPROFILE: tmpdir() };
+	const missing = await Promise.all(
+		HOST_TOOL_REQUIREMENTS.map(async (requirement) => {
+			if (!existsSync(join(repositoryPath, ...requirement.requiredWhenPathExists))) return null;
+			try {
+				await promisify(execFile)(requirement.tool, requirement.argv, { env, timeout: 5000 });
+				return null;
+			} catch {
+				return requirement.tool;
+			}
+		}),
+	);
+	return missing.filter((tool) => tool !== null);
+}
+
+export interface LockedPackage {
+	os?: string[];
+	cpu?: string[];
+	hasInstallScript?: boolean;
+	inBundle?: boolean;
+	integrity?: string;
+	name?: string;
 	version?: string;
 	resolved?: string;
 	optional?: boolean;
@@ -66,7 +90,7 @@ interface LockedPackage {
 	link?: boolean;
 }
 
-function readLockedPackages(lockfilePath: string): Record<string, LockedPackage> | null {
+export function readLockedPackages(lockfilePath: string): Record<string, LockedPackage> | null {
 	try {
 		const { packages } = JSON.parse(readFileSync(lockfilePath, "utf8")) as { packages?: unknown };
 		return packages && typeof packages === "object" ? (packages as Record<string, LockedPackage>) : null;
@@ -80,7 +104,10 @@ function readLockedPackages(lockfilePath: string): Record<string, LockedPackage>
  * 任何阶段的红绿都不是该提交的质量结论，须在开跑前按环境故障拦下。
  * 只比对 npm 的安装元数据与包目录是否存在，认不出「元数据已更新、包内容仍是旧版」的假安装。
  */
-export function findInstalledDependencyLockfileMismatches(repositoryPath: string): MissingFullTestSuiteHostTool[] {
+export function findInstalledDependencyLockfileMismatches(
+	repositoryPath: string,
+	onMismatch?: (directory: string, packagePath: string) => void,
+): MissingFullTestSuiteHostTool[] {
 	const found: MissingFullTestSuiteHostTool[] = [];
 	for (const project of [
 		{ directory: "", installCommand: "npm install" },
@@ -101,6 +128,7 @@ export function findInstalledDependencyLockfileMismatches(repositoryPath: string
 			if (!recorded && !directoryExists && (expected.optional || expected.devOptional)) continue;
 			const actual = directoryExists ? recorded : undefined;
 			if (actual && actual.version === expected.version && actual.resolved === expected.resolved) continue;
+			onMismatch?.(project.directory, packagePath);
 			const sameVersion = actual !== undefined && actual.version === expected.version;
 			// git 依赖换提交时版本号常常不变，改用来源地址里的提交说明差异。
 			const describe = (entry: LockedPackage) =>
@@ -115,6 +143,7 @@ export function findInstalledDependencyLockfileMismatches(repositoryPath: string
 		// 锁文件已删除的包若仍留在主仓，漏删的引用会照样通过，残留的嵌套旧版也会被优先加载。
 		for (const packagePath of Object.keys(installed)) {
 			if (!locked[packagePath] && existsSync(join(projectPath, packagePath))) {
+				onMismatch?.(project.directory, packagePath);
 				mismatches.push(`${join(project.directory, packagePath)}（锁文件已无此包）`);
 			}
 		}

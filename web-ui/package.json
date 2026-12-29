@@ -5,15 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "build:assets": "vite build",
+    "build": "node ../scripts/use-dependencies.mjs read tsc --noEmit --then vite build",
+    "build:assets": "node ../scripts/use-dependencies.mjs read vite build",
     "preview": "vite preview",
     "lint": "biome lint .",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/run-web-test.mjs web:test --",
     "test:full": "node scripts/run-web-test.mjs web:test:full --",
     "test:watch": "node scripts/run-web-test.mjs web:test:watch --",
-    "e2e": "node scripts/run-web-e2e.mjs",
+    "e2e": "node --import ../scripts/hold-dependencies.mjs scripts/run-web-e2e.mjs",
     "generate-notification-sounds": "node scripts/generate-notification-sounds.mjs"
   },
   "dependencies": {
