@@ -319,6 +319,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 				if (faults.legacy && procedurePath === "peerInstanceAccess.handshakeWithOwningInstance") {
 					const envelope = JSON.parse(body.toString());
 					delete envelope.result.data.supportsCockpit;
+					delete envelope.result.data.cockpitHost;
 					body = Buffer.from(JSON.stringify(envelope));
 				}
 				if (dropCockpit) {
@@ -393,11 +394,12 @@ async function pairForScenario(
 		requireVerifiedWebUiPageLoadNonce: true,
 	});
 	const visiting = management(visitor);
-	const { peer } = await visiting.pairWithOwningInstance.mutate({
+	const { peer, handshake } = await visiting.pairWithOwningInstance.mutate({
 		ingressBaseUrl: proxy?.url ?? ingress,
 		pairingCode,
 		requireVerifiedWebUiPageLoadNonce: true,
 	});
+	expect(handshake?.cockpitHost).toBeUndefined();
 	expect(peer.persistentKanbanInstanceId).toBe(settings.identity.persistentKanbanInstanceId);
 	return { owningInstanceId: peer.persistentKanbanInstanceId, grantId: grant.grantId, proxy };
 }
@@ -544,6 +546,7 @@ describe(
 			};
 			await first.publish();
 			const initial = await remote();
+			expect(await list()).toMatchObject({ status: "ok", cockpitHost: { configured: false } });
 
 			const browser = packaged
 				? await (
@@ -589,6 +592,7 @@ describe(
 						request: { name: "getItem", input: { itemId: row.itemId } },
 					});
 					assert(result.status === "ok");
+					expect(result.cockpitHost).toBeUndefined();
 					return cockpitItemSchema.parse(result.data);
 				};
 				let item = await detail();
@@ -684,16 +688,18 @@ describe(
 					await shot("unknown");
 					proxy.faults.offline = true;
 					await page.getByRole("button", { name: "刷新", exact: true }).click();
-					await page.getByRole("alert").filter({ hasText: "连接中断" }).waitFor();
 					await page
 						.getByText(/印厂.*结果未知/)
 						.first()
 						.waitFor();
+					await page.getByRole("button", { name: /设备连接异常/ }).click();
+					await page.getByRole("alert").filter({ hasText: "连接中断" }).waitFor();
 					await shot("disconnected");
 					await page.getByRole("alert").getByRole("button", { name: "先不看这台" }).click();
 					await page.getByRole("alert").filter({ hasText: "连接中断" }).waitFor({ state: "hidden" });
 					expect((await left.cockpit.devices.mutate()).peers[0]?.disabled).toBe(true);
 					expect((await list()).status).toBe("disabled");
+					await page.keyboard.press("Escape");
 					await shot("disabled-unknown");
 					await page.getByRole("button", { name: /等你决定/ }).click();
 					await page.getByRole("heading", { name: first.record.questionMarkdown }).waitFor();
@@ -808,6 +814,7 @@ describe(
 				expect((await list()).status).toBe("old");
 				if (page) {
 					await page.goto(`${origin(a)}/?view=cockpit`);
+					await page.getByRole("button", { name: /设备连接异常/ }).click();
 					await page
 						.getByText(/版本过旧/)
 						.first()
@@ -817,6 +824,7 @@ describe(
 					const phone = await browser.newPage({ viewport: { width: 360, height: 740 } });
 					try {
 						await phone.goto(`${origin(a)}/?view=cockpit`);
+						await phone.getByRole("button", { name: /设备连接异常/ }).click();
 						await phone.getByRole("alert").filter({ hasText: "版本过旧" }).waitFor();
 						const board = await page.context().newPage();
 						await board.goto(origin(a));
@@ -828,6 +836,7 @@ describe(
 						await board.getByRole("link", { name: "驾驶舱 1", exact: true }).first().waitFor();
 						await board.close();
 						await phone.getByRole("alert").filter({ hasText: "版本过旧" }).waitFor({ state: "hidden" });
+						await phone.keyboard.press("Escape");
 						await phone.getByRole("button", { name: "清单", exact: true }).click();
 						await phone.getByRole("button", { name: /等你决定\s*1$/ }).waitFor();
 						await phone.getByRole("button", { name: "数据来源、回执与标注" }).last().click();
@@ -850,6 +859,7 @@ describe(
 				expect((await list()).status).toBe("denied");
 				if (page) {
 					await page.reload();
+					await page.getByRole("button", { name: /设备连接异常/ }).click();
 					await page
 						.getByText(/权限不足/)
 						.first()
@@ -867,17 +877,16 @@ describe(
 				if (page) {
 					await page.setViewportSize({ width: 360, height: 740 });
 					await page.goto(`${origin(a)}/?view=cockpit`);
+					await page.getByRole("button", { name: /设备连接异常/ }).click();
 					await page.getByRole("alert").filter({ hasText: "连接中断" }).waitFor();
+					await page.keyboard.press("Escape");
 					await page.getByRole("button", { name: "清单", exact: true }).click();
 					await page.getByRole("button", { name: /封面用哪种颜色/ }).waitFor();
 					expect(await page.locator("body").evaluate((body) => body.scrollWidth)).toBeLessThanOrEqual(360);
 					await shot("mobile");
 					proxy.faults.offline = false;
 					const restored = Date.now();
-					await page
-						.getByRole("alert")
-						.filter({ hasText: "连接中断" })
-						.waitFor({ state: "hidden", timeout: 60000 });
+					await page.getByRole("button", { name: /设备连接异常/ }).waitFor({ state: "hidden", timeout: 60000 });
 					await page.getByRole("button", { name: /已处理.*2/ }).waitFor();
 					if (artifacts)
 						await writeFile(
@@ -905,6 +914,7 @@ describe(
 								).status,
 							).toBe("old");
 							await page.reload();
+							await page.getByRole("button", { name: /设备连接异常/ }).click();
 							await page
 								.getByText(/旧印厂.*版本过旧/)
 								.first()
@@ -916,6 +926,7 @@ describe(
 								.getByRole("button", { name: "先不看这台" })
 								.click();
 							await page.getByRole("alert").filter({ hasText: "旧印厂" }).waitFor({ state: "hidden" });
+							await page.keyboard.press("Escape");
 							await page.getByRole("button", { name: "清单", exact: true }).click();
 							await page.getByRole("button", { name: /等你决定\s*1$/ }).waitFor();
 							await page.getByRole("button", { name: /已处理.*2/ }).waitFor();

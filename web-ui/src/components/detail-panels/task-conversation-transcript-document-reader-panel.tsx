@@ -42,6 +42,8 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	answerStreaming = false,
 	scrollContainerRef,
 	offlineOnly = false,
+	manualSpeechOnly = false,
+	reserveCorner = false,
 	offlineBannerTitle,
 	onBackToOfflineBoard,
 	onRetryOnlineConnection,
@@ -59,6 +61,8 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	answerStreaming?: boolean;
 	scrollContainerRef?: MutableRefObject<HTMLElement | null>;
 	offlineOnly?: boolean;
+	manualSpeechOnly?: boolean;
+	reserveCorner?: boolean;
 	offlineBannerTitle?: string;
 	onBackToOfflineBoard?: () => void;
 	onRetryOnlineConnection?: () => void;
@@ -422,7 +426,10 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 					if (scrollContainerRef) scrollContainerRef.current = element;
 				}}
 				data-transcript-document-scroll-container=""
-				className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
+				className={cn(
+					"min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]",
+					reserveCorner && !isMobile && "pb-20",
+				)}
 				onScroll={(event) => {
 					if (!isVisible) return;
 					const container = event.currentTarget;
@@ -489,7 +496,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 							voiceSession={taskConversationSessionId}
 							autoReadBlocked={!isVisible}
 							answerStreaming={answerStreaming}
-							manualSpeechOnly={offlineOnly}
+							manualSpeechOnly={manualSpeechOnly || offlineOnly}
 							messages={messages}
 							visibility={visibility}
 							searchQuery={searchQuery}
@@ -519,7 +526,11 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 						const container = documentScrollContainerRef.current;
 						if (container) container.scrollTop = container.scrollHeight;
 					}}
-					className={cn("absolute right-3 bottom-3 z-10 shadow-md", isMobile && "min-h-11")}
+					className={cn(
+						"absolute bottom-3 z-10 shadow-md",
+						reserveCorner && !isMobile ? "right-20" : "right-3",
+						isMobile && "min-h-11",
+					)}
 				>
 					返回最新
 				</Button>

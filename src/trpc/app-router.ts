@@ -5,6 +5,7 @@ import {
 	deviceActivityResultSchema,
 	deviceActivitySchema,
 } from "../core/device-activity-contract";
+import { getKanbanAdditionalTrustedBrowserOrigins } from "../core/runtime-endpoint";
 import {
 	type EvidenceQuery,
 	type EvidenceResult,
@@ -702,6 +703,7 @@ import {
 } from "../core/notification-lifecycle-contract";
 import {
 	describePeerKanbanInstanceIngressListenerExposureWarnings,
+	isCockpitBrowserOrigin,
 	issuedPeerKanbanInstanceAccessGrantSummarySchema,
 	listPairedPeerKanbanInstancesWithLiveStatusResponseSchema,
 	localKanbanInstancePeerAccessOverviewSchema,
@@ -2892,6 +2894,27 @@ const conversationRouter = t.router({
 			return ctx.chiefConversation.stop(input.inputId, input.turnId);
 		}),
 });
+function peerCockpitBrowser(ctx: RuntimeTrpcContext) {
+	const peer = ctx.peerKanbanInstanceAccessorPrincipal;
+	const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+	const session = ctx.peerCockpitBrowserSession;
+	if (
+		!peer?.accessorPersistentKanbanInstanceId ||
+		peer.permissionLevel !== "act_as_user" ||
+		!session ||
+		!/^[a-f0-9]{64}$/u.test(session) ||
+		ctx.requestedWorkspaceId ||
+		ctx.browserViewingPeerKanbanInstanceProjectId ||
+		!origin ||
+		origin.originPersistentKanbanInstanceId !== peer.accessorPersistentKanbanInstanceId ||
+		origin.peerKanbanInstanceAccessGrantId !== peer.grantId ||
+		origin.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind !==
+			"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation"
+	)
+		return null;
+	return { peer, session };
+}
+
 // 私有查询使用 POST，避免目标及证据引用进入请求 URL。
 const cockpitRouter = t.router({
 	devices: cockpitProcedure.mutation(() => cockpitDevices()),
@@ -2911,22 +2934,10 @@ const cockpitRouter = t.router({
 	serve: peerKanbanInstanceIngressGuardedBaseProcedure
 		.input(cockpitOperationSchema)
 		.mutation(({ ctx, input, signal }) => {
-			const peer = ctx.peerKanbanInstanceAccessorPrincipal;
-			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
-			if (
-				!peer ||
-				!ctx.peerCockpitBrowserSession ||
-				ctx.requestedWorkspaceId ||
-				ctx.browserViewingPeerKanbanInstanceProjectId ||
-				!origin ||
-				origin.originPersistentKanbanInstanceId !== peer.accessorPersistentKanbanInstanceId ||
-				origin.peerKanbanInstanceAccessGrantId !== peer.grantId ||
-				origin.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind !==
-					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation"
-			)
-				throw new TRPCError({ code: "FORBIDDEN" });
+			const browser = peerCockpitBrowser(ctx);
+			if (!browser) throw new TRPCError({ code: "FORBIDDEN" });
 			if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
-			return serveCockpit(ctx.cockpit, input, peer, ctx.peerCockpitBrowserSession, signal);
+			return serveCockpit(ctx.cockpit, input, browser.peer, browser.session, signal);
 		}),
 	ask: workspaceProcedure
 		.input(taskAskRequestSchema)
@@ -5283,10 +5294,24 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 				throw new TRPCError({ code: "BAD_REQUEST", message: "握手只能经所属实例的对端入口发起。" });
 			}
 			try {
-				return await answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
+				const response = await answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 					ctx.peerKanbanInstanceAccessorPrincipal,
 					input,
 				);
+				// 首次握手尚未绑定，普通配对和诊断请求也不携带驾驶舱浏览器证明。
+				const browser = peerCockpitBrowser(ctx);
+				if (
+					browser?.peer.accessorPersistentKanbanInstanceId === input.accessorPersistentKanbanInstanceId &&
+					response.grantedPermissionLevel === "act_as_user"
+				) {
+					const origin = ctx.trial
+						? getKanbanAdditionalTrustedBrowserOrigins().find((entry) =>
+								isCockpitBrowserOrigin(entry.browserOrigin),
+							)
+						: undefined;
+					response.cockpitHost = { configured: !!ctx.trial, browserOrigin: origin?.browserOrigin };
+				}
+				return response;
 			} catch (error) {
 				if (error instanceof PeerKanbanInstanceHandshakeRejectedError) {
 					throw new TRPCError({ code: "FORBIDDEN", message: error.message });

@@ -16,6 +16,7 @@ import {
 } from "../core/api-contract";
 import {
 	type PeerKanbanInstanceAccessorPrincipal,
+	type PeerKanbanInstanceIngressHandshakeResponse,
 	persistentKanbanInstanceIdSchema,
 } from "../core/peer-kanban-instance-access-contract";
 import { findIssuedPeerKanbanInstanceAccessGrantById } from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
@@ -192,7 +193,9 @@ type Failure =
 	| "conflict"
 	| "bad_input"
 	| "unknown";
-type Result = { status: "ok"; data: unknown } | { status: Failure };
+type Result =
+	| { status: "ok"; data: unknown; cockpitHost?: PeerKanbanInstanceIngressHandshakeResponse["cockpitHost"] }
+	| { status: Failure };
 
 export async function forwardCockpit(
 	{ owner, request }: z.output<typeof cockpitForward>,
@@ -214,6 +217,7 @@ export async function forwardCockpit(
 		};
 		const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor(endpoint, {
 			requestTimeoutMs: 4500,
+			cockpitBrowserSession: request.name === "listItems" ? session : undefined,
 			signal,
 		});
 		if (
@@ -240,7 +244,11 @@ export async function forwardCockpit(
 			if (receipt && (receipt.itemId !== request.input.itemId || receipt.requestId !== request.input.requestId))
 				return { status: submitted ? "unknown" : "invalid" };
 		}
-		return { status: "ok", data };
+		return {
+			status: "ok",
+			data,
+			...(request.name === "listItems" && handshake.cockpitHost ? { cockpitHost: handshake.cockpitHost } : {}),
+		};
 	} catch (error) {
 		const code = error instanceof TRPCClientError ? error.data?.code : undefined;
 		if (submitted && !current()) return { status: "unknown" };

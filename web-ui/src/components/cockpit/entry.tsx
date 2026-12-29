@@ -1,11 +1,13 @@
 import { Compass } from "lucide-react";
 import { useEffect, useState } from "react";
+import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { cn } from "@/components/ui/cn";
 import {
 	reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime as issueNonce,
 	readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests as readNonce,
 } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import { focusCockpit } from "./navigation";
 
 export class SessionExpired extends Error {}
 
@@ -32,6 +34,8 @@ function remote(client: Client, owner: string) {
 					{ signal: options?.signal, context: { sendAsIndependentHttpRequest: true } },
 				);
 				if (result.status !== "ok") throw new PeerError(result.status);
+				if (name === "listItems" && result.cockpitHost && result.data && typeof result.data === "object")
+					return { ...result.data, cockpitHost: result.cockpitHost };
 				return result.data;
 			},
 		} as Client[K];
@@ -94,6 +98,7 @@ export async function setDevice(owner: string, disabled: boolean) {
 }
 
 export function CockpitEntry({ compact = false }: { compact?: boolean }) {
+	const forms = useNonModalFloatingFormWindowHost();
 	const [count, setCount] = useState<string>("");
 	useEffect(() => {
 		let active = true;
@@ -168,8 +173,20 @@ export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 	return (
 		<a
 			href={`${location.pathname}?view=cockpit`}
-			target="_blank"
-			rel="noopener"
+			onClick={(event) => {
+				if (!plainClick(event)) return;
+				event.preventDefault();
+				if (focusCockpit()) return;
+				if (
+					(forms?.hasOpenWindows || document.querySelector("[data-non-modal-floating-form-window]")) &&
+					!window.confirm(
+						"进入驾驶舱会关闭当前填写窗口，未保存的内容可能丢失。要继续吗？可取消后用修饰键或中键在新标签页打开。",
+					)
+				)
+					return;
+				history.pushState({ fromBoard: true, boardUrl: location.href }, "", event.currentTarget.href);
+				window.dispatchEvent(new Event("open-cockpit"));
+			}}
 			data-verification-anchor="cockpit-entry"
 			title="驾驶舱"
 			aria-label={`驾驶舱 ${count}`}
@@ -182,5 +199,16 @@ export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 			{!compact && "驾驶舱"}
 			{count && count !== "0" && <span className="text-xs font-semibold tabular-nums">{count}</span>}
 		</a>
+	);
+}
+
+export function plainClick(event: React.MouseEvent) {
+	return (
+		!event.defaultPrevented &&
+		event.button === 0 &&
+		!event.metaKey &&
+		!event.ctrlKey &&
+		!event.shiftKey &&
+		!event.altKey
 	);
 }

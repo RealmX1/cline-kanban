@@ -38,6 +38,9 @@ export type ConversationReference = Pick<Pending, "inputId" | "itemRef" | "confl
 type Subject = Omit<ConversationReference, "inputId">;
 export type ReferenceProps = {
 	panelVisible?: boolean;
+	trialMode?: string;
+	onActivity?: (activity: { busy: boolean; latest?: string; available: boolean }) => void;
+	unavailableContent?: ReactNode;
 	subject?: Subject | null;
 	renderReference?: (reference: ConversationReference) => ReactNode;
 	restoreInputId?: string | null;
@@ -718,6 +721,9 @@ function TrialCorrection({
 
 export function ConversationPanel({
 	panelVisible = true,
+	trialMode,
+	onActivity,
+	unavailableContent,
 	embedded,
 	renderReference,
 	subject,
@@ -998,9 +1004,14 @@ export function ConversationPanel({
 			if (events.readyState === EventSource.CLOSED) setExpired(true);
 		};
 		return () => events.close();
-	}, [refresh, embedded]);
+	}, [refresh, embedded, trialMode]);
 	const current = state?.messages.at(-1);
 	const busy = !current?.program && (current?.inputStatus === "received" || current?.inputStatus === "running");
+	const latest = Array.from(answers.keys()).at(-1);
+	const available = !!state;
+	useEffect(() => {
+		if (available || unavailable) onActivity?.({ busy, latest, available });
+	}, [available, unavailable, busy, latest, onActivity]);
 	const restored = useRef<string | null>(null);
 	const list = useRef<HTMLDivElement>(null);
 	const content = useRef<HTMLDivElement>(null);
@@ -1221,7 +1232,7 @@ export function ConversationPanel({
 						<span
 							className={online ? "size-1.5 rounded-full bg-emerald-300" : "size-1.5 rounded-full bg-orange-300"}
 						/>
-						{unavailable ? "未接入" : online ? "已连接" : "重连中"}
+						{unavailable ? "未连接" : online ? "已连接" : "重连中"}
 					</span>
 					{!embedded && (
 						<button
@@ -1276,7 +1287,8 @@ export function ConversationPanel({
 					className={cn("min-h-0 flex-1 overflow-y-auto", embedded ? "px-3" : "px-5")}
 				>
 					<div ref={content} className="mx-auto flex min-h-full max-w-2xl flex-col py-8">
-						{embedded && !state?.messages.length && (
+						{embedded && unavailable && unavailableContent}
+						{embedded && !state?.messages.length && !(unavailable && unavailableContent) && (
 							<div className="my-auto space-y-2 px-1 text-sm leading-6 text-text-secondary">
 								<h3 className="text-base font-medium text-text-primary">
 									{unavailable ? "对话尚未接入" : online ? "从这里开始对话" : "正在连接全局 Agent…"}
