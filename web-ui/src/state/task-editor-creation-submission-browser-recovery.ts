@@ -34,9 +34,9 @@ const POST_PERSISTENCE_RELATIONS_STALLED_PHASES = new Set<TaskEditorCreationSubm
 	"waiting_for_evidence",
 ]);
 
-export function taskEditorPendingCreationStorageKey(sourceWorkspaceId: string) {
+export function taskEditorPendingCreationStorageKey(sourceWorkspaceId: string, sessionId = "") {
 	const ownerId = sessionStorage.getItem("reference-relation-modeling-browser-tab-identity") ?? "default";
-	return `task-editor-pending-creation-submission:${sourceWorkspaceId}:${ownerId}`;
+	return `task-editor-pending-creation-submission:${sourceWorkspaceId}:${ownerId}${sessionId ? `:${sessionId}` : ""}`;
 }
 export function readPendingTaskEditorCreationSubmission(key: string) {
 	const text = localStorage.getItem(key);

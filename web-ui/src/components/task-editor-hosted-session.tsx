@@ -1,21 +1,38 @@
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "@runtime-task-agent-permission-mode";
 import { type ComponentProps, useEffect, useMemo, useRef, useState } from "react";
+import { notifyError } from "@/components/app-toaster";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { TaskEditorDialogForm } from "@/components/task-editor-dialog";
 import { useGitRepositoryInfoOfOtherProjectForTaskEditorDialog } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
+import { browserDraftOwnerId } from "@/hooks/use-reference-relation-modeling-editor";
 import { buildTaskBranchOptions, resolveDefaultTaskBranchRef } from "@/hooks/use-task-branch-options";
 import { useTaskEditor } from "@/hooks/use-task-editor";
 import { fetchRuntimeConfig } from "@/runtime/runtime-config-query";
 import type { RuntimeConfigResponse } from "@/runtime/types";
+import {
+	clearConfirmedPendingTaskEditorCreationSubmission,
+	confirmTaskEditorCreationCardPersistence,
+	readPendingTaskEditorCreationSubmission,
+	taskEditorPendingCreationStorageKey,
+} from "@/state/task-editor-creation-submission-browser-recovery";
+import { releasePeerCreationKeys } from "@/state/task-editor-peer-kanban-instance-creation-idempotency-key";
 import type { BoardData } from "@/types";
+import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 
 type TaskEditorDialogProps = ComponentProps<typeof TaskEditorDialogForm>;
 
 /** 每个窗口拥有原有编辑 controller；背景 App 的选中任务与 setBoard 不进入该实例。 */
 function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 	const editing = props.taskEditorMode === "edit";
+	const session = props.taskCreationSession;
+	useEffect(
+		() => () => {
+			if (session) releasePeerCreationKeys(JSON.stringify([session.workspaceId, session.id]));
+		},
+		[session],
+	);
 	const sourceWorkspaceId = props.editorSessionWorkspaceId ?? props.workspaceId;
 	// 浮窗只捕获开窗时的 props，后台项目的配置及随后到达的外层查询都不属于这个窗口。
 	const [sourceConfig, setSourceConfig] = useState<RuntimeConfigResponse | null>(null);
@@ -259,10 +276,84 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 }
 
 export const TASK_EDITOR_FLOATING_FORM_KIND = "task-editor";
-export const TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY = "single-task-creation-session";
+const TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY = "task-creation";
+
+// 只在重开时枚举本页签、本项目有恢复资料的窗口。空 ID 兼容原来的单窗键。
+function recoverCreationSessionIds(workspaceId: string) {
+	const owner = browserDraftOwnerId();
+	const prefixes = [
+		taskEditorPendingCreationStorageKey(workspaceId),
+		`reference-relation-modeling:${workspaceId}:task-being-created:${owner}`,
+	];
+	const ids = new Set<string>();
+	for (const key of Object.keys(localStorage)) {
+		for (const prefix of prefixes) {
+			if (!key.startsWith(prefix)) continue;
+			const suffix = key.slice(prefix.length).replace(/:remaining-batch-prompts$/, "");
+			if (!suffix) ids.add("");
+			else if (/^:[a-f0-9-]{36}$/i.test(suffix)) ids.add(suffix.slice(1));
+		}
+	}
+	return [...ids];
+}
+
+// 明确放弃的草稿仍要核验已送出的请求，但不再让任何窗口接管它。
+const checkingDiscarded = new Set<string>();
+function recoverableSession(workspaceId: string, id: string, peerTarget: boolean) {
+	const key = taskEditorPendingCreationStorageKey(workspaceId, id);
+	try {
+		const pending = readPendingTaskEditorCreationSubmission(key);
+		if (pending?.editorDraftWasExplicitlyDiscarded) {
+			if (!checkingDiscarded.has(key)) {
+				checkingDiscarded.add(key);
+				void confirmTaskEditorCreationCardPersistence(pending)
+					.then(() => {
+						clearConfirmedPendingTaskEditorCreationSubmission(key, pending.request.submissionId);
+					})
+					.catch(() => {
+						/* 保留原记录，下次打开时继续核验。 */
+					})
+					.finally(() => checkingDiscarded.delete(key));
+			}
+			return false;
+		}
+		// 对端目标不水合本机请求，也不能把原本机表单当作空白对端窗。
+		if (peerTarget) return !pending && !!localStorage.getItem(`${key}:remaining-batch-prompts`);
+		return true;
+	} catch {
+		notifyError("无法读取未确认的创建记录，已保留原数据。请核对已有任务后再提交。");
+		return false;
+	}
+}
 
 const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, {
 	formKind: TASK_EDITOR_FLOATING_FORM_KIND,
+	resolveOpeningProps: (props, host) => {
+		if (props.taskEditorMode === "edit") return [props];
+		const sessions = host.getTaskCreationSessions?.() ?? [];
+		const reusable = [...sessions].reverse().find((session) => !session.isSubmitting());
+		if (reusable) return [{ ...props, taskCreationSession: reusable }];
+		const source = props.editorSessionWorkspaceId ?? props.workspaceId;
+		const peerTarget = !!props.workspaceId && looksLikePeerKanbanInstanceQualifiedWorkspaceId(props.workspaceId);
+		const stored = source ? recoverCreationSessionIds(source) : [];
+		const ids = stored.filter(
+			(id) =>
+				source &&
+				!sessions.some((session) => session.id === id && session.workspaceId === source) &&
+				recoverableSession(source, id, peerTarget),
+		);
+		// 预填与已发送的请求不共用表单，避免旧请求确认后连同新种子一起关闭。
+		if (!ids.length || props.taskCreationDraftSeed)
+			ids.push(sessions.length || stored.length ? createRandomUuidV4WithInsecureContextFallback() : "");
+		return ids.map((id, index) => {
+			const pending = !!source && !!localStorage.getItem(taskEditorPendingCreationStorageKey(source, id));
+			return {
+				...props,
+				taskCreationSession: { id, workspaceId: source, isSubmitting: () => pending },
+				taskCreationDraftSeed: index === ids.length - 1 ? props.taskCreationDraftSeed : null,
+			};
+		});
+	},
 	openingRequestIdentity: (props) => props.openingRequestIdentity,
 	isOpen: (props) => props.open,
 	instanceIdentity: (props) =>
@@ -272,8 +363,13 @@ const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, 
 					props.editingTaskId,
 					props.editingTaskSnapshot?.createdAt,
 				])
-			: TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
+			: JSON.stringify([
+					TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
+					props.taskCreationSession?.workspaceId,
+					props.taskCreationSession?.id,
+				]),
 	ownership: (props) => ({
+		taskCreationSession: props.taskCreationSession,
 		workspaceId: props.editorSessionWorkspaceId ?? props.workspaceId,
 		taskId: props.editingTaskId,
 		taskIncarnationCreatedAtEpochMs: props.editingTaskSnapshot?.createdAt,
