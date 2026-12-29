@@ -205,8 +205,9 @@ export async function fetchSingleCoordinationRef(
 	repoPath: string,
 	remote: string,
 	remoteRef: string,
+	trackingRef = toLocalTrackingRef(remoteRef),
+	network: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<string | null> {
-	const trackingRef = toLocalTrackingRef(remoteRef);
 	const fetched = await runGit(
 		repoPath,
 		[
@@ -221,7 +222,7 @@ export async function fetchSingleCoordinationRef(
 			remote,
 			`+${remoteRef}:${trackingRef}`,
 		],
-		{ env: createNonInteractiveGitEnv(), timeoutMs: NETWORK_TIMEOUT_MS },
+		{ env: createNonInteractiveGitEnv(), timeoutMs: network.timeoutMs ?? NETWORK_TIMEOUT_MS, signal: network.signal },
 	);
 	if (!fetched.ok) {
 		if (/couldn't find remote ref/iu.test(fetched.stderr)) {
@@ -263,13 +264,17 @@ export type LeasedPushOutcome = "updated" | "stale" | "failed";
 /** 对单个远端 ref 做 CAS：远端当前值必须等于 expectedOldOid（null 表示必须不存在）。 */
 export async function pushRefWithLease(input: {
 	repoPath: string;
+	/** 备份对象放在独立的裸仓。远端授权仍从 repoPath 读取。 */
+	sourceRepoPath?: string;
+	timeoutMs?: number;
+	signal?: AbortSignal;
 	remote: string;
 	sourceOid: string;
 	destinationRef: string;
 	expectedOldOid: string | null;
 }): Promise<{ outcome: LeasedPushOutcome; detail: string }> {
 	const pushed = await runGit(
-		input.repoPath,
+		input.sourceRepoPath ?? input.repoPath,
 		[
 			"-c",
 			"core.hooksPath=/dev/null",
@@ -283,7 +288,7 @@ export async function pushRefWithLease(input: {
 			await verifiedCoordinationPushUrl(input.repoPath, input.remote),
 			`${input.sourceOid}:${input.destinationRef}`,
 		],
-		{ env: createNonInteractiveGitEnv(), timeoutMs: NETWORK_TIMEOUT_MS },
+		{ env: createNonInteractiveGitEnv(), timeoutMs: input.timeoutMs ?? NETWORK_TIMEOUT_MS, signal: input.signal },
 	);
 	if (pushed.ok) return { outcome: "updated", detail: pushed.stdout };
 	if (isConcurrentRefUpdateRejection(pushed.output)) {

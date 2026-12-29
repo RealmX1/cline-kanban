@@ -397,16 +397,20 @@ export async function assertDeploymentDecisions(
 				await checkPermission(true);
 				scope = "答复裁决留痕";
 				if (unaffected.length || inplace.length)
-					await appendRecordLines(join(root, "gate", "deployment-verdicts.jsonl"), [
-						{
-							v: 1,
-							executionId: request.executionId,
-							candidateSourceCommit: request.candidateSourceCommit,
-							unaffected,
-							...(inplace.length ? { inplace } : {}),
-							at: new Date().toISOString(),
-						},
-					]);
+					await appendRecordLines(
+						join(root, "gate", "deployment-verdicts.jsonl"),
+						[
+							{
+								v: 1,
+								executionId: request.executionId,
+								candidateSourceCommit: request.candidateSourceCommit,
+								unaffected,
+								...(inplace.length ? { inplace } : {}),
+								at: new Date().toISOString(),
+							},
+						],
+						root,
+					);
 				writing = true;
 				await publish();
 			};

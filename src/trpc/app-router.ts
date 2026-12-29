@@ -360,6 +360,7 @@ import {
 	runtimeAutomaticTaskNameBackfillRequestSchema,
 	runtimeAvailableAgentSessionsRequestSchema,
 	runtimeAvailableAgentSessionsResponseSchema,
+	runtimeBackupStatusSchema,
 	runtimeClaimDailyWorkProgressCelebrationsRequestSchema,
 	runtimeClaimDailyWorkProgressCelebrationsResponseSchema,
 	runtimeCommandRunRequestSchema,
@@ -1188,6 +1189,8 @@ import {
 	topicView,
 } from "../task-topics/runtime";
 import type { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
+import { backupStatus, formatStatus } from "../user-intent-backup/service";
+import { resolveUserIntentRecordsRootDirectory } from "../user-intent-records/records-storage";
 import { runGit } from "../workspace/git-utils";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
 
@@ -4266,6 +4269,14 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.openFile(input);
 		}),
+	getBackupStatus: localInstanceAdministrationProcedure.output(runtimeBackupStatusSchema).query(async ({ ctx }) => {
+		if (!isVerifiedHumanBrowserSession(ctx)) throw new TRPCError({ code: "FORBIDDEN" });
+		const status = await backupStatus(resolveUserIntentRecordsRootDirectory());
+		return {
+			summary: formatStatus(status),
+			warning: status.errors.length > 0 || (status.enabled && status.overLimit),
+		};
+	}),
 	getUpdateStatus: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.output(runtimeUpdateStatusResponseSchema)
 		.query(async ({ ctx }) => {
