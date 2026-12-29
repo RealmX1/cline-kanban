@@ -5,7 +5,7 @@ import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-deli
 // `kanban task message --deliver-when-agent-idle` 在 runtime 侧的两个入口：程序化入队、以及排队期间的取消。
 //
 // 跨仓契约：~/.rvf/cross-repo-coordination-with-cline-kanban/terminal-delivery-interface-contract.md
-// § agent 空闲门控的排队投递。语义总览：.plan/docs/queued-task-prompt-delivery-semantics.md 的程序化一节。
+// § agent 空闲门控的排队投递。语义总览：docs/queued-task-prompt-delivery-semantics.md 的程序化一节。
 //
 // ## 为什么账本记录由 runtime 建，而不是像立即投递那样由 CLI 建
 //
@@ -231,6 +231,12 @@ export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 			workspaceId,
 			enqueue: {
 				taskId: destinationSessionId,
+				waitTarget: {
+					taskCreatedAt: card?.createdAt,
+					addressedMainSession: !requestedConversationSessionId && card?.id === taskId,
+					runtimeSessionIncarnationId: destinationSummary?.runtimeSessionIncarnationId ?? undefined,
+					nativeSessionId: destinationSummary?.agentNativeConversationSessionIdentity?.nativeSessionId,
+				},
 				taskConversationSessionReportOrigin: request.taskConversationSessionReportOrigin,
 				workspaceTaskId: card?.id ?? taskId,
 				injectionLedgerTaskId: taskId,
