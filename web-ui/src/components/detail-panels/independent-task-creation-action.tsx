@@ -458,6 +458,8 @@ export function IndependentTaskCreationAction({
 												: "Initial Prompt（全新上下文时必填，可自动生成或手动填写）"}
 										</label>
 										<TaskPromptComposer
+											markdown
+											disabled={Boolean(unavailable)}
 											id={`${promptInputIdPrefix}-initial-prompt`}
 											aria-label="Initial Prompt"
 											workspaceId={workspaceId}

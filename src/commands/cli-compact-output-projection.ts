@@ -136,6 +136,19 @@ export function projectCompactProgressMutationOutput(
 				}
 			: { summary: null }),
 	};
+	if (typeof result.progressEntryId === "string") {
+		output.progressEntryId = result.progressEntryId;
+		output.replayed = result.replayed;
+		if (result.replayed && result.progressEntryId !== result.currentProgressEntryId)
+			output.replayNotice =
+				"本次复用了历史条目，没有新增。若确需同文另记，请核对当前进展后传新的 --progress-entry-id。";
+		output.currentProgressEntryId = result.currentProgressEntryId;
+		if (typeof result.currentProgressEntryId === "string")
+			output.nextProgressArguments = {
+				"--previous-entry-id": result.currentProgressEntryId,
+				"--previous-outcome": ["completed", "abandoned"],
+			};
+	}
 	if (typeof result.taskMetadataReviewReminder === "string" && result.taskMetadataReviewReminder.length > 0) {
 		output.taskMetadataReviewReminder = result.taskMetadataReviewReminder;
 	}
