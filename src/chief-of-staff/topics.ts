@@ -83,7 +83,11 @@ export function routeRequest(messages: Exchange[], text: string) {
 	const recent = messages
 		.filter((m) => !m.program)
 		.slice(-8)
-		.map((m) => ({ topic: m.topic?.id ?? "main", text: m.text.slice(0, 200), reply: m.reply?.slice(0, 160) }));
+		.map((m) => ({
+			topic: m.topic?.id ?? "main",
+			text: m.text.slice(0, 200),
+			reply: m.lookup ? undefined : m.reply?.slice(0, 160),
+		}));
 	return JSON.stringify({ topics: Array.from(active.values(), ({ id, label }) => ({ id, label })), recent, text });
 }
 

@@ -191,7 +191,7 @@ async function resolveConflict(
 		{
 			partId: "count",
 			label: "发起卡数",
-			text: `按任务去重 ${tasks.size} 张 · 本人 ${count("user")} · 助理 ${count("assistant")} · 任务 agent ${count("agent")}`,
+			text: `按任务去重 ${tasks.size} 张 · 本人 ${count("user")} · 全局 Agent ${count("assistant")} · 任务 agent ${count("agent")}`,
 		},
 		{ partId: "start", label: "最早偏离", text: time.format(first.occurredAt) },
 		{ partId: "reason", label: "判断依据", text: c.reason },
@@ -415,7 +415,7 @@ export async function readRegistrations(
 			else {
 				item.headline = body.judgment;
 				item.sourceRef.decisionReferences = [body.decisionReference];
-				item.sourceStatus = `助理判断 · ${body.branch}`;
+				item.sourceStatus = `全局 Agent 判断 · ${body.branch}`;
 				item.confidence = body.confidence;
 				item.evidence = proof.evidence;
 				item.earliestSignAt = proof.first;

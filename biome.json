@@ -36,6 +36,7 @@
 			"scripts/train-controller.mjs",
 			"scripts/launch-mainline-test-train.mjs",
 			"scripts/compare-mainline-test-train.ts",
+			"scripts/compare-voice.ts",
 			"scripts/run-packaged-browser-acceptance.ts",
 			"scripts/plan-base-branch-sync-validation.ts",
 			"scripts/run-handback-assessment.ts",

@@ -33,7 +33,7 @@ function errorMessageOf(error: unknown): string {
 // 被拒（FORBIDDEN，例如上次回执丢失之后授权降成了只读）时也先按原键查一次：只读档仍能查，查到就是上次建好的那张卡。
 export async function createBacklogTaskCardOnOwningPeerKanbanInstance(
 	qualifiedWorkspaceId: string,
-	request: PeerKanbanInstanceBacklogTaskCreationRequest,
+	{ legacyFingerprint, ...request }: PeerKanbanInstanceBacklogTaskCreationRequest & { legacyFingerprint?: true },
 ): Promise<PeerKanbanInstanceBacklogTaskCreationResponse> {
 	const client = getRuntimeTrpcClient(qualifiedWorkspaceId);
 	const findEarlierCreationWithSameKey = async (): Promise<PeerKanbanInstanceBacklogTaskCreationResponse | null> => {
@@ -50,6 +50,13 @@ export async function createBacklogTaskCardOnOwningPeerKanbanInstance(
 				}
 			: null;
 	};
+	// 退役前的完整请求已无法重建。原键只查询，避免按新指纹重投或生成第二张卡。
+	if (legacyFingerprint) {
+		const earlier = await findEarlierCreationWithSameKey();
+		if (!earlier)
+			throw new Error("旧建卡请求结果尚未确认，未重新提交。请先到所属设备核对，确需另建时请修改标题或正文。");
+		return earlier;
+	}
 	try {
 		return await client.workspace.createBacklogTaskCardForPeerInstance.mutate(request);
 	} catch (error) {

@@ -37,6 +37,7 @@ import type {
 	RuntimePlannedHandoverRestartResponse,
 	RuntimeRunUpdateResponse,
 	RuntimeStopTerminatingHostedAgentSessionsResponse,
+	RuntimeSystemLoadAndRuntimeStatusSnapshot,
 	RuntimeTaskSessionSummary,
 	RuntimeUpdateStatusResponse,
 } from "../core/api-contract";
@@ -91,11 +92,6 @@ import {
 	resolveMainTaskConversationSessionId,
 } from "../core/task-main-conversation-session-binding";
 import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/task-main-session-handover-contract";
-import {
-	findTaskMessageInjectionRecord,
-	getTaskMessageInjectionLedgerPath,
-	readTaskMessageInjectionLedger,
-} from "../core/task-message-injection-ledger";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import { refreshConfiguration } from "../cross-device-sync/configuration-delivery";
@@ -231,13 +227,14 @@ import {
 	listWorkspaceIndexEntries,
 	loadPersistedWorkspaceSessionsById,
 	loadWorkspaceBoardById,
-	loadWorkspaceState,
 	persistHookReviewLifecycleApplicationInWorkspaceSnapshot,
 	probeHookReviewLifecycleWorkspaceSnapshotCommitReadiness,
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
 import { createAntigravityDeviceUsageReader } from "../subscription-quota/antigravity-device-account-usage";
+import { createDeviceUsagePaceReader } from "../subscription-quota/device-usage-pace";
+import { probeAntigravityQuotaReadOnly } from "../subscription-quota/probes/antigravity-quota-probe";
 import { resolveSubscriptionQuotaControlPlaneRootPath } from "../subscription-quota/quota-control-plane-storage";
 import { SubscriptionQuotaForecastService } from "../subscription-quota/subscription-quota-forecast-service";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
@@ -315,15 +312,19 @@ import { getRuntimeAssetCacheControl, getWebUiDir, normalizeRequestPath, readAss
 import { plannedHandoverInterruptionDecision } from "./authorized-unretainable-session-handover";
 import { hasBrowserRequestOriginHeaders } from "./browser-request-origin-headers";
 import { createCrossProjectTaskWorktreeGitMetadataCache } from "./cross-project-task-worktree-git-metadata-cache";
+import { readDeviceActivity } from "./device-activity";
 import { createDuplicateProjectConsolidationService } from "./duplicate-project-consolidation";
 import { loadHostedSessionOrphanReclamationEligibleAtReaderForWorkspace } from "./hosted-agent-session-orphan-reclamation-deadline-at-runtime-detach";
 import { withCompressedHttpResponses } from "./http-response-compression";
 import { handleHttpRequest, handleSocketUpgrade } from "./middleware";
 import {
 	deliverOwnedCommandResultToActiveSession,
+	observeOwnedCommandResultSubmission,
 	readOwnedCommandResultReadinessTimeoutObservedAtEpochMs,
 	reconcileOwnedCommandResultPromptDelivery,
+	resumeOwnedCommandResultSession,
 } from "./owned-command-result-prompt-delivery";
+import { readOwnedCommandWorkspaceState } from "./owned-command-workspace-state";
 import {
 	createPeerKanbanInstanceIngressServerManager,
 	type PeerKanbanInstanceIngressServerManager,
@@ -995,6 +996,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 	});
 	const dispatchedWorkMonitoringService = createDispatchedWorkMonitoringService({
+		observeDeployFollow: crossDevicePeriodicRefreshService.observeDeployFollow,
 		onItemsChanged: () => {
 			cockpit.invalidate();
 			trial?.wake();
@@ -1026,6 +1028,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		warn: deps.warn,
 	});
+	let resources: RuntimeSystemLoadAndRuntimeStatusSnapshot | null = null;
 	let stopSystemLoadAndRuntimeStatusSampler: (() => void) | undefined;
 	// 「停止生成响应后固定宽限期」回收调度器。放在这里是因为三种 transport 的服务持有者都在本作用域：
 	// listProjectRuntimeSessionSummaries 已经把三条 summary 流合并成一个查询面，正是陈旧定时器防护
@@ -1566,6 +1569,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		samplingInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 	});
 	const subscriptionQuotaForecastService = new SubscriptionQuotaForecastService({
+		probes: {
+			probeAntigravity: (options) =>
+				probeAntigravityQuotaReadOnly({ ...options, onDeviceObservation: readAntigravityUsage.observe }),
+		},
 		localInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 		localInstanceDisplayName: persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
 		disableAutomaticBackgroundPolling:
@@ -1601,6 +1608,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			),
 			...(await readAntigravityUsage(input?.sampleOnDemand === true)),
 		].slice(0, MAX_LOCAL_DEVICE_USAGE_ROWS);
+	const readUsageOverview = createDeviceUsagePaceReader((sampleOnDemand) =>
+		getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand }), sampleOnDemand),
+	);
 
 	// Claude Code / Codex 的模型 token 用量：每 5 分钟增量读 transcript / rollout，写累计快照进 journal。
 	// Codex rollout 里的 rate_limits 通过内存回调直通独立的订阅配额控制面，不再写入通用诊断日志。
@@ -2362,12 +2372,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			columnAutoflow.reconsider(workspaceId, taskId);
 			void deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
 		},
-		readOwner: async (workspaceId, taskId, execution) => {
+		readOwner: async (workspaceId, taskId, execution, observationOnly) => {
 			const workspacePath =
 				deps.workspaceRegistry.getWorkspacePathById(workspaceId) ??
 				(await listWorkspaceIndexEntries()).find((entry) => entry.workspaceId === workspaceId)?.repoPath;
 			if (!workspacePath) return null;
-			const state = await loadWorkspaceState(workspacePath);
+			const state = await readOwnedCommandWorkspaceState(workspaceId, workspacePath, observationOnly);
 			const card = state.board.columns.flatMap((column) => column.cards).find((item) => item.id === taskId);
 			if (
 				!card ||
@@ -2455,33 +2465,17 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			let summary = findRuntimeSessionSummary(record.workspaceId, record.originatingConversationSessionId);
 			if (!summary || resolveSessionFacets(summary).liveness !== "live") {
 				await validateBeforeTerminalWrite();
-				const board = await loadWorkspaceBoardById(record.workspaceId);
-				const card = board.columns.flatMap((column) => column.cards).find((item) => item.id === record.taskId);
-				if (!card) throw new Error("原任务已不存在");
-				const originatingSessionLaunchSettings =
-					summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings;
-				const restored = await runtimeApi.startTaskSession(
+				summary ??=
+					(await readOwnedCommandWorkspaceState(record.workspaceId, workspacePath)).sessions[
+						record.originatingConversationSessionId
+					] ?? null;
+				summary = await resumeOwnedCommandResultSession(
+					runtimeApi,
 					scope,
-					{
-						taskId: record.originatingConversationSessionId,
-						workspaceTaskId: record.taskId,
-						prompt: "",
-						baseRef: card.baseRef ?? "main",
-						codexReasoningEffortOverride: originatingSessionLaunchSettings
-							? originatingSessionLaunchSettings.codexReasoningEffortOverride
-							: card.codexReasoningEffortOverride,
-						priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
-					},
-					undefined,
-					undefined,
-					{ kind: "existing_session_resume", reason: "task_owned_command_result_delivery_wake" },
+					record,
+					summary,
+					validateBeforeTerminalWrite,
 				);
-				summary = restored.summary;
-				if (
-					!restored.ok ||
-					summary?.agentNativeConversationSessionIdentity?.nativeSessionId !== record.originatingNativeSessionId
-				)
-					throw new Error("原主会话尚未通过持久恢复入口恢复到同一原生身份");
 			}
 			return deliverOwnedCommandResultToActiveSession({
 				record,
@@ -2533,13 +2527,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					: null;
 			let submissionEvidence: unknown = null;
 			if (purpose === "reconcile_submission" && record.resultDelivery) {
-				const managed = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(record.workspaceId)).entriesByTaskId[
-					record.originatingConversationSessionId
-				]?.find((entry) => entry.queueEntryId === record.resultDelivery?.resultId);
-				const ledgerPath = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(record.workspaceId));
-				const entry = findTaskMessageInjectionRecord(
-					await readTaskMessageInjectionLedger(ledgerPath),
-					record.taskId,
+				const { managed, entry } = await observeOwnedCommandResultSubmission(
+					record,
 					record.resultDelivery.resultId,
 				);
 				submissionEvidence = {
@@ -3152,8 +3141,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						.digest("hex")
 				: undefined,
 			dispatchedWorkMonitoringApi: dispatchedWorkMonitoringService.api,
+			readDeviceActivity: (query) => readDeviceActivity(query, resources),
 			deviceUsageApi: {
-				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
+				getOverview: readUsageOverview,
 				readLocal: readDeviceUsage,
 				checkClaudeActivity: claudeAccountUsageMonitorService.checkLocalActivity,
 			},
@@ -4166,7 +4156,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			if (deps.chair || !deps.readPrivateTrial) throw error;
 			// 可选试用的私有状态不得阻断普通看板。保留已接通的所属端写保护，绝不复活旧任。
 			trial?.unavailable();
-			deps.warn("助理试用状态暂不可用，已停止试用写入。普通看板继续运行。");
+			deps.warn("全局 Agent 试用状态暂不可用，已停止试用写入。普通看板继续运行。");
 		}
 		await new Promise<void>((resolveListen, rejectListen) => {
 			server.once("error", rejectListen);
@@ -4258,7 +4248,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					...acpTaskSessionServiceByWorkspaceId.keys(),
 				]),
 			).flatMap((workspaceId) => listProjectRuntimeSessionSummaries(workspaceId)),
-		onSnapshot: deps.runtimeStateHub.broadcastSystemLoadAndRuntimeStatusUpdated,
+		onSnapshot: (snapshot) => {
+			resources = snapshot;
+			deps.runtimeStateHub.broadcastSystemLoadAndRuntimeStatusUpdated(snapshot);
+		},
 	});
 	taskAgentConversationModelTokenUsageJournalMonitor.start();
 	subscriptionQuotaForecastService.start();

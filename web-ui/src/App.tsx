@@ -42,6 +42,7 @@ import {
 	useNonModalFloatingFormWindowHost,
 } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationCenter } from "@/components/notification-center";
+import { DevicePaceIndicator } from "@/components/peer-kanban-instance-management/device-pace-indicator";
 import { PeerKanbanInstanceManagementDialog } from "@/components/peer-kanban-instance-management/peer-kanban-instance-management-dialog";
 import { TopBarPeerKanbanInstanceStatusControl } from "@/components/peer-kanban-instance-management/top-bar-peer-kanban-instance-status-control";
 import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
@@ -1067,10 +1068,6 @@ export default function App(): ReactElement {
 		setNewTaskAgentPermissionMode,
 		newTaskConversationMode,
 		setNewTaskConversationMode,
-		newTaskAutoReviewEnabled,
-		setNewTaskAutoReviewEnabled,
-		newTaskAutoReviewMode,
-		setNewTaskAutoReviewMode,
 		isNewTaskStartInPlanModeDisabled,
 		newTaskBranchRef,
 		setNewTaskBranchRef,
@@ -1097,10 +1094,6 @@ export default function App(): ReactElement {
 		setEditTaskAgentPermissionMode,
 		editTaskConversationMode,
 		setEditTaskConversationMode,
-		editTaskAutoReviewEnabled,
-		setEditTaskAutoReviewEnabled,
-		editTaskAutoReviewMode,
-		setEditTaskAutoReviewMode,
 		isEditTaskStartInPlanModeDisabled,
 		editTaskBranchRef,
 		setEditTaskBranchRef,
@@ -1311,7 +1304,6 @@ export default function App(): ReactElement {
 
 	const {
 		runningGitAction,
-		taskGitActionLoadingByTaskId,
 		agentCommitTaskLoadingById,
 		agentOpenPrTaskLoadingById,
 		isDiscardingHomeWorkingChanges,
@@ -1324,7 +1316,6 @@ export default function App(): ReactElement {
 		discardHomeWorkingChanges,
 		handleAgentCommitTask,
 		handleAgentOpenPrTask,
-		runAutoReviewGitAction,
 		resetGitActionState,
 	} = useGitActions({
 		currentProjectId: projectRuntimeWorkspaceId,
@@ -1681,7 +1672,6 @@ export default function App(): ReactElement {
 		handleCancelDeleteTask,
 		handleConfirmDeleteTask,
 		deleteTaskTarget,
-		handleCancelAutomaticTaskAction,
 		handleRequestPinTaskToTaskPinboard,
 		handleRequestEditTaskPinboardPinReason,
 		handleCancelTaskPinboardPinReason,
@@ -1707,8 +1697,6 @@ export default function App(): ReactElement {
 		sendTaskSessionInput,
 		sendTaskChatMessage,
 		readyForReviewNotificationsEnabled,
-		taskGitActionLoadingByTaskId,
-		runAutoReviewGitAction,
 		postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck:
 			postDeployVerificationForBoardOrSingleProjectScope.postDeployVerificationActiveDeploymentGroupForCurrentProjectDoneEntryGatePrecheck,
 		refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection:
@@ -1786,7 +1774,6 @@ export default function App(): ReactElement {
 		onMoveToReviewTask: handleMoveCardToReview,
 		onRestoreFromTrashTask: handleRestoreTaskFromTrash,
 		onDeleteTask: handleOpenDeleteTask,
-		onCancelAutomaticTaskAction: handleCancelAutomaticTaskAction,
 		onSaveTitle: handleSaveTaskTitle,
 		onEditTask: handleOpenEditTask,
 		onRequestPinToTaskPinboard: handleRequestPinTaskToTaskPinboard,
@@ -2170,7 +2157,6 @@ export default function App(): ReactElement {
 					? undefined
 					: handleSetTaskInitiative,
 			onSetTaskShelvingState: isCurrentPeerProjectWriteDisabled ? undefined : handleSetTaskShelvingState,
-			onCancelAutomaticTaskAction: isCurrentPeerProjectWriteDisabled ? undefined : handleCancelAutomaticTaskAction,
 			moveToTrashLoadingById,
 			moveToReviewLoadingById,
 		});
@@ -2522,6 +2508,9 @@ export default function App(): ReactElement {
 							}
 							postDeployVerificationPendingCount={postDeployVerificationPendingCount}
 							onOpenPostDeployVerification={handleOpenPostDeployVerification}
+							devicePaceControl={
+								<DevicePaceIndicator controller={peerKanbanInstanceManagement} isMobile={isMobile} />
+							}
 							peerInstanceStatusControl={
 								<TopBarPeerKanbanInstanceStatusControl
 									controller={peerKanbanInstanceManagement}
@@ -2826,7 +2815,6 @@ export default function App(): ReactElement {
 									onRestoreTaskFromTrash={handleRestoreTaskFromTrash}
 									onStartFreshTaskSessionWithOriginalPrompt={handleStartFreshTaskSessionWithOriginalPrompt}
 									onDeleteTask={handleOpenDeleteTask}
-									onCancelAutomaticTaskAction={handleCancelAutomaticTaskAction}
 									onRequestPinToTaskPinboard={handleRequestPinTaskToTaskPinboard}
 									onUnpinFromTaskPinboard={handleUnpinTaskFromTaskPinboard}
 									initiatives={initiativeModel.initiatives}
@@ -2974,10 +2962,6 @@ export default function App(): ReactElement {
 					startInPlanModeDisabled={
 						editingTaskId ? isEditTaskStartInPlanModeDisabled : isNewTaskStartInPlanModeDisabled
 					}
-					autoReviewEnabled={editingTaskId ? editTaskAutoReviewEnabled : newTaskAutoReviewEnabled}
-					onAutoReviewEnabledChange={editingTaskId ? setEditTaskAutoReviewEnabled : setNewTaskAutoReviewEnabled}
-					autoReviewMode={editingTaskId ? editTaskAutoReviewMode : newTaskAutoReviewMode}
-					onAutoReviewModeChange={editingTaskId ? setEditTaskAutoReviewMode : setNewTaskAutoReviewMode}
 					// 编辑其他项目的卡（All projects 面板原地编辑）时，@file 搜索、会话起步列表、分支都按那个项目取。
 					workspaceId={editingTaskId ? editTaskWorkspaceId : taskCreationTargetWorkspaceId}
 					branchRef={editingTaskId ? editTaskBranchRef : newTaskBranchRef}

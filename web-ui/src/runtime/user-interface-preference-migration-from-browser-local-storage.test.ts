@@ -7,8 +7,6 @@ import {
 } from "@/runtime/user-interface-preference-migration-from-browser-local-storage";
 
 const SERVER_WITH_NOTHING_SET: RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins = {
-	newTaskAutoReviewEnabled: null,
-	newTaskAutoReviewMode: null,
 	taskCreateDialogPrimaryStartAction: null,
 	taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: {},
 	workspaceOpenTargetPreferredApplicationId: null,
@@ -18,8 +16,6 @@ const SERVER_WITH_NOTHING_SET: RuntimeUserInterfacePreferencesSharedAcrossBrowse
 };
 
 const BROWSER_WITH_NOTHING_SET: UserInterfacePreferenceValuesReadFromBrowserLocalStorage = {
-	newTaskAutoReviewEnabled: null,
-	newTaskAutoReviewMode: null,
 	taskCreateDialogPrimaryStartAction: null,
 	workspaceOpenTargetPreferredApplicationId: null,
 	taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: {},
@@ -41,24 +37,15 @@ describe("界面偏好从浏览器 localStorage 合并进服务端", () => {
 	it("服务端尚未设定时采纳本地值——第一个 origin 的播种路径", () => {
 		const decision = decideUserInterfacePreferenceMigrationFromBrowserLocalStorage(SERVER_WITH_NOTHING_SET, {
 			...BROWSER_WITH_NOTHING_SET,
-			newTaskAutoReviewEnabled: true,
+			taskCreateDialogPrimaryStartAction: "start" as const,
 			workspaceOpenTargetPreferredApplicationId: "zed",
 		});
 
 		expect(decision.preferencesToUploadToServer).toEqual({
-			newTaskAutoReviewEnabled: true,
+			taskCreateDialogPrimaryStartAction: "start" as const,
 			workspaceOpenTargetPreferredApplicationId: "zed",
 		});
 		expect(decision.fieldsWhereServerAndBrowserDisagree).toEqual([]);
-	});
-
-	it("本地是 false 也算「有值」——false 与「尚未设定」不是一回事", () => {
-		const decision = decideUserInterfacePreferenceMigrationFromBrowserLocalStorage(SERVER_WITH_NOTHING_SET, {
-			...BROWSER_WITH_NOTHING_SET,
-			newTaskAutoReviewEnabled: false,
-		});
-
-		expect(decision.preferencesToUploadToServer).toEqual({ newTaskAutoReviewEnabled: false });
 	});
 
 	it("服务端已有值时不覆盖，而是把落选的那份记成冲突", () => {
@@ -142,9 +129,9 @@ describe("界面偏好从浏览器 localStorage 合并进服务端", () => {
 	});
 
 	it("幂等：播种成功后同一份本地数据不再产生上传", () => {
-		const browser = { ...BROWSER_WITH_NOTHING_SET, newTaskAutoReviewMode: "pr" as const };
+		const browser = { ...BROWSER_WITH_NOTHING_SET, taskCreateDialogPrimaryStartAction: "start" as const };
 		const first = decideUserInterfacePreferenceMigrationFromBrowserLocalStorage(SERVER_WITH_NOTHING_SET, browser);
-		expect(first.preferencesToUploadToServer).toEqual({ newTaskAutoReviewMode: "pr" });
+		expect(first.preferencesToUploadToServer).toEqual({ taskCreateDialogPrimaryStartAction: "start" });
 
 		const serverAfterFirstMigration = { ...SERVER_WITH_NOTHING_SET, ...first.preferencesToUploadToServer };
 		const second = decideUserInterfacePreferenceMigrationFromBrowserLocalStorage(serverAfterFirstMigration, browser);
@@ -153,7 +140,7 @@ describe("界面偏好从浏览器 localStorage 合并进服务端", () => {
 	});
 
 	it("与打开顺序无关：两个 origin 各播种一半，谁先谁后结果一致", () => {
-		const originA = { ...BROWSER_WITH_NOTHING_SET, newTaskAutoReviewEnabled: true };
+		const originA = { ...BROWSER_WITH_NOTHING_SET, taskCreateDialogPrimaryStartAction: "start" as const };
 		const originB = { ...BROWSER_WITH_NOTHING_SET, workspaceOpenTargetPreferredApplicationId: "zed" };
 
 		const applyInOrder = (

@@ -3,6 +3,7 @@ import { readCodexTranscriptCompleteLines } from "../agent-session-history/codex
 import {
 	formatCodexDeveloperInstructionsLaunchArgument,
 	getNativeBaseSystemPromptUnsupportedReason,
+	type SessionSystemPromptSnapshot,
 	type SystemPromptEvidence,
 	type SystemPromptHarness,
 	type systemPromptEditorRequestSchema,
@@ -87,6 +88,21 @@ async function readExplicitSourcesForNextLaunch(
 	return { base: null, append: null };
 }
 
+// 只看本次启动快照，原生文件与看板指导并存时另记在 nativeAppend，不代表覆盖。
+function hasExplicitAppendOverride(snapshot: SessionSystemPromptSnapshot) {
+	const { source, text } = snapshot.append;
+	if (source?.startsWith("显式参数 ") || source?.startsWith("Oh My Pi 原生文件 ")) return true;
+	if (snapshot.harness !== "codex") return false;
+	if (snapshot.replayCodexExplicitAppend != null || source?.endsWith(" · developer_instructions")) return true;
+	if (source !== "-c developer_instructions") return false;
+	const assembled = combineAppendSystemPrompts(
+		snapshot.kanbanGuidance,
+		...snapshot.generatedGuidance.map((part) => part.text),
+		snapshot.extraAppend,
+	);
+	return text !== assembled;
+}
+
 export async function readSystemPromptEditor(
 	request: z.infer<typeof systemPromptEditorRequestSchema>,
 	scope?: { workspaceId: string; workspacePath: string } | null,
@@ -149,6 +165,8 @@ export async function readSystemPromptEditor(
 				base: snapshot.base,
 				append: snapshot.append,
 				nativeAppend: snapshot.nativeAppend,
+				// 只标明启动快照可证实的覆写，不用当前磁盘配置反推旧会话。
+				...(hasExplicitAppendOverride(snapshot) ? { explicitAppendOverride: true } : {}),
 			}
 		: null;
 	const nativeBaseEvidence =

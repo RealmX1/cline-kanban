@@ -206,9 +206,15 @@ describe("未启动 Backlog 跨项目迁移", { timeout: 60000 }, () => {
 				),
 			).rejects.toThrow("模拟断电");
 			powerLoss.mockRestore();
-
+			const legacyReceipt = JSON.parse(await readFile(receiptPath, "utf8"));
+			legacyReceipt.taskCard.autoReviewEnabled = true;
+			legacyReceipt.taskCard.autoReviewMode = "pr";
+			await writeFile(receiptPath, JSON.stringify(legacyReceipt));
 			await recoverPendingBacklogTaskProjectTransfers(sourceScope.workspaceId);
-			expect(JSON.parse(await readFile(receiptPath, "utf8")).status).toBe("completed");
+			expect(JSON.parse(await readFile(receiptPath, "utf8"))).toMatchObject({
+				status: "completed",
+				taskCard: { autoReviewEnabled: true, autoReviewMode: "pr" },
+			});
 			expect(
 				(await loadWorkspaceBoardById(targetScope.workspaceId)).columns.flatMap((column) => column.cards),
 			).toEqual([card]);

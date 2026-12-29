@@ -5,6 +5,7 @@ import { getHTTPStatusCodeFromError } from "@trpc/server/http";
 import { TRPC_ERROR_CODES_BY_KEY } from "@trpc/server/rpc";
 import type { TaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import {
+	runtimeTaskChatSendRequestSchema,
 	runtimeTaskConversationHistoryMessageBodiesRequestSchema,
 	runtimeTaskConversationHistoryMessageBodiesResponseSchema,
 	runtimeTaskConversationHistoryPageRequestSchema,
@@ -40,6 +41,12 @@ import {
 	qualifyBareWorkspaceIdsFromOwningKanbanInstance,
 	rewriteQualifiedWorkspaceIdsToBareForOwningKanbanInstance,
 } from "../core/peer-kanban-instance-workspace-id-json-rewriting";
+import {
+	isIncompatibleGitAction,
+	isRetiredAutoReviewCompletion,
+	LEGACY_GIT_ACTION_MESSAGE,
+	RETIRED_AUTO_REVIEW_DONE_MESSAGE,
+} from "../core/retired-auto-review";
 import {
 	relocateTaskCreationOriginFromSourceKanbanInstanceIntoLocalKanbanInstanceNamespace,
 	taskCreationOriginSchema,
@@ -737,6 +744,31 @@ function buildTrpcErrorEnvelope(code: ForwardingRejectionCode, message: string, 
 	};
 }
 
+function retiredAutomationRejection(path: string, data: unknown): string | null {
+	if (path === "runtime.sendTaskChatMessage") {
+		const chat = runtimeTaskChatSendRequestSchema.safeParse(data);
+		if (!chat.success) return "会话消息格式无效，请刷新页面后重试。";
+		if (isIncompatibleGitAction(chat.data)) return LEGACY_GIT_ACTION_MESSAGE;
+	}
+	if (
+		path === "taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree" &&
+		isRetiredAutoReviewCompletion(readObjectField(data, "boardMutationInitiator"))
+	)
+		return RETIRED_AUTO_REVIEW_DONE_MESSAGE;
+	if (path === PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH || path === "taskCardAction.updateTaskCardFieldValues") {
+		const update = readObjectField(data, "taskCardFieldUpdate");
+		if (
+			[
+				readObjectField(data, "requested"),
+				readObjectField(update, "taskCardFieldValuePatch"),
+				readObjectField(update, "kanbanCliTaskCardFieldUpdateRawInput"),
+			].some((fields) => readObjectField(fields, "autoReviewEnabled") === true)
+		)
+			return "自动评审已退役，请刷新页面后重试。";
+	}
+	return null;
+}
+
 function writeTrpcErrorResponse(
 	response: ServerResponse,
 	input: { procedurePaths: string[]; isBatch: boolean; code: ForwardingRejectionCode; message: string },
@@ -970,6 +1002,15 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		if (method === "POST") {
 			const bodyText = await readRequestBodyText(request);
 			parsedBody = bodyText.trim().length === 0 ? undefined : parseJsonOrReject(bodyText, "请求体");
+			// 旧属主仍可能执行早期快捷请求。沿用整批拒绝语义，任何一项命中都不转发。
+			for (const [index, path] of procedurePaths.entries()) {
+				const reason = retiredAutomationRejection(path, readProcedureInputAt(parsedBody, isBatch, index));
+				if (reason)
+					return reject(
+						"BAD_REQUEST",
+						isBatch && procedurePaths.length > 1 ? `本批请求均未转发，请刷新后分别重试。${reason}` : reason,
+					);
+			}
 			upstreamBody =
 				parsedBody === undefined
 					? bodyText

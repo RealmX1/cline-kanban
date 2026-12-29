@@ -175,6 +175,7 @@ export function verificationItems(
 		const active = findActiveDeploymentGroupOfWorkspace(state, workspaceId) === group;
 		const groupVersion = postDeployVerificationDeploymentGroupContentVersion(group);
 		for (const t of group.tasks) {
+			if (t.checklist.length === 0) continue;
 			const owner = cards.get(identity(workspaceId, t.taskId));
 			if (
 				!owner ||

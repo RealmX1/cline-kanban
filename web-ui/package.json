@@ -17,8 +17,14 @@
     "generate-notification-sounds": "node scripts/generate-notification-sounds.mjs"
   },
   "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
     "@dagrejs/dagre": "^3.1.1",
     "@floating-ui/dom": "^1.7.5",
+    "@lezer/highlight": "^1.2.5",
     "@orama/orama": "^3.1.18",
     "@orama/plugin-embeddings": "^3.1.18",
     "@posthog/react": "^1.8.2",
@@ -34,7 +40,6 @@
     "@radix-ui/react-separator": "^1.1.8",
     "@radix-ui/react-switch": "^1.2.6",
     "@radix-ui/react-tooltip": "^1.2.8",
-    "@sentry/react": "^10.45.0",
     "@tailwindcss/vite": "^4.2.1",
     "@tensorflow/tfjs-backend-cpu": "^3.21.0",
     "@tiptap/core": "3.35.0",

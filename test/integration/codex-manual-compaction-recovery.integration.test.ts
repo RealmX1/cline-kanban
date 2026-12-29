@@ -34,6 +34,8 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 				await mkdir(workingDirectory);
 
 				const probes: Record<string, unknown>[][] = [];
+				const guidance = "Kanban compact probe: preserve the exact developer instructions once.";
+				const guidanceRoles: unknown[][] = [];
 				let replacementObserved = false;
 				let compacting = false;
 				let number = 0;
@@ -43,6 +45,13 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 					for await (const chunk of request) body += String(chunk);
 					const input = z.array(z.record(z.string(), z.unknown())).parse(JSON.parse(body).input);
 					const lastUser = JSON.stringify([...input].reverse().find((i) => i.role === "user")) ?? "";
+					if (!compacting && (lastUser.includes("FIRST_MARK") || lastUser.includes("DISCARD_MARK"))) {
+						guidanceRoles.push(
+							input.flatMap((item) =>
+								Array.from({ length: JSON.stringify(item).split(guidance).length - 1 }, () => item.role),
+							),
+						);
+					}
 					if (lastUser.includes("DISCARD_MARK"))
 						replacementObserved =
 							JSON.stringify(input).includes("SUMMARY_MARK") &&
@@ -111,7 +120,7 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 					if (!address || typeof address === "string") throw new Error("未分配隔离回环端口。");
 					await writeFile(
 						join(sourceHome, "config.toml"),
-						`model="gpt-5.4"\nmodel_provider="isolated_loopback"\ncheck_for_update_on_startup=false\n[features]\nmemories=false\nbackground_paginated_rollout_migration=false\n[model_providers.isolated_loopback]\nname="隔离回环模型"\nbase_url="http://127.0.0.1:${address.port}/v1"\nwire_api="responses"\nrequires_openai_auth=false\nsupports_websockets=false\n`,
+						`developer_instructions=${JSON.stringify(guidance)}\nmodel="gpt-5.4"\nmodel_provider="isolated_loopback"\ncheck_for_update_on_startup=false\n[features]\nmemories=false\nbackground_paginated_rollout_migration=false\n[model_providers.isolated_loopback]\nname="隔离回环模型"\nbase_url="http://127.0.0.1:${address.port}/v1"\nwire_api="responses"\nrequires_openai_auth=false\nsupports_websockets=false\n`,
 					);
 					await writeFile(
 						join(sourceHome, "auth.json"),
@@ -174,6 +183,7 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 							}),
 						).thread.id;
 						await send(port, threadId, "FIRST_MARK", 1);
+						expect(guidanceRoles[0]).toEqual(["developer"]);
 						const before = await send(port, threadId, "FINAL_MARK", 2);
 						const branch = async () =>
 							threadResponseSchema.parse(
@@ -187,7 +197,9 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 						compacting = false;
 						expect(compacted[2].items.some((i) => i.type === "contextCompaction")).toBe(true);
 						if (scenario !== "immediate") {
+							guidanceRoles.length = 0;
 							await send(port, threadId, "DISCARD_MARK", 4);
+							expect(guidanceRoles[0]).toEqual(["developer"]);
 							expect(replacementObserved).toBe(true);
 						}
 						if (scenario === "fork") {

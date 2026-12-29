@@ -86,8 +86,6 @@ async function openEditorHarness(
 	await page.routeWebSocket("**/*", () => {});
 	let preferences = {
 		taskProjectAssignmentAutomaticAnalysisEnabled: null as boolean | null,
-		newTaskAutoReviewEnabled: null,
-		newTaskAutoReviewMode: null,
 		taskCreateDialogPrimaryStartAction: null,
 		taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: {},
 		workspaceOpenTargetPreferredApplicationId: null,
@@ -382,11 +380,11 @@ test("桌面浮窗可拖动，背景可操作，折叠隐藏保留值且快捷�
 	await page.getByRole("button", { name: "收起任务编辑器", exact: true }).click();
 	await expect(page.getByRole("textbox", { name: "任务名称（可选）" })).toBeHidden();
 	await page.getByRole("button", { name: "展开任务编辑器", exact: true }).click();
-	await expect(page.getByRole("button", { name: "Plan Mode：开启" })).toBeVisible();
-	await page.getByRole("button", { name: "Plan Mode：开启" }).click();
+	await expect(page.getByRole("button", { name: /^Plan Mode：\s*开启$/ })).toBeVisible();
+	await page.getByRole("button", { name: /^Plan Mode：\s*开启$/ }).click();
 	await page.getByRole("button", { name: "收起Plan Mode", exact: true }).click();
-	await expect(page.getByRole("button", { name: "Plan Mode：开启" })).toBeVisible();
-	await page.getByRole("button", { name: "Plan Mode：开启" }).click();
+	await expect(page.getByRole("button", { name: /^Plan Mode：\s*开启$/ })).toBeVisible();
+	await page.getByRole("button", { name: /^Plan Mode：\s*开启$/ }).click();
 	await expect(page.getByRole("checkbox", { name: "以 Plan Mode 启动", exact: true })).toBeChecked();
 	await page.getByRole("button", { name: "隐藏Plan Mode", exact: true }).click();
 	await expect(page.getByRole("checkbox", { name: "以 Plan Mode 启动", exact: true })).toBeHidden();
@@ -637,3 +635,49 @@ for (const viewport of [
 		await expect(dialog.locator("textarea")).toHaveValue("Peer 的独立正文");
 	});
 }
+
+test("任务正文切换 Markdown 视图保留选区、变量、伪标签与行内编辑", async ({ page }) => {
+	await openEditorHarness(page);
+	const editor = page.getByRole("dialog", { name: "创建任务" }).locator("[data-markdown-prompt]");
+	const input = editor.locator("textarea");
+	const text = "# 目标\n\n<note>{{taskId}}</note>\n\n**原文**";
+	await input.fill(text);
+	await input.evaluate((el) => el.setSelectionRange(2, 4));
+	await editor.getByRole("button", { name: "即时渲染" }).click();
+	const content = editor.locator(".cm-content");
+	await expect(content).toBeFocused();
+	await page.keyboard.insertText("交付");
+	await expect(input).toHaveValue(text.replace("目标", "交付"));
+	await page.getByRole("button", { name: "Insert block", exact: true }).click();
+	await page.getByPlaceholder("Block name...", { exact: true }).fill("context");
+	const blockPicker = page.getByRole("button", { name: "Insert <context> block", exact: true });
+	await blockPicker.click();
+	await expect(input).toHaveValue(/<context>/);
+	await content.press("ControlOrMeta+z");
+	await expect(input).toHaveValue(text.replace("目标", "交付"));
+	await editor.getByRole("button", { name: "预览", exact: true }).click();
+	await expect(editor.locator("h1")).toHaveText("交付");
+	await editor.getByRole("button", { name: "源码高亮" }).click();
+	await expect(input).toHaveValue(text.replace("目标", "交付"));
+	await expect(input).toBeFocused();
+});
+
+test("即时渲染的 Markdown 编辑保留撤销与宿主提交快捷键，组字时不提交", async ({ page }) => {
+	await openEditorHarness(page);
+	const editor = page.getByRole("dialog", { name: "创建任务" }).locator("[data-markdown-prompt]");
+	const source = editor.locator("textarea");
+	await source.fill("正文");
+	await editor.getByRole("button", { name: "即时渲染" }).click();
+	const content = editor.locator(".cm-content");
+	await content.press("End");
+	await page.keyboard.insertText("追加");
+	await expect(source).toHaveValue("正文追加");
+	await editor.getByRole("button", { name: "预览", exact: true }).click();
+	await editor.getByRole("button", { name: "即时渲染" }).click();
+	await content.press("ControlOrMeta+z");
+	await expect(source).toHaveValue("正文");
+	await content.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, isComposing: true, bubbles: true });
+	await expect(page.locator("body")).not.toHaveAttribute("data-task-editor-submission-count", "1");
+	await content.press("ControlOrMeta+Enter");
+	await expect(page.locator("body")).toHaveAttribute("data-task-editor-submission-count", "1");
+});

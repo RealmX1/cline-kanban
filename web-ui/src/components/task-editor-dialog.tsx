@@ -1,4 +1,3 @@
-import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { isRuntimeAgentLaunchSupported } from "@runtime-agent-catalog";
@@ -8,18 +7,7 @@ import { isTaskCardMainSessionNeverSuccessfullyLaunched } from "@runtime-session
 import { doesTaskCardAllowEmptyPrompt, incompatibleTaskStartupSettings } from "@runtime-task-state";
 import type { WebUiUserDecisionClientCharacteristics } from "@runtime-work-unit-relation-assertion-write-api-contract";
 import type { ReferenceRelationModelingDraft } from "@runtime-work-unit-relation-modeling-api-contract";
-import {
-	ArrowBigUp,
-	ArrowLeft,
-	Check,
-	ChevronDown,
-	Command,
-	CornerDownLeft,
-	List,
-	Option,
-	Plus,
-	X,
-} from "lucide-react";
+import { ArrowBigUp, ArrowLeft, ChevronDown, Command, CornerDownLeft, List, Option, Plus, X } from "lucide-react";
 import type { Dispatch, ReactElement, SetStateAction } from "react";
 import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import { notifyError, showAppToast } from "@/components/app-toaster";
@@ -61,7 +49,6 @@ import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { TaskWorktreeModeControl } from "@/components/task-worktree-mode-control";
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogFooter } from "@/components/ui/dialog";
-import { NativeSelect } from "@/components/ui/native-select";
 import type { TaskEditDraft } from "@/hooks/task-edit-drafts";
 import { startupFieldsBeforeEdit } from "@/hooks/task-edit-drafts";
 import {
@@ -118,7 +105,6 @@ import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agen
 import type {
 	BoardCard,
 	NewTaskFieldsForOwningPeerKanbanInstanceCreation,
-	TaskAutoReviewMode,
 	TaskEditorSubmitOptions,
 	TaskImage,
 } from "@/types";
@@ -150,11 +136,6 @@ function resolveSelectedTargetProjectDisplayName(
 	return targetWorkspaceId ?? fallbackWorkspaceId ?? null;
 }
 
-const AUTO_REVIEW_MODE_OPTIONS: Array<{ value: TaskAutoReviewMode; label: string }> = [
-	{ value: "commit", label: "Make commit" },
-	{ value: "pr", label: "Make PR" },
-];
-
 type TaskCreateStartAction = "start" | "start_and_open";
 
 const DEFAULT_PRIMARY_START_ACTION: TaskCreateStartAction = "start";
@@ -162,7 +143,6 @@ const DEFAULT_PRIMARY_START_ACTION: TaskCreateStartAction = "start";
 /**
  * 关闭 New task 对话框前，用来判断「本次会话内是否改动过表单」的快照。
  * 基线在对话框打开那一刻捕获，关闭时与当前值逐字段比较，只认本次打开后的改动
- * （sticky 偏好如 auto-review 若本次没动，则基线==当前，不算脏）。
  * 仅在 create 模式下用于二次确认；edit 模式关闭是存草稿而非丢弃，不走此守卫。
  */
 export interface TaskCreateFormSnapshot {
@@ -178,8 +158,6 @@ export interface TaskCreateFormSnapshot {
 	startInPlanMode: boolean;
 	taskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
 	taskConversationMode: RuntimeTaskConversationMode;
-	autoReviewEnabled: boolean;
-	autoReviewMode: TaskAutoReviewMode;
 	branchRef: string;
 	worktreeMode: RuntimeTaskWorktreeMode;
 	agentId: RuntimeAgentId | undefined;
@@ -208,8 +186,6 @@ export function hasTaskCreateFormEdits(current: TaskCreateFormSnapshot, baseline
 		current.taskAgentPermissionMode !== baseline.taskAgentPermissionMode ||
 		current.codexReasoningEffortOverride !== baseline.codexReasoningEffortOverride ||
 		current.taskConversationMode !== baseline.taskConversationMode ||
-		current.autoReviewEnabled !== baseline.autoReviewEnabled ||
-		current.autoReviewMode !== baseline.autoReviewMode ||
 		current.branchRef !== baseline.branchRef ||
 		current.worktreeMode !== baseline.worktreeMode ||
 		current.projectWorkspaceId !== baseline.projectWorkspaceId ||
@@ -308,10 +284,6 @@ export function TaskEditorDialogForm({
 	onCodexReasoningEffortOverrideChange,
 	taskConversationMode,
 	onTaskConversationModeChange,
-	autoReviewEnabled,
-	onAutoReviewEnabledChange,
-	autoReviewMode,
-	onAutoReviewModeChange,
 	startInPlanModeDisabled = false,
 	workspaceId,
 	branchRef,
@@ -381,10 +353,6 @@ export function TaskEditorDialogForm({
 	onCodexReasoningEffortOverrideChange?: (value: string | undefined) => void;
 	taskConversationMode: RuntimeTaskConversationMode;
 	onTaskConversationModeChange: (value: RuntimeTaskConversationMode) => void;
-	autoReviewEnabled: boolean;
-	onAutoReviewEnabledChange: (value: boolean) => void;
-	autoReviewMode: TaskAutoReviewMode;
-	onAutoReviewModeChange: (value: TaskAutoReviewMode) => void;
 	startInPlanModeDisabled?: boolean;
 	workspaceId: string | null;
 	branchRef: string;
@@ -504,7 +472,6 @@ export function TaskEditorDialogForm({
 	const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
 	const nextFocusIndexRef = useRef<number | null>(null);
 	const _startInPlanModeId = useId();
-	const autoReviewEnabledId = useId();
 	const createMoreId = useId();
 	const automaticProjectAssignmentAnalysisId = useId();
 	const [automaticProjectAssignmentAnalysisEnabled, setAutomaticProjectAssignmentAnalysisEnabled] =
@@ -882,8 +849,6 @@ export function TaskEditorDialogForm({
 		taskAgentPermissionMode,
 		codexReasoningEffortOverride,
 		taskConversationMode,
-		autoReviewEnabled,
-		autoReviewMode,
 		worktreeMode,
 		agentId,
 		terminalAgentModelOverrideSettings,
@@ -923,6 +888,7 @@ export function TaskEditorDialogForm({
 	const clearSubmissionProgress = submissionProgress.clear;
 	useEffect(() => {
 		editorDialogGenerationRef.current = Symbol("task-editor-generation");
+
 		submissionOperationTokenRef.current = null;
 		submissionInFlightRef.current = false;
 		setIsRelationAwareCreationInFlight(false);
@@ -1162,25 +1128,20 @@ export function TaskEditorDialogForm({
 			baseRef: collected.baseRef,
 			startInPlanMode: collected.startInPlanMode,
 			taskAgentPermissionMode: collected.taskAgentPermissionMode,
-			autoReviewEnabled: collected.autoReviewEnabled,
-			autoReviewMode: collected.autoReviewMode,
 			agentId: collected.agentId,
 			modelId: collected.modelId,
 			worktreeMode: collected.worktreeMode,
 		};
 		// 指纹按真正发给所属实例的内容算（与所属实例按键核对的内容一致）：批量里前面的卡建好、列表缩短，
 		// 或刷新后从剩余列表恢复，都不会让同一张待确认的卡换键。
-		const idempotencyKey = reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(
-			qualifiedWorkspaceId,
-			JSON.stringify(requested),
-		);
+		const creationKey = reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(qualifiedWorkspaceId, requested);
+		const { idempotencyKey } = creationKey;
 		const response = await createBacklogTaskCardOnOwningPeerKanbanInstance(qualifiedWorkspaceId, {
-			idempotencyKey,
+			...creationKey,
 			requested,
 			// 10d58：用户在建卡框里提交。本机转发层在页面 nonce 校验通过后据此转述为用户手势；所属实例不采信它。
 			boardMutationInitiatorOfNewBacklogTaskCard: "web_ui_user_gesture",
 		});
-		// 所属实例给出了明确答复（建成或拒绝）：这个键用完了。
 		forgetPeerKanbanInstanceCreationIdempotencyKey(qualifiedWorkspaceId, idempotencyKey);
 		if (!response.ok || !response.taskId) {
 			throw new Error(
@@ -1327,6 +1288,7 @@ export function TaskEditorDialogForm({
 			return false;
 		}
 		const operationToken = Symbol("task-editor-submission");
+
 		// 每项操作开始时读取最新偏好；批量后续项也跟随新选择，已发起的分析继续完成。
 		const automaticProjectAssignmentAnalysisEnabledForThisSubmission =
 			readEffectiveUserInterfacePreferenceValue("taskProjectAssignmentAutomaticAnalysisEnabled") === true;
@@ -2322,8 +2284,6 @@ export function TaskEditorDialogForm({
 		taskAgentPermissionMode,
 		codexReasoningEffortOverride,
 		taskConversationMode,
-		autoReviewEnabled,
-		autoReviewMode,
 		branchRef,
 		worktreeMode,
 		agentId,
@@ -2591,48 +2551,6 @@ export function TaskEditorDialogForm({
 			),
 		},
 		{
-			key: "auto_review_enabled",
-			label: "自动评审",
-			summary: autoReviewEnabled ? "开启" : "关闭",
-			content: (
-				<label
-					htmlFor={autoReviewEnabledId}
-					className="flex items-center gap-2 text-[12px] text-text-primary cursor-pointer select-none"
-				>
-					<RadixCheckbox.Root
-						id={autoReviewEnabledId}
-						checked={autoReviewEnabled}
-						onCheckedChange={(checked) => onAutoReviewEnabledChange(checked === true)}
-						className="flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-sm border border-border-bright bg-surface-3 data-[state=checked]:bg-accent data-[state=checked]:border-accent"
-					>
-						<RadixCheckbox.Indicator>
-							<Check size={10} className="text-white" />
-						</RadixCheckbox.Indicator>
-					</RadixCheckbox.Root>
-					Automatically
-				</label>
-			),
-		},
-		{
-			key: "auto_review_mode",
-			label: "收尾方式",
-			summary: autoReviewMode,
-			content: (
-				<NativeSelect
-					size="sm"
-					value={autoReviewMode}
-					onChange={(e) => onAutoReviewModeChange(e.currentTarget.value as TaskAutoReviewMode)}
-					style={{ width: "16ch", maxWidth: "100%" }}
-				>
-					{AUTO_REVIEW_MODE_OPTIONS.map((option) => (
-						<option key={option.value} value={option.value}>
-							{option.label}
-						</option>
-					))}
-				</NativeSelect>
-			),
-		},
-		{
 			key: "project_assignment_analysis",
 			label: "项目归属分析",
 			content: (
@@ -2799,8 +2717,6 @@ export function TaskEditorDialogForm({
 																})
 															: undefined,
 														codexReasoningEffortOverride,
-														autoReviewEnabled,
-														autoReviewMode,
 														branchRef,
 														worktreeMode,
 														agentId,
@@ -2860,6 +2776,7 @@ export function TaskEditorDialogForm({
 												</label>
 
 												<TaskPromptComposer
+													markdown
 													key={`task-prompt-composer-${editorSessionWorkspaceId}-${editingTaskId}-${composerResetKey}`}
 													value={promptDraft}
 													onValueChange={setPromptDraft}
@@ -3052,8 +2969,6 @@ export function TaskEditorDialogForm({
 										{ key: "plan_mode", label: "Plan Mode" },
 										{ key: "conversation_mode", label: "会话模式" },
 										{ key: "permissions", label: "Agent 权限" },
-										{ key: "auto_review_enabled", label: "自动评审" },
-										{ key: "auto_review_mode", label: "收尾方式" },
 										{ key: "relations", label: "关系建模" },
 									]}
 								/>

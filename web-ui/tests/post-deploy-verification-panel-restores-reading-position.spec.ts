@@ -134,9 +134,6 @@ for (const viewport of [
 		test.use({ viewport });
 		test.beforeEach(async ({ page }) => {
 			await page.route("**/api/**", (route) => route.fulfill({ json: { required: false, authenticated: true } }));
-			await page.route("**/src/telemetry/sentry.ts*", (route) =>
-				route.fulfill({ contentType: "text/javascript", body: "export function initializeSentry() {}" }),
-			);
 			await page.route("**/src/App.tsx*", (route) =>
 				route.fulfill({ contentType: "text/javascript", body: panelReadingPositionFixtureApp }),
 			);

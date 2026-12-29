@@ -1,10 +1,12 @@
 import * as Checkbox from "@radix-ui/react-checkbox";
 import { Check, ChevronDown, ChevronUp, CircleHelp, RotateCw, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import {
 	AgentRaisedUserDecisionOptionPreview,
 	AgentRaisedUserDecisionOptionText,
 	AgentRaisedUserDecisionQuestionPrompt,
+	RecordedQuestionOptions,
 } from "@/components/detail-panels/agent-raised-user-decision-question-content";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { AgentBrandIcon, resolveAgentDisplayName } from "@/components/ui/agent-brand-icon";
@@ -16,6 +18,8 @@ import {
 	useFormPrimaryActionSubmitKeyboardShortcut,
 } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
 import type { RuntimeAgentRaisedPendingUserDecision } from "@/runtime/types";
+import { writeTextToSystemClipboardWithInsecureContextFallback as copyText } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
+import { formatManualQuestionAnswer, recordedOptionLabel, recordedQuestionAnswer } from "./manual-question-answer";
 
 // 调用方必须以 workspace + task + decision 作为 key 挂载本组件：草稿选择、展开状态属于「这一次提问」，
 // 换了问题就该从头开始，而不是把上一题勾选的选项 id 带进新题。
@@ -27,6 +31,7 @@ export function AgentRaisedPendingUserDecisionPanel({
 	onDismiss,
 	onReconcileDelivery,
 	onConfirmHandled,
+	onFillAnswer,
 	agentResponseGenerationTurnSequence,
 	isAgentStoppedOnThisQuestionSelectorInLiveTerminal,
 	isQuestionRaisedByEarlierAgentSessionIncarnation,
@@ -39,6 +44,7 @@ export function AgentRaisedPendingUserDecisionPanel({
 	onDismiss: () => Promise<boolean>;
 	onReconcileDelivery?: () => Promise<boolean>;
 	onConfirmHandled?: () => Promise<boolean>;
+	onFillAnswer?: (text: string) => void;
 	agentResponseGenerationTurnSequence: number;
 	// agent 此刻正停在终端里这道题的交互式选择器上：默认在终端作答，面板折叠但可手动展开作答。
 	isAgentStoppedOnThisQuestionSelectorInLiveTerminal: boolean;
@@ -150,7 +156,11 @@ export function AgentRaisedPendingUserDecisionPanel({
 	const headerTitle = answerIsRecordedButNotYetDelivered
 		? decision.answerDeliveryState === "delivery_failed"
 			? "答案已保存，尚未送达 agent"
-			: "答案已保存，送达待确认"
+			: decision.answerDeliveryState === "answer_recorded"
+				? "答案已保存，等待投递"
+				: decision.answerDeliveryState === "delivery_in_progress"
+					? "正在投递，请稍候"
+					: "答案已保存，送达待确认"
 		: isAgentStoppedOnThisQuestionSelectorInLiveTerminal
 			? "Agent 正在终端里等你回答一个问题"
 			: "Agent 有一个尚未回答的问题";
@@ -216,6 +226,7 @@ export function AgentRaisedPendingUserDecisionPanel({
 							onRetryDelivery={() => onAnswer(decision.recordedAnswerQuestionAnswers ?? [])}
 							onReconcileDelivery={onReconcileDelivery}
 							onConfirmHandled={onConfirmHandled}
+							onFillAnswer={isAgentStoppedOnThisQuestionSelectorInLiveTerminal ? undefined : onFillAnswer}
 						/>
 					) : (
 						<>
@@ -295,7 +306,8 @@ export function AgentRaisedPendingUserDecisionPanel({
 										) : null}
 										{questionAnswerDraft?.optionComments?.map((c) => (
 											<p key={c.optionId} className="text-xs text-text-secondary">
-												选项评论 · {question.options.find((o) => o.optionId === c.optionId)?.label}　
+												选项评论 ·{" "}
+												{question.options.find((o) => o.optionId === c.optionId)?.label ?? c.optionId}　
 												{c.text}
 											</p>
 										))}
@@ -376,21 +388,21 @@ function RecordedAnswerAwaitingDelivery({
 	onRetryDelivery,
 	onReconcileDelivery,
 	onConfirmHandled,
+	onFillAnswer,
 }: {
 	decision: RuntimeAgentRaisedPendingUserDecision;
 	isSubmitting: boolean;
 	onRetryDelivery: () => Promise<boolean>;
 	onReconcileDelivery?: () => Promise<boolean>;
 	onConfirmHandled?: () => Promise<boolean>;
+	onFillAnswer?: (text: string) => void;
 }) {
 	return (
 		<div className="space-y-3">
 			{decision.orderedQuestions.map((question, questionIndex) => {
-				const recordedAnswer = decision.recordedAnswerQuestionAnswers?.find(
-					(candidate) => candidate.decisionQuestionId === question.decisionQuestionId,
-				);
-				const selectedLabels = (recordedAnswer?.selectedOptionIds ?? []).map(
-					(optionId) => question.options.find((option) => option.optionId === optionId)?.label ?? optionId,
+				const recordedAnswer = recordedQuestionAnswer(decision, questionIndex);
+				const selectedLabels = (recordedAnswer?.selectedOptionIds ?? []).map((optionId) =>
+					recordedOptionLabel(decision, questionIndex, optionId),
 				);
 				return (
 					<div key={question.decisionQuestionId} className="min-w-0 space-y-1.5">
@@ -399,13 +411,16 @@ function RecordedAnswerAwaitingDelivery({
 							questionIndex={questionIndex}
 							questionCount={decision.orderedQuestions.length}
 						/>
+						<RecordedQuestionOptions question={question} selectedIds={recordedAnswer?.selectedOptionIds ?? []} />
 						<div className="rounded-md bg-surface-2 px-2 py-1.5 text-xs text-text-primary">
 							{selectedLabels.length > 0 ? <div>你的选择：{selectedLabels.join("、")}</div> : null}
-							{recordedAnswer?.optionComments?.map((c) => (
-								<p key={c.optionId}>
-									选项评论 · {question.options.find((o) => o.optionId === c.optionId)?.label}　{c.text}
-								</p>
-							))}
+							{recordedAnswer?.optionComments
+								?.filter((c) => c.text.trim())
+								.map((c) => (
+									<p key={c.optionId}>
+										选项评论 · {recordedOptionLabel(decision, questionIndex, c.optionId)}　{c.text}
+									</p>
+								))}
 							{recordedAnswer?.freeformText ? (
 								<div className="whitespace-pre-wrap">补充说明：{recordedAnswer.freeformText}</div>
 							) : null}
@@ -417,9 +432,48 @@ function RecordedAnswerAwaitingDelivery({
 				);
 			})}
 			<p role="status" className="text-[11px] text-text-secondary">
-				{decision.answerDeliveryState === "delivery_failed" ? "未送达原因：" : "确认进度："}
-				{decision.lastAnswerDeliveryFailureReason ?? "尚无足够的接受证据，可重新核验或确认已在终端处理。"}
+				{decision.answerDeliveryState === "delivery_failed"
+					? "未送达原因：" +
+						(decision.lastAnswerDeliveryFailureReason?.replace(/^Error:\s*/u, "").trim() ||
+							"投递未开始，可重试。")
+					: decision.answerDeliveryState === "delivery_unconfirmed"
+						? "确认进度：" +
+							(decision.lastAnswerDeliveryFailureReason?.replace(/^Error:\s*/u, "").trim() ||
+								"尚无足够的接受证据。") +
+							" 请先检查终端，避免重复发送。"
+						: decision.answerDeliveryState === "delivery_in_progress"
+							? "正在投递，请勿重复发送。"
+							: "可投递已保存的回答。"}
 			</p>
+			<div className="flex flex-wrap items-center gap-2">
+				<Button
+					size="sm"
+					variant="ghost"
+					onClick={async () => {
+						try {
+							await copyText(formatManualQuestionAnswer(decision));
+							toast.success("已复制完整问答。");
+						} catch {
+							toast.error("复制失败，请手动选中问答复制。");
+						}
+					}}
+				>
+					复制完整问答
+				</Button>
+				<Button
+					size="sm"
+					variant="ghost"
+					disabled={!onFillAnswer || isSubmitting || decision.answerDeliveryState === "delivery_in_progress"}
+					onClick={() => {
+						if (decision.answerDeliveryState === "delivery_unconfirmed")
+							toast.warning("请核对终端是否已收到回答，避免重复发送。");
+						onFillAnswer?.(`\n${formatManualQuestionAnswer(decision)}\n`);
+					}}
+				>
+					填入终端
+				</Button>
+				<span className="text-[11px] text-text-secondary">填入后请核对，按回车发送。</span>
+			</div>
 			<div className="flex flex-wrap justify-end gap-2">
 				<Button
 					variant="ghost"

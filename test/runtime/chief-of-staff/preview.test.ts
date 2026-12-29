@@ -6,13 +6,22 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { previewStorage, safeForPreview } from "../../../src/chief-of-staff/board-port";
 import { ConversationService, conversationSchema, submission } from "../../../src/chief-of-staff/conversation";
 import { openPreviewThread, previewModel } from "../../../src/chief-of-staff/native";
-import { type BrowserRecord, collectBrowserRecord } from "../../../src/user-intent-records/browser-records";
+import {
+	type BrowserRecord,
+	browserRecordSchema,
+	collectBrowserRecord,
+} from "../../../src/user-intent-records/browser-records";
 import {
 	answerCurrentDecision,
 	loadDecisionLedger,
 	proposeDecision,
 } from "../../../src/user-intent-records/decision-ledger";
-import { createRecordsStorage, ensureRecordsRoot } from "../../../src/user-intent-records/records-storage";
+import {
+	createRecordsStorage,
+	ensureRecordsRoot,
+	readRecordLines,
+	recordsPaths,
+} from "../../../src/user-intent-records/records-storage";
 import { loadUtteranceIndex, verifyQuoteAgainstUtterance } from "../../../src/user-intent-records/utterance-index";
 
 let root: string;
@@ -462,4 +471,80 @@ it("新提交严格校验证据，存档只取已知字段，等价证据重放�
 		"b",
 	);
 	expect(driver.run).not.toHaveBeenCalled();
+});
+
+it.each([
+	["纯语音", false, cleanHistory],
+	["先键入再语音", false, { ...cleanHistory, edits: 5 }],
+	["语音后手动校对", false, { ...cleanHistory, edits: 7 }],
+	["混入粘贴", true, { ...cleanHistory, pasted: true }],
+	["未知批量文字", true, cleanHistory],
+] as const)("%s 受理后只把定稿交给会话和本人索引", async (_name, mixed, draftHistory) => {
+	const { board, save } = await previewStorage(root);
+	const old = conversationSchema.parse({ v: 6, messages: [], cursor: 0 });
+	const driver = { run: vi.fn(async () => "合成回复") };
+	const service = new ConversationService(board, driver, old, save);
+	const original = "合成识别片段";
+	const input = submission.parse({
+		inputId: randomUUID(),
+		text: "核对样本卡的进展",
+		inputEvidence: "typed",
+		draftHistory,
+		voiceInput: { original, composed: _name === "未知批量文字" },
+	});
+	await service.submit(input, "browser");
+	await vi.waitFor(async () => expect((await service.snapshot(input.inputId)).inputStatus).toBe("completed"));
+	expect(JSON.stringify(driver.run.mock.calls)).not.toContain(original);
+	expect(JSON.stringify(await service.snapshot())).not.toContain(original);
+	await service.close();
+	const restored = await previewStorage(root);
+	expect(restored.state.v).toBe(7);
+	expect(restored.state.voiceOriginals?.[input.inputId]).toBe(original);
+	expect(restored.state.messages[0]).toMatchObject({ composed: true });
+	expect(conversationSchema.safeParse({ ...restored.state, v: 6 }).success).toBe(false);
+	const next = new ConversationService(restored.board, driver, restored.state, restored.save);
+	await next.submit(input, "browser");
+	for (const voiceInput of [
+		undefined,
+		{ original, composed: !input.voiceInput?.composed },
+		{ original: "另一段", composed: false },
+	]) {
+		await expect(next.submit({ ...input, voiceInput }, "browser")).rejects.toThrow("不同");
+	}
+	const read = await loadUtteranceIndex(createRecordsStorage(join(root, "intent")));
+	const [entry] = read.utterances.filter((m) => m.text === input.text);
+	const { records } = await readRecordLines(recordsPaths.browserSubmissions(join(root, "intent")));
+	const saved = records.map((r) => browserRecordSchema.parse(r)).find((r) => r.recordId === input.inputId);
+	expect(saved?.v).toBe(6);
+	expect(browserRecordSchema.safeParse({ ...saved, v: 5 }).success).toBe(false);
+	expect(entry?.inputMethod).toBe("voice");
+	expect(entry?.spans.some((s) => s.kind === "pasted_or_composed")).toBe(mixed);
+	expect(JSON.stringify(read.utterances)).not.toContain(original);
+	await next.close();
+});
+it("普通键入按原有字段写第三版记录", async () => {
+	const { board } = await previewStorage(root);
+	const inputId = randomUUID();
+	await board.record({
+		inputId,
+		browserSessionId: "person",
+		text: "合成键入消息",
+		inputEvidence: "typed",
+		composed: false,
+		draftHistory: cleanHistory,
+		recordedAt: 123,
+		inputStatus: "received",
+	});
+	const { records } = await readRecordLines(recordsPaths.browserSubmissions(join(root, "intent")));
+	const saved = records.map((r) => browserRecordSchema.parse(r)).find((r) => r.recordId === inputId);
+	expect(saved).toEqual({
+		v: 3,
+		instanceId: expect.any(String),
+		recordId: inputId,
+		browserSessionId: "person",
+		recordedAt: 123,
+		channel: "conversation",
+		kind: "message",
+		entries: [{ text: "合成键入消息", composed: false }],
+	});
 });

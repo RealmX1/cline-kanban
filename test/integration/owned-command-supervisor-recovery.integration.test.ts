@@ -14,11 +14,15 @@ import {
 } from "../../src/task-command-execution/task-command-execution-service";
 import {
 	mutateTaskCommandExecutions,
+	readTaskCommandExecutions,
 	taskCommandExecutionArtifactDirectory,
 } from "../../src/task-command-execution/task-command-execution-store";
 import { inspectOwnedCommandSupervisor } from "../../src/task-command-execution/task-command-execution-supervisor";
 
 const isolatedHome = vi.hoisted(() => ({ path: "" }));
+vi.mock("../../src/state/runtime-home-path", () => ({
+	getRuntimeHomePath: () => isolatedHome.path,
+}));
 vi.mock("../../src/state/workspace-state", () => ({
 	getWorkspaceDirectoryPath: (workspaceId: string) => join(isolatedHome.path, workspaceId),
 	getRuntimeHomePath: () => isolatedHome.path,
@@ -30,10 +34,53 @@ beforeEach(async () => {
 });
 afterEach(async () => {
 	const artifacts = process.env.KANBAN_TASK_COMMAND_EXECUTION_TEST_EVIDENCE_DIRECTORY;
-	if (artifacts) {
-		await mkdir(artifacts, { recursive: true });
-		await cp(directory, join(artifacts, basename(directory)), { recursive: true });
+	const errors: unknown[] = [];
+	const records = await readTaskCommandExecutions("workspace").catch((error: unknown) => {
+		errors.push(error);
+		return [];
+	});
+	for (const stored of records) {
+		try {
+			let record = stored;
+			// start 在登记后抛错时，用例可能还没进入自己的 finally。
+			if (stored.revokedAtEpochMs === null) {
+				const { service } = createService();
+				try {
+					record = await service.cancel("workspace", stored);
+				} finally {
+					service.stop();
+				}
+			}
+			// 结果交回和撤销受理后，独立监督器仍可能落末次进度。逐个核实启动代次。
+			for (const launchNonce of [...record.previousLaunchNonces, record.launchNonce]) {
+				// 历史代次也可能在写入启动材料前就已失败。只有当前代次带有明确的启动状态。
+				const mayBeUnstarted =
+					launchNonce !== record.launchNonce ||
+					["registered", "launching", "unknown"].includes(record.launchState);
+				await vi.waitFor(
+					async () => {
+						const state = await inspectOwnedCommandSupervisor({ ...record, launchNonce });
+						if (mayBeUnstarted && state === "not_started") return;
+						expect(state).toBe("exited");
+					},
+					{ timeout: 10_000, interval: 100 },
+				);
+			}
+		} catch (error) {
+			errors.push(error);
+		}
 	}
+	if (artifacts) {
+		try {
+			await mkdir(artifacts, { recursive: true });
+			await cp(directory, join(artifacts, basename(directory)), { recursive: true });
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	// 不能证实写入者已退出时保留现场，让清理错误传给测试框架。
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) throw new AggregateError(errors, `监督器清理或证据归档失败，保留 ${directory}`);
 	await rm(directory, { recursive: true, force: true });
 });
 
@@ -180,6 +227,7 @@ const timer = setInterval(() => {
 				label: "重启接管验证",
 			},
 		});
+		const restarted = createTaskCommandExecutionService(dependencies);
 		try {
 			await vi.waitFor(async () => expect(await inspectOwnedCommandSupervisor(record)).toBe("running"), {
 				timeout: 10_000,
@@ -189,7 +237,6 @@ const timer = setInterval(() => {
 				records: records.map((item) => ({ ...item, custodianRuntimeProcessInstanceId: randomUUID() })),
 				result: undefined,
 			}));
-			const restarted = createTaskCommandExecutionService(dependencies);
 			await vi.waitFor(
 				async () => {
 					await restarted.sweepExecution("workspace", record.executionId);
@@ -201,8 +248,9 @@ const timer = setInterval(() => {
 			expect(record.launchAttemptCount).toBe(1);
 			expect((await readFile(invocationFile, "utf8")).split("\n").filter(Boolean)).toEqual(["once"]);
 			expect(deliver).toHaveBeenCalledTimes(1);
-			restarted.stop();
 		} finally {
+			restarted.stop();
+			service.stop();
 			await service.cancel("workspace", record);
 		}
 	});

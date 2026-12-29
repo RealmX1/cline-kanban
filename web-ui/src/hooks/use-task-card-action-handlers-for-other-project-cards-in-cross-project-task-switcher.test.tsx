@@ -732,7 +732,6 @@ describe("远端项目卡片写动作门控与永久删除确认", () => {
 		"onMoveToValidationTask",
 		"onMoveToReviewTask",
 		"onRestoreFromTrashTask",
-		"onCancelAutomaticTaskAction",
 		"onSaveTitle",
 		"onEditTask",
 		"onRequestPinToTaskPinboard",

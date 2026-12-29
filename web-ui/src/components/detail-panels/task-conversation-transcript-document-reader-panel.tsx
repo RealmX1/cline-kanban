@@ -39,6 +39,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	taskIncarnationCreatedAtEpochMs,
 	nativeTranscriptBindingKey,
 	isVisible = true,
+	answerStreaming = false,
 	scrollContainerRef,
 	offlineOnly = false,
 	offlineBannerTitle,
@@ -55,6 +56,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	taskIncarnationCreatedAtEpochMs?: number | null;
 	nativeTranscriptBindingKey?: string;
 	isVisible?: boolean;
+	answerStreaming?: boolean;
 	scrollContainerRef?: MutableRefObject<HTMLElement | null>;
 	offlineOnly?: boolean;
 	offlineBannerTitle?: string;
@@ -484,6 +486,10 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 					) : null}
 					{timelineSummary.nodes.length > 0 ? (
 						<AgentConversationTimeline
+							voiceSession={taskConversationSessionId}
+							autoReadBlocked={!isVisible}
+							answerStreaming={answerStreaming}
+							manualSpeechOnly={offlineOnly}
 							messages={messages}
 							visibility={visibility}
 							searchQuery={searchQuery}

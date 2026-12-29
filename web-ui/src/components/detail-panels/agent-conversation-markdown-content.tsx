@@ -48,15 +48,42 @@ const markdownComponents: Components = {
  */
 export const AgentConversationMarkdownContent = React.memo(function AgentConversationMarkdownContent({
 	content,
+	promptPreview = false,
 }: {
 	content: string;
+	promptPreview?: boolean;
 }): ReactElement {
 	if (!content.trim()) {
 		return <span className="text-text-secondary" />;
 	}
 	return (
 		<div className="kb-markdown min-w-0">
-			<ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+			<ReactMarkdown
+				remarkPlugins={[remarkGfm]}
+				remarkRehypeOptions={
+					promptPreview
+						? {
+								handlers: {
+									// 伪 HTML 只显示为原文，空白保留在标签块内，不能影响表格和列表。
+									html: (_state, node) => ({
+										type: "element",
+										tagName: "span",
+										properties: { className: ["whitespace-pre-wrap"] },
+										children: [{ type: "text", value: node.value }],
+									}),
+								},
+							}
+						: undefined
+				}
+				components={
+					promptPreview
+						? {
+								...markdownComponents,
+								img: ({ alt }) => <span className="text-text-tertiary">[图片{alt ? ` · ${alt}` : ""}]</span>,
+							}
+						: markdownComponents
+				}
+			>
 				{content}
 			</ReactMarkdown>
 		</div>

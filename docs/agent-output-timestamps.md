@@ -55,7 +55,7 @@
 
 新进程就绪可以刷新本代待命起点，不能制造历史交棒。接管同一活进程保留原待命起点。Agent 继续清待命、保留历史。普通待命默认60分钟，最新全局设置按原锚点更新期限；park 独立期限及 incarnation＋turnSequence 旧定时器保护继续保留。设置与恢复测量见 [会话待命回收时间与恢复耗时](agent-session-user-turn-idle-process-retention-and-resume-latency.md)。
 
-每条具体会话（`main` / `task_collaborator` / `by_the_way` / `former_main`）各自独立记录活动与交棒时间，不得跨会话互写污染，并在 Sessions 面板与卡片 Tooltip 中各自独立展示。任务级的推进时间展示（卡片综合推进药丸）、Viewing System 排序（`Conversation progress` 与 `Recently touched`）及时间窗取景、CLI `task list --all-projects` 与 Spotlight 搜索统一经 `resolveAggregatedTaskConversationActivityObservation` 综合归属该任务卡的全部对话会话；创建时间始终只读 `card.createdAt`，不参与跨会话综合。Cache warm、Running、自动流转、Auto-Review、通知、Checkpoint、呼吸点与空闲回收仍严格按主会话/单会话独立判定。内部 subagent 不直接刷新主活动，主对话收到结果后才推进。
+每条具体会话（`main` / `task_collaborator` / `by_the_way` / `former_main`）各自独立记录活动与交棒时间，不得跨会话互写污染，并在 Sessions 面板与卡片 Tooltip 中各自独立展示。任务级的推进时间展示（卡片综合推进药丸）、Viewing System 排序（`Conversation progress` 与 `Recently touched`）及时间窗取景、CLI `task list --all-projects` 与 Spotlight 搜索统一经 `resolveAggregatedTaskConversationActivityObservation` 综合归属该任务卡的全部对话会话；创建时间始终只读 `card.createdAt`，不参与跨会话综合。Cache warm、Running、自动流转、通知、Checkpoint、呼吸点与空闲回收仍严格按主会话/单会话独立判定。内部 subagent 不直接刷新主活动，主对话收到结果后才推进。
 
 缓存使用专用投影与既有 measured TTL/进程作用域/手动压缩政策；请求代理标估计。Stop、恢复及普通活动不补满 TTL。Cursor 无原生请求遥测时，内容分类只写明确标为估计的缓存参考。通知版本取回合与真实交棒，压缩不单独取消有效通知。
 

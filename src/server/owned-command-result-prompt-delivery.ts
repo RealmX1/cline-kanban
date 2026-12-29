@@ -34,17 +34,90 @@ import {
 	MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
 	settleManagedTaskPromptDelivery,
 } from "../state/managed-task-prompt-delivery-coordinator";
+import { createParsedPersistedJsonFileReadCache } from "../state/parsed-persisted-json-file-read-cache";
 import { findQueuedTaskPromptDeliveryHistoryRecord } from "../state/queued-task-prompt-delivery-history-archive";
-import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
+import {
+	getWorkspaceQueuedTaskPromptDeliveriesPath,
+	readWorkspaceQueuedTaskPromptDeliverySnapshot,
+} from "../state/queued-task-prompt-delivery-store";
 import { getWorkspaceDirectoryPath } from "../state/workspace-state";
 import type { TaskCommandExecutionDependencies } from "../task-command-execution/task-command-execution-service";
 import type { RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
+import type { createRuntimeApi } from "../trpc/runtime-api";
 import {
 	type SendTaskChatMessageAcrossSessionTransportsDependencies,
 	sendTaskChatMessageAcrossSessionTransports,
 } from "../trpc/task-chat-message-send-across-session-transports";
 import { reconcileWorkspaceCodexNativePromptDeliveryAcceptances } from "./codex-native-prompt-delivery-acceptance-reconciliation";
 import { canAttributeLateClaudeInput } from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
+
+export async function resumeOwnedCommandResultSession(
+	api: Pick<
+		ReturnType<typeof createRuntimeApi>,
+		"buildTaskConversationSessionDurableResumeRequest" | "startTaskSession"
+	>,
+	scope: RuntimeTrpcWorkspaceScope,
+	record: Pick<
+		TaskCommandExecutionRecord,
+		"taskId" | "originatingConversationSessionId" | "originatingNativeSessionId"
+	>,
+	summary: RuntimeTaskSessionSummary | null,
+	validate: TaskChatDeliveryWriteValidator,
+) {
+	const identity = summary?.agentNativeConversationSessionIdentity;
+	if (
+		!summary ||
+		summary.taskId !== record.originatingConversationSessionId ||
+		!identity ||
+		identity.nativeSessionId !== record.originatingNativeSessionId
+	)
+		throw new Error("原主会话缺少匹配的原生身份");
+	const request = await api.buildTaskConversationSessionDurableResumeRequest(scope, summary);
+	if (
+		!request?.priorAgentConversationResumption ||
+		request.workspaceTaskId !== record.taskId ||
+		request.agentId !== identity.sourceAgentId
+	)
+		throw new Error("原主会话的恢复配置与原生身份不符");
+	const reason = "task_owned_command_result_delivery_wake";
+	const restored = await api.startTaskSession(
+		scope,
+		{ ...request, priorAgentConversationResumption: { resumptionCause: reason } },
+		() => validate(),
+		undefined,
+		{ kind: "existing_session_resume", reason },
+	);
+	const active = restored.summary;
+	if (
+		!restored.ok ||
+		!active ||
+		active.taskId !== record.originatingConversationSessionId ||
+		active.agentId !== request.agentId ||
+		active.agentNativeConversationSessionIdentity?.sourceAgentId !== request.agentId ||
+		active.agentNativeConversationSessionIdentity?.nativeSessionId !== record.originatingNativeSessionId
+	)
+		throw new Error("原主会话尚未通过持久恢复入口恢复到同一原生身份");
+	return active;
+}
+
+// 只读恢复指纹共用解析结果；实际对账及投递仍从原件读取。
+const queueObservations =
+	createParsedPersistedJsonFileReadCache<Awaited<ReturnType<typeof readWorkspaceQueuedTaskPromptDeliverySnapshot>>>();
+const ledgerObservations = createParsedPersistedJsonFileReadCache<TaskMessageInjectionRecord[]>();
+
+export async function observeOwnedCommandResultSubmission(record: TaskCommandExecutionRecord, resultId: string) {
+	const queue = await queueObservations.read(getWorkspaceQueuedTaskPromptDeliveriesPath(record.workspaceId), () =>
+		readWorkspaceQueuedTaskPromptDeliverySnapshot(record.workspaceId),
+	);
+	const ledgerPath = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(record.workspaceId));
+	const ledger = await ledgerObservations.read(ledgerPath, () => readTaskMessageInjectionLedger(ledgerPath));
+	return {
+		managed: queue.entriesByTaskId[record.originatingConversationSessionId]?.find(
+			(entry) => entry.queueEntryId === resultId,
+		),
+		entry: findTaskMessageInjectionRecord(ledger, record.taskId, resultId),
+	};
+}
 
 export async function deliverOwnedCommandResultToActiveSession(input: {
 	record: TaskCommandExecutionRecord;
@@ -168,7 +241,7 @@ export async function readOwnedCommandResultReadinessTimeoutObservedAtEpochMs(
 	if (!record.resultDelivery) return null;
 	const ledgerPath = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(record.workspaceId));
 	const entry = findTaskMessageInjectionRecord(
-		await readTaskMessageInjectionLedger(ledgerPath),
+		await ledgerObservations.read(ledgerPath, () => readTaskMessageInjectionLedger(ledgerPath)),
 		record.taskId,
 		record.resultDelivery.resultId,
 	);

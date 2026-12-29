@@ -59,7 +59,6 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 	onMoveToReviewTask: (taskId: string) => void;
 	onRestoreFromTrashTask: (taskId: string) => void;
 	onDeleteTask: (taskId: string) => void;
-	onCancelAutomaticTaskAction: (taskId: string) => void;
 	onSaveTitle: (taskId: string, title: string) => void;
 	onEditTask: (card: BoardCard) => void;
 	onRequestPinToTaskPinboard: (taskId: string) => void;
@@ -88,7 +87,6 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 		onMoveToReviewTask,
 		onRestoreFromTrashTask,
 		onDeleteTask,
-		onCancelAutomaticTaskAction,
 		onSaveTitle,
 		onEditTask,
 		onRequestPinToTaskPinboard,
@@ -175,7 +173,6 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 					onMoveToReviewTask,
 					onRestoreFromTrashTask,
 					onDeleteTask,
-					onCancelAutomaticTaskAction,
 					onSaveTitle,
 					onEditTask,
 					onRequestPinToTaskPinboard,
@@ -200,7 +197,6 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 			handleCardSelect,
 			moveToReviewLoadingById,
 			moveToTrashLoadingById,
-			onCancelAutomaticTaskAction,
 			onDeleteTask,
 			onEditTask,
 			onMoveToReviewTask,

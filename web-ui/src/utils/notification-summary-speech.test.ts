@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { cancelSpeech } from "@/voice/speech";
 import { notificationIntelligenceSettingsSchema } from "../../../src/core/notification-intelligence-settings-contract";
 import {
 	BROWSER_NOTIFICATION_SPEECH_LEAD_IN_TO_BODY_PAUSE_MILLISECONDS,
@@ -112,4 +113,27 @@ describe("通知语音播放器", () => {
 			BROWSER_NOTIFICATION_SPEECH_LEAD_IN_TO_BODY_PAUSE_MILLISECONDS,
 		);
 	});
+});
+
+it("录音打断通知先导和正文之间的停顿，不再播放正文或请求回退提示音", async () => {
+	vi.useFakeTimers();
+	const speak = vi.fn((u: SpeechSynthesisUtterance) => u.onend?.call(u, {} as SpeechSynthesisEvent));
+	vi.stubGlobal("speechSynthesis", { getVoices: () => [], speak, cancel: vi.fn() });
+	vi.stubGlobal("SpeechSynthesisUtterance", class {});
+	try {
+		const pending = playNotificationSummarySpeech({
+			settings: notificationIntelligenceSettingsSchema.parse({}),
+			text: "一段",
+			announcementScript: { leadInText: "先导", bodyText: "正文" },
+			preview: true,
+		});
+		await vi.advanceTimersByTimeAsync(30);
+		cancelSpeech();
+		await vi.advanceTimersByTimeAsync(2000);
+		await pending;
+		expect(speak).toHaveBeenCalledTimes(1);
+	} finally {
+		vi.unstubAllGlobals();
+		vi.useRealTimers();
+	}
 });

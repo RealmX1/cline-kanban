@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createDefaultAcpSummary } from "../../../src/acp-client-session/acp-session-state";
 import {
 	advanceAgentWorkProgress,
+	findCurrentAgentWorkProgress,
 	preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot,
 	projectLegacyWorkPhaseGoalIntoExistingProgress,
 	resolveAgentWorkProgressEntriesForDisplay,
@@ -11,7 +12,51 @@ import {
 	runtimeTaskSessionSummarySchema,
 } from "../../../src/core/api-contract";
 
+import { resolveProgressRequest } from "../../../src/trpc/agent-work-progress-request";
+
 describe("会话进展增量记录", () => {
+	it("省略 ID 时按所属会话和请求稳定重放，重放旧请求仍能区分当前条目", () => {
+		const summary = createDefaultAcpSummary("task-1", "omp");
+		const task = { id: "task-1", createdAt: 42 };
+		const input = runtimeRecordCurrentTaskProgressRequestSchema.parse({ progressText: "  实施  " });
+		const first = resolveProgressRequest(input, task, summary);
+		const entries = advanceAgentWorkProgress(summary, first.request, first.fingerprint, 10);
+		const next = resolveProgressRequest(
+			{
+				...input,
+				previousProgressEntryId: first.request.progressEntryId,
+				previousProgressEntryOutcome: "completed",
+			},
+			task,
+			summary,
+		);
+		const updated = {
+			...summary,
+			agentWorkProgressEntries: advanceAgentWorkProgress(
+				{ ...summary, agentWorkProgressEntries: entries },
+				next.request,
+				next.fingerprint,
+				20,
+			),
+		};
+		const retry = resolveProgressRequest({ progressText: "实施" }, task, updated);
+		expect(retry).toEqual(first);
+		expect(advanceAgentWorkProgress(updated, retry.request, retry.fingerprint, 30)).toBe(
+			updated.agentWorkProgressEntries,
+		);
+		expect(findCurrentAgentWorkProgress(updated)?.progressEntryId).toBe(next.request.progressEntryId);
+		expect(next.request.progressEntryId).not.toBe(first.request.progressEntryId);
+		expect(resolveProgressRequest(input, task, { ...summary, taskId: "peer" }).request.progressEntryId).not.toBe(
+			first.request.progressEntryId,
+		);
+		expect(resolveProgressRequest(input, { ...task, createdAt: 43 }, summary).request.progressEntryId).not.toBe(
+			first.request.progressEntryId,
+		);
+		expect(
+			resolveProgressRequest({ ...input, progressEntryId: "explicit" }, task, summary).request.progressEntryId,
+		).toBe("explicit");
+	});
+
 	it("过期快照不能删除轨迹或撤销已确认结果，同一会话新输入后仍可完成上一条", () => {
 		const summary = createDefaultAcpSummary("task-1", "omp");
 		const first = advanceAgentWorkProgress(summary, { progressEntryId: "first", progressText: "实现" }, "first", 100);

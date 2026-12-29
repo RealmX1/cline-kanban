@@ -163,6 +163,7 @@ export async function registerManagedTaskPromptDeliveryBeforeDispatch(
 				taskId: input.taskId,
 				workspaceTaskId: input.workspaceTaskId ?? input.taskId,
 				text: input.text,
+				...(input.origin.voiceInput ? { voiceInput: input.origin.voiceInput } : {}),
 				deliverTogetherWithNextQueuedEntry: false,
 				sourcePromptLibraryEntryId: null,
 				sourcePromptLibraryEntryTextSha256: null,

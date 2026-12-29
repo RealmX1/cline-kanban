@@ -147,6 +147,8 @@ Dogfood launcher behavior:
 
 The global CLI link workflow (`npm run link`, verifying with `which kanban` / `kanban --version`, rebuilding after code changes, re-linking when switching worktrees, and `npm run unlink`) is documented in [`installation.md`](installation.md).
 
+For a source checkout or a CLI linked to it, use the [local deployment workflow](docs/local-redeployment-standard-entry-and-offline-recovery.md) to update. `kanban update` exits with a nonzero status before checking the registry or installing a package. Recognized global installations keep their package manager's update command.
+
 See [retired sidebar sessions](docs/home-agent-retirement.md) for historical compatibility and execution boundaries.
 
 ## Scripts
@@ -261,6 +263,12 @@ Important behavior details:
 For a full technical breakdown, see:
 
 - `.plan/docs/runtime-hooks-architecture.md`
+
+## Error handling and terminal clipboard
+
+The runtime and web UI do not report errors to Sentry. CLI failures go to stderr. If the UI fails to render, the local error page offers **Try again** and **Reload page**. Builds generate source maps locally without uploading them to Sentry.
+
+The terminal answers OSC 52 clipboard queries with empty text. Selection copies can still write to the system clipboard when the browser allows it. User-initiated paste is unchanged.
 
 ## PostHog telemetry config
 

@@ -13,6 +13,7 @@ import type {
 	RuntimeInProgressTaskDetail,
 	RuntimeLastConversationProgressObservation,
 	RuntimeLastMainAgentConversationModelRequestDispatchObservation,
+	RuntimeTaskInterruption,
 	RuntimeTaskSessionLiveness,
 	RuntimeTaskSessionSummary,
 	RuntimeTaskSessionTurnOwner,
@@ -26,6 +27,7 @@ import {
 	isParkedAwaitingDispatchedBackgroundWork,
 	resolveSessionFacets,
 } from "./session-activity";
+import { resolveTaskInterruption } from "./task-interruption";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
 // 跨项目视图（in_progress 明细、跨项目切换面板的条目）需要的**会话事实最小子集**。
@@ -57,6 +59,7 @@ export interface TaskSessionFactsForCrossProjectTaskViews {
 	liveness: RuntimeTaskSessionLiveness;
 	userTurnKind: RuntimeTaskSessionUserTurnKind;
 	agentTurnFailureType?: string;
+	interruption?: RuntimeTaskInterruption;
 	isParkedAwaitingDispatchedBackgroundWork: boolean;
 	activeBackgroundWork?: RuntimeActiveBackgroundWorkSummary | null;
 	stoppedMainTurnOwnedCommandExecutionIds?: readonly string[];
@@ -132,6 +135,7 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 		turnOwner: facets.turnOwner,
 		liveness: facets.liveness,
 		userTurnKind: facets.userTurnKind,
+		interruption: resolveTaskInterruption(summary),
 		...(summary.agentTurnFailureReportedByHarness
 			? { agentTurnFailureType: summary.agentTurnFailureReportedByHarness.failureType }
 			: {}),

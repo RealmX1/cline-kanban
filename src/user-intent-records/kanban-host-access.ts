@@ -37,7 +37,6 @@ import {
 	readTaskMessageInjectionLedger,
 	type TaskMessageInjectionRecord,
 } from "../core/task-message-injection-ledger";
-import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
 import { readDailyWorkProgressStatisticsStore } from "../daily-work-progress-statistics/daily-work-progress-statistics-store";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
@@ -83,22 +82,16 @@ import {
 	type ParsedUserInput,
 } from "./utterance-collection";
 import { sha256Hex } from "./utterance-index";
+import { AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES, deviceScopeForUtterances } from "./utterance-scope";
 import {
 	hasCodexPlanApprovalEvidence,
 	markClaudeDraftReplacements,
 	verifiedAntigravityInput,
 } from "./utterance-source-evidence";
 
-/** 已核对原生转录和消息来源的会话类型。 */
-export const AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES: readonly string[] = ["claude", "codex", "antigravity"];
-
+export { AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES };
 export async function utteranceDeviceScope() {
-	const { localKanbanInstance, displayNameByPersistentKanbanInstanceId } =
-		await readKanbanInstanceIdentitiesForRelationPresentation();
-	const otherDevices = [...displayNameByPersistentKanbanInstanceId].flatMap(([id, name]) =>
-		id === localKanbanInstance?.persistentKanbanInstanceId ? [] : [name],
-	);
-	return { localDevice: localKanbanInstance?.displayName || hostname() || "this-device", otherDevices };
+	return deviceScopeForUtterances(await readKanbanInstanceIdentitiesForRelationPresentation());
 }
 
 async function verifiedAntigravityPath(session: HostSession) {
@@ -186,6 +179,7 @@ function toHostDeliveryRecord(entry: QueuedTaskPromptDeliveryEntry): HostDeliver
 		messageType: toMessageType(metadata.messageType),
 		sourceLabel: metadata.sourceLabel,
 		text: entry.text,
+		...(entry.voiceInput ? { voice: true, voiceComposed: entry.voiceInput.composed } : {}),
 		registeredAt: toIso(entry.enqueuedAt),
 	};
 }
@@ -419,7 +413,7 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 						taskId: card.id,
 						taskCreatedAt: card.createdAt,
 						inplace: card.worktreeMode === "inplace",
-						initialPrompt: buildTaskSessionStartRequestFromBoardCard(card).prompt,
+						initialPrompt: card.prompt.trim(),
 						fromIndependentTaskDraft: !!card.independentTaskCreationProvenance,
 						columnId: column.id,
 						isShelved: card.taskShelvingState?.isShelved === true,
@@ -660,7 +654,11 @@ export async function collectCockpitRecord(
 				![action.point.x, action.point.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 1))
 		)
 			return "invalid";
-		entries.push({ text: action.text, composed: true });
+		entries.push(
+			action.voiceInput
+				? { text: action.text, voice: true, composed: action.voiceInput.composed }
+				: { text: action.text, composed: true },
+		);
 	} else {
 		if (!answers.length || action.orderedQuestionAnswers.length !== answers.length) return "invalid";
 		for (const [index, question] of answers.entries()) {

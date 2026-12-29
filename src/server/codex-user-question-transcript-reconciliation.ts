@@ -3,6 +3,7 @@ import { recoverCodexUserQuestionsForPendingAndHistoryWithFileChangeCache } from
 import {
 	buildCodexUserQuestionTranscriptHistoryEntries,
 	recoverCodexUserQuestionsFromKnownConversation,
+	resolveVerifiedExecAnswer,
 } from "../agent-session-history/codex-user-question-transcript-recovery";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import type { CodexReplacedQuestionSelectorEvidence } from "../core/codex-native-direct-input-readiness";
@@ -32,19 +33,20 @@ export async function readCodexReplacedQuestionSelectorEvidence(
 	const transcriptPath = identity.transcriptPath;
 	const before = await stat(transcriptPath, { bigint: true }).catch(() => null);
 	if (!before) return null;
-	const recovered = await recoverCodexUserQuestionsFromKnownConversation({
-		sessionId: identity.nativeSessionId,
-		transcriptPath,
-		homeDirectoryPath: summary.codexConversationStorageHomeDirectoryPath,
-	});
-	const latest = recovered.exchanges.at(-1);
-	if (recovered.coverage !== "complete" || !latest || latest.askedAt >= startedAt) return null;
 	const records = (await readAgentRaisedPendingUserDecisions(workspaceId)).filter(
 		(record) =>
 			record.taskId === summary.taskId &&
 			record.agentId === "codex" &&
 			record.decisionKind === "ordinary_user_question",
 	);
+	const recovered = await recoverCodexUserQuestionsFromKnownConversation({
+		questionHooks: { taskId: summary.taskId, records },
+		sessionId: identity.nativeSessionId,
+		transcriptPath,
+		homeDirectoryPath: summary.codexConversationStorageHomeDirectoryPath,
+	});
+	const latest = recovered.exchanges.at(-1);
+	if (recovered.coverage !== "complete" || !latest || latest.askedAt >= startedAt) return null;
 	if (
 		records.some(
 			(record) =>
@@ -89,6 +91,45 @@ export async function reconcileCodexUserQuestionTranscriptForTask(input: {
 	});
 	const latest = recovered.exchanges.at(-1);
 	const existing = await readAgentRaisedPendingUserDecisions(input.workspaceId);
+	if (!isHomeAgentSessionId(input.taskId) && recovered.coverage === "complete" && recovered.verifiedExecAnswers) {
+		const prefix = `${input.taskId}:${input.sessionId}:`;
+		for (const d of existing) {
+			if (
+				d.taskId !== input.taskId ||
+				d.agentId !== "codex" ||
+				d.sourceHarnessSignal !== "codex:request_user_input" ||
+				!d.decisionId.startsWith(`${prefix}exec-`) ||
+				d.nativeConversationSessionId !== input.sessionId ||
+				!d.orderedQuestions?.length ||
+				d.answerDeliveryState === "delivered" ||
+				d.answerHandledConfirmation
+			)
+				continue;
+			const callId = d.decisionId.slice(prefix.length);
+			const verified = resolveVerifiedExecAnswer(recovered.verifiedExecAnswers, {
+				callId,
+				askedAt: d.askedAt,
+				resolution: null,
+				resolvedAt: null,
+				payload: {
+					nativeConversationSessionId: input.sessionId,
+					decisionSourceId: `${input.sessionId}:${callId}`,
+					questionMarkdown: d.questionMarkdown,
+					options: d.options,
+					allowsFreeformAnswer: d.allowsFreeformAnswer,
+					multiSelect: false,
+					orderedQuestions: d.orderedQuestions,
+				},
+			});
+			if (verified?.resolution?.resolutionKind === "answered_in_agent_terminal")
+				await resolveAgentRaisedUserQuestionFromAgentTerminal(input.workspaceId, {
+					taskId: input.taskId,
+					resolution: verified.resolution,
+					resolvedAt: verified.resolvedAt ?? d.askedAt,
+					allowSupersededCodexAnswerRecoveryFromTranscript: true,
+				});
+		}
+	}
 	const sourceIdForExchange = (exchange: (typeof recovered.exchanges)[number]): string =>
 		existing.some(
 			(record) =>

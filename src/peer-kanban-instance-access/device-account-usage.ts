@@ -105,7 +105,7 @@ async function queryPeers<T>(
 				generation === store.currentPurgeGenerationOfPeer(instanceId) &&
 				configuration === getPeerKanbanInstanceConfigurationGeneration(instanceId);
 			const result = (status: Peer["status"], data: T | null = null) => ({
-				peer: { instanceId, grantId: record.grantId, status },
+				peer: { instanceId, displayName: record.displayName, grantId: record.grantId, status },
 				data,
 			});
 			try {
@@ -140,12 +140,11 @@ async function queryPeers<T>(
 
 export async function getDeviceUsageOverview(
 	readLocal: () => Promise<DeviceAccountUsage[]>,
+	sampleOnDemand = true,
 ): Promise<DeviceUsageOverview> {
 	const [local, rows] = await Promise.all([
 		readLocal(),
-		queryPeers(async (client) =>
-			localDeviceUsageSchema.parse(await client.readLocal.query({ sampleOnDemand: true })),
-		),
+		queryPeers(async (client) => localDeviceUsageSchema.parse(await client.readLocal.query({ sampleOnDemand }))),
 	]);
 	return {
 		local,

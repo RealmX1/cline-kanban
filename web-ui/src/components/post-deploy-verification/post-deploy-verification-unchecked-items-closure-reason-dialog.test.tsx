@@ -99,6 +99,13 @@ function findButtonByText(text: string): HTMLButtonElement {
 }
 
 describe("PostDeployVerificationUncheckedItemsClosureReasonDialog", () => {
+	it("空清单直接允许结案，不预告通过", () => {
+		renderDialog({ taskEntries: [taskEntry("empty", [], { hasEmptyChecklist: true })] });
+		expect(document.body.textContent).toContain("无核对项");
+		expect(document.body.textContent).not.toMatch(/已全勾|将按「通过」结案/u);
+		expect(findButtonByText("确认结案").disabled).toBe(false);
+	});
+
 	it("每个未勾项都选了原因才能确认，确认时按任务交出结案请求", () => {
 		const onConfirmClosureRequestsBySelectedTaskId =
 			vi.fn<

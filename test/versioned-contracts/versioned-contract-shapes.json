@@ -13,9 +13,8 @@
 		"shapeSha256": "762d4ccd7e41ad8f3a52d121a1d5e48085f408aad582139ada893c13eedf7456"
 	},
 	"src/chair/local.ts#LOCAL_DELEGATION_SCHEMA_VERSION": {
-		"version": 1,
-		"shapeSha256": "e7550293a1011c134eb8f73182564101e9b2c34ad3d06c05dda24dc44bfe83b2",
-		"compatibleChangeReason": "未发布的隔离演练库，冻结全体卡的版本以核对重新绑定。"
+		"version": 3,
+		"shapeSha256": "2d21ab00f1975a930b8588cb0c6a660e025c163d66eab934a495042cb1e506c5"
 	},
 	"src/chair/protocol.ts#CHAIR_SCHEMA_VERSION": {
 		"version": 2,
@@ -31,8 +30,8 @@
 		"shapeSha256": "bd75b0055b0a46c66744ce8b25a2f3e15d36ea8f24eaf9198db25c4394ac3d9c"
 	},
 	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
-		"version": 3,
-		"shapeSha256": "57c8c3c2b0f6436931736aec3b0a08fa8f18b24f863bb685959c51c7309f1401"
+		"version": 7,
+		"shapeSha256": "7cdbe0cc915d290092ec5f3d1f0073c8489f4639d2bdc3cf6938bdebac422617"
 	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,
@@ -40,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "cb7b0d72f65c1387b5305be01905f2c115f3e4732a7733f973d0216f978e2141",
-		"compatibleChangeReason": "握手中的 supportsTaskTopics、supportsTaskEvidenceSearch、supportsTaskEvidenceFilter、supportsCockpit 与 fileExchangeCapabilities 均可选，旧端忽略新增字段。检索请求中的卡号筛选和响应中的索引进度均可省略。仅向协议兼容、授权且明确通告相应能力的设备发起请求。缺能力时标明未覆盖，旧端仍可普通检索。驾驶舱和文件交换缺能力时提示升级。文件元数据、回执和只读查询仅供新通道使用。旧设置及握手缺少 acceptsPeerFileTransfers 时按关闭处理，推送还需 operate 授权与接收端显式开启。"
+		"shapeSha256": "0ba21d4354744f851939bf6f1e87a580a351953ba4046bed7c221fe337bb88e2",
+		"compatibleChangeReason": "握手和项目目录只增加可选的 supportsTaskInterruptionDetails。旧端忽略新增字段，新客户端仅在对端明确声明能力后才查询本轮中断详情，缺少能力时只展示已有摘要。原有读写权限和 v1 消息结构继续兼容。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
@@ -124,8 +123,8 @@
 	},
 	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
 		"version": 4,
-		"shapeSha256": "d73c9b82861d32d6d96c6c753396b3f0cf4602765050fa9250e34ea8db4e6375",
-		"compatibleChangeReason": "本人证据可选记录打开设备，旧读取器忽略该字段。所属、原生答案、请求去重和投递判据均未变化。"
+		"shapeSha256": "ad77691463aec8db05de2be88f0c04beec480e22364edf087d983e4a7a200748",
+		"compatibleChangeReason": "仅为驾驶舱评论新增本机可选语音来源。待答问题与答案存储无变化，跨设备仍只发送既有评论字段。"
 	},
 	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
 		"version": 1,
@@ -141,8 +140,8 @@
 	},
 	"src/state/queued-task-prompt-delivery-history-archive.ts#QUEUED_TASK_PROMPT_DELIVERY_HISTORY_RECORD_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "090491e20405423fa90b80aec339952b267e740c633c42e9f15cc5933ea0d9aa",
-		"compatibleChangeReason": "排队条目新增可选字段 agentTurnFailureHoldReleasedByUserAtEpochMs（用户手动放行暂扣消息的时刻）。旧版 z.object 忽略它，新版缺省按未放行处理，历史记录只读展示不受影响。"
+		"shapeSha256": "527857c00495fcd4276219705294a7d1877281398f0e73481672d84a4820add3",
+		"compatibleChangeReason": "入队条目仅增加可选的语音原文和拼接标记，旧端忽略新增字段，既有条目缺省值及定稿投递语义不变。"
 	},
 	"src/state/workspace-state.ts#INDEX_VERSION": {
 		"version": 1,
@@ -158,13 +157,13 @@
 		"compatibleChangeReason": "新增可选字段 establishedProgressInThisIncarnation，旧版读取时忽略、重写时省略，新版缺省按无可信进展处理，接管会话不会自动重启。"
 	},
 	"src/user-intent-records/browser-records.ts#BROWSER_UTTERANCE_SCHEMA_VERSION": {
-		"version": 4,
-		"shapeSha256": "194d2c29a33a9dddc3dd45da4860ec93a9e835c4e0fa8b2c8c8cff51521c13aa"
+		"version": 6,
+		"shapeSha256": "3e3ef5bff4ff0a107d1ed6a64bcb6ff0fbea43c1ebdee264f1f03418cd4bb09c"
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "ff1d4fc3a9b82f3a8af6058d2b6a0cd2c9a8df487de34a977022f7be44a765ea",
-		"compatibleChangeReason": "原话投影可选记录打开设备、计划选择和旧稿替换目标，收录进度可选记录分片清单和来源不明计数。旧记录可省略这些字段，原设备和去重键不变。浏览器追加记录独立版本，沿用本人证据核验。"
+		"shapeSha256": "58bf8de92b2a576814e4e4515e14f97b5338f8efeb3fa5cc162a45e5472e9222",
+		"compatibleChangeReason": "原话索引仅增加可选语音输入方式，旧读取器忽略，分类版本 10 重新计算来源。浏览器提交的独立版本已升级并兼容旧版。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 2,

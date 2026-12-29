@@ -9,6 +9,7 @@ import {
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "../../../src/deployment/local-deployment-target-stage-recovery-budget";
+import { matchesRecoveryRequest } from "../../../src/deployment/local-redeployment-cancelled-quality-failure";
 import * as preparation from "../../../src/deployment/local-redeployment-preparation";
 import {
 	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
@@ -21,6 +22,7 @@ import {
 import {
 	observeLocalRedeploymentRepairValidationEligibility,
 	prepareLocalRedeploymentRepairContinuation,
+	readFailedAutomaticTrain,
 } from "../../../src/deployment/local-redeployment-repair-continuation";
 import {
 	LocalRedeploymentFullValidationFailure,
@@ -37,6 +39,7 @@ import {
 	mainlineTrainStageNameSchema,
 	writeMainlineTrainRunRecord,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import { utteranceRecordSchema } from "../../../src/user-intent-records/utterance-index";
 import { writePackagedBrowserAcceptanceReceipt } from "../../../src/validation-cache/packaged-browser-acceptance-receipt-store";
 import {
 	computeValidationRuntimeEnvironment,
@@ -45,7 +48,7 @@ import {
 } from "../../../src/validation-cache/shared-validation-receipt-store";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
-async function createFailedDeploymentFixture(options?: { symlinkDistribution?: boolean }) {
+async function createFailedDeploymentFixture(options?: { symlinkDistribution?: boolean; automatic?: boolean }) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	onTestFinished(fixture.cleanup);
 	const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "deployment-source" });
@@ -87,7 +90,12 @@ async function createFailedDeploymentFixture(options?: { symlinkDistribution?: b
 				runtimePort: 39884,
 			},
 			serviceLaunch: { command: [process.execPath] },
-			authorization: { sourceReference: "test:isolated-repair", userRequestQuote: "仅隔离部署修复回归" },
+			authorization: {
+				sourceReference: options?.automatic
+					? "kanban.crossDeviceSync.autoDeployAuthorizationQuote"
+					: "test:isolated-repair",
+				userRequestQuote: "仅隔离部署修复回归",
+			},
 		},
 		executor,
 	);
@@ -118,10 +126,63 @@ async function createFailedDeploymentFixture(options?: { symlinkDistribution?: b
 }
 
 describe("部署修复分支接续", () => {
+	it("跨任务恢复须核实失败后本卡主会话的本人原话，拒绝转投、撤回与错代", async () => {
+		const { frozen } = await createFailedDeploymentFixture();
+		const { request } = frozen;
+		const owner = {
+			taskIncarnationCreatedAtEpochMs: 1,
+			conversationSessionId: request.taskId,
+			nativeSessionId: randomUUID(),
+			runtimeSessionIncarnationId: randomUUID(),
+			worktreeIdentity: { realPath: request.originatingTaskWorktreePath, device: 1, inode: 1, createdAtEpochMs: 1 },
+		};
+		const text = request.authorization.userRequestQuote;
+		const message = utteranceRecordSchema.parse({
+			v: 1,
+			recordType: "utterance",
+			utteranceId: request.authorization.sourceReference,
+			device: "fixture",
+			agent: "codex",
+			nativeSessionId: owner.nativeSessionId,
+			messageId: "message",
+			dedupKey: "key",
+			utteredAt: new Date(2000).toISOString(),
+			kind: "typed",
+			channel: "kanban_task_creation",
+			text,
+			textSha256: localRedeploymentSha256(text),
+			spans: [],
+			question: null,
+			kanbanTask: {
+				workspaceId: request.workspaceId,
+				taskId: request.taskId,
+				taskCreatedAt: 1,
+				conversationSessionId: request.taskId,
+			},
+			transcript: { path: "fixture", startLine: 1 },
+			redactionPolicyVersion: "1",
+			classifierVersion: 1,
+			collectedAt: new Date().toISOString(),
+		});
+		const current = { ...frozen, owner };
+		expect(matchesRecoveryRequest(current, message, 1000)).toBe(true);
+		expect(matchesRecoveryRequest(current, message, 2000)).toBe(false);
+		expect(matchesRecoveryRequest(current, { ...message, channel: "kanban_page_message" }, 1000)).toBe(true);
+		expect(
+			matchesRecoveryRequest(
+				current,
+				{ ...message, spans: [{ kind: "program_delivered", start: 0, end: 1 }] },
+				1000,
+			),
+		).toBe(false);
+		expect(matchesRecoveryRequest(current, { ...message, supersededBy: "later" }, 1000)).toBe(false);
+		expect(matchesRecoveryRequest(current, { ...message, nativeSessionId: randomUUID() }, 1000)).toBe(false);
+		expect(matchesRecoveryRequest(current, { ...message, kanbanTask: null }, 1000)).toBe(false);
+	});
 	it.each(["root-tests", "typecheck", "packaged-browser-acceptance"] as const)(
 		"完整前验 %s 先于源码报告失败，绑定原件且只解锁一次修复验证",
 		async (failedStage) => {
-			const f = await createFailedDeploymentFixture();
+			const f = await createFailedDeploymentFixture({ automatic: true });
 			const parent = await realpath(f.parent);
 			const directory = join(await realpath(f.fixture.fixtureRootDirectoryPath), "train-repair");
 			const { request, requestSha256 } = f.frozen;
@@ -244,8 +305,27 @@ describe("部署修复分支接续", () => {
 			await expect(prepare()).rejects.toThrow("列车失败阶段");
 			Object.assign(primary, initial);
 			record.receiptPaths = savedPaths;
+			await storeRun();
+			const automatic = () => readFailedAutomaticTrain(parent, f.frozen, originalErrorReference);
+			if (failedStage === "root-tests") {
+				await expect(automatic()).resolves.toMatchObject({ suite: "root-tests", treeOid, finishedAtEpochMs: 2000 });
+				await expect(
+					readFailedAutomaticTrain(
+						parent,
+						{
+							...f.frozen,
+							request: { ...request, authorization: { ...request.authorization, sourceReference: "manual" } },
+						},
+						originalErrorReference,
+					),
+				).resolves.toBeNull();
+			} else {
+				await expect(automatic()).resolves.toBeNull();
+			}
 			if (failedStage === "root-tests") {
 				record.stages.push({ ...initial, receiptPath: null, durationMs: 0, errorSummary: "整轮列车内容指纹漂移" });
+				await storeRun();
+				await expect(automatic()).resolves.toBeNull();
 			}
 			if (failedStage === "typecheck") {
 				const digest = "1".repeat(64);

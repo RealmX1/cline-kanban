@@ -1,5 +1,7 @@
 // 把一条草稿消息交给所属实例，并按投递标识查询它的真实结果。只翻译现有接口的答复，不保存状态。
+
 import type { TaskMessageDraftKey } from "@runtime-contract";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
 	fetchTaskPromptDeliveryHistory,
 	fetchTaskPromptDeliveryQueue,
@@ -18,6 +20,7 @@ import {
 	isQueuedTaskPromptDeliveryProjectionStoreOwnedByWorkspace,
 	observeQueuedTaskPromptDeliveryProjectionWrites,
 } from "@/stores/queued-task-prompt-delivery-projection-store";
+import type { VoiceSource } from "@/voice/source";
 
 // 唤醒被回收的会话要等 agent 进程起来，比普通请求慢得多。
 const SEND_REQUEST_TIMEOUT_MS = 90_000;
@@ -30,6 +33,7 @@ const MAXIMUM_HISTORY_PAGES = 5;
 const CLOCK_DIFFERENCE_ALLOWANCE_MS = 60 * 60_000;
 
 export interface TaskMessageDeliveryRequest {
+	voiceInput?: VoiceSource;
 	key: TaskMessageDraftKey;
 	deliveryRequestId: string;
 	text: string;
@@ -158,6 +162,15 @@ async function sendImmediately(request: TaskMessageDeliveryRequest): Promise<Tas
 			{
 				taskId: key.conversationSessionId,
 				targetTaskConversationSessionId: key.conversationSessionId,
+				...(request.voiceInput && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(key.workspaceId)
+					? {
+							deliveryOrigin: {
+								messageType: "human_message" as const,
+								sourceLabel: "语音",
+								voiceInput: request.voiceInput,
+							},
+						}
+					: {}),
 				text,
 				deliveryRequestId,
 			},
@@ -207,6 +220,7 @@ async function enqueueAfterAgentTurn(request: TaskMessageDeliveryRequest): Promi
 				kind: "enqueue_prompt_for_delivery_after_current_turn",
 				taskId: key.conversationSessionId,
 				queueEntryId: deliveryRequestId,
+				...(request.voiceInput ? { voiceInput: request.voiceInput } : {}),
 				text,
 				workspaceTaskId: key.taskId,
 			},

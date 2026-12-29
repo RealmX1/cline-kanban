@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	clearPendingUpdateNotification,
@@ -11,6 +12,9 @@ import {
 	runPendingAutoUpdateOnShutdown,
 	UpdatePackageManager,
 } from "../../../src/update/update";
+
+const spawn = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", async (importOriginal) => ({ ...(await importOriginal()), spawn }));
 
 function normalizePath(value: string): string {
 	return value.replaceAll("\\", "/");
@@ -273,30 +277,54 @@ describe("runOnDemandUpdate", () => {
 		expect(runUpdateCalled).toBe(false);
 	});
 
-	it("updates local workspace installs via npm fallback", async () => {
-		const spawnedUpdates: Array<{ command: string; args: string[] }> = [];
-
+	it.each(["/workspace/kanban", "/workspace/elsewhere"])("refuses to replace a source link from %s", async (cwd) => {
+		const fetchLatestVersion = vi.fn(async () => "1.1.0");
+		const runUpdateCommand = vi.fn(() => 0);
 		const result = await runOnDemandUpdate({
 			currentVersion: "1.0.0",
 			packageName: "kanban",
-			argv: ["node", "/workspace/kanban/dist/cli.js"],
-			cwd: "/workspace/kanban",
-			resolveRealPath: (path) => path,
-			fetchLatestVersion: async () => "1.1.0",
-			runUpdateCommand: (command, args) => {
-				spawnedUpdates.push({ command, args });
-				return 0;
-			},
+			argv: ["node", "/usr/local/bin/kanban"],
+			cwd,
+			resolveRealPath: () => "/workspace/kanban/dist/cli.js",
+			fetchLatestVersion,
+			runUpdateCommand,
 		});
 
+		expect(result.status).toBe("unsupported_installation");
+		expect(result.message).toContain("本机部署");
+		expect(fetchLatestVersion).not.toHaveBeenCalled();
+		expect(runUpdateCommand).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["/fixture/profile/.nvm/versions/node/v22/lib/node_modules/kanban/dist/cli.js", "npm", "install"],
+		["/fixture/profile/AppData/Roaming/npm/node_modules/kanban/dist/cli.js", "npm", "install"],
+		["/fixture/profile/Library/pnpm/global/5/node_modules/kanban/dist/cli.js", "pnpm", "add"],
+		["/fixture/profile/.bun/bin/kanban", "bun", "add"],
+	])("keeps the global update command from the home directory for %s", async (entrypoint, command, action) => {
+		const runUpdateCommand = vi.fn(() => 0);
+		const result = await runOnDemandUpdate({
+			currentVersion: "1.0.0",
+			packageName: "kanban",
+			argv: ["node", entrypoint],
+			cwd: "/fixture/profile",
+			resolveRealPath: (path) => path,
+			fetchLatestVersion: async () => "1.1.0",
+			runUpdateCommand,
+		});
 		expect(result.status).toBe("updated");
-		expect(result.packageManager).toBe(UpdatePackageManager.NPM);
-		expect(spawnedUpdates).toEqual([
-			{
-				command: "npm",
-				args: ["install", "-g", "kanban@latest"],
-			},
-		]);
+		expect(runUpdateCommand).toHaveBeenCalledWith(command, [action, "-g", "kanban@latest"]);
+	});
+
+	it("recognizes a package in the user's Yarn installation regardless of case", async () => {
+		const installation = detectAutoUpdateInstallation({
+			currentVersion: "1.0.0",
+			packageName: "Kanban",
+			entrypointPath: "/fixture/profile/.config/yarn/global/node_modules/kanban/dist/cli.js",
+			cwd: "/fixture/profile",
+			onDemand: true,
+		});
+		expect(installation.packageManager).toBe(UpdatePackageManager.YARN);
 	});
 
 	it("refreshes transient npx cache when a newer version exists", async () => {
@@ -305,8 +333,8 @@ describe("runOnDemandUpdate", () => {
 		const result = await runOnDemandUpdate({
 			currentVersion: "1.0.0",
 			packageName: "kanban",
-			argv: ["node", "/Users/saoud/.npm/_npx/593b71878a7c70f2/node_modules/kanban/dist/cli.js"],
-			cwd: "/Users/saoud/projects/work",
+			argv: ["node", "/fixture/profile/.npm/_npx/demo/node_modules/kanban/dist/cli.js"],
+			cwd: "/fixture/profile",
 			resolveRealPath: (path) => path,
 			fetchLatestVersion: async () => "1.1.0",
 			runUpdateCommand: (command, args) => {
@@ -323,6 +351,46 @@ describe("runOnDemandUpdate", () => {
 });
 
 describe("runAutoUpdateCheck", () => {
+	it("reports a detached update launch error without crashing", async () => {
+		const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+		spawn.mockReturnValueOnce(child);
+		await runAutoUpdateCheck({
+			currentVersion: "1.0.0",
+			argv: ["node", "/usr/local/lib/node_modules/kanban/dist/cli.js"],
+			cwd: "/workspace",
+			env: {},
+			resolveRealPath: (path) => path,
+			fetchLatestVersion: async () => "1.1.0",
+		});
+		expect(child.unref).toHaveBeenCalledOnce();
+		const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+		try {
+			child.emit("error", new Error("spawn npm ENOENT"));
+			expect(stderr).toHaveBeenCalledWith(expect.stringContaining("spawn npm ENOENT"));
+		} finally {
+			stderr.mockRestore();
+		}
+	});
+
+	it("keeps shutting down if the cache refresh throws synchronously", async () => {
+		await runAutoUpdateCheck({
+			currentVersion: "1.0.0",
+			argv: ["node", "/fixture/profile/.npm/_npx/demo/node_modules/kanban/dist/cli.js"],
+			cwd: "/workspace",
+			env: {},
+			resolveRealPath: (path) => path,
+			fetchLatestVersion: async () => "1.1.0",
+		});
+		const log = vi.fn();
+		runPendingAutoUpdateOnShutdown({
+			spawnUpdate: () => {
+				throw new Error("spawn failed");
+			},
+			log,
+		});
+		expect(log).toHaveBeenCalledWith(expect.stringContaining("spawn failed"));
+	});
+
 	it("spawns a global update when a newer version is available", async () => {
 		const spawnedUpdates: Array<{ command: string; args: string[] }> = [];
 

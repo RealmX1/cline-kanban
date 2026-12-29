@@ -181,10 +181,6 @@ function makeProps(overrides: Partial<Props> = {}): Props {
 		onTaskAgentPermissionModeChange: vi.fn(),
 		taskConversationMode: "operational",
 		onTaskConversationModeChange: vi.fn(),
-		autoReviewEnabled: false,
-		onAutoReviewEnabledChange: vi.fn(),
-		autoReviewMode: "commit",
-		onAutoReviewModeChange: vi.fn(),
 		workspaceId: "project-1",
 		branchRef: "main",
 		branchOptions: [{ value: "main", label: "main" }],
@@ -1237,8 +1233,6 @@ describe("TaskEditorDialog interactions", () => {
 				baseRef: "main",
 				startInPlanMode: true,
 				taskAgentPermissionMode: "bypass_all_permission_prompts",
-				autoReviewEnabled: false,
-				autoReviewMode: "commit",
 				worktreeMode: "branch",
 				fieldsNotTransferableToOwningInstance: [],
 				...overrides,
@@ -2313,7 +2307,7 @@ describe("TaskEditorDialog interactions", () => {
 		const projectTrigger = Array.from(document.body.querySelectorAll("button")).find((button) =>
 			button.textContent?.includes("项目 B"),
 		);
-		expect(projectTrigger).toBeDefined();
+		expect(projectTrigger?.textContent).toContain("项目 B");
 		await act(async () => projectTrigger?.click());
 		const projectAOption = Array.from(document.body.querySelectorAll("button")).find((button) =>
 			button.textContent?.includes("项目 A"),
@@ -2363,8 +2357,6 @@ describe("TaskEditorDialog interactions", () => {
 				createdAt: 99_001,
 				updatedAt: 99_001,
 				startInPlanMode: true,
-				autoReviewEnabled: false,
-				autoReviewMode: "commit",
 			},
 			referenceRelationDrafts: seed.referenceRelationDrafts,
 			relationRevocations: [],

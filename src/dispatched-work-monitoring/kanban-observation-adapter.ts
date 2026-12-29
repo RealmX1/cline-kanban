@@ -136,6 +136,7 @@ export const EXPECTED_MODEL_GIT_CONFIG_SECTION_PATTERN = "^kanban\\.dispatched[w
 const PENDING_PUBLICATION_REF_PREFIX = "refs/kanban-pending/";
 
 export interface KanbanObservationAdapterDependencies {
+	observeDeployFollow?: (now: number) => MonitoringObservation["deployFollow"];
 	/** 运行时内存里这个项目的全部会话摘要（终端与 ACP 两路合并）；项目未加载时返回空数组。 */
 	listLiveSessionSummaries: (workspaceId: string) => RuntimeTaskSessionSummary[];
 	getWorkspacePathById: (workspaceId: string) => string | null;
@@ -1297,6 +1298,7 @@ export function createKanbanMonitoringObserver(
 			tasks,
 			deliveries,
 			executions,
+			deployFollow: deps.observeDeployFollow?.(observedAt),
 			pendingPublications,
 			expectedModels,
 			gaps,

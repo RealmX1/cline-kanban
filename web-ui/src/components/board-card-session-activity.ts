@@ -136,6 +136,7 @@ export function isCardCreditLimitError(summary: RuntimeTaskSessionSummary | unde
 export function deriveCardSessionActivity(
 	summary: RuntimeTaskSessionSummary | undefined,
 	nowMs = Date.now(),
+	showsInterruptionNotice = false,
 ): CardSessionActivity | null {
 	if (!summary) {
 		return null;
@@ -187,8 +188,13 @@ export function deriveCardSessionActivity(
 	}
 	// Kimi 中断本轮生成后 PTY 仍存活；当前人轴优先于上一轮留下的活动或完成文案。
 	if (facets.turnOwner === "user" && facets.liveness === "live" && facets.userTurnKind === "interrupted") {
-		return { dotColor: SESSION_ACTIVITY_COLOR.waiting, text: "已中断，可继续输入" };
+		return {
+			dotColor: SESSION_ACTIVITY_COLOR.waiting,
+			text: showsInterruptionNotice ? "可继续输入" : "已中断，可继续输入",
+		};
 	}
+	// 有独立中断原因时，不再展示中断前遗留的工具活动；上面的诊断与可继续输入提示仍保留。
+	if (showsInterruptionNotice && facets.userTurnKind === "interrupted") return null;
 	const hookActivity = summary.latestHookActivity;
 	const activityText = hookActivity?.activityText?.trim();
 	const toolName = hookActivity?.toolName?.trim() ?? null;
@@ -242,10 +248,12 @@ export function deriveCardSessionActivity(
 		return { dotColor, text };
 	}
 	if (facets.turnOwner === "user" && facets.liveness === "failed") {
+		if (showsInterruptionNotice && !finalMessage) return null;
 		const failedText = finalMessage ?? activityText ?? "Task failed to start";
 		return { dotColor: SESSION_ACTIVITY_COLOR.error, text: failedText };
 	}
 	if (isAwaitingUserReviewTurn(facets)) {
+		if (showsInterruptionNotice && facets.userTurnKind === "error") return null;
 		// Channel C 终端占位：按 userTurnKind 给出 完成待审 / 待你输入 / 运行出错 的颜色 + CTA。
 		const { dotColor, placeholder } = resolveAwaitingUserTurnPresentation(facets.userTurnKind);
 		return { dotColor, text: placeholder };

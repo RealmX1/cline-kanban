@@ -85,6 +85,8 @@ async function mountIsolatedFixture(page: Page, historyOnly = false) {
 										? null
 										: { commit: "a".repeat(40), deployedAtIso: "2026-10-01T00:00:00.000Z" },
 								green: { commit: "b".repeat(40), verifiedAtIso: "2026-10-03T00:00:00.000Z" },
+								originMain: { commit: "c".repeat(40), observedAtIso: "2026-10-03T00:01:00.000Z", stale: false },
+								greenDistance: { ahead: 0, behind: 5 },
 								distance: { ahead: 0, behind: 12 },
 							}
 						: procedure.endsWith("getPostDeployVerificationWorkspaceOverview")
@@ -186,7 +188,7 @@ test("窄桌面顶栏可双向翻页，Tab 自动露出操作，部署信息不�
 	await mountIsolatedFixture(page);
 	const bar = page.locator(".kb-top-bar");
 	await expect(bar).toHaveCSS("height", "40px");
-	const status = page.getByRole("button", { name: /本机 Kanban 部署与 main 绿水位 · 落后 12/ });
+	const status = page.getByRole("button", { name: /绿水位相对 origin\/main 落后 5.*本机相对绿水位 落后 12/ });
 	await expect(status).toBeInViewport({ ratio: 1 });
 	const right = page.getByRole("button", { name: "向右查看顶栏操作" });
 	const left = page.getByRole("button", { name: "向左查看顶栏操作" });
@@ -205,20 +207,21 @@ test("窄桌面顶栏可双向翻页，Tab 自动露出操作，部署信息不�
 	await expect(page.getByRole("button", { name: "切换 AI 查卡工作台" })).toBeInViewport({ ratio: 1 });
 	await status.click();
 	await expect(page.getByLabel("本机部署详情")).toContainText("darwin-arm64-node22");
+	await expect(page.getByLabel("复制origin/main SHA")).toContainText("c".repeat(40));
 	await expect(page.getByLabel("复制运行中的部署 SHA")).toContainText("a".repeat(40));
 	await expect(page.getByLabel("复制main 绿水位 SHA")).toContainText("b".repeat(40));
 	await page.keyboard.press("Escape");
 	await page.setViewportSize({ width: 1920, height: 800 });
 	await expect(right).toHaveCount(0);
 	await expect(settings).toBeInViewport({ ratio: 1 });
-	await expect(status).toContainText("aaaaaaa");
+	await expect(status).toContainText("ccccccc");
 });
 
 test("项目侧栏拉宽只剩 200px 时导航和操作都能在栏内滚动抵达", async ({ page }) => {
 	await page.setViewportSize({ width: 800, height: 640 });
 	await mountIsolatedFixture(page);
 	const bar = page.locator(".kb-top-bar");
-	await page.getByRole("button", { name: /本机 Kanban 部署与 main 绿水位 · 落后 12/ }).click();
+	await page.getByRole("button", { name: /绿水位相对 origin\/main 落后 5.*本机相对绿水位 落后 12/ }).click();
 	await bar.evaluate((el) => {
 		el.style.width = "200px";
 		el.style.marginLeft = "600px";

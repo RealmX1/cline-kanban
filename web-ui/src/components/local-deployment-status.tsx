@@ -1,5 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
-import { ArrowDown, ArrowUp, Copy, GitFork, PackageCheck, PackageSearch } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, Copy, GitFork, PackageCheck, PackageSearch } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/components/ui/cn";
 import { KANBAN_DEV_PROJECT_GITHUB_SLUG } from "@/config/issue-reporting-urls";
@@ -12,7 +12,34 @@ export function describeDeployment(status: LocalDeploymentStatusSnapshot | null)
 	const muted = "text-text-tertiary";
 	if (!status?.deployment) return { label: "部署未确认", color: muted };
 	if (!status.green) return { label: "水位未知", color: muted };
-	const delta = status.distance;
+	return describeDistance(status.distance);
+}
+
+type Distance = LocalDeploymentStatusSnapshot["distance"];
+function Delta({ distance }: { distance: Distance }) {
+	const { color } = describeDistance(distance);
+	const Icon =
+		distance?.ahead && distance.behind ? GitFork : distance?.ahead ? ArrowUp : distance?.behind ? ArrowDown : Check;
+	return (
+		<span className={cn("inline-flex items-center gap-0.5", color)}>
+			{distance ? (
+				<>
+					<Icon size={12} aria-hidden />
+					{distance.ahead && distance.behind
+						? distance.ahead + "/" + distance.behind
+						: distance.ahead || distance.behind || null}
+				</>
+			) : (
+				"?"
+			)}
+		</span>
+	);
+}
+function comparison(distance: Distance, label: string) {
+	return distance?.ahead && distance.behind ? "分叉 · 领先 " + distance.ahead + " / 落后 " + distance.behind : label;
+}
+function describeDistance(delta: Distance) {
+	const muted = "text-text-tertiary";
 	if (!delta) return { label: "差距未知", color: muted };
 	if (delta.ahead && delta.behind) return { label: "分叉", color: "text-status-orange" };
 	if (delta.behind) return { label: `落后 ${delta.behind}`, color: "text-status-orange" };
@@ -102,7 +129,14 @@ export function LocalDeploymentStatus({ projects }: { projects: RuntimeProjectSu
 						: candidates.length === 1
 							? candidates[0]
 							: available
-								? { ...available, deployment: null, green: null, distance: null }
+								? {
+										...available,
+										originMain: null,
+										greenDistance: null,
+										deployment: null,
+										green: null,
+										distance: null,
+									}
 								: null;
 				if (active) setSnapshot({ scope, value: value ?? null });
 			} finally {
@@ -129,7 +163,23 @@ export function LocalDeploymentStatus({ projects }: { projects: RuntimeProjectSu
 	const { label, color } = describeDeployment(status);
 	const commit = status?.deployment?.commit;
 	const delta = status?.distance;
-	const title = `本机 Kanban 部署与 main 绿水位 · ${label}`;
+	const origin = status?.originMain;
+	const remoteDelta = origin && status?.green ? (status.greenDistance ?? null) : null;
+	const remoteDescription = "绿水位相对 origin/main " + comparison(remoteDelta, describeDistance(remoteDelta).label);
+	const localDescription = "本机相对绿水位 " + comparison(delta ?? null, label);
+	const iconColor =
+		origin?.stale || remoteDelta?.behind || delta?.behind
+			? "text-status-orange"
+			: !remoteDelta || !delta
+				? "text-text-tertiary"
+				: remoteDelta.ahead
+					? "text-status-blue"
+					: color;
+	const title = [
+		"origin/main " + (origin?.commit.slice(0, 7) ?? "未知") + (origin?.stale ? "（已过期）" : ""),
+		remoteDescription,
+		localDescription,
+	].join(" · ");
 	return (
 		<Popover.Root
 			onOpenChange={(open) => {
@@ -144,31 +194,19 @@ export function LocalDeploymentStatus({ projects }: { projects: RuntimeProjectSu
 					data-verification-anchor="local-deployment-status"
 					className={cn(
 						"inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-border px-2 text-xs whitespace-nowrap tabular-nums hover:bg-surface-3 max-[769px]:size-11",
-						color,
+						iconColor,
 					)}
 				>
 					{commit ? <PackageCheck size={15} /> : <PackageSearch size={15} />}
-					{commit ? <code className="hidden text-text-secondary lg:inline">{commit.slice(0, 7)}</code> : null}
-					{delta?.ahead && delta.behind ? (
-						<span className="inline-flex items-center gap-0.5 max-[769px]:hidden">
-							<GitFork size={12} aria-hidden="true" />
-							<span>
-								{delta.ahead}/{delta.behind}
-							</span>
-						</span>
-					) : delta?.behind ? (
-						<span className="inline-flex items-center gap-0.5 max-[769px]:hidden">
-							<ArrowDown size={12} aria-hidden="true" />
-							<span>{delta.behind}</span>
-						</span>
-					) : delta?.ahead ? (
-						<span className="inline-flex items-center gap-0.5 max-[769px]:hidden">
-							<ArrowUp size={12} aria-hidden="true" />
-							<span>{delta.ahead}</span>
-						</span>
-					) : label === "已追平" ? null : (
-						<span className="max-[769px]:hidden">{label}</span>
-					)}
+					<span className="inline-flex items-center gap-1 text-text-secondary max-[769px]:hidden">
+						<span>origin/main</span>
+						<code className="hidden xl:inline">{origin?.commit.slice(0, 7) ?? "?"}</code>
+						{origin?.stale && <span className="text-status-orange">已过期</span>}
+						<span className="border-l border-border pl-1">绿</span>
+						<Delta distance={remoteDelta} />
+						<span className="border-l border-border pl-1">本机</span>
+						<Delta distance={delta ?? null} />
+					</span>
 				</button>
 			</Popover.Trigger>
 			<Popover.Portal>
@@ -181,23 +219,31 @@ export function LocalDeploymentStatus({ projects }: { projects: RuntimeProjectSu
 				>
 					<div className="flex items-center justify-between">
 						<strong>本机 Kanban {status?.packageVersion}</strong>
-						<span className={color}>
-							{delta?.ahead && delta.behind ? `分叉 · 领先 ${delta.ahead} / 落后 ${delta.behind}` : label}
+						<span className="text-text-tertiary">
+							{origin?.stale ? "远端观测已过期" : "远端观测 / 验证 / 部署时间"}
 						</span>
 					</div>
-					<Commit key={commit} label="运行中的部署" commit={commit} date={status?.deployment?.deployedAtIso} />
 					<Commit
-						key={`green-${status?.green?.commit}`}
+						key={"origin-" + origin?.commit}
+						label="origin/main"
+						commit={origin?.commit}
+						date={origin?.observedAtIso}
+					/>
+					<p className={describeDistance(remoteDelta).color}>{remoteDescription}</p>
+					<Commit
+						key={"green-" + status?.green?.commit}
 						label="main 绿水位"
 						commit={status?.green?.commit}
 						date={status?.green?.verifiedAtIso}
 					/>
+					<p className={color}>{localDescription}</p>
+					<Commit key={commit} label="运行中的部署" commit={commit} date={status?.deployment?.deployedAtIso} />
 					<p className="text-text-tertiary">
 						{scope === "[]"
 							? "未找到本机 Kanban 源码项目"
 							: !status
 								? "暂时无法读取本机部署信息"
-								: `${status.platformKey} · ${!commit ? "未能将当前运行入口与唯一的部署记录对应" : !status.green ? "暂无有效绿水位" : !delta ? "本机提交历史不足以比较" : "按提交数比较"}`}
+								: `${status.platformKey} · ${!commit ? "未能将当前运行入口与唯一的部署记录对应" : !status.green ? "暂无有效绿水位" : !origin ? "远端版本未知" : origin.stale ? "仅按上次远端观测比较" : !remoteDelta || !delta ? "本机提交历史不足以比较" : "按提交数比较"}`}
 					</p>
 				</Popover.Content>
 			</Popover.Portal>

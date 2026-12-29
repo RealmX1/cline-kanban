@@ -40,8 +40,6 @@ import type {
 
 /** 从各自的 localStorage 键里读出来的那一份（读取与解码由调用方负责，本模块只做决策）。 */
 export interface UserInterfacePreferenceValuesReadFromBrowserLocalStorage {
-	newTaskAutoReviewEnabled: boolean | null;
-	newTaskAutoReviewMode: RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins["newTaskAutoReviewMode"];
 	taskCreateDialogPrimaryStartAction: RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins["taskCreateDialogPrimaryStartAction"];
 	workspaceOpenTargetPreferredApplicationId: string | null;
 	taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: Record<string, string>;
@@ -64,11 +62,7 @@ export interface UserInterfacePreferenceMigrationDecision {
 	hasNothingToMigrate: boolean;
 }
 
-type ScalarPreferenceFieldName =
-	| "newTaskAutoReviewEnabled"
-	| "newTaskAutoReviewMode"
-	| "taskCreateDialogPrimaryStartAction"
-	| "workspaceOpenTargetPreferredApplicationId";
+type ScalarPreferenceFieldName = "taskCreateDialogPrimaryStartAction" | "workspaceOpenTargetPreferredApplicationId";
 
 type RecordPreferenceFieldName =
 	| "taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey"
@@ -76,8 +70,6 @@ type RecordPreferenceFieldName =
 	| "mostRecentlyUsedTaskCreateBaseRefByProjectId";
 
 const SCALAR_PREFERENCE_FIELD_NAMES: readonly ScalarPreferenceFieldName[] = [
-	"newTaskAutoReviewEnabled",
-	"newTaskAutoReviewMode",
 	"taskCreateDialogPrimaryStartAction",
 	"workspaceOpenTargetPreferredApplicationId",
 ];

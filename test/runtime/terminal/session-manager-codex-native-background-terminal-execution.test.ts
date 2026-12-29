@@ -210,6 +210,36 @@ describe("原生回合终止对账", () => {
 	});
 
 	it.each([
+		["connection timed out", "connection_timeout"],
+		["stream disconnected before completion", "connection_lost"],
+		["Selected model is at capacity. Please try a different model.", "model_capacity"],
+	])("自动恢复终止保留故障来源与原生结束时间：%s", async (nativeTurnErrorMessage, kind) => {
+		const { manager, entry } = fixture();
+		const { taskId } = entry.summary;
+		const at = NOW - 1_000;
+		await manager.reconcileCodexNativeTurnTerminalOutcome(
+			taskId,
+			entry.summary,
+			execution({
+				executionStatus: "finished",
+				nativeTurnStatus: "failed",
+				threadStatus: "systemError",
+				nativeTurnErrorMessage,
+				nativeTurnFinishedAtMs: at,
+			}),
+		);
+		const episode = manager.getSummary(taskId)?.automaticAgentFailureContinuation;
+		if (!episode) throw new Error("没有进入自动恢复");
+		expect(await manager.actOnAutomaticFailureContinuation(taskId, episode.episodeId, "cancel")).toBe(true);
+		expect(manager.getSummary(taskId)?.interruptionEvidence).toMatchObject({
+			kind,
+			observedAtMs: at,
+			runtimeSessionIncarnationId: "incarnation-1",
+			turnSequence: 7,
+		});
+	});
+
+	it.each([
 		"unexpected status 503 Service Unavailable",
 		"stream disconnected before completion: Transport error: network error: error decoding response body",
 	])("识别当前轮的网络失败并进入现有恢复：%s", async (errorMessage) => {

@@ -1,4 +1,11 @@
 import {
+	type DeviceActivity,
+	type DeviceActivityQuery,
+	deviceActivityQuerySchema,
+	deviceActivityResultSchema,
+	deviceActivitySchema,
+} from "../core/device-activity-contract";
+import {
 	type EvidenceQuery,
 	type EvidenceResult,
 	evidenceQuerySchema,
@@ -8,7 +15,10 @@ import {
 	type WorkspaceEvidence,
 	workspaceEvidenceSchema,
 } from "../core/task-evidence-search-contract";
-
+import { queryDeviceActivity } from "../peer-kanban-instance-access/device-activity";
+import { historySchema, revisionSchema, selectionSchema, targetSchema, withLibrary } from "../voice/library";
+import { localVoiceModel } from "../voice/openvoice";
+import { readVoiceUsage, recognize, recordingSchema, renameDevice, renameSchema } from "../voice/service";
 // Defines the typed TRPC boundary between the browser and the local runtime.
 // Keep request and response contracts plus workspace-scoped procedures here,
 // and delegate domain behavior to runtime-api.ts and lower-level services.
@@ -229,6 +239,8 @@ import type {
 	RuntimeTaskFileIdentityRequest,
 	RuntimeTaskIncidentHistoryRequest,
 	RuntimeTaskIncidentHistoryResponse,
+	RuntimeTaskInterruptionDetails,
+	RuntimeTaskInterruptionDetailsRequest,
 	RuntimeTaskIsParkedAwaitingDispatchedBackgroundWorkRequest,
 	RuntimeTaskIsParkedAwaitingDispatchedBackgroundWorkResponse,
 	RuntimeTaskMainSessionPlanResponse,
@@ -558,6 +570,8 @@ import {
 	runtimeTaskImageSchema,
 	runtimeTaskIncidentHistoryRequestSchema,
 	runtimeTaskIncidentHistoryResponseSchema,
+	runtimeTaskInterruptionDetailsRequestSchema,
+	runtimeTaskInterruptionDetailsSchema,
 	runtimeTaskIsParkedAwaitingDispatchedBackgroundWorkRequestSchema,
 	runtimeTaskIsParkedAwaitingDispatchedBackgroundWorkResponseSchema,
 	runtimeTaskMainSessionPlanResponseSchema,
@@ -1196,8 +1210,9 @@ export interface RuntimeTrpcContext {
 		| "claimCelebrations"
 		| "setWorkDayStart"
 	>;
+	readDeviceActivity?: (query: DeviceActivityQuery) => Promise<DeviceActivity>;
 	deviceUsageApi?: {
-		getOverview: () => Promise<DeviceUsageOverview>;
+		getOverview: (sampleOnDemand: boolean) => Promise<DeviceUsageOverview>;
 		readLocal: (input?: { sampleOnDemand?: boolean }) => DeviceAccountUsage[] | Promise<DeviceAccountUsage[]>;
 		checkClaudeActivity: ClaudeAccountUsageMonitorService["checkLocalActivity"];
 	};
@@ -1343,7 +1358,14 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeRecordCurrentTaskProgressRequest,
 			evidence: KanbanRequestOriginActorEvidence,
-		) => Promise<RuntimeTaskSessionInputResponse & { taskMetadataReviewReminder: string }>;
+		) => Promise<
+			RuntimeTaskSessionInputResponse & {
+				taskMetadataReviewReminder: string;
+				progressEntryId: string;
+				replayed: boolean;
+				currentProgressEntryId: string | null;
+			}
+		>;
 		getTaskLongRunningProgressSnapshot: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskLongRunningProgressSnapshotRequest,
@@ -1535,6 +1557,10 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskIncidentHistoryRequest,
 		) => Promise<RuntimeTaskIncidentHistoryResponse>;
+		getTaskInterruptionDetails: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskInterruptionDetailsRequest,
+		) => Promise<RuntimeTaskInterruptionDetails>;
 		releaseDeferredRestorationHarnessNotificationsIntoTaskSession: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeDeferredRestorationHarnessNotificationsRequest,
@@ -2410,7 +2436,7 @@ function assertOutboundWorkingAgentPromptQuotaBlind(
 	}
 }
 
-const trialBlockedMessage = "这张卡现在由助理管，要直接跟它说话，先结束试用。";
+const trialBlockedMessage = "这张卡由全局 Agent 管理。要直接给执行卡发消息，请先结束试用。";
 const managedSessionWrites = new Set([
 	"runtime.createTaskConversationSession",
 	"runtime.resumeTaskConversationSession",
@@ -2709,6 +2735,52 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.setWorkDayStart(input);
 		}),
+});
+
+const voiceProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+	if (
+		!isVerifiedHumanBrowserSession(ctx) ||
+		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin ||
+		ctx.browserViewingPeerKanbanInstanceProjectId ||
+		(ctx.requestedWorkspaceId && ctx.workspaceScope && ctx.requestedWorkspaceId !== ctx.workspaceScope.workspaceId)
+	)
+		throw new TRPCError({ code: "FORBIDDEN", message: "请从项目所属的看板页面使用语音。" });
+	return next();
+});
+const voiceRouter = t.router({
+	localModel: voiceProcedure.query(() => localVoiceModel()),
+	history: voiceProcedure.input(historySchema).mutation(({ input }) => withLibrary((lib) => lib.list(input))),
+	audio: voiceProcedure.input(selectionSchema).mutation(({ input }) => withLibrary((lib) => lib.audio(input))),
+	markInserted: voiceProcedure
+		.input(selectionSchema)
+		.mutation(({ input }) => withLibrary((lib) => lib.markInserted(input))),
+	revise: voiceProcedure.input(revisionSchema).mutation(({ input }) => withLibrary((lib) => lib.revise(input))),
+	remove: voiceProcedure
+		.input(z.strictObject({ target: targetSchema, ids: z.array(z.uuid()).min(1).max(20) }))
+		.mutation(({ input }) => withLibrary((lib) => lib.remove(input.target, input.ids))),
+	rename: voiceProcedure.input(renameSchema).mutation(({ input }) => renameDevice(input)),
+	usage: voiceProcedure.query(() => readVoiceUsage()),
+	transcribe: voiceProcedure.input(recordingSchema).mutation(async ({ ctx, input }) => {
+		const state =
+			ctx.requestedWorkspaceId && ctx.workspaceScope ? await ctx.workspaceApi.loadState(ctx.workspaceScope) : null;
+		if (
+			input.purpose === "task_message" &&
+			(!input.taskId ||
+				(ctx.requestedWorkspaceId && !state) ||
+				(state && !state.board.columns.some((column) => column.cards.some((card) => card.id === input.taskId))))
+		)
+			throw new TRPCError({ code: "BAD_REQUEST", message: "任务不存在。" });
+		// 浏览其它设备或历史事项时取本机已登记项目快照，绝不把录音或词表请求转发至对端。
+		const cards = state
+			? state.board.columns.filter((column) => column.id !== "trash").flatMap((column) => column.cards)
+			: (await ctx.projectsApi.getAllProjectsTaskSearchIndex().catch(() => ({ projects: [] }))).projects.flatMap(
+					(project) =>
+						project.tasks
+							.filter((task) => task.columnId !== "trash")
+							.map(({ taskId, title, updatedAt }) => ({ id: taskId, title, updatedAt })),
+				);
+		return recognize(input, cards);
+	}),
 });
 
 const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
@@ -3625,7 +3697,12 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeRecordCurrentTaskProgressRequestSchema)
 		.output(
 			runtimeTaskSessionInputResponseSchema
-				.extend({ taskMetadataReviewReminder: z.string() })
+				.extend({
+					taskMetadataReviewReminder: z.string(),
+					progressEntryId: z.string(),
+					replayed: z.boolean(),
+					currentProgressEntryId: z.string().nullable(),
+				})
 				.transform(projectRuntimeTaskSessionActionResponse),
 		)
 		.mutation(({ ctx, input }) =>
@@ -3910,6 +3987,13 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskChatSendRequestSchema)
 		.output(runtimeTaskChatSendResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			if (
+				input.deliveryOrigin?.voiceInput &&
+				(!isVerifiedHumanBrowserSession(ctx) ||
+					input.deliveryOrigin.messageType !== "human_message" ||
+					input.source)
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
 			await assertOrdinaryOperation(ctx, input);
 			if (input.targetTaskConversationSessionId && input.targetTaskConversationSessionId !== input.taskId)
 				await assertOrdinaryOperation(ctx, { taskId: input.targetTaskConversationSessionId, text: input.text });
@@ -3977,6 +4061,10 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.query(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.getTaskIncidentHistory(ctx.workspaceScope, input);
 		}),
+	getTaskInterruptionDetails: workspaceProcedure
+		.input(runtimeTaskInterruptionDetailsRequestSchema)
+		.output(runtimeTaskInterruptionDetailsSchema)
+		.query(({ ctx, input }) => ctx.runtimeApi.getTaskInterruptionDetails(ctx.workspaceScope, input)),
 	// 运行时进程内的诊断留存计数（写失败、下限突破、镜像停用原因等）：只读、只对本机开放。
 	getDiagnosticRetentionProcessCounters: localInstanceAdministrationProcedure
 		.output(runtimeDiagnosticRetentionProcessCountersSchema)
@@ -4031,6 +4119,11 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskPromptDeliveryQueueMutateResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			if (input.mutation.kind === "enqueue_prompt_for_delivery_after_current_turn") {
+				if (
+					input.mutation.voiceInput &&
+					(!isVerifiedHumanBrowserSession(ctx) || input.mutation.sourcePromptLibraryEntryId)
+				)
+					throw new TRPCError({ code: "FORBIDDEN" });
 				await assertOrdinaryOperation(ctx, input.mutation);
 				if (input.mutation.workspaceTaskId && input.mutation.workspaceTaskId !== input.mutation.taskId)
 					await assertOrdinaryOperation(ctx, {
@@ -4578,7 +4671,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 	// 浏览器建卡后、放行 agent 启动前调用：卡片落盘不再依赖 120ms 防抖的整板保存赢下 revision 竞争（cf427）。
 	persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart: workspaceProcedure
 		.input(runtimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStartRequestSchema)
-		.output(runtimeWorkspaceStateResponseSchema)
+		.output(runtimeWorkspaceStateResponseSchema.transform(projectWorkspaceStateForBrowser))
 		.mutation(async ({ ctx, input }) => {
 			for (const card of input.newBacklogTaskCardsCreatedFromWebUi) {
 				assertOutboundWorkingAgentPromptQuotaBlind(ctx, card.prompt);
@@ -6705,11 +6798,44 @@ const taskTopicsPeerRouter = t.router({
 			return { accepted: true };
 		}),
 });
+const deviceActivityRouter = t.router({
+	read: localInstanceAdministrationProcedure
+		.input(
+			deviceActivityQuerySchema.extend({
+				peer: z.object({ instanceId: z.string().min(1), grantId: z.string().min(1) }).optional(),
+			}),
+		)
+		.output(deviceActivityResultSchema)
+		.query(async ({ ctx, input }) => {
+			const { peer, ...query } = input;
+			if (peer) return queryDeviceActivity(peer.instanceId, peer.grantId, query);
+			if (!ctx.readDeviceActivity) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return { status: "available" as const, data: await ctx.readDeviceActivity(query) };
+		}),
+});
+const deviceActivityPeerRouter = t.router({
+	readLocal: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(deviceActivityQuerySchema)
+		.output(deviceActivitySchema)
+		.query(({ ctx, input }) => {
+			if (
+				!ctx.peerKanbanInstanceAccessorPrincipal?.accessorPersistentKanbanInstanceId ||
+				doesRequestCarryWorkingAgentActorClaims(ctx) ||
+				ctx.quotaObserverCapabilityTokenAuthorized
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			if (!ctx.readDeviceActivity) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.readDeviceActivity(input);
+		}),
+});
 const deviceUsageRouter = t.router({
-	getOverview: quotaHumanOperatorAdminProcedure.output(deviceUsageOverviewSchema).query(({ ctx }) => {
-		if (!ctx.deviceUsageApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-		return ctx.deviceUsageApi.getOverview();
-	}),
+	getOverview: quotaHumanOperatorAdminProcedure
+		.input(z.object({ sampleOnDemand: z.boolean().optional() }).optional())
+		.output(deviceUsageOverviewSchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.deviceUsageApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.deviceUsageApi.getOverview(input?.sampleOnDemand ?? true);
+		}),
 });
 const pairedUsageReader = peerKanbanInstanceIngressGuardedBaseProcedure.use(({ ctx, next }) => {
 	if (
@@ -6761,6 +6887,7 @@ type RuntimeAppRouterProcedureRecord = {
 	chair: typeof chairRouter;
 	chiefTrial: typeof trialRouter;
 	chiefConversation: typeof conversationRouter;
+	voice: typeof voiceRouter;
 	cockpit: typeof cockpitRouter;
 	reflection: typeof reflectionRouter;
 	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
@@ -6787,6 +6914,8 @@ type RuntimeAppRouterProcedureRecord = {
 	subscriptionQuotaPeer: typeof runtimeApplicationSubscriptionQuotaPeerProcedureRouter;
 	taskTopics: typeof taskTopicsRouter;
 	taskTopicsPeer: typeof taskTopicsPeerRouter;
+	deviceActivity: typeof deviceActivityRouter;
+	deviceActivityPeer: typeof deviceActivityPeerRouter;
 	deviceUsage: typeof deviceUsageRouter;
 	deviceUsagePeer: typeof deviceUsagePeerRouter;
 };
@@ -6800,6 +6929,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	chair: chairRouter,
 	chiefTrial: trialRouter,
 	chiefConversation: conversationRouter,
+	voice: voiceRouter,
 	cockpit: cockpitRouter,
 	reflection: reflectionRouter,
 	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,
@@ -6829,6 +6959,8 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	subscriptionQuotaPeer: runtimeApplicationSubscriptionQuotaPeerProcedureRouter,
 	taskTopics: taskTopicsRouter,
 	taskTopicsPeer: taskTopicsPeerRouter,
+	deviceActivity: deviceActivityRouter,
+	deviceActivityPeer: deviceActivityPeerRouter,
 	deviceUsage: deviceUsageRouter,
 	deviceUsagePeer: deviceUsagePeerRouter,
 };

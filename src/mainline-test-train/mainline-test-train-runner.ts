@@ -113,10 +113,12 @@ import {
 import { probeExternalNodeExecutableAbi } from "./native-runtime-abi-guard";
 import { observeTrainSelection } from "./selection-shadow";
 import { measureStage, type StageMetrics } from "./stage-performance";
+import { createTrainProgress } from "./train-progress";
 import { isRetiredTrain, observeTrainOutcome, registerTrain, withTrainStateLock } from "./train-supervision";
 
 export interface MainlineTrainStageExecutionInput {
 	reuseRootPolicy?: boolean;
+	onSegment?: ReturnType<typeof createTrainProgress>["mark"];
 	stage: MainlineTrainStageName;
 	worktreePath: string;
 	argv: readonly string[];
@@ -605,6 +607,7 @@ async function executeStagedRootTestsStage(
 			const segmentOutcomePath = join(jsonReportDir, `canary-outcome-${projectName}.json`);
 			const segmentEnv: NodeJS.ProcessEnv = {
 				...input.env,
+				KANBAN_TEST_STAGE: projectName,
 				[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR]: "heavy-test",
 				[CANARY_OUTCOME_FILE_ENV_VAR]: segmentOutcomePath,
 			};
@@ -630,6 +633,7 @@ async function executeStagedRootTestsStage(
 				...reporterArgs(input),
 				`--outputFile=${segmentJsonReportPath}`,
 			];
+			await input.onSegment?.(projectName, "running");
 			const segmentResult = await spawnStageChildProcess({
 				stage: input.stage,
 				worktreePath: input.worktreePath,
@@ -761,6 +765,7 @@ async function executeStagedRootTestsStage(
 					),
 				);
 			}
+			await input.onSegment?.(projectName, segmentFailed ? "failed" : "passed");
 			completedSegments += 1;
 
 			const afterDrift = verifyIntegrity(`${projectName}:after`);
@@ -1178,6 +1183,11 @@ export async function runMainlineTestTrain(options: {
 	const scope = { gitCommonDirectory, platformKey, baseRef, stateRootDirectory: options.stateRootDirectory, env };
 	const lockResult = await registerTrain(scope, runId, targetCommitSha, options.retryTarget === targetCommitSha);
 	if (!lockResult.acquired) return { outcome: "already_running", holder: lockResult.holder };
+	const progress = createTrainProgress(
+		repoStateDir,
+		{ runId, baseRef, platformKey, target: targetCommitSha, started: startedAtMs },
+		env,
+	);
 	const executionKey = lockResult.key;
 	const executionScope = { ...scope, platformKey: executionKey, runId };
 	let environmentKey: string | undefined;
@@ -1202,6 +1212,7 @@ export async function runMainlineTestTrain(options: {
 		},
 	};
 	try {
+		await progress.mark("checkout", "running");
 		const recordHealth = async (kind: "green" | "failed" | "interrupted" | "environment_blocked" | "integrity") => {
 			if (options.stages || targetCommitSha !== baseRefCommitSha) return;
 			// 触发器始终按主仓计算快照键；从自带依赖的工作树启动时也须一致，否则主仓补装后会误命中本次退避。
@@ -1431,6 +1442,10 @@ export async function runMainlineTestTrain(options: {
 			(def) => !def.requiresWebUiDirectory || existsSync(join(isolatedWorktreePath, "web-ui", "package.json")),
 		);
 		const activeStages = requiredStages.filter((def) => !selectedSet || selectedSet.has(def.suiteScope));
+		await progress.plan([
+			...activeStages.map((def) => def.suiteScope),
+			...(shouldRunPackagedBrowserStage ? ["packaged-browser-acceptance" as const] : []),
+		]);
 		const coversAllRequiredStages =
 			activeStages.length === requiredStages.length &&
 			requiredStages.every((req) => activeStages.some((act) => act.suiteScope === req.suiteScope)) &&
@@ -1469,6 +1484,7 @@ export async function runMainlineTestTrain(options: {
 		}
 
 		for (const def of activeStages) {
+			await progress.settle(stageOutcomes.at(-1), interrupted);
 			const stageScope = resolveDependencyScopeForSuite(def.suiteScope);
 			const baselineEnv = baselineEnvByScope[stageScope];
 			const receiptSafety = evaluateSharedValidationReceiptSafetyGate({
@@ -1521,6 +1537,7 @@ export async function runMainlineTestTrain(options: {
 				});
 			}
 			const runStageOnce = async () => {
+				await progress.mark(def.suiteScope, "running");
 				await lockResult.progress("stage");
 				const beforeEnv = computeIsolatedEnv(stageScope);
 				const stageStartedAtIso = new Date().toISOString();
@@ -1529,7 +1546,8 @@ export async function runMainlineTestTrain(options: {
 					stage: def.suiteScope,
 					worktreePath: isolatedWorktreePath,
 					argv: def.argv,
-					env: childEnv,
+					env: { ...childEnv, KANBAN_OBSERVED_TRAIN_ID: runId, KANBAN_TEST_STAGE: def.suiteScope },
+					onSegment: progress.mark,
 					expectedCommitSha: targetCommitSha,
 					expectedTreeOid: candidateSnapshot.treeOid,
 					expectedContentManifestSha256: candidateSnapshot.contentManifestSha256,
@@ -1706,9 +1724,11 @@ export async function runMainlineTestTrain(options: {
 			}
 		}
 
+		await progress.settle(stageOutcomes.at(-1), interrupted);
 		// 第 6 阶段：生产包真实浏览器验收（置于 5 阶段源码测试之后、且在工作树之外隔离打包，绝不污染 root-tests 的无 dist 门禁）。
 		if (!interrupted && (!anyFailed || options.stopOnFirstFailure !== true) && shouldRunPackagedBrowserStage) {
 			await lockResult.progress("stage");
+			await progress.mark("packaged-browser-acceptance", "running");
 			const browserStageStartedAt = Date.now();
 			const ephemeralBuildRootDirectory = join(repoStateDir, "ephemeral-builds", runId);
 			const browserExecutor = options.packagedBrowserAcceptanceExecutor ?? defaultPackagedBrowserAcceptanceExecutor;
@@ -1787,6 +1807,8 @@ export async function runMainlineTestTrain(options: {
 			}
 		}
 
+		await progress.settle(stageOutcomes.at(-1), interrupted);
+		await progress.mark("concluding", "running");
 		// 核验阶段间环境未发生跨阶段漂移（含 A->B->A 往返漂移）
 		if (!interrupted) {
 			const ranWebStage = activeStages.some(
@@ -2049,7 +2071,9 @@ export async function runMainlineTestTrain(options: {
 			await recordHealth(
 				interrupted ? (confirmedMutation ? "integrity" : "interrupted") : verifiedFailure ? "failed" : "green",
 			);
+		await progress.conclude(Boolean(willRunTriage && published), interrupted);
 		if (willRunTriage && options.onFailureInsideLock && published) {
+			await progress.mark("triage", "running");
 			await lockResult.progress("triage");
 			const triageStartedAtIso = new Date().toISOString();
 			telemetrySidecar = {
@@ -2088,7 +2112,9 @@ export async function runMainlineTestTrain(options: {
 					stateRootDirectory: options.stateRootDirectory,
 					env,
 				}).catch(() => {});
+				await progress.mark("triage", "passed");
 			} catch (triageError) {
+				await progress.mark("triage", "failed");
 				const triageEndedAtIso = new Date().toISOString();
 				telemetrySidecar = {
 					...telemetrySidecar,
@@ -2106,6 +2132,7 @@ export async function runMainlineTestTrain(options: {
 			}
 		}
 
+		await progress.mark("publication", "running");
 		await lockResult.progress("publication");
 		const aggregatedWatermarks = (await readMainlineTrainWatermarks({
 			gitCommonDirectory,
@@ -2124,30 +2151,31 @@ export async function runMainlineTestTrain(options: {
 		// 跨设备同步：判绿后发布判绿证明、绿水位与 deploy-ready（仓库未配置协调远端时直接跳过；失败不影响本轮结论）。
 		const superseded =
 			status !== "aborted" && (!published || aggregatedWatermarks.latestRunIdByPlatform[platformKey] !== runId);
-		const crossDeviceGreenPublication =
+		const publishingGreen =
 			!options.isolatedComparison &&
 			!anyFailed &&
 			coversAllRequiredStages &&
 			!superseded &&
 			published &&
-			ownership === true
-				? await publishTrainGreenAcrossDevices({
-						repoPath: repositoryPath,
-						baseRef,
-						platformKey,
-						commitOid: targetCommitSha,
-						trainRunId: runId,
-						strictEvidence: {
-							trainEnvironmentKey: environmentKey,
-							treeOid: candidateSnapshot.treeOid,
-							contentManifestSha256: candidateSnapshot.contentManifestSha256,
-							rootEnvironmentKeySha256: baselineEnvByScope.root.environmentKeySha256,
-							webEnvironmentKeySha256: baselineEnvByScope.web.environmentKeySha256,
-							stages: stageOutcomes,
-						},
-						verifiedAtIso: concludedAtIso,
-					}).catch(() => undefined)
-				: undefined;
+			ownership === true;
+		const crossDeviceGreenPublication = publishingGreen
+			? await publishTrainGreenAcrossDevices({
+					repoPath: repositoryPath,
+					baseRef,
+					platformKey,
+					commitOid: targetCommitSha,
+					trainRunId: runId,
+					strictEvidence: {
+						trainEnvironmentKey: environmentKey,
+						treeOid: candidateSnapshot.treeOid,
+						contentManifestSha256: candidateSnapshot.contentManifestSha256,
+						rootEnvironmentKeySha256: baselineEnvByScope.root.environmentKeySha256,
+						webEnvironmentKeySha256: baselineEnvByScope.web.environmentKeySha256,
+						stages: stageOutcomes,
+					},
+					verifiedAtIso: concludedAtIso,
+				}).catch(() => undefined)
+			: undefined;
 
 		if (
 			canonicalRun &&
@@ -2178,6 +2206,18 @@ export async function runMainlineTestTrain(options: {
 				}
 			}
 		}
+		const greenOutcome =
+			crossDeviceGreenPublication?.outcome === "attempted"
+				? crossDeviceGreenPublication.green.outcome
+				: crossDeviceGreenPublication?.outcome;
+		await progress.mark(
+			"publication",
+			!publishingGreen || greenOutcome === "not_configured"
+				? "skipped"
+				: greenOutcome === "published" || greenOutcome === "already_at_or_beyond"
+					? "passed"
+					: "failed",
+		);
 		return {
 			outcome: status,
 			interrupted,
@@ -2195,6 +2235,7 @@ export async function runMainlineTestTrain(options: {
 			...(crossDeviceGreenPublication ? { crossDeviceGreenPublication } : {}),
 		};
 	} finally {
+		await progress.finish().catch(() => {});
 		shadow?.stop();
 		clearTimeout(watchdog);
 		await finishLease?.("aborted");

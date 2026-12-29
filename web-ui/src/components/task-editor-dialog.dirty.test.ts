@@ -11,8 +11,6 @@ function baseline(overrides: Partial<TaskCreateFormSnapshot> = {}): TaskCreateFo
 		startInPlanMode: false,
 		taskAgentPermissionMode: "bypass_all_permission_prompts",
 		taskConversationMode: "operational",
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		branchRef: "main",
 		worktreeMode: "branch",
 		agentId: undefined,
@@ -56,20 +54,6 @@ describe("hasTaskCreateFormEdits", () => {
 
 	it("detects a conversation-mode change", () => {
 		expect(hasTaskCreateFormEdits(baseline({ taskConversationMode: "exploratory" }), baseline())).toBe(true);
-	});
-
-	it("detects an auto-review toggle relative to the opened baseline", () => {
-		expect(hasTaskCreateFormEdits(baseline({ autoReviewEnabled: true }), baseline())).toBe(true);
-	});
-
-	it("does NOT flag a sticky auto-review preference that was already on at open", () => {
-		// 打开时 auto-review 就是 on（localStorage sticky），本次没动 → 基线==当前 → 不脏
-		const openedWithAutoReviewOn = baseline({ autoReviewEnabled: true, autoReviewMode: "pr" });
-		expect(hasTaskCreateFormEdits(openedWithAutoReviewOn, openedWithAutoReviewOn)).toBe(false);
-	});
-
-	it("detects an auto-review mode change", () => {
-		expect(hasTaskCreateFormEdits(baseline({ autoReviewMode: "pr" }), baseline())).toBe(true);
 	});
 
 	it("detects a branch change", () => {

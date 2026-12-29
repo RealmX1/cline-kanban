@@ -26,6 +26,8 @@ import type {
 	RuntimeAgentId,
 	RuntimeAgentResponseGenerationStopSignalConfidence,
 	RuntimeBoardCard,
+	RuntimeTaskInterruptionEvidence,
+	RuntimeTaskInterruptionKind,
 	RuntimeTaskSessionLiveness,
 	RuntimeTaskSessionReviewReason,
 	RuntimeTaskSessionState,
@@ -323,6 +325,31 @@ export interface SummaryWriteDomainEventTiming {
 	hookEventDeliveryIdempotencyKey?: string;
 }
 
+// 在收到失败或中断信号时盖章。历史摘要加载、补录进展和刷新 updatedAt 均不能生成这个时间。
+export function buildTaskInterruptionEvidence(
+	summary: Pick<RuntimeTaskSessionSummary, "runtimeSessionIncarnationId" | "agentResponseGenerationTurnSequence">,
+	kind: RuntimeTaskInterruptionKind,
+	observedAtMs = Date.now(),
+): RuntimeTaskInterruptionEvidence {
+	return {
+		kind,
+		observedAtMs,
+		runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+		turnSequence: summary.agentResponseGenerationTurnSequence ?? 0,
+	};
+}
+
+// 原生回合先报告了失败，随后进程退出或自动恢复结束时沿用同一次失败的原因和发生时刻。
+export function currentTaskInterruptionEvidence(
+	summary: RuntimeTaskSessionSummary,
+): RuntimeTaskInterruptionEvidence | undefined {
+	const evidence = summary.interruptionEvidence;
+	return evidence?.runtimeSessionIncarnationId === (summary.runtimeSessionIncarnationId ?? null) &&
+		evidence.turnSequence === (summary.agentResponseGenerationTurnSequence ?? 0)
+		? evidence
+		: undefined;
+}
+
 // 原生接受核验可能落后于无工具回合的完成 hook。完成信号证明发生过工作，提交状态仍保持待确认。
 export function canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission(
 	summary: RuntimeTaskSessionSummary,
@@ -466,6 +493,12 @@ export function mergeSummaryWithFacets(
 	delete result.lastMainAgentConversationModelRequestDispatchObservation;
 	delete result.agentResponseGenerationStopped;
 	const finalFacets = resolveSessionFacets(result);
+	if (
+		result.interruptionEvidence &&
+		(!isSessionInterruptedMidWork(finalFacets) || !currentTaskInterruptionEvidence(result))
+	) {
+		result.interruptionEvidence = null;
+	}
 	if (
 		result.activeBackgroundWork != null &&
 		(finalFacets.turnOwner !== "agent" ||
@@ -930,7 +963,7 @@ export function isSessionInterruptedMidWork(facets: Pick<SessionFacets, "livenes
 // 决策型「真正需要用户或 Orchestrator 评审/作答」判据（facet 权威，单一真相源）：
 // 与 isSessionInterruptedMidWork 严格互斥，涵盖正常完工交棒（review）及四类模态待答
 // （question / plan_review / permission / needs_input），彻底排除 error / interrupted / failed。
-// 驱动 in_progress → review 自动流转、review 计数叠加、Cache warm · your turn 归属及 auto-review 门禁。
+// 驱动 in_progress → review 自动流转、review 计数叠加、Cache warm · your turn 归属。
 export function isSessionReadyForUserOrOrchestratorReview(facets: SessionFacets): boolean {
 	return (
 		facets.turnOwner === "user" &&

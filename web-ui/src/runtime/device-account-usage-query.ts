@@ -1,5 +1,5 @@
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 
-export function readDeviceUsageOverview() {
-	return getRuntimeTrpcClient(null).deviceUsage.getOverview.query();
+export function readDeviceUsageOverview(sampleOnDemand = true) {
+	return getRuntimeTrpcClient(null).deviceUsage.getOverview.query({ sampleOnDemand });
 }

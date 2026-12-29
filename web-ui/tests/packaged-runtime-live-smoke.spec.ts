@@ -112,7 +112,7 @@ test.describe("Layer B：隔离真实服务生产包端到端浏览器冒烟", (
 		});
 		page.on("requestfailed", (request) => {
 			const url = request.url();
-			// 离线或无网环境下仅校验同源隔离服务请求，不因外网遥测（如 Sentry）失败误杀。
+			// 离线或无网环境下仅校验同源隔离服务请求，不因外网遥测失败误杀。
 			if (!url.startsWith(runtimeOrigin)) return;
 			const failure = request.failure()?.errorText ?? "unknown";
 			if (failure.includes("ERR_ABORTED")) return;

@@ -490,6 +490,10 @@ function preservePersistedTaskSessionFactsAgainstStaleSnapshots(
 				reconciledSummary = mergeSummaryWithFacets(reconciledSummary, {
 					...resolveSessionFacets(persistedSummary),
 					reviewReason: persistedSummary.reviewReason,
+					// 旧页面可能仍处于前一轮；恢复回执时证据和所属回合必须一并恢复。
+					agentResponseGenerationTurnSequence: persistedSummary.agentResponseGenerationTurnSequence,
+					agentResponseGenerationTurnStarted: persistedSummary.agentResponseGenerationTurnStarted,
+					interruptionEvidence: persistedSummary.interruptionEvidence,
 					agentTurnFailureReportedByHarness: persistedSummary.agentTurnFailureReportedByHarness,
 					lastAgentConversationUserHandoffObservation:
 						persistedSummary.lastAgentConversationUserHandoffObservation,

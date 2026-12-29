@@ -1,6 +1,7 @@
 // 管理结构化会话的消息列表、发送与取消。
 // It merges loaded history with streamed updates and guards against stale task
 // switches so chat surfaces can stay reactive without duplicating logic.
+import type { ManagedTaskPromptDeliveryOrigin } from "@runtime-contract";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conversation-chat-runtime-actions";
 import type { RuntimeTaskChatMessage, RuntimeTaskImage, RuntimeTaskSessionMode } from "@/runtime/types";
@@ -12,7 +13,11 @@ interface UseAgentConversationChatSessionInput {
 	onSendMessage?: (
 		taskId: string,
 		text: string,
-		options?: { mode?: RuntimeTaskSessionMode; images?: RuntimeTaskImage[] },
+		options?: {
+			mode?: RuntimeTaskSessionMode;
+			images?: RuntimeTaskImage[];
+			deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
+		},
 	) => Promise<AgentConversationChatActionResult>;
 	onCancelTurn?: (taskId: string) => Promise<{ ok: boolean; message?: string }>;
 	onLoadMessages?: (taskId: string) => Promise<AgentConversationChatMessage[] | null>;
@@ -30,7 +35,11 @@ interface UseAgentConversationChatSessionResult {
 	error: string | null;
 	sendMessage: (
 		text: string,
-		options?: { mode?: RuntimeTaskSessionMode; images?: RuntimeTaskImage[] },
+		options?: {
+			mode?: RuntimeTaskSessionMode;
+			images?: RuntimeTaskImage[];
+			deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
+		},
 	) => Promise<boolean>;
 	cancelTurn: () => Promise<boolean>;
 }
@@ -167,7 +176,11 @@ export function useAgentConversationChatSession({
 	const sendMessage = useCallback(
 		async (
 			text: string,
-			options?: { mode?: RuntimeTaskSessionMode; images?: RuntimeTaskImage[] },
+			options?: {
+				mode?: RuntimeTaskSessionMode;
+				images?: RuntimeTaskImage[];
+				deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
+			},
 		): Promise<boolean> => {
 			const trimmed = text.trim();
 			const hasImages = Boolean(options?.images && options.images.length > 0);

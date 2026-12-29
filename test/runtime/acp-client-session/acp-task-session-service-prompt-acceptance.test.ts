@@ -215,11 +215,13 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 				prompt: "",
 				permissionMode: "ask_for_every_tool_use",
 			} as const;
-			runtime.state.startError = new Error("模拟握手失败");
+			runtime.state.startError = new Error("模拟握手失败\nCookie: sid=private\nPrompt: private");
 			const failed = await service.startTaskSession(request);
 			expect(failed.runtimeSessionIncarnationId).not.toBe(original.runtimeSessionIncarnationId);
 			expect(failed.sessionSystemPromptSnapshot).toBeNull();
-			expect(failed.warningMessage).toContain("模拟握手失败");
+			expect(failed.warningMessage).toBe("ACP 启动失败");
+			expect(JSON.stringify(failed)).not.toContain("sid=private");
+			expect(JSON.stringify(service.listMessages(TASK_ID))).not.toContain("Prompt: private");
 			runtime.state.startError = null;
 			runtime.state.connectionForStart = connection;
 			const resumed = await service.startTaskSession({
@@ -469,9 +471,7 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 				if (firstPromptAccepted)
 					notify({ sessionUpdate: "tool_call", toolCallId: "accepted-before-failure", title: "处理首条输入" });
 				turn.reject(new Error("provider rejected prompt"));
-				await vi.waitFor(() =>
-					expect(service.getSummary(TASK_ID)?.warningMessage).toBe("provider rejected prompt"),
-				);
+				await vi.waitFor(() => expect(service.getSummary(TASK_ID)?.warningMessage).toBe("ACP 回合失败"));
 				expect(firstAcceptance).toHaveBeenCalledExactlyOnceWith(firstPromptAccepted);
 				const nextTurn = deferredPrompt();
 				vi.mocked(connection.prompt).mockReturnValueOnce(nextTurn.promise);

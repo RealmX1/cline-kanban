@@ -301,6 +301,7 @@ export function TopBar({
 	dailyWorkProgressSummaryControl,
 	notificationCenter,
 	peerInstanceStatusControl,
+	devicePaceControl,
 	postDeployVerificationPendingCount,
 	onOpenPostDeployVerification,
 }: {
@@ -369,6 +370,7 @@ export function TopBar({
 	notificationCenter?: React.ReactNode;
 	// 跨实例互联状态指示器与总览：未展开前仅消费既有 projects 推流。
 	peerInstanceStatusControl?: React.ReactNode;
+	devicePaceControl?: React.ReactNode;
 	// null/undefined 表示尚未加载或没有部署记录；number（含 0）保留当前及历史部署的唯一入口。
 	postDeployVerificationPendingCount?: number | null;
 	onOpenPostDeployVerification?: () => void;
@@ -519,6 +521,7 @@ export function TopBar({
 				{isMobile ? navigation : null}
 
 				<ActionStrip {...(isMobile ? {} : { navigation })}>
+					{!isMobile && devicePaceControl}
 					{!isMobile ? <div className="flex shrink-0 items-center gap-1.5">{workspaceActions}</div> : null}
 					<div
 						className={cn(
@@ -526,6 +529,7 @@ export function TopBar({
 							isMobile ? "h-11 ml-auto min-w-0 max-w-full overflow-x-auto" : "h-10",
 						)}
 					>
+						{isMobile && devicePaceControl}
 						{isMobile ? visitedTaskNavigationControl : null}
 						<GlobalMarkdownDraftEntry isMobile={isMobile} />
 						{!hideProjectDependentActions && onRunShortcut ? (

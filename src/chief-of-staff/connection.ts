@@ -53,6 +53,8 @@ export class ConversationConnection {
 	}
 	async send(input: ConversationInput, session: string, check: () => Promise<boolean>) {
 		if (this.closed) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
+		if (input.voiceInput && !safeForPreview(input.voiceInput.original))
+			throw new TRPCError({ code: "BAD_REQUEST", message: "识别原文未通过内容检查，请清空语音草稿后手动输入。" });
 		if (!safeForPreview(input.text) || !safeForPreview(JSON.stringify(input.itemRef ?? input.conflictRef ?? null)))
 			throw new TRPCError({ code: "BAD_REQUEST", message: "这条消息不适合发往体验会话" });
 		// 已受理操作重查时，不要求来源至今仍然存在。正文、目标和撰写证据仍逐一比对。

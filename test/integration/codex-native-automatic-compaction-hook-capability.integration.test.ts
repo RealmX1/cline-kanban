@@ -37,13 +37,11 @@ describe("真实 Codex 自动压缩开始/结束能力", { timeout: 100_000 }, (
 				recorderPath,
 				`const fs=require("node:fs"),path=require("node:path"),root=${JSON.stringify(fixture.fixtureRootDirectoryPath)};let raw="";process.stdin.on("data",part=>raw+=part);process.stdin.on("end",()=>{const payload=JSON.parse(raw);fs.appendFileSync(path.join(root,"native-compaction-hook-observations.jsonl"),JSON.stringify({observed_at_ms:Date.now(),payload})+"\\n");if(payload.hook_event_name==="PreCompact"){fs.writeFileSync(path.join(root,"native-precompact-hook-blocked.json"),JSON.stringify(payload));const deadline=Date.now()+6000;const timer=setInterval(()=>{if(fs.existsSync(path.join(root,"native-precompact-hook-control-query-completed"))||Date.now()>=deadline)clearInterval(timer);},20);}});`,
 			);
-			expect(
-				await supportsVerifiedCodexAutomaticCompactionPhaseHooks(
-					process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY ?? "codex",
-					fixture.createIsolatedChildProcessEnvironment(),
-					true,
-				),
-			).toBe(true);
+			const enabledInRuntime = await supportsVerifiedCodexAutomaticCompactionPhaseHooks(
+				process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY ?? "codex",
+				fixture.createIsolatedChildProcessEnvironment(),
+				true,
+			);
 			const nativeHookArguments: string[] = [];
 			const originalEntrypoint = process.argv[1];
 			try {
@@ -165,8 +163,17 @@ describe("真实 Codex 自动压缩开始/结束能力", { timeout: 100_000 }, (
 						"utf8",
 					),
 				);
+				// 真实探针可先于生产启用运行。新版实测成功不自动改变生产策略。
+				expect(enabledInRuntime).toBe(["codex-cli 0.164.0", "codex-cli 0.172.0"].includes(result.binary_version));
 				expect(result.pre_compact.payload.trigger).toBe("auto");
 				expect(result.post_compact.payload.turn_id).toBe(result.pre_compact.payload.turn_id);
+				const requests: { is_compaction: boolean; guidance_roles: string[] }[] = result.provider_requests;
+				const compactIndex = requests.findIndex((request) => request.is_compaction);
+				expect(compactIndex).toBeGreaterThan(0);
+				expect(requests[0].guidance_roles).toEqual(["developer"]);
+				expect(requests.slice(compactIndex + 1).find((request) => !request.is_compaction)?.guidance_roles).toEqual([
+					"developer",
+				]);
 			} finally {
 				if (child.exitCode === null && child.signalCode === null) {
 					child.kill("SIGTERM");

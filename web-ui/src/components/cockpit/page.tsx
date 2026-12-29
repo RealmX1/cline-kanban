@@ -985,7 +985,7 @@ export function CockpitPage() {
 				setTrialOpen((value) => !value);
 			}}
 		>
-			助理试用
+			全局 Agent 试用
 		</Button>
 	);
 	const refreshButton = (
@@ -1036,7 +1036,7 @@ export function CockpitPage() {
 				<Button
 					variant="ghost"
 					className="min-h-11 min-w-11 min-[1100px]:hidden"
-					aria-label="助理对话"
+					aria-label="全局 Agent 对话"
 					aria-controls="cockpit-chat"
 					aria-expanded={chatOpen}
 					ref={chatTrigger}

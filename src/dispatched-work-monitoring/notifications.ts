@@ -107,6 +107,7 @@ function summary(item: PendingItem) {
 					: "会话中断",
 		shown_running_but_idle: "显示在跑但很久没活动",
 		publication_pending: "发布仍在等待",
+		deploy_follow_blocked: "自动部署暂停，缺少旧端兼容或隔离证据",
 		monitor_self: "监控出现断档",
 		monitor_coverage_gap: "监控读不全",
 		monitor_storage: "监控状态文件无法读写",
@@ -267,7 +268,10 @@ function planNotifications(
 		if (observedTask) {
 			targetsByEvent.set(event, buildBatchEventTargetFromObservedTask(observedTask, item.detectedAt));
 		}
-		if (!eligible(item, state.since)) continue;
+		// 兼容证明缺口只提醒本拍仍确认的阻塞，避免消警宽限期补发已过期的通知。
+		if (item.source.kind === "rule" && item.source.ruleId === "deploy_follow_blocked") {
+			if (item.status !== "open" || item.lastObservedAt !== o.observedAt) continue;
+		} else if (!eligible(item, state.since)) continue;
 		const line = summary(item);
 		if (!safeForMonitoring(line)) continue;
 		if (item.confidence !== "unsure" && !seenUser.has(event)) alerts.set(event, line);

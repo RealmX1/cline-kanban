@@ -4,7 +4,7 @@ import { z } from "zod";
 import { readMonitorState, safeForMonitoring, saveMonitorState } from "./monitoring-store";
 import type { MonitoringObservation, PatrolCard } from "./observation";
 import { patrolOptions, type RunPatrol, runPatrolProcess } from "./patrol-process";
-import { patrolConclusion, patrolPrompt, validateReport } from "./patrol-report";
+import { patrolConclusion, patrolFailure, patrolPrompt, validateReport } from "./patrol-report";
 import type { PendingItem } from "./pending-item";
 import type { RuleFinding } from "./rules";
 
@@ -29,6 +29,7 @@ const schema = z.object({
 	failures: z.number(),
 	streak: z.number(),
 	timeouts: z.number(),
+	lastFailure: patrolFailure.optional(),
 	since: z.number().nullable(),
 	window: z.array(windowEntry).max(capacity),
 	gaps: z.array(z.object({ id: z.string(), since: z.number() })).max(64),
@@ -110,7 +111,11 @@ function findings(state: State, directory: string, o: MonitoringObservation) {
 	if (state.streak >= 2 && state.since !== null)
 		result.push({
 			...make("failure", state.since, "巡查连续失败，规则监控仍独立运行"),
-			facts: { streak: state.streak, timeouts: state.timeouts },
+			facts: {
+				streak: state.streak,
+				timeouts: state.timeouts,
+				...(state.lastFailure ? { lastFailure: state.lastFailure } : {}),
+			},
 		});
 	if (state.full !== null) result.push(make("full", state.full, "巡查观察窗已满，仍未解决的承诺均已保留"));
 	for (const gap of state.gaps)
@@ -199,13 +204,22 @@ function buildPrompt(runId: string, cards: PatrolCard[], state: State, items: re
 		)
 		.slice(0, 60);
 	const rows = cards.map(patrolMaterial);
-	const window = state.window
-		.filter((e) => rows.some((r) => r.card === e.card))
-		.map(({ card, conclusion, at }) => ({ card, conclusion, at }));
+	// 只把轮内序号交给模型。裁剪只从末尾删，序号始终对应原列表的前缀。
+	const keys = rows.map((row) => row.card);
+	const numbers = new Map(keys.map((key, index) => [key, String(index + 1)]));
+	const window = state.window.flatMap(({ card, conclusion, at }) => {
+		const number = numbers.get(card);
+		return number ? [{ card: number, conclusion, at }] : [];
+	});
 	const claims = [
 		...new Set(rows.flatMap((r) => ("claims" in r ? (r.claims ?? []).map((c) => `${c.sha} ${c.status}`) : []))),
 	].slice(0, 16);
-	const material = { cards: rows.map((r) => ({ ...r, claims: undefined })), window, claims, open };
+	const material = {
+		cards: rows.map((r, index) => ({ ...r, card: String(index + 1), claims: undefined })),
+		window,
+		claims,
+		open,
+	};
 	for (
 		let limit = 300;
 		limit >= 75 && Buffer.byteLength(JSON.stringify(material)) > 92 * 1024;
@@ -223,7 +237,7 @@ function buildPrompt(runId: string, cards: PatrolCard[], state: State, items: re
 		const kept = new Set(material.cards.map((c) => c.card));
 		material.window = material.window.filter((e) => kept.has(e.card));
 	}
-	return { prompt: patrolPrompt(runId, material), keys: material.cards.map((c) => c.card) };
+	return { prompt: patrolPrompt(runId, material), keys: keys.slice(0, material.cards.length) };
 }
 
 export function storageFinding(name: string, since: number): RuleFinding {
@@ -290,6 +304,7 @@ export function createPatrol(deps: PatrolDeps) {
 		const next = structuredClone(current);
 		if (next.running) {
 			next.failures++;
+			next.lastFailure = "interrupted";
 			next.streak++;
 			next.since ??= next.at;
 		}
@@ -303,8 +318,10 @@ export function createPatrol(deps: PatrolDeps) {
 		const slot = join(directory, "patrol-runs");
 		const name = `${String(next.attempts % 24)}.json`;
 		let raw = "";
+		let failure: z.infer<typeof patrolFailure> = "collection";
+		const deadline = AbortSignal.timeout(60000);
 		try {
-			const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]);
+			const signal = AbortSignal.any([controller.signal, deadline]);
 			signal.throwIfAborted();
 			const {
 				cards,
@@ -317,12 +334,14 @@ export function createPatrol(deps: PatrolDeps) {
 				),
 			]);
 			after.gaps = gaps.slice(0, 64).map((id) => ({ id, since: next.gaps.find((g) => g.id === id)?.since ?? now }));
+			failure = "configuration";
 			const options = await readMonitorState(
 				directory,
 				"patrol-config.json",
 				patrolOptions,
 				patrolOptions.parse({}),
 			);
+			failure = "prompt";
 			const byKey = new Map(
 				cards
 					.filter(
@@ -345,19 +364,27 @@ export function createPatrol(deps: PatrolDeps) {
 				if (!gaps.length && !o.gaps.some((g) => g.scope === "tasks")) {
 					after.streak = 0;
 					after.since = null;
+					delete after.lastFailure;
 				}
 				after.window = [...pending.values()];
+				failure = "storage";
 				if (!stopping) await save(after);
 				return;
 			}
 			const { prompt, keys } = buildPrompt(runId, selected, next, items);
 			after.cursor = offset + keys.length;
 			if (keys.length < selected.length) after.full = next.full ?? now;
+			failure = "failed";
 			const res = await (deps.run ?? ((p, s) => runPatrolProcess(options, p, s)))(prompt, controller.signal);
 			if (res.status === "timeout") after.timeouts++;
 			if (safeForMonitoring(res.raw) && Buffer.byteLength(res.raw) <= 65536) raw = res.raw;
-			const report = res.status === "ok" ? validateReport(raw, runId, keys) : null;
-			if (!report) throw new Error("未得到有效报告");
+			const result = res.status === "ok" ? validateReport(res.raw, runId, keys) : { failure: res.status };
+			if ("failure" in result) {
+				failure = result.failure;
+				throw new Error("未得到有效报告");
+			}
+			const { report } = result;
+			failure = "storage";
 			for (const { card, conclusion } of report.results) {
 				const c = byKey.get(card);
 				if (!c || c.redacted || conclusion === "unknown" || !safeForMonitoring(JSON.stringify(c)) || !c.assistant)
@@ -381,16 +408,22 @@ export function createPatrol(deps: PatrolDeps) {
 			after.window = [...pending.values()];
 			after.streak = 0;
 			after.since = null;
-			if (!safeForMonitoring(JSON.stringify(after))) throw new Error("观察窗未通过检查");
+			delete after.lastFailure;
+			if (!safeForMonitoring(JSON.stringify(after))) {
+				failure = "unsafe";
+				throw new Error("观察窗未通过检查");
+			}
 			if (stopping || !(await deps.owns()) || (await load()).running !== runId) return;
 			await saveMonitorState(slot, name, { runId, at: now, raw, report });
 		} catch {
 			if (stopping || !(await deps.owns()) || (await load()).running !== runId) return;
+			if (failure === "collection" && deadline.aborted) failure = "collection_timeout";
+			after.lastFailure = failure;
 			after.window = next.window;
 			after.streak = next.streak + 1;
 			after.since = next.since ?? now;
 			after.failures++;
-			await saveMonitorState(slot, name, { runId, at: now, raw, report: null }).catch(() =>
+			await saveMonitorState(slot, name, { runId, at: now, raw, report: null, failure }).catch(() =>
 				deps.warn("巡查原件写入失败"),
 			);
 		} finally {

@@ -81,11 +81,14 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-function makeController(cancel: () => void): TaskCommentBeforeMoveIntoDoneController {
+function makeController(
+	cancel: () => void,
+	workspaceId = REMOTE_WORKSPACE_ID,
+): TaskCommentBeforeMoveIntoDoneController {
 	return {
 		request: {
 			openingRequestIdentity: Symbol("open-1"),
-			workspaceId: REMOTE_WORKSPACE_ID,
+			workspaceId,
 			taskId: "task-remote-1",
 			taskTitle: "远端任务",
 			expectedTaskIncarnationCreatedAtEpochMs: 1700000000000,
@@ -120,6 +123,54 @@ async function submitDeliveryAccepted(): Promise<void> {
 }
 
 describe("RetainedTaskClosureFormSession 跨设备旧对端降级", () => {
+	it("本机 Validation 空清单无需再次打开核对弹窗", async () => {
+		mocks.refreshAndReadActiveGroup.mockResolvedValueOnce({
+			tasks: [createPostDeployVerificationTaskReadModelTestFixture({ taskId: "task-remote-1" })],
+		});
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<RetainedTaskClosureFormSession controller={makeController(vi.fn(), "local")} onSubmit={vi.fn()} />
+				</TooltipProvider>,
+			);
+		});
+		await submitDeliveryAccepted();
+		expect(mocks.completeClosure).toHaveBeenCalledTimes(1);
+		expect(document.body.textContent).not.toContain("结案前核对");
+	});
+
+	it("远端 Review 空清单保留跳过 Validation 的确认，不宣称全勾或通过", async () => {
+		mocks.readTaskCard.mockResolvedValueOnce({
+			taskCardLookupOutcome: "task_card_found_on_workspace_board",
+			taskCardSnapshot: {
+				boardColumnIdContainingTaskCard: "review",
+				taskCard: {
+					id: "task-remote-1",
+					title: "远端任务",
+					prompt: "原文",
+					baseRef: "main",
+					startInPlanMode: false,
+					createdAt: 1700000000000,
+					updatedAt: 1700000000000,
+				},
+			},
+		});
+		mocks.refreshAndReadActiveGroup.mockResolvedValueOnce({
+			tasks: [createPostDeployVerificationTaskReadModelTestFixture({ taskId: "task-remote-1" })],
+		});
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<RetainedTaskClosureFormSession controller={makeController(vi.fn())} onSubmit={vi.fn()} />
+				</TooltipProvider>,
+			);
+		});
+		await submitDeliveryAccepted();
+		expect(mocks.completeClosure).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("无核对项");
+		expect(document.body.textContent).not.toMatch(/已全勾|将按「通过」结案/u);
+	});
+
 	it("旧对端不支持 PDV 预检时，非门禁任务自动降级并完成结案", async () => {
 		const cancel = vi.fn();
 		mocks.refreshAndReadActiveGroup.mockRejectedValueOnce(

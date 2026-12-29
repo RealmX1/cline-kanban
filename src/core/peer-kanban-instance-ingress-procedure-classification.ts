@@ -99,6 +99,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.previewTaskConversationSession": read(),
 	"runtime.getTaskPromptDeliveryQueue": read(),
 	"runtime.getTaskIncidentHistory": read(),
+	"runtime.getTaskInterruptionDetails": read(),
 	"runtime.getTaskMainSessionPlan": read(),
 	"runtime.prepareTaskMainSessionHandover": read(),
 	"runtime.getTaskMainSessionHandoverStatus": read(),
@@ -203,6 +204,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"taskTopicsPeer.readLocal": peerRuntimeDirect("read"),
 	"taskTopicsPeer.readSnapshot": peerRuntimeDirect("read"),
 	"taskTopicsPeer.correct": peerRuntimeDirect("operate"),
+	"deviceActivityPeer.readLocal": peerRuntimeDirect("read"),
 	"deviceUsagePeer.readLocal": peerRuntimeDirect("read"),
 	"deviceUsagePeer.checkClaudeActivity": peerRuntimeDirect("read"),
 

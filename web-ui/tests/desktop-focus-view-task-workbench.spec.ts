@@ -54,6 +54,7 @@ test("矮屏下长消息编辑区和空终端恢复操作均可点击", async ({
 		await restart.click({ trial: true });
 	};
 	await assertRecoveryIsAccessible();
+	await composer.hover();
 	await composer.getByRole("button", { name: "放大输入区" }).click();
 	await assertRecoveryIsAccessible();
 });
@@ -65,13 +66,17 @@ test("手机分屏长消息让出滚动目标按钮，切到仅摘要再返回�
 	await split.click();
 	const toggle = page.locator("[data-mobile-split-scroll-target-toggle]");
 	await expect(toggle).toBeVisible();
+	await page.locator("[data-context-pane-close-button]").click({ trial: true });
+	await composer.hover();
 	await composer.getByRole("button", { name: "放大输入区" }).click();
 	const box = (await composer.boundingBox())!;
 	expect(box.x + box.width).toBeLessThanOrEqual((await toggle.boundingBox())!.x);
 	await toggle.click();
+	await composer.hover();
 	await composer.getByRole("button", { name: "收起输入栏" }).click();
 	await page.locator("[data-context-pane-solo-button]").click();
 	await expect(page.locator('[data-terminal-pane-view-mode="context_only"]')).toBeVisible();
+	await page.locator("[data-context-pane-switch-terminal-button]").click({ trial: true });
 	await split.click();
 	await expect(page.locator('[data-terminal-live-split-pane] [data-testid="task-message-composer"]')).toHaveAttribute(
 		"data-expanded",
@@ -212,13 +217,29 @@ for (const width of [320, 390, 1440]) {
 		expect(textBox.height).toBe(width < 769 ? 120 : 96);
 		expect(box.y).toBeGreaterThanOrEqual(before.rect!.y);
 		expect(box.y + box.height).toBeLessThanOrEqual(before.rect!.y + before.rect!.height + 1);
+		expect(textBox.width).toBeGreaterThan(box.width - 12);
+		await editor.hover();
+		const checkStatusLine = async () => {
+			const screen = (await page.locator(".xterm-screen").boundingBox())!;
+			for (const offset of [8, 36, 80]) {
+				expect(
+					await page.evaluate(
+						([x, y]) => !!document.elementFromPoint(x, y)?.closest(".kb-terminal-container"),
+						[screen.x + screen.width - offset, screen.y + screen.height - 7],
+					),
+				).toBe(true);
+			}
+		};
+		await checkStatusLine();
 		for (const name of ["收起输入栏", "放大输入区", "本轮结束后发", "发送"]) {
 			const button = (await composer.getByRole("button", { name, exact: true }).boundingBox())!;
-			expect(button.x).toBeGreaterThanOrEqual(textBox.x + textBox.width);
-			expect(button.y + button.height).toBeLessThanOrEqual(textBox.y + textBox.height);
+			expect(button.x).toBeGreaterThanOrEqual(box.x);
+			expect(button.y + button.height).toBeLessThanOrEqual(textBox.y);
 		}
 		const actions = page.getByRole("button", { name: "任务操作", exact: true });
-		expect(box.x + box.width).toBeLessThanOrEqual((await actions.boundingBox())!.x);
+		await expect(actions).toHaveText("");
+		expect((await actions.boundingBox())!.y).toBeLessThan(box.y);
+		if (width > 768) expect(box.width).toBeGreaterThan(before.rect!.width - 14);
 		if (width < 769) {
 			const controls = page.getByRole("button", { name: "展开下方按键栏" });
 			expect(box.x + box.width).toBeLessThanOrEqual((await controls.boundingBox())!.x);
@@ -251,6 +272,7 @@ for (const width of [320, 390, 1440]) {
 		await expect(editor).toHaveCSS("height", `${textBox.height + 40}px`);
 		await editor.press("Escape");
 		await expect(editor).toHaveCount(0);
+		await checkStatusLine();
 		expect(await geometry()).toEqual(before);
 		await composer.getByRole("button", { name: "写长消息" }).click();
 		await expect(editor).toBeFocused();
@@ -283,6 +305,7 @@ for (const width of [320, 390, 1440]) {
 			(window as unknown as { readWorkbenchTerminalGeometry(): [number, number] }).readWorkbenchTerminalGeometry(),
 		);
 		for (const tall of [false, true]) {
+			await composer.hover();
 			if (tall) await composer.getByRole("button", { name: "放大输入区" }).click();
 			const collapse = composer.getByRole("button", { name: "收起输入栏" });
 			await expect(collapse).toBeInViewport({ ratio: 1 });
@@ -449,7 +472,7 @@ for (const width of [320, 360, 390, 599, 600, 768, 960]) {
 }
 
 for (const width of [320, 359, 360, 390]) {
-	test(`${width}px 返回看板与自动动作组合保留完整的手机导航及触控目标`, async ({ page }) => {
+	test(`${width}px 旧卡隐藏自动操作，保留完整的手机导航及触控目标`, async ({ page }) => {
 		await openWorkbench(page, width, 812, "compact&column=review&back_to_board&auto_review");
 		const header = page.locator("[data-mobile-focused-task-card-header]");
 		for (const button of await header.locator("button:visible").all()) {
@@ -465,22 +488,9 @@ for (const width of [320, 359, 360, 390]) {
 		if (width >= 360)
 			await expect(header.getByRole("button", { name: "展开资源占用明细", exact: true })).toBeVisible();
 		const cancelAutomaticAction = page.getByRole("button", { name: "Cancel Auto-commit", exact: true });
-		await expect(cancelAutomaticAction).toBeVisible();
-		const cancelBox = (await cancelAutomaticAction.boundingBox())!;
-		expect(cancelBox.width).toBeGreaterThanOrEqual(44);
-		expect(cancelBox.height).toBeGreaterThanOrEqual(44);
-		expect(cancelBox.x).toBeGreaterThanOrEqual(0);
-		expect(cancelBox.x + cancelBox.width).toBeLessThanOrEqual(width);
-		expect(cancelBox.y).toBeGreaterThanOrEqual(0);
-		expect(cancelBox.y + cancelBox.height).toBeLessThanOrEqual(812);
-		await cancelAutomaticAction.click();
-		expect(
-			await page.evaluate(() =>
-				(window as unknown as { readTaskActionInvocations: () => string[] }).readTaskActionInvocations(),
-			),
-		).toEqual(["cancel-automatic"]);
+		await expect(cancelAutomaticAction).toHaveCount(0);
 		await page.getByRole("button", { name: "展开下方按键栏", exact: true }).click();
-		await expect(cancelAutomaticAction).toBeVisible();
+		await expect(cancelAutomaticAction).toHaveCount(0);
 		await page.getByRole("button", { name: "收起下方按键栏", exact: true }).click();
 		await page.getByRole("button", { name: "终端工具与更多信息", exact: true }).click();
 		const tools = page.getByRole("dialog", { name: "终端工具与更多信息", exact: true });
@@ -495,25 +505,12 @@ for (const width of [320, 359, 360, 390]) {
 }
 
 for (const width of [320, 360]) {
-	test(`${width}px ACP 没有移列资格时默认保留取消自动动作`, async ({ page }) => {
+	test(`${width}px ACP 旧卡没有移列资格时不显示自动操作`, async ({ page }) => {
 		await openWorkbench(page, width, 812, "compact&acp&back_to_board&auto_review");
 		const cancelAutomaticAction = page.getByRole("button", { name: "Cancel Auto-commit", exact: true });
 		await expect(page.getByRole("button", { name: "任务操作", exact: true })).toHaveCount(0);
-		await expect(cancelAutomaticAction).toBeVisible();
-		const box = (await cancelAutomaticAction.boundingBox())!;
-		expect(box.width).toBeGreaterThanOrEqual(44);
-		expect(box.height).toBeGreaterThanOrEqual(44);
-		expect(box.x).toBeGreaterThanOrEqual(0);
-		expect(box.x + box.width).toBeLessThanOrEqual(width);
-		const composer = page.locator("textarea");
-		await expect(composer).toBeVisible();
-		expect(box.y + box.height).toBeLessThanOrEqual((await composer.boundingBox())!.y);
-		await cancelAutomaticAction.click();
-		expect(
-			await page.evaluate(() =>
-				(window as unknown as { readTaskActionInvocations: () => string[] }).readTaskActionInvocations(),
-			),
-		).toEqual(["cancel-automatic"]);
+		await expect(cancelAutomaticAction).toHaveCount(0);
+		await expect(page.locator("textarea")).toBeVisible();
 	});
 }
 
@@ -557,6 +554,52 @@ for (const sessionScenario of ["acp&column=review", "column=trash&auto_review"])
 	}
 }
 
+for (const width of [320, 360, 390, 599, 600, 768, 960, 1440]) {
+	test(`${width}px 任务图标独立可用且不拦截终端最后一行`, async ({ page }) => {
+		const connections = await openWorkbench(page, width, 850, "compact&column=review");
+		const actions = page.getByRole("button", { name: "任务操作", exact: true });
+		await expect(actions).toBeInViewport({ ratio: 1 });
+		await expect(actions).toHaveText("");
+		const before = connections();
+		await actions.click();
+		const menu = page.getByRole("menu", { name: "任务操作", exact: true });
+		await expect(menu).toBeFocused();
+		await expect(menu.getByRole("menuitem", { name: "移至 Validation", exact: true })).toBeVisible();
+		await menu.press("Escape");
+		await expect(actions).toBeFocused();
+		await expect(menu).toHaveCount(0);
+		const screen = (await page.locator(".xterm-screen").boundingBox())!;
+		expect(
+			await page.evaluate(
+				([x, y]) => Boolean(document.elementFromPoint(x, y)?.closest(".kb-terminal-container")),
+				[screen.x + screen.width - 32, screen.y + screen.height - 6],
+			),
+		).toBe(true);
+		expect(connections()).toBe(before);
+	});
+}
+
+test("窄屏放大草稿时仍可回到终端底部", async ({ page }) => {
+	await openWorkbench(page, 390, 650, "compact&column=review");
+	await page.locator("[data-terminal-context-split-toggle]").click();
+	const composer = page.getByTestId("task-message-composer");
+	await composer.hover();
+	await composer.getByRole("button", { name: "放大输入区" }).click();
+	await page.evaluate(() => (window as unknown as { scrollWorkbenchAway: () => Promise<void> }).scrollWorkbenchAway());
+	const latest = page.getByRole("button", { name: "Scroll to latest output" });
+	await expect(latest).toBeInViewport({ ratio: 1 });
+	await latest.click();
+	await expect(latest).toHaveCount(0);
+});
+test("主会话执行中保留任务操作图标，说明当前无法移列", async ({ page }) => {
+	await openWorkbench(page, 1080, 900, "column=in_progress&compact");
+	const actions = page.getByRole("button", { name: "任务操作", exact: true });
+	await actions.click();
+	await expect(page.getByText("进入 Review 后可移至验证或结案", { exact: true })).toBeVisible();
+	await expect(page.getByRole("menu")).toHaveCount(0);
+	await expect(actions).toHaveAttribute("title", /Review/);
+	await expect(actions).toHaveText("");
+});
 test("任务菜单保留回调与 Stage/Shelved/侧会话资格", async ({ page }) => {
 	await openWorkbench(page, 1080, 900, "column=review&side");
 	const actions = page.getByRole("button", { name: "任务操作", exact: true });
@@ -893,3 +936,22 @@ test("普通详情从后台核验打开旧正文，权威绑定出现时保留�
 	await expect(reader.getByText("权威绑定的正文")).toBeVisible();
 	expect(connections()).toBe(initialConnections);
 });
+
+for (const transport of ["terminal", "acp"]) {
+	test(`旧卡只保留手动 Git 快捷操作 · ${transport}`, async ({ page }) => {
+		await openWorkbench(page, 1080, 900, `column=review&auto_review&${transport}`);
+		await expect(page.getByRole("button", { name: /Cancel Auto-/ })).toHaveCount(0);
+		const readActions = () =>
+			page.evaluate(() =>
+				(window as unknown as { readTaskActionInvocations: () => string[] }).readTaskActionInvocations(),
+			);
+		expect(await readActions()).toEqual([]);
+		const menu = page.getByRole("button", { name: "任务操作", exact: true });
+		await menu.click();
+		await page.getByRole("menuitem", { name: "Commit", exact: true }).click();
+		await expect.poll(readActions).toEqual(["commit"]);
+		await menu.click();
+		await page.getByRole("menuitem", { name: "打开 PR", exact: true }).click();
+		await expect.poll(readActions).toEqual(["commit", "pr"]);
+	});
+}

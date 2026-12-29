@@ -519,7 +519,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 					const startupSummary = await initialStartup;
 					expect(service.getStartingTaskSessionProcessOwnership(taskId)).toBeNull();
 					if (scenario === "failure") {
-						expect(startupSummary.warningMessage).toContain("fixture initialize failed");
+						expect(startupSummary.warningMessage).toBe("ACP 启动失败");
+						expect(startupSummary.interruptionEvidence?.kind).toBe("startup_failed");
 						expect(service.hasLiveTaskSession(taskId)).toBe(false);
 						expect(countAcpTaskSessionsInterruptedByRuntimeExit([service])).toBe(0);
 						expect(listConversationSessionsInterruptedByRuntimeExit(workspaceId, service)).toEqual([]);

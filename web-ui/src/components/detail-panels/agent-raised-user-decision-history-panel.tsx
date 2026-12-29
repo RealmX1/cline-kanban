@@ -1,7 +1,10 @@
 import { ChevronDown, ChevronUp, History, RotateCw } from "lucide-react";
 import { type ReactElement, useEffect, useState } from "react";
 import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
-import { AgentRaisedUserDecisionQuestionPrompt } from "@/components/detail-panels/agent-raised-user-decision-question-content";
+import {
+	AgentRaisedUserDecisionQuestionPrompt,
+	RecordedQuestionOptions,
+} from "@/components/detail-panels/agent-raised-user-decision-question-content";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useAgentRaisedUserDecisionHistory } from "@/hooks/use-agent-raised-user-decision-history";
@@ -91,6 +94,7 @@ function describeAnswerDeliveryState(
 		case "delivery_unconfirmed":
 			return "答案已保存，送达待确认";
 		case "answer_recorded":
+			return "等待投递";
 		case "delivery_in_progress":
 			return "投递中";
 		default:
@@ -145,6 +149,12 @@ function AgentRaisedUserDecisionHistoryEntryCard({
 								questionCount={entry.orderedQuestions.length}
 							/>
 						</div>
+						{isQuestionBodyExpanded ? (
+							<RecordedQuestionOptions
+								question={question}
+								selectedLabels={questionAnswer?.selectedOptionLabels}
+							/>
+						) : null}
 						{questionAnswer ? (
 							<dl className="space-y-1 rounded-md bg-surface-2 px-2 py-1.5 text-xs text-text-primary">
 								{questionAnswer.selectedOptionLabels.length > 0 ? (

@@ -200,13 +200,24 @@ it.skipIf(!existsSync(packagedCliPath))(
 				"新runtime从捕获回执自动完成合并",
 				async () => JSON.parse(await readFile(receiptPath, "utf8")).status === "completed",
 			);
-			const state = await client(target.workspaceId).workspace.getState.query();
-			expect(
-				state.board.columns
-					.find((column) => column.id === "in_progress")
-					?.cards.map((card) => ({ id: card.id, createdAt: card.createdAt })),
-			).toEqual(cards.map((card) => ({ id: card.id, createdAt: card.createdAt })));
+			// 合并回执可能先于运行时补移。两张卡均已交棒，进入 Review 时会置顶并刷新更新时间。
+			const targetClient = client(target.workspaceId);
+			await waitUntil("合并后的两张交棒卡均已进入 Review", async () => {
+				const { board } = await targetClient.workspace.getState.query();
+				return board.columns.find((column) => column.id === "review")?.cards.length === cards.length;
+			});
+			const state = await targetClient.workspace.getState.query();
+			const reviewCards = state.board.columns.find((column) => column.id === "review")?.cards;
+			expect(state.board.columns.flatMap((column) => column.cards)).toHaveLength(cards.length);
 			for (const card of cards) {
+				const { updatedAt: _updatedAt, ...preserved } = card;
+				expect(reviewCards?.find((item) => item.id === card.id)).toMatchObject(preserved);
+				expect(state.sessions[card.id]).toMatchObject({
+					taskId: card.id,
+					turnOwner: "user",
+					liveness: "exited",
+					userTurnKind: sessions[card.id]?.userTurnKind,
+				});
 				expect(state.sessions[card.id]?.agentNativeConversationSessionIdentity).toEqual(
 					sessions[card.id]?.agentNativeConversationSessionIdentity,
 				);

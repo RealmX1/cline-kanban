@@ -111,10 +111,12 @@ function TaskIncidentHistoryEntryRow({
 export function TaskIncidentHistoryPanel({
 	workspaceId,
 	taskId,
+	trigger,
 }: {
 	workspaceId: string | null;
 	/** 卡片 task ID：侧会话的告警也归到宿主卡片下。 */
 	taskId: string;
+	trigger?: ReactElement;
 }): ReactElement {
 	const mobile = useIsMobile();
 	const queryIdentity = JSON.stringify([workspaceId, taskId]);
@@ -139,14 +141,16 @@ export function TaskIncidentHistoryPanel({
 			expandable
 			contentLabel="告警与失败记录"
 			trigger={
-				<button
-					type="button"
-					aria-label={isVisible ? "收起告警与失败记录" : "展开告警与失败记录"}
-					className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-sm px-2 text-xs text-text-secondary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent max-[769px]:h-11 max-[769px]:w-11 max-[769px]:px-0"
-				>
-					<TriangleAlert size={14} />
-					<span className="max-[769px]:hidden">告警{countSuffix}</span>
-				</button>
+				trigger ?? (
+					<button
+						type="button"
+						aria-label={isVisible ? "收起告警与失败记录" : "展开告警与失败记录"}
+						className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-sm px-2 text-xs text-text-secondary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent max-[769px]:h-11 max-[769px]:w-11 max-[769px]:px-0"
+					>
+						<TriangleAlert size={14} />
+						<span className="max-[769px]:hidden">告警{countSuffix}</span>
+					</button>
+				)
 			}
 		>
 			<DialogHeader title={`告警与失败记录${countSuffix}`}>

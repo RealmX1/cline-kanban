@@ -1454,6 +1454,7 @@ describe(
 				releasesTasksToPeerInstances: false,
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
+				supportsTaskInterruptionDetails: true,
 				supportsTaskEvidenceSearch: true,
 				supportsTaskEvidenceFilter: true,
 				defaultAgentId: "claude",

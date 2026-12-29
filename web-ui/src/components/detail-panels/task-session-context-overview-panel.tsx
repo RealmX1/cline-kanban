@@ -22,7 +22,16 @@ import {
 	Terminal,
 	X,
 } from "lucide-react";
-import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+	type MutableRefObject,
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 
 import { AgentConversationTimeline } from "@/components/detail-panels/agent-conversation-timeline";
 import {
@@ -149,6 +158,7 @@ export function filterMessagesForCondensedLens(
 }
 
 export interface TaskSessionContextOverviewPanelProps {
+	taskActions?: ReactNode;
 	workspaceId: string | null;
 	workspaceTaskId: string;
 	taskConversationSessionId: string;
@@ -181,6 +191,7 @@ export interface TaskSessionContextOverviewPanelProps {
 }
 
 export function TaskSessionContextOverviewPanel({
+	taskActions,
 	workspaceId,
 	workspaceTaskId,
 	taskConversationSessionId,
@@ -781,7 +792,8 @@ export function TaskSessionContextOverviewPanel({
 					</span>
 				) : null}
 
-				<div className="ml-auto flex items-center gap-1">
+				<div className="ml-auto flex flex-wrap items-center gap-1">
+					{taskActions}
 					{viewMode === "split" && isMobile && onToggleMobileDrawerHeightPreset ? (
 						<button
 							type="button"
@@ -1072,6 +1084,10 @@ export function TaskSessionContextOverviewPanel({
 
 						{condensedTimeline.nodes.length > 0 ? (
 							<AgentConversationTimeline
+								voiceSession={taskConversationSessionId}
+								autoReadBlocked={!enabled || !isVisible || activeLens !== "condensed"}
+								answerStreaming={summaryTurnOwner === "agent"}
+								manualSpeechOnly={offlineOnly}
 								messages={condensedFilterResult.messages}
 								visibility="conversation_and_tools"
 								searchQuery={condensedSearchQuery}
@@ -1149,6 +1165,7 @@ export function TaskSessionContextOverviewPanel({
 			{hasVisitedFullDocumentLens || activeLens === "full_document" ? (
 				<div className={cn("min-h-0 flex-1 flex-col", activeLens === "full_document" ? "flex" : "hidden")}>
 					<TaskConversationTranscriptDocumentReaderPanel
+						answerStreaming={summaryTurnOwner === "agent"}
 						workspaceId={workspaceId}
 						workspaceTaskId={workspaceTaskId}
 						taskConversationSessionId={taskConversationSessionId}

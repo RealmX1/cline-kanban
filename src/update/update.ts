@@ -99,8 +99,8 @@ function buildUserFacingInstallCommand(
 		case UpdatePackageManager.NPX:
 			return `npx ${packageName}`;
 		case UpdatePackageManager.NPM:
-		case UpdatePackageManager.LOCAL:
 			return `npm install -g ${packageSpec}`;
+		case UpdatePackageManager.LOCAL:
 		case UpdatePackageManager.UNKNOWN:
 			return null;
 	}
@@ -402,13 +402,18 @@ export function detectAutoUpdateInstallation(options: {
 	packageName: string;
 	entrypointPath: string;
 	cwd: string;
+	onDemand?: boolean;
 }): UpdateInstallationInfo {
 	const normalizedPath = toPosixLowerPath(options.entrypointPath);
 	const npmTag = getNpmTag(options.currentVersion);
+	const insideCwd = isPathInside(options.entrypointPath, options.cwd);
+	const installedPackage = normalizedPath.includes(`/node_modules/${options.packageName.toLowerCase()}/`);
+	const bunBin = normalizedPath.includes("/.bun/bin/");
 
-	if (isPathInside(options.entrypointPath, options.cwd)) {
+	// 手动更新按链接解析后的包路径判断，用户级安装可能也在 cwd 下。自动检查仍优先跳过本地路径。
+	if (options.onDemand ? !installedPackage && !bunBin : insideCwd) {
 		return {
-			packageManager: UpdatePackageManager.LOCAL,
+			packageManager: insideCwd ? UpdatePackageManager.LOCAL : UpdatePackageManager.UNKNOWN,
 			npmTag,
 			updateCommand: null,
 			updateTiming: "startup",
@@ -457,7 +462,7 @@ export function detectAutoUpdateInstallation(options: {
 		};
 	}
 
-	if (normalizedPath.includes("/.bun/bin/")) {
+	if (bunBin) {
 		return {
 			packageManager: UpdatePackageManager.BUN,
 			npmTag,
@@ -469,19 +474,7 @@ export function detectAutoUpdateInstallation(options: {
 		};
 	}
 
-	if (normalizedPath.includes(`/lib/node_modules/${options.packageName}/`)) {
-		return {
-			packageManager: UpdatePackageManager.NPM,
-			npmTag,
-			updateCommand: {
-				command: "npm",
-				args: ["install", "-g", `${options.packageName}@${npmTag}`],
-			},
-			updateTiming: "startup",
-		};
-	}
-
-	if (normalizedPath.includes(`/node_modules/${options.packageName}/`)) {
+	if (installedPackage) {
 		return {
 			packageManager: UpdatePackageManager.NPM,
 			npmTag,
@@ -544,6 +537,9 @@ function spawnDetachedUpdate(command: string, args: string[]): void {
 		env: process.env,
 		windowsHide: true,
 	});
+	child.once("error", (error) => {
+		process.stderr.write(`Could not start Kanban auto-update: ${error.message}\n`);
+	});
 	child.unref();
 }
 
@@ -590,7 +586,11 @@ export function runPendingAutoUpdateOnShutdown(options?: {
 	log(`New version ${pendingUpdate.latestVersion} detected. Refreshing cached Kanban for next launch.`);
 
 	const spawnUpdate = options?.spawnUpdate ?? spawnDetachedUpdate;
-	spawnUpdate(pendingUpdate.command, pendingUpdate.args);
+	try {
+		spawnUpdate(pendingUpdate.command, pendingUpdate.args);
+	} catch (error) {
+		log(`Could not start Kanban cache refresh: ${error instanceof Error ? error.message : String(error)}`);
+	}
 }
 
 export async function runOnDemandUpdate(options: OnDemandUpdateOptions): Promise<OnDemandUpdateResult> {
@@ -625,42 +625,33 @@ export async function runOnDemandUpdate(options: OnDemandUpdateOptions): Promise
 		packageName,
 		entrypointPath,
 		cwd: options.cwd ?? process.cwd(),
+		onDemand: true,
 	});
 
-	const manualInstallation: UpdateInstallationInfo =
-		installation.updateCommand || installation.packageManager !== UpdatePackageManager.LOCAL
-			? installation
-			: {
-					packageManager: UpdatePackageManager.NPM,
-					npmTag: installation.npmTag,
-					updateTiming: "startup",
-					updateCommand: {
-						command: "npm",
-						args: ["install", "-g", `${packageName}@${installation.npmTag}`],
-					},
-				};
-
-	if (!manualInstallation.updateCommand) {
+	if (!installation.updateCommand) {
 		return {
 			status: "unsupported_installation",
 			currentVersion: options.currentVersion,
 			latestVersion: null,
-			packageManager: manualInstallation.packageManager,
-			message: "Could not determine an automatic update command for this Kanban installation.",
+			packageManager: installation.packageManager,
+			message:
+				installation.packageManager === UpdatePackageManager.LOCAL
+					? "源码安装请使用本机部署流程更新 Kanban。"
+					: "无法识别此安装的更新方式。若为源码链接，请使用本机部署流程。",
 		};
 	}
 
 	const fetchLatestVersion = options.fetchLatestVersion ?? fetchLatestVersionFromRegistry;
 	const latestVersion = await fetchLatestVersion({
 		packageName,
-		npmTag: manualInstallation.npmTag,
+		npmTag: installation.npmTag,
 	});
 	if (!latestVersion) {
 		return {
 			status: "check_failed",
 			currentVersion: options.currentVersion,
 			latestVersion: null,
-			packageManager: manualInstallation.packageManager,
+			packageManager: installation.packageManager,
 			message: "Could not check the latest Kanban version from npm.",
 		};
 	}
@@ -676,23 +667,23 @@ export async function runOnDemandUpdate(options: OnDemandUpdateOptions): Promise
 	}
 
 	const runUpdateCommand = options.runUpdateCommand ?? runUpdateCommandSync;
-	const exitCode = runUpdateCommand(manualInstallation.updateCommand.command, manualInstallation.updateCommand.args);
+	const exitCode = runUpdateCommand(installation.updateCommand.command, installation.updateCommand.args);
 	if (exitCode !== 0) {
 		return {
 			status: "update_failed",
 			currentVersion: options.currentVersion,
 			latestVersion,
-			packageManager: manualInstallation.packageManager,
+			packageManager: installation.packageManager,
 			message: `Update command failed with exit code ${exitCode}.`,
 		};
 	}
 
-	if (manualInstallation.updateTiming === "shutdown") {
+	if (installation.updateTiming === "shutdown") {
 		return {
 			status: "cache_refreshed",
 			currentVersion: options.currentVersion,
 			latestVersion,
-			packageManager: manualInstallation.packageManager,
+			packageManager: installation.packageManager,
 			message: `Cleared transient Kanban cache. Re-run your command to launch version ${latestVersion}.`,
 		};
 	}
@@ -701,7 +692,7 @@ export async function runOnDemandUpdate(options: OnDemandUpdateOptions): Promise
 		status: "updated",
 		currentVersion: options.currentVersion,
 		latestVersion,
-		packageManager: manualInstallation.packageManager,
+		packageManager: installation.packageManager,
 		message: `Updated Kanban from ${options.currentVersion} to ${latestVersion}.`,
 	};
 }

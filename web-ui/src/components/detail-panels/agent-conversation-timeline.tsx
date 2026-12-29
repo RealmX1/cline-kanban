@@ -24,9 +24,14 @@ import {
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import type { RuntimeTaskChatMessage, RuntimeTaskConversationHistoryBodyLocator } from "@/runtime/types";
+import { useAnswerPlayback } from "@/voice/playback";
 
 export interface AgentConversationTimelineProps extends DeferredBodyInteractionProps {
 	messages: readonly RuntimeTaskChatMessage[];
+	voiceSession?: string;
+	autoReadBlocked?: boolean;
+	answerStreaming?: boolean;
+	manualSpeechOnly?: boolean;
 	visibility?: AgentConversationTimelineVisibility;
 	searchQuery?: string;
 	keepSubstantiveMidTurnInLevel0?: boolean;
@@ -90,6 +95,10 @@ function getGroupTurnNumber(
 }
 
 export function AgentConversationTimeline({
+	voiceSession,
+	autoReadBlocked = false,
+	answerStreaming = false,
+	manualSpeechOnly = false,
 	messages,
 	visibility = "all_records",
 	searchQuery = "",
@@ -165,6 +174,14 @@ export function AgentConversationTimeline({
 		[keepSubstantiveMidTurnInLevel0, messages, precomputedTimeline, searchQuery, visibility],
 	);
 	const timeline = precomputedTimeline ?? computedTimeline!;
+	const playback = useAnswerPlayback(
+		voiceSession ?? taskId,
+		messages,
+		autoReadBlocked,
+		answerStreaming,
+		isOfflineCacheMode || manualSpeechOnly,
+		!!searchQuery.trim(),
+	);
 
 	const normalizedSearch = searchQuery.trim();
 	const previousNormalizedSearchRef = useRef(normalizedSearch);
@@ -416,6 +433,7 @@ export function AgentConversationTimeline({
 								bodyErrorByMessageId={bodyErrorByMessageId}
 								isOfflineCacheMode={isOfflineCacheMode}
 							/>
+							{playback(node.message)}
 							{renderPrimaryMessageOverlay?.(node.message, turnNumber) ?? null}
 						</div>
 					);

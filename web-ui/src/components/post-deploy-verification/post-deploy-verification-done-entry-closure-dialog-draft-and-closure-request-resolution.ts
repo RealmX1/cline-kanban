@@ -62,6 +62,7 @@ export interface PostDeployVerificationDoneEntryClosureDialogTaskEntry {
 	taskTitle: string;
 	// 移入 Done 前卡片所在列：决定要哪些确认项（跳过 Validation / 会话可能仍在跑）。
 	boardColumnIdOfTaskCardBeforeMoveIntoDone: BoardColumnId;
+	hasEmptyChecklist?: boolean;
 	uncheckedChecklistItemsRequiringClosureReason: PostDeployVerificationUncheckedChecklistItemRequiringClosureReason[];
 	// 服务端拒绝说仍有未勾项，本地读模型却一项都看不到（预检数据过期）：只能靠「应用到全部未勾项」覆盖它们。
 	runtimeReportedUncheckedChecklistItemsInvisibleToLocalReadModel: boolean;

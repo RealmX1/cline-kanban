@@ -6,6 +6,7 @@ import {
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import {
 	BrowserAccessLost,
+	type ChangeSelection,
 	ConversationPanel,
 	type ConversationTransport,
 	type ReferenceProps,
@@ -48,8 +49,30 @@ async function connect<T>(action: (api: ReturnType<typeof getRuntimeTrpcClient>[
 			if (error.data?.code === "SERVICE_UNAVAILABLE") throw new RejectedInput("对话服务暂不可用，草稿已保留");
 			if (error.data?.code === "BAD_REQUEST")
 				throw new RejectedInput(
-					error.message === "这条消息不适合发往体验会话" ? error.message : "消息或引用无效，请核对后再发",
+					error.message === "这条消息不适合发往体验会话" ||
+						error.message === "识别原文未通过内容检查，请清空语音草稿后手动输入。"
+						? error.message
+						: "消息或引用无效，请核对后再发",
 				);
+		}
+		throw error;
+	}
+}
+
+async function reviewTrialInput(input: ChangeSelection | { action: "reconsider"; inputId: string; revision: string }) {
+	if (!readNonce()) await renew();
+	try {
+		await getRuntimeTrpcClient(null).chiefTrial.act.mutate(input, {
+			context: { sendAsIndependentHttpRequest: true },
+			signal: AbortSignal.timeout(90000),
+		});
+		window.dispatchEvent(new Event("chief-trial-changed"));
+	} catch (error) {
+		if (denied(error)) throw new BrowserAccessLost();
+		if (error instanceof TRPCClientError) {
+			if (error.data?.code === "CONFLICT") throw new RejectedInput("全局 Agent 正忙，请稍后再核对。");
+			if (error.data?.code === "PRECONDITION_FAILED")
+				throw new StaleReference("这次核对已过期，请查看当前试用状态。");
 		}
 		throw error;
 	}
@@ -73,6 +96,9 @@ export const cockpitConversationTransport: ConversationTransport = {
 		),
 	send: (input) => connect((api) => api.send.mutate(input)),
 	stop: (inputId, turnId) => connect((api) => api.stop.mutate({ inputId, turnId })),
+	reconsider: (inputId, revision) => reviewTrialInput({ action: "reconsider", inputId, revision }),
+	decideChange: ({ action, inputId, revision, selectionId }) =>
+		reviewTrialInput({ action, inputId, revision, selectionId }),
 };
 
 export function CockpitConversation(props: ReferenceProps) {

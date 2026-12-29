@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import packageJson from "../../package.json" with { type: "json" };
 import type { LocalDeploymentStatusSnapshot } from "../core/api-contract";
-import { readRefOid, resolveRepositoryGitIdentity } from "../cross-device-sync/git-refs";
+import { createNonInteractiveGitEnv, readRefOid, resolveRepositoryGitIdentity } from "../cross-device-sync/git-refs";
+import { digest, PUBLIC_REF_PREFIX, publicMainRef } from "../cross-device-sync/public-first";
 import { effectiveTrainWatermark } from "../mainline-test-train/effective-train-watermark";
 import { readPlatformMainlineTrainStateDetailed } from "../mainline-test-train/mainline-test-train-watermark-store";
 import {
@@ -63,7 +64,42 @@ async function loadedDeployment({ workspaceId }: Scope) {
 	return deployment;
 }
 
-async function readGreen(repositoryPath: string) {
+type OriginObservation = NonNullable<LocalDeploymentStatusSnapshot["originMain"]>;
+const observations = new Map<string, OriginObservation>();
+
+// 只核对实际读取地址。独立的 push URL、发布开关不影响读取。
+async function originSource(repo: string) {
+	const ref = await publicMainRef(repo);
+	const result = await runGit(repo, ["remote", "get-url", "--all", "origin"], { trimStdout: false });
+	const url = result.stdout.replace(/\n$/u, "");
+	if (
+		!result.ok ||
+		/[\r\n]/u.test(url) ||
+		parseGitHubRepositorySlugFromRemoteUrl(url)?.toLowerCase() !== "realmx1/cline-kanban"
+	)
+		return null;
+	const key = digest(url);
+	if (ref && ref !== PUBLIC_REF_PREFIX + key + "/origin/main") return null;
+	return { key, ref };
+}
+async function observeOrigin(repo: string, key: string) {
+	const result = await runGit(repo, ["ls-remote", "--refs", "origin", "refs/heads/main"], {
+		env: createNonInteractiveGitEnv(),
+		timeoutMs: 5000,
+	}).catch(() => null);
+	const commit = result?.ok ? /^([a-f0-9]+)\s+refs\/heads\/main$/u.exec(result.stdout)?.[1] : null;
+	if (!commit || !commitPattern.test(commit)) {
+		const previous = observations.get(key);
+		return previous ? { ...previous, stale: true } : null;
+	}
+	const observed = { commit, observedAtIso: new Date().toISOString(), stale: false };
+	if (observations.size >= 16) observations.delete(observations.keys().next().value ?? "");
+	observations.set(key, observed);
+	return observed;
+}
+
+// null 是确认未启用 Remote-first，undefined 表示来源核对失败，只能展示本机绿证。
+async function readGreen(repositoryPath: string, origin: OriginObservation | null, ref: string | null | undefined) {
 	const identity = await resolveRepositoryGitIdentity(repositoryPath);
 	if (!identity) return null;
 	const state = await readPlatformMainlineTrainStateDetailed({
@@ -73,7 +109,19 @@ async function readGreen(repositoryPath: string) {
 	});
 	if (state.corruptedReason) return null;
 	const watermark = state.slot.kind === "valid" ? state.slot.value.watermark : null;
-	const targetCommitSha = await readRefOid(repositoryPath, "refs/heads/main");
+	const targetCommitSha =
+		origin &&
+		!origin.stale &&
+		(
+			await runGit(repositoryPath, ["--no-replace-objects", "cat-file", "-e", origin.commit + "^{commit}"], {
+				env: createNonInteractiveGitEnv({ GIT_NO_LAZY_FETCH: "1" }),
+				timeoutMs: 3000,
+			})
+		).ok
+			? origin.commit
+			: ref === undefined
+				? null
+				: await readRefOid(repositoryPath, ref ?? "refs/heads/main");
 	const green = targetCommitSha
 		? await effectiveTrainWatermark({
 				repositoryPath,
@@ -98,7 +146,7 @@ export async function deploymentDistance(repo: string, deployed: string, green: 
 	const result = await runGit(
 		repo,
 		["--no-replace-objects", "rev-list", "--left-right", "--count", `${deployed}...${green}`, "--"],
-		{ timeoutMs: 5000 },
+		{ timeoutMs: 5000, env: createNonInteractiveGitEnv({ GIT_NO_LAZY_FETCH: "1" }) },
 	);
 	if (!result.ok || !/^\d+\s+\d+$/u.test(result.stdout)) return null;
 	const [ahead, behind] = result.stdout.split(/\s+/u).map(Number);
@@ -110,13 +158,17 @@ async function inspect(scope: Scope): Promise<LocalDeploymentStatusSnapshot> {
 	const origin = await runGit(repo, ["config", "--get", "remote.origin.url"]);
 	if (!origin.ok || parseGitHubRepositorySlugFromRemoteUrl(origin.stdout)?.toLowerCase() !== "realmx1/cline-kanban")
 		return { packageVersion: packageJson.version, platformKey, deployment: null, green: null, distance: null };
-	const [deployment, green] = await Promise.all([
+	const source = await originSource(repo).catch(() => null);
+	const [deployment, originMain] = await Promise.all([
 		loadedDeployment(scope).catch(() => null),
-		readGreen(repo).catch(() => null),
+		source ? observeOrigin(repo, source.key).catch(() => null) : null,
 	]);
-	const distance =
-		deployment && green ? await deploymentDistance(repo, deployment.commit, green.commit).catch(() => null) : null;
-	return { packageVersion: packageJson.version, platformKey, deployment, green, distance };
+	const green = await readGreen(repo, originMain, source?.ref).catch(() => null);
+	const [distance, greenDistance] = await Promise.all([
+		deployment && green ? deploymentDistance(repo, deployment.commit, green.commit).catch(() => null) : null,
+		originMain && green ? deploymentDistance(repo, green.commit, originMain.commit).catch(() => null) : null,
+	]);
+	return { packageVersion: packageJson.version, platformKey, deployment, green, distance, originMain, greenDistance };
 }
 
 // 同一工作区的并发刷新共享一次读取。打开详情只跳过已完成的缓存。

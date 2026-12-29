@@ -820,8 +820,17 @@ process.stdout.write(receipt);
 						await writeRecoveryTrain(worktreePath, environment, new Date(1).toISOString());
 						expect((await observe()).recoveryEvidenceReady).toBe(false);
 						const green = await writeRecoveryTrain(worktreePath, environment);
+						environment.KANBAN_3484_SERVICE_RUNTIME_PORT = String(port);
+						environment.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY = join(failedDirectory, "dist");
+						environment.KANBAN_LOCAL_DEPLOYMENT_STAGE = "runtime_restart";
+						environment.KANBAN_UNKNOWN_ROOT_TEST_OPTION = "1";
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						delete environment.KANBAN_UNKNOWN_ROOT_TEST_OPTION;
 						const ready = await observe();
 						expect(ready.recoveryEvidenceReady, JSON.stringify(ready)).toBe(true);
+						delete environment.KANBAN_3484_SERVICE_RUNTIME_PORT;
+						delete environment.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY;
+						delete environment.KANBAN_LOCAL_DEPLOYMENT_STAGE;
 						expect(existsSync(join(executionDirectory, "candidate-source-checkout"))).toBe(false);
 						const scope = { workspaceId, workspacePath: repository.repositoryPath };
 						const stops = createTaskConversationSessionOperationStore(

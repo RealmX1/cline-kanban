@@ -264,6 +264,16 @@ export interface ObservedOutbound {
 }
 
 export interface MonitoringObservation {
+	deployFollow?: {
+		complete: boolean;
+		records: readonly {
+			repositoryKey: string;
+			workspaceId: string;
+			checkedAtEpochMs: number;
+			candidate: string | null;
+			missing: readonly string[] | null;
+		}[];
+	};
 	outbound?: readonly ObservedOutbound[];
 	observedAt: number;
 	/** 本机持久实例 ID；读不到为 null。 */
