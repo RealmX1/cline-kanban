@@ -1808,6 +1808,106 @@ describe("ViewingSystemPanel", () => {
 		expect(host.onOpenTaskInProject).toHaveBeenCalledWith("project-b", "recent");
 	});
 
+	it("当前项目 Backlog 卡固定展开后，编辑描述只更新描述时长，创建时间不变", async () => {
+		vi.useFakeTimers({ toFake: ["Date"], now: NOW_MS });
+		const createdAt = NOW_MS - DAY_MS;
+		const renderCard = (prompt: string, updatedAt: number) => {
+			const entry = makeEntry("local", {
+				columnId: "backlog",
+				createdAt,
+				taskDescriptionLastUpdatedAt: updatedAt,
+				pinnedToTaskPinboardAt: 1,
+			});
+			const host = makeHost({ projects: [makeProject("project-a", [entry])] });
+			const card = {
+				id: entry.taskId,
+				title: entry.title,
+				prompt,
+				baseRef: "main",
+				startInPlanMode: false,
+				createdAt,
+				updatedAt,
+				taskDescriptionLastUpdatedAt: updatedAt,
+			};
+			act(() =>
+				root.render(
+					<ViewingSystemPanel
+						host={host}
+						currentProjectTaskCards={{
+							currentProjectDisplayedBoard: { columns: [{ id: "backlog", title: "Backlog", cards: [card] }] },
+							currentProjectTaskSessions: {},
+							currentProjectTaskCardActionHandlers: {},
+							currentProjectWorkspacePath: "/repos/project-a",
+						}}
+					/>,
+				),
+			);
+		};
+		const row = () =>
+			section("pinned").querySelector<HTMLElement>('[data-cross-project-task-switcher-task-id="local"]');
+		renderCard("初始描述", createdAt);
+		await act(async () => queryInListExpansionToggle(row())?.click());
+		const creationTime = () => row()?.querySelector("[data-task-card-expandable-details] time")?.textContent;
+		const descriptionAge = () =>
+			row()?.querySelector("[data-backlog-task-description-last-updated-pill]")?.textContent;
+		expect(creationTime()).toBe(new Date(createdAt).toLocaleString());
+		const initialAge = descriptionAge();
+		expect(initialAge).toBeTruthy();
+		renderCard("编辑后的描述", NOW_MS - 60_000);
+		expect(descriptionAge()).toBe("1.0m");
+		expect(descriptionAge()).not.toBe(initialAge);
+		expect(row()?.querySelector("[data-task-created-at-pill]")?.textContent).toBe(initialAge);
+		expect(creationTime()).toBe(new Date(createdAt).toLocaleString());
+		expect(readTaskCardWithBoardColumnInWorkspace).not.toHaveBeenCalled();
+	});
+
+	it("触屏展开 Backlog 后从加载到固定展开只显示一次原始创建时间，收起后隐藏", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		let resolveSnapshot: (snapshot: unknown) => void = () => {};
+		readTaskCardWithBoardColumnInWorkspace.mockReturnValue(
+			new Promise((resolve) => {
+				resolveSnapshot = resolve;
+			}),
+		);
+		const createdAt = NOW_MS - DAY_MS;
+		const entry = makeEntry("backlog-task", { columnId: "backlog", createdAt });
+		const host = makeHost({ projects: [makeProject("project-a", []), makeProject("project-b", [entry])] });
+		act(() => root.render(<ViewingSystemPanel host={host} />));
+		const recentFilters = recentFilterPanel();
+		act(() =>
+			[...recentFilters.querySelectorAll<HTMLButtonElement>('[aria-label="Filter recent tasks by stage"] button')]
+				.find((button) => button.textContent === "All")
+				?.click(),
+		);
+		const row = () =>
+			section("remaining").querySelector<HTMLElement>('[data-cross-project-task-switcher-task-id="backlog-task"]');
+		const expectCreationTime = () => {
+			expect(row()?.textContent?.match(/任务创建于/g)).toHaveLength(1);
+			expect(row()?.querySelector("time")?.dateTime).toBe(new Date(createdAt).toISOString());
+			expect(row()?.querySelector("time")?.textContent).toBe(new Date(createdAt).toLocaleString());
+		};
+		expect(row()?.textContent).not.toContain("任务创建于");
+		await longPressRowByTouchUntilExpandedInPlace(row()?.querySelector("button"));
+		expect(
+			row()?.querySelector("[data-cross-project-task-switcher-full-task-card-unavailable-fallback]"),
+		).toBeTruthy();
+		expectCreationTime();
+		// 长按抬手后浏览器派发的 click 会被吞掉，随后才是手动固定展开。
+		act(() => row()?.querySelector<HTMLElement>("[data-cross-project-task-switcher-row-title]")?.click());
+		await act(async () => queryInListExpansionToggle(row())?.click());
+		expect(rowInPlaceExpansionState(row())).toBe("kept_expanded_in_list");
+		const snapshot = makeOtherProjectTaskCardSnapshot(entry.taskId, "backlog");
+		snapshot.taskCardSnapshot.taskCard.updatedAt = NOW_MS;
+		await act(async () => {
+			resolveSnapshot(snapshot);
+		});
+		expect(row()?.textContent).toContain("Card title backlog-task");
+		expectCreationTime();
+		await act(async () => queryInListExpansionToggle(row())?.click());
+		expect(rowInPlaceExpansionState(row())).toBe("compact_row");
+		expect(row()?.textContent).not.toContain("任务创建于");
+	});
+
 	it("点 backlog 行原地打开编辑对话框（不切项目、不打开任务）", () => {
 		const host = makeHost({
 			projects: [
@@ -2475,7 +2575,7 @@ describe("ViewingSystemPanel", () => {
 						pinnedToTaskPinboardAt: 2,
 					}),
 					makeEntry("done-pinned", { columnId: "trash", pinnedToTaskPinboardAt: 1 }),
-					makeEntry("backlog-task", { columnId: "backlog" }),
+					makeEntry("backlog-task", { columnId: "backlog", createdAt: NOW_MS - DAY_MS }),
 				]),
 			],
 			onOpenBacklogTaskEditorInProject: vi.fn(),
@@ -2490,6 +2590,7 @@ describe("ViewingSystemPanel", () => {
 		const pinnedRunningRow = queryRow("pinned", "running-pinned");
 		expect(rowInPlaceExpansionState(pinnedRunningRow)).toBe("expanded_in_place_by_hover");
 		expect(pinnedRunningRow?.textContent).toContain("Card title running-pinned");
+		expect(pinnedRunningRow?.textContent).not.toContain("任务创建于");
 		// Pinned 副本也按任务实际状态显示运行角标，标题内不再画 In progress 标记。
 		expect(pinnedRunningRow?.querySelector('[data-task-card-corner-status-indicator="running"]')).not.toBeNull();
 		expect(pinnedRunningRow?.querySelector("[data-task-card-in-progress-column-status-marker]")).toBeNull();
@@ -2528,12 +2629,11 @@ describe("ViewingSystemPanel", () => {
 		await act(async () => {
 			vi.advanceTimersByTime(400);
 		});
-		act(() => clickTaskCardBodyTitle(queryRow("remaining", "backlog-task")));
-		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
-			"project-b",
-			"backlog-task",
-			NOW_MS - 60 * 60_000,
+		expect(queryRow("remaining", "backlog-task")?.querySelector("time")?.dateTime).toBe(
+			new Date(NOW_MS - DAY_MS).toISOString(),
 		);
+		act(() => clickTaskCardBodyTitle(queryRow("remaining", "backlog-task")));
+		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith("project-b", "backlog-task", NOW_MS - DAY_MS);
 		expect(host.onOpenTaskInProject).not.toHaveBeenCalledWith("project-b", "backlog-task");
 
 		// 固定展开的卡同样：单击立即打开；双击不进改标题（改标题走铅笔）。
