@@ -33,6 +33,8 @@ export interface DeployFollowEvaluation {
 	state: DeployFollowState;
 	plan: DeployPlanSummary | null;
 	planError: string | null;
+	/** 已确认的缺证落地。空数组表示没有该阻塞，未观测到时不据此消警。 */
+	missingPeerEvidence?: string[];
 	dispatch:
 		| { outcome: "disabled"; reason: string }
 		| { outcome: "already_dispatched" }
@@ -106,7 +108,7 @@ export async function evaluateDeployFollow(input: {
 	/** 部署影响声明与判绿证明 notes 本轮是否已与协调远端同步成功；未同步时只评估不派发（fail-closed）。 */
 	notesSynced: boolean;
 }): Promise<DeployFollowEvaluation> {
-	const config = await readCrossDeviceSyncConfig(input.repoPath);
+	const config = await readCrossDeviceSyncConfig(input.repoPath, { requireReadable: true });
 	const evaluation: DeployFollowEvaluation = {
 		baseRef: input.baseRef,
 		deployReadyOid: await readTrackedDeployReady(input.repoPath, input.baseRef),
@@ -116,7 +118,10 @@ export async function evaluateDeployFollow(input: {
 		planError: null,
 		dispatch: null,
 	};
+	const missing = new Map<string, string>();
+	if (!config.autoDeploy) evaluation.missingPeerEvidence = [];
 	if (!input.dispatchFollowTask || !config.autoDeploy) return await evaluate();
+
 	return updateDeployFollowState(input.repoPath, async (state, save) => {
 		const now = Date.now();
 		const history = input.workspaces ? await readFollowHistory(input.workspaces) : [];
@@ -126,6 +131,8 @@ export async function evaluateDeployFollow(input: {
 				? state.lastStartedAt + config.autoDeployIntervalMinutes * 60000
 				: null;
 		const result = await evaluate();
+		if (result.plan && !result.dispatch && !missing.size) result.missingPeerEvidence = [];
+
 		state.pendingOid =
 			result.state === "update_available" &&
 			(state.lastRequest?.target !== result.deployReadyOid || state.lastRequest?.outcome === "create_failed")
@@ -177,6 +184,10 @@ export async function evaluateDeployFollow(input: {
 			(await checkDeploymentAuthorization(input.repoPath, true)).status !== "verified"
 		)
 			return disable("派发授权已变化");
+		if (missing.size) {
+			result.missingPeerEvidence = [...missing.keys()];
+			return disable([...missing.values()].join("；"));
+		}
 		const requestId = randomUUID();
 		state.lastRequest = {
 			requestId,
@@ -258,6 +269,7 @@ export async function evaluateDeployFollow(input: {
 		const relation = await classifyCommitRelation(input.repoPath, evaluation.deployReadyOid, evaluation.deployedOid);
 		if (relation === "equal" || relation === "behind") {
 			evaluation.state = "up_to_date";
+			evaluation.missingPeerEvidence = [];
 			return evaluation;
 		}
 		if (relation === "diverged") {
@@ -276,8 +288,9 @@ export async function evaluateDeployFollow(input: {
 				toOid: evaluation.deployReadyOid,
 				requiredPlatformKeys: config.deployReadyPlatforms,
 			});
-			const incompatible = plan.steps.find((step) => step.peerCompatibilityBlocker)?.peerCompatibilityBlocker;
-			if (incompatible) evaluation.dispatch = { outcome: "disabled", reason: incompatible };
+			for (const step of plan.steps) {
+				if (step.peerCompatibilityBlocker) missing.set(step.commitOid, step.peerCompatibilityBlocker);
+			}
 			evaluation.plan = {
 				stepCount: plan.steps.length,
 				effectiveCategories: plan.effectiveCategories,

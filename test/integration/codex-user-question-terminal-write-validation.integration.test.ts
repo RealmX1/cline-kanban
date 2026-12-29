@@ -3,7 +3,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { extractCodexUserQuestionPayload } from "../../src/commands/codex-user-question-payload-extraction";
-import type { RuntimeTaskSessionSummary } from "../../src/core/api-contract";
+import {
+	runtimeAnswerAgentRaisedPendingUserDecisionResponseSchema as answerResponse,
+	runtimeAgentRaisedPendingUserDecisionSchema as pending,
+	type RuntimeTaskSessionSummary,
+} from "../../src/core/api-contract";
 import * as codexNativePromptDeliveryJournal from "../../src/core/codex-native-prompt-delivery-journal";
 import {
 	getTaskMessageInjectionLedgerPath,
@@ -664,4 +668,42 @@ describe.sequential("Codex 面板答题在实际 PTY 写入前重新读取原生
 			});
 		}, true);
 	});
+});
+
+it("旧端可以忽略新增会话和投递字段，新端仍接受旧版提问与答复", () => {
+	const oldPending = pending.omit({ nativeConversationSessionId: true });
+	const legacy = oldPending.parse({
+		decisionId: "q",
+		taskId: "t",
+		agentId: "codex",
+		decisionKind: "ordinary_user_question",
+		questionMarkdown: "q",
+		options: [],
+		allowsFreeformAnswer: true,
+		orderedQuestions: [],
+		askedAt: 1,
+		reclaimedAt: null,
+		answerDeliveryState: "not_answered",
+		lastAnswerDeliveryFailureReason: null,
+		originRuntimeSessionIncarnationId: null,
+		recordedAnswerQuestionAnswers: null,
+	});
+	expect(pending.parse(legacy)).toEqual(legacy);
+	expect(oldPending.parse(pending.parse({ ...legacy, nativeConversationSessionId: "session" }))).toEqual(legacy);
+	const oldAnswer = answerResponse.omit({ answerDeliveryState: true, lastAnswerDeliveryFailureReason: true });
+	for (const delivered of [false, true]) {
+		const original = { ok: true, delivered };
+		expect(answerResponse.parse(oldAnswer.parse(original))).toEqual(original);
+		expect(
+			oldAnswer.parse(
+				answerResponse.parse({
+					...original,
+					answerDeliveryState: delivered ? "delivered" : "delivery_failed",
+					lastAnswerDeliveryFailureReason: delivered ? null : "reason",
+				}),
+			),
+		).toEqual(original);
+	}
+	expect(answerResponse.safeParse({ ok: true }).success).toBe(false);
+	expect(answerResponse.safeParse({ delivered: false }).success).toBe(false);
 });

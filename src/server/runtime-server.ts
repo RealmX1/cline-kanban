@@ -994,6 +994,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 	});
 	const dispatchedWorkMonitoringService = createDispatchedWorkMonitoringService({
+		observeDeployFollow: crossDevicePeriodicRefreshService.observeDeployFollow,
 		onItemsChanged: () => {
 			cockpit.invalidate();
 			trial?.wake();

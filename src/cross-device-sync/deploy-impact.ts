@@ -557,5 +557,8 @@ export async function assertDeployPeerCompatibility(
 	if (!deployedOid || deployedOid === candidateOid || !(await readCrossDeviceSyncConfig(repoPath)).coordinationRemote)
 		return;
 	const plan = await planDeployBatch({ repoPath, fromOid: deployedOid, toOid: candidateOid });
-	for (const step of plan.steps) if (step.peerCompatibilityBlocker) throw new Error(step.peerCompatibilityBlocker);
+	const blockers = plan.steps.flatMap((step) =>
+		step.peerCompatibilityBlocker ? [step.peerCompatibilityBlocker] : [],
+	);
+	if (blockers.length) throw new Error(blockers.join("；"));
 }

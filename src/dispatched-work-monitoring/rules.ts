@@ -52,7 +52,8 @@ export type MonitoringRuleId =
 	| "stopped_without_status"
 	| "session_gone_while_in_progress"
 	| "shown_running_but_idle"
-	| "publication_pending";
+	| "publication_pending"
+	| "deploy_follow_blocked";
 
 export interface RuleFinding {
 	/** 报出这条发现的规则；监控对自己的检查也用同一个形状。 */
@@ -97,6 +98,7 @@ export interface MonitoringRule {
 	reporting?: "items" | "count_only";
 	/** 这条规则依赖的观察范围：其中任何一个这一拍没读到，它名下的条目就不会被当作「问题消失」。 */
 	requiredScopes: readonly ObservationScope[];
+	coversMergeKey?: (observation: MonitoringObservation, mergeKey: string) => boolean;
 	evaluate(observation: MonitoringObservation): RuleFinding[];
 }
 
@@ -1460,6 +1462,52 @@ const publicationPendingRule: MonitoringRule = {
 	},
 };
 
+const deployFollowRule: MonitoringRule = {
+	id: "deploy_follow_blocked",
+	originIncidentCode: "missing-peer-compatibility-evidence",
+	summary: "自动部署候选缺少旧端兼容或隔离证据。",
+	requiredScopes: [],
+	coversMergeKey({ deployFollow }, mergeKey) {
+		const record = deployFollow?.records.find((r) => `deploy_follow_blocked:${r.repositoryKey}` === mergeKey);
+		return record ? record.missing !== null : deployFollow?.complete === true;
+	},
+	evaluate(observation) {
+		const records = observation.deployFollow?.records ?? [];
+		const findings: RuleFinding[] = [];
+		for (const { repositoryKey, workspaceId, candidate, missing, checkedAtEpochMs } of records) {
+			if (!candidate || !missing?.length) continue;
+			const repo = observation.projectPathByWorkspaceId[workspaceId];
+			const commits = missing.map((oid) => oid.slice(0, 12)).join("、");
+			findings.push({
+				ruleId: "deploy_follow_blocked",
+				mergeKey: `deploy_follow_blocked:${repositoryKey}`,
+				occurrenceKey: JSON.stringify([candidate, ...missing]),
+				reportOnlyOncePerMergeKey: false,
+				workspaceId,
+				taskId: null,
+				taskCreatedAt: null,
+				conversationSessionId: null,
+				category: "inform",
+				confidence: "certain",
+				earliestSignAt: checkedAtEpochMs,
+				headline: `自动部署暂停，候选 ${candidate.slice(0, 12)} 缺少 ${missing.length} 处旧端兼容或隔离证据（${commits}）`,
+				evidence: [
+					{
+						kind: "command",
+						locator: `kanban cross-device-sync coordination-status --offline${repo ? ` --repo ${shellQuote(repo)}` : ""}`,
+						note: "在该项目主仓查看候选与跟进暂停原因",
+					},
+				],
+				suggestedNextStep: "逐项核对兼容实现和测试，在候选提交上补齐复核声明。证据同步后自动重新评估。",
+				suggestsNewTask: false,
+				waitingOn: null,
+				decision: null,
+				facts: { candidate, missingLandings: missing.join(",") },
+			});
+		}
+		return findings;
+	},
+};
 export const MONITORING_RULES: readonly MonitoringRule[] = [
 	firstInputNotAcceptedRule,
 	modelOrEffortMismatchRule,
@@ -1469,4 +1517,5 @@ export const MONITORING_RULES: readonly MonitoringRule[] = [
 	sessionGoneWhileInProgressRule,
 	shownRunningButIdleRule,
 	publicationPendingRule,
+	deployFollowRule,
 ];

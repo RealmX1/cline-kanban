@@ -553,6 +553,7 @@ export function createDispatchedWorkMonitoringLoop(deps: MonitoringLoopDependenc
 						ruleId: rule.id,
 						originIncidentCode: rule.originIncidentCode,
 						requiredScopes: rule.requiredScopes,
+						coversMergeKey: rule.coversMergeKey?.bind(rule, observation),
 						succeeded,
 						absenceClosePolicy: { kind: "consecutive_ticks", ticks: 2 },
 					});
