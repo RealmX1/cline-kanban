@@ -457,12 +457,13 @@ export function supportsTrainBuild(root: string) {
 	const scripts = candidateScripts(root);
 	const web = candidateScripts(join(root, "web-ui"));
 	return (
-		scripts.prebuild === "node scripts/verify-notification-archive-native-runtime.mjs" &&
-		scripts.build === "npm run web:build && node scripts/build.mjs" &&
+		scripts.prebuild ===
+			"node scripts/use-dependencies.mjs read node scripts/verify-notification-archive-native-runtime.mjs" &&
+		scripts.build === "node scripts/use-dependencies.mjs read npm run web:build --then node scripts/build.mjs" &&
 		scripts["web:build"] === "npm --prefix web-ui run build" &&
 		scripts["web:typecheck"] === "node --import tsx scripts/run-resource-gated-command.ts web:typecheck --" &&
-		web["build:assets"] === "vite build" &&
-		web.build === "tsc --noEmit && vite build" &&
+		web["build:assets"] === "node ../scripts/use-dependencies.mjs read vite build" &&
+		web.build === "node ../scripts/use-dependencies.mjs read tsc --noEmit --then vite build" &&
 		web.typecheck === "tsc --noEmit" &&
 		!scripts.postbuild &&
 		!scripts["prebuild:train"] &&
@@ -473,7 +474,8 @@ export function supportsTrainBuild(root: string) {
 		!web.postbuild &&
 		!scripts["preweb:build"] &&
 		!scripts["postweb:build"] &&
-		scripts["build:train"] === "npm run prebuild && npm --prefix web-ui run build:assets && node scripts/build.mjs"
+		scripts["build:train"] ===
+			"node scripts/use-dependencies.mjs read npm run prebuild --then npm --prefix web-ui run build:assets --then node scripts/build.mjs"
 	);
 }
 
@@ -498,9 +500,10 @@ export function rootProjectCommand(
 	// 第一段已通过候选的策略检查，后续仅在同一份干净快照和标准入口下直连带闸门的 canary。
 	if (
 		scripts["test:full"] !== "node --import tsx scripts/run-resource-gated-command.ts test:full --" ||
-		scripts["test:guarded"] !== `npm run test:policy && node --import tsx ${canary} -- vitest run` ||
+		scripts["test:guarded"] !==
+			`npm run test:policy && node --import ./scripts/hold-dependencies.mjs --import tsx ${canary} -- vitest run` ||
 		scripts["test:policy"] !==
-			"node --import tsx test/git-repository-mutation-safety/verify-test-git-repository-mutation-safety-policy.ts" ||
+			"node --import ./scripts/hold-dependencies.mjs --import tsx test/git-repository-mutation-safety/verify-test-git-repository-mutation-safety-policy.ts" ||
 		[
 			"pretest:full",
 			"posttest:full",

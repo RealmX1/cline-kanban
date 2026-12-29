@@ -60,7 +60,7 @@ CI 走的是 `npm ci` 对三处分别安装，见 `.github/workflows/test.yml`�
 
 ### 主仓快进后的依赖补装
 
-快进不会更新 `node_modules`。根、`web-ui`、`packages/desktop` 各有独立的 tsconfig 和 Vitest 配置。任一项目的 `package.json` 或 lockfile 变化时，把提交合进本机 main 的一方随即在主仓为相应项目增量运行 `npm install`，不用 `npm ci`，并核对 lockfile 未被改写。同步 main 时发现主仓依赖落后，有授权就去主仓补装，否则在任务目录独立安装并汇报。
+快进只更新代码。[自动跟进的已部署主仓](docs/cross-device-git-sync.md#主仓依赖核对)每轮检查根与 `web-ui`，空闲时增量补装普通依赖，风险或失败在工作监控提醒。未覆盖的项目（含 `packages/desktop`）仍由合入方随即处理。先核对授权、占用与软链，使用 `node scripts/use-dependencies.mjs write npm install`，子项目在 npm 后加 `--prefix <目录>`。禁用 `npm ci`，装后核对锁文件未变。没有主仓安装授权时在任务目录隔离安装并汇报。
 
 同版本号的 Git 依赖换了提交 SHA 时，增量安装可能只更新隐藏锁文件，包内容仍旧，测试列车的依赖预检也识别不了。先确认安装授权与软链归属，把该包及对应的 `.bin` 入口移到工作树外备份，再增量安装。核对锁文件和入口执行权限并复测，失败时还原，通过后清理备份。
 

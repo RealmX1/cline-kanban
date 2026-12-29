@@ -53,7 +53,8 @@ export type MonitoringRuleId =
 	| "session_gone_while_in_progress"
 	| "shown_running_but_idle"
 	| "publication_pending"
-	| "deploy_follow_blocked";
+	| "deploy_follow_blocked"
+	| "main_dependency_blocked";
 
 export interface RuleFinding {
 	/** 报出这条发现的规则；监控对自己的检查也用同一个形状。 */
@@ -1508,6 +1509,57 @@ const deployFollowRule: MonitoringRule = {
 		return findings;
 	},
 };
+const dependencyRule: MonitoringRule = {
+	id: "main_dependency_blocked",
+	originIncidentCode: "main-dependency-drift",
+	summary: "主仓依赖需人工处理，或测试列车因环境阻塞。",
+	requiredScopes: [],
+	coversMergeKey({ deployFollow }, key) {
+		const [, repositoryKey, subject] = key.split(":");
+		const record = deployFollow?.records.find((r) => r.repositoryKey === repositoryKey);
+		if (!record) return deployFollow?.complete === true;
+		return (
+			(subject === "root" || subject === "web-ui" || subject === "train") &&
+			record.maintenance?.[subject] !== undefined
+		);
+	},
+	evaluate({ deployFollow }) {
+		const findings: RuleFinding[] = [];
+		for (const { repositoryKey, workspaceId, checkedAtEpochMs, maintenance } of deployFollow?.records ?? []) {
+			for (const [subject, issue] of Object.entries(maintenance ?? {})) {
+				if (!issue) continue;
+				findings.push({
+					ruleId: "main_dependency_blocked",
+					mergeKey: `main_dependency_blocked:${repositoryKey}:${subject}`,
+					occurrenceKey: issue.state,
+					reportOnlyOncePerMergeKey: false,
+					workspaceId,
+					taskId: null,
+					taskCreatedAt: null,
+					conversationSessionId: null,
+					category: "inform",
+					confidence: "certain",
+					earliestSignAt: checkedAtEpochMs,
+					headline: issue.headline,
+					evidence: [
+						{
+							kind: "command",
+							locator: issue.command,
+							note: "先确认主仓分支、锁文件、软链归属与占用情况，Git 换提交需先移走旧包及对应入口",
+						},
+					],
+					suggestedNextStep: `确认可安全操作后在主仓执行 ${issue.command}`,
+					suggestsNewTask: false,
+					waitingOn: null,
+					decision: null,
+					facts: { repositoryKey, subject, state: issue.state },
+				});
+			}
+		}
+		return findings;
+	},
+};
+
 export const MONITORING_RULES: readonly MonitoringRule[] = [
 	firstInputNotAcceptedRule,
 	modelOrEffortMismatchRule,
@@ -1518,4 +1570,5 @@ export const MONITORING_RULES: readonly MonitoringRule[] = [
 	shownRunningButIdleRule,
 	publicationPendingRule,
 	deployFollowRule,
+	dependencyRule,
 ];
