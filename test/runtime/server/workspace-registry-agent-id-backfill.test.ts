@@ -109,6 +109,23 @@ function backfill(
 }
 
 describe("backfillMissingSessionAgentIdsFromDurableSources（回填丢失的 summary.agentId）", () => {
+	it.each([
+		["claude", "cline"],
+		["cline", "claude"],
+	] as const)("冷加载时按原生 %s 身份判定退役，不被卡片 %s 覆盖", (sourceAgentId, agentId) => {
+		const sessions = sessionsOf(
+			makeSummary({
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId,
+					nativeSessionId: "existing",
+					transcriptPath: null,
+					observedAt: 1,
+				},
+			}),
+		);
+		backfill(sessions, makeBoard({ review: [makeCard("task-1", { agentId })] }));
+		expect(sessions["task-1"].agentId).toBe(sourceAgentId);
+	});
 	it("源 2：agentId=null 的会话 → 用同 taskId 的 card.agentId 回填（c17ce 复现）", () => {
 		const sessions = sessionsOf(makeSummary({ taskId: "c17ce", agentId: null }));
 		backfill(sessions, makeBoard({ in_progress: [makeCard("c17ce", { agentId: "claude" })] }));

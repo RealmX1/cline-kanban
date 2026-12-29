@@ -10,6 +10,7 @@ import {
 	readCodexContextWindowAutoCompactSetting,
 	toGlobalRuntimeConfigState,
 } from "../config/runtime-config";
+import { getRuntimeAgentRetirementError } from "../core/agent-catalog";
 import type {
 	RuntimeAgentId,
 	RuntimeAllProjectsTaskGroupQueryRequest,
@@ -41,6 +42,7 @@ import {
 } from "../core/in-progress-task-detail-projection";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { getDefaultProjectVisualIdentity, type ProjectVisualIdentity } from "../core/project-visual-identity";
+import { runtimeAgentIdSchema } from "../core/runtime-agent-id-schema";
 import {
 	isNeverStartedPlaceholderTaskSessionSummary,
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
@@ -189,6 +191,16 @@ export function backfillMissingSessionAgentIdsFromDurableSources(
 		}
 		if (summary.agentId !== null) {
 			continue;
+		}
+		// 旧摘要可能只留下原生身份。涉及退役边界时，不能把卡片的新选择当成这段会话的执行身份。
+		const nativeSource = summary.agentNativeConversationSessionIdentity?.sourceAgentId;
+		if (nativeSource) {
+			const nativeAgent = runtimeAgentIdSchema.safeParse(nativeSource).data;
+			const selected = card?.mostRecentlyLaunchedAgentSessionAgentId ?? card?.agentId;
+			if (nativeAgent && (getRuntimeAgentRetirementError(nativeAgent) || getRuntimeAgentRetirementError(selected))) {
+				summary.agentId = nativeAgent;
+				continue;
+			}
 		}
 		summary.agentId =
 			// 源 3（最优先）：runtime 在上一次会话**启动成功那一刻**记下的观测值，说的正是「这条丢了 agentId
