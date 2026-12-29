@@ -4,6 +4,10 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { digest } from "./snapshot";
 
+export const relayStagingBytes = 64 * 1024 * 1024;
+
+export class RelayQuotaError extends Error {}
+
 async function transfer(directory: string, batch: string, signal?: AbortSignal) {
 	await new Promise<void>((resolve, reject) => {
 		const sftp = spawn(
@@ -19,13 +23,25 @@ async function transfer(directory: string, batch: string, signal?: AbortSignal) 
 			],
 			{
 				cwd: directory,
-				stdio: ["pipe", "ignore", "ignore"],
+				stdio: ["pipe", "ignore", "pipe"],
+				env: { ...process.env, LC_ALL: "C" },
 				timeout: 10 * 60_000,
 				signal,
 			},
 		);
+		// SFTP v3 也可能只返回 Failure。只有明确的远端空间错误才判满，不将诊断原文写入状态或日志。
+		let full = false;
+		let tail = "";
+		sftp.stderr.setEncoding("utf8").on("data", (data: string) => {
+			const text = tail + data;
+			full ||= /remote[^\n]*(?:no space left|quota exceeded|ENOSPC|EDQUOT)/iu.test(text);
+			tail = text.slice(-256);
+		});
 		sftp.on("error", reject);
-		sftp.on("close", (code) => (code === 0 ? resolve() : reject(new Error("中转机传输失败"))));
+		sftp.on("close", (code) => {
+			if (code === 0) resolve();
+			else reject(full ? new RelayQuotaError() : new Error("中转机传输失败"));
+		});
 		sftp.stdin.on("error", reject);
 		sftp.stdin.end(batch);
 	});

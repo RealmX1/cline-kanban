@@ -9,8 +9,12 @@ import {
 } from "@/stores/runtime-system-load-and-runtime-status-store";
 
 const getBackupStatus = vi.hoisted(() => vi.fn());
+const readActivity = vi.hoisted(() => vi.fn());
 vi.mock("@/runtime/trpc-client", () => ({
-	getRuntimeTrpcClient: () => ({ runtime: { getBackupStatus: { query: getBackupStatus } } }),
+	getRuntimeTrpcClient: () => ({
+		runtime: { getBackupStatus: { query: getBackupStatus } },
+		deviceActivity: { read: { query: readActivity } },
+	}),
 }));
 const snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot = {
 	sampledAtEpochMs: 1,
@@ -27,6 +31,20 @@ describe("全局系统概况入口", () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		getBackupStatus.mockReset().mockResolvedValue({ summary: "自动备份未启用", warning: false });
+		readActivity.mockReset().mockResolvedValue({
+			status: "available",
+			data: {
+				active: 0,
+				queued: 0,
+				incomplete: false,
+				trainIncomplete: false,
+				sampledAt: Date.now(),
+				resources: null,
+				more: false,
+				tests: [],
+				trains: [],
+			},
+		});
 		snapshot.sampledAtEpochMs = Date.now();
 		(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 		container = document.createElement("div");
@@ -50,12 +68,18 @@ describe("全局系统概况入口", () => {
 		await open();
 		expect(document.body.textContent).toContain("本机台账备份");
 		expect(document.body.textContent).toContain("ZoroCloud 待上传");
+		expect(document.body.textContent).toContain("高负载并发");
+		expect(document.body.textContent).toContain("全量运行 0");
+		await act(async () => vi.advanceTimersByTime(10_000));
+		expect(readActivity).toHaveBeenCalledTimes(2);
+		expect(getBackupStatus).toHaveBeenCalledTimes(1);
 		await open();
 		getBackupStatus.mockRejectedValueOnce(new Error("dummy-private"));
 		await open();
 		expect(getBackupStatus).toHaveBeenCalledTimes(2);
 		expect(document.body.textContent).not.toContain("dummy-private");
-		expect(document.body.textContent).toContain("暂不可用");
+		expect(document.querySelector('[aria-label="本机台账备份"]')?.textContent).toContain("暂不可用");
+		expect(document.body.textContent).toContain("高负载并发");
 	});
 	it("桌面概况独立订阅，无需重绘父工作台，15 秒后过期且收样后恢复", () => {
 		let parentRenderCount = 0;

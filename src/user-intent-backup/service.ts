@@ -9,7 +9,7 @@ import {
 	resolveUserIntentRecordsRootDirectory,
 	withRecordsFileLock,
 } from "../user-intent-records/records-storage";
-import { publishRelay } from "./relay";
+import { publishRelay, RelayQuotaError, relayStagingBytes } from "./relay";
 import { repository } from "./repository";
 import { capture, digest, encryptSnapshot } from "./snapshot";
 
@@ -28,13 +28,13 @@ const schema = z.object({
 	repo: z.string().min(1),
 	recipient: z.string().min(1),
 	relay: z.boolean(),
-	latest: item.extend({ fingerprint: hash, decisions: hash }).optional(),
+	latest: item.extend({ fingerprint: hash, decisions: hash, size: z.number().int().positive().optional() }).optional(),
 	queue: z.array(item.extend({ published: z.boolean() })),
 	gitSuccess: checkpoint,
 	relaySuccess: checkpoint,
 	bytes: z.number(),
 	attempt: z.number().optional(),
-	errors: z.array(z.enum(["snapshot", "private", "relay", "interrupted", "cache"])),
+	errors: z.array(z.enum(["snapshot", "private", "relay", "relay_full", "relay_size", "interrupted", "cache"])),
 });
 type State = z.infer<typeof schema>;
 const interval = 4 * 60 * 60 * 1000;
@@ -51,6 +51,7 @@ function describe(state: State, running = false) {
 	return {
 		enabled: true as const,
 		running,
+		latestBytes: state.latest?.size,
 		private: destination(state.gitSuccess),
 		relay: state.relay ? destination(state.relaySuccess) : null,
 		lastAttempt: state.attempt ? new Date(state.attempt).toISOString() : null,
@@ -93,6 +94,7 @@ export function formatStatus(status: Awaited<ReturnType<typeof backupStatus>>) {
 		...(status.running ? ["备份进行中"] : []),
 		"私有仓 " + label(status.private),
 		"ZoroCloud " + label(status.relay),
+		...(status.latestBytes ? ["最近一份密文 " + Math.ceil(status.latestBytes / 1024) + " KiB"] : []),
 		...(status.errors.length
 			? [
 					"备份异常 " +
@@ -102,7 +104,10 @@ export function formatStatus(status: Awaited<ReturnType<typeof backupStatus>>) {
 									({
 										snapshot: "快照或加密失败",
 										private: "私有仓失败",
-										relay: "中转机失败",
+										relay: "中转机传输或回读失败，可能已满。请检查连接，或请管理员检查 448 MiB 空间和 64 MiB 临时配额",
+										relay_full:
+											"中转机空间或配额已满。请联系管理员检查 448 MiB 快照卷和 64 MiB 临时配额，腾出空间后会自动重试",
+										relay_size: "单份密文超过中转机 64 MiB 临时配额，仅私有仓已保存。请联系管理员扩容",
 										cache: "缓存损坏，已跳过并安排补拍",
 										interrupted: "上次运行中断",
 									})[code],
@@ -131,7 +136,7 @@ export async function setRelay(root: string, enabled: boolean) {
 			const state = await load(dir);
 			if (!state) throw new Error("未启用");
 			if (state.relay === enabled) return;
-			if (!enabled) state.errors = state.errors.filter((error) => error !== "relay");
+			if (!enabled) state.errors = state.errors.filter((error) => !error.startsWith("relay"));
 			state.relay = enabled;
 			const latest = state.latest;
 			if (enabled && latest && !state.queue.some((entry) => entry.hash === latest.hash))
@@ -180,7 +185,13 @@ export async function runBackup(
 					const ciphertext = await encryptSnapshot(snapshot, state.recipient);
 					const id = digest(ciphertext);
 					await writeFile(file(id), ciphertext, { mode: 0o600, flag: "wx", flush: true });
-					state.latest = { time: now, hash: id, fingerprint: snapshot.fingerprint, decisions: snapshot.decisions };
+					state.latest = {
+						time: now,
+						hash: id,
+						fingerprint: snapshot.fingerprint,
+						decisions: snapshot.decisions,
+						size: Buffer.byteLength(ciphertext),
+					};
 					state.queue.push({ time: now, hash: id, published: false });
 					await save(dir, state);
 					if (prev && !state.queue.some((entry) => entry.hash === prev.hash))
@@ -238,11 +249,17 @@ export async function runBackup(
 						options.signal?.throwIfAborted();
 						const data = await cached(entry);
 						if (!data) continue;
-						await (options.relay ?? publishRelay)(dir, entry.time, data, undefined, options.signal);
-						state.relaySuccess = { at: Date.now(), hash: entry.hash };
-					} catch {
+						if (Buffer.byteLength(data) > relayStagingBytes) {
+							// 超大版本仍由私有仓保留，不让它挡住后来的较小快照。
+							if (!errors.includes("relay_size")) errors.push("relay_size");
+							if (state.latest?.hash === entry.hash) break;
+						} else {
+							await (options.relay ?? publishRelay)(dir, entry.time, data, undefined, options.signal);
+							state.relaySuccess = { at: Date.now(), hash: entry.hash };
+						}
+					} catch (error) {
 						options.signal?.throwIfAborted();
-						errors.push("relay");
+						errors.push(error instanceof RelayQuotaError ? "relay_full" : "relay");
 						break;
 					}
 				}

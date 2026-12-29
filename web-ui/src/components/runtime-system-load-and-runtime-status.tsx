@@ -40,7 +40,7 @@ function BackupStatus() {
 		};
 	}, []);
 	return (
-		<div className="mt-3 border-t border-border pt-3">
+		<section aria-label="本机台账备份" className="mt-3 border-t border-border pt-3">
 			<p className="mb-1 font-medium">
 				本机台账备份<span className="ml-2 text-xs font-normal text-text-secondary">打开时查询</span>
 			</p>
@@ -52,7 +52,7 @@ function BackupStatus() {
 			>
 				{status?.summary.split("  ").join("\n") ?? "查询中…"}
 			</p>
-		</div>
+		</section>
 	);
 }
 

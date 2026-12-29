@@ -5,11 +5,12 @@ import { generateIdentity, identityToRecipient } from "age-encryption";
 import { afterEach, expect, it, vi } from "vitest";
 import { resolveVerifiedCoordinationRemote } from "../../../src/cross-device-sync/coordination";
 import { confirmedRecipient, userTerminal } from "../../../src/user-intent-backup/keys";
-import { publishRelay } from "../../../src/user-intent-backup/relay";
+import { publishRelay, RelayQuotaError } from "../../../src/user-intent-backup/relay";
 import { backupRef, repository } from "../../../src/user-intent-backup/repository";
 import {
 	backupDirectory,
 	backupStatus,
+	formatStatus,
 	initialize,
 	runBackup,
 	setRelay,
@@ -140,6 +141,7 @@ it("按内容和决定节流，第二端独立重试，原子改名、回读并�
 	const failed = await runBackup(root, { store, relay: failRelay, now });
 	expect(failed?.errors).toEqual(["relay"]);
 	expect(failed?.private).toEqual(first?.private);
+	expect(formatStatus(await backupStatus(root))).toContain("可能已满");
 	await setRelay(root, false);
 	expect(await backupStatus(root)).toMatchObject({ relay: null, errors: [] });
 	await setRelay(root, true);
@@ -164,6 +166,34 @@ it("按内容和决定节流，第二端独立重试，原子改名、回读并�
 	await runBackup(root, { ...options, now: now + 4 * 60 * 60 * 1000 + 60_000 });
 	expect(copies).toHaveLength(3);
 	expect(copies[2]).toEqual(await store(repo, dir).read());
+});
+
+it("中转机满卷仍保留私有仓和上次成功时间，空间恢复后重试同一密文", async () => {
+	const { root, dir, repo } = await setup();
+	await setRelay(root, true);
+	const copies: string[] = [];
+	const relay = async (_dir: string, _time: number, ciphertext: string) => {
+		copies.push(ciphertext);
+		if (copies.length === 2) throw new RelayQuotaError("synthetic-detail");
+	};
+	const first = await runBackup(root, { store, relay });
+	expect(first?.relay?.current).toBe(true);
+	await appendRecordLines(join(root, "decision-changes.jsonl"), [{ v: 1 }]);
+	const failed = await runBackup(root, { store, relay });
+	expect(failed?.errors).toEqual(["relay_full"]);
+	expect(failed?.private.current).toBe(true);
+	expect(failed?.relay).toEqual({ lastSuccess: first?.relay?.lastSuccess, current: false });
+	const message = formatStatus(await backupStatus(root));
+	expect(message).toContain("空间或配额已满");
+	expect(message).toContain("448 MiB");
+	expect(message).toContain("64 MiB");
+	expect(message).not.toContain("synthetic-detail");
+	const recovered = await runBackup(root, { store, relay });
+	expect(recovered?.errors).toEqual([]);
+	expect(recovered?.relay?.current).toBe(true);
+	expect(recovered?.latestBytes).toBe(Buffer.byteLength(copies[1]));
+	expect(copies[2]).toBe(copies[1]);
+	expect(await store(repo, dir).history()).toHaveLength(2);
 });
 
 it("持有快照锁时追加等待，排除锁、残留临时文件，拒绝软链", async () => {
