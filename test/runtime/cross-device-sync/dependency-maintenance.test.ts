@@ -359,6 +359,8 @@ it("安装后锁文件被改写时提醒，核对失败不得当作补装成功"
 	});
 	expect((await check()).root?.headline).toContain("改写了锁文件");
 	expect((await check()).root?.headline).toContain("改写了锁文件");
+	writeFileSync(file, text);
+	expect((await check()).root?.headline).toContain("改写了锁文件");
 	expect(installation.install).toHaveBeenCalledTimes(1);
 });
 
@@ -418,3 +420,30 @@ it("部署期间不自动装，已知外部安装占用也不写", async () => {
 	expect(result.root).toBeUndefined();
 	expect(existsSync(join(repo, "node_modules"))).toBe(false);
 });
+
+it("网页普通包可补装，其他架构的可选父包所带嵌套依赖不阻断", async () => {
+	const web = join(repo, "web-ui");
+	prepare(web);
+	const path = join(web, "package-lock.json");
+	const lock = JSON.parse(readFileSync(path, "utf8"));
+	const parent = "node_modules/@vendor/other-arch";
+	lock.packages[parent] = {
+		version: "1.0.0",
+		optional: true,
+		cpu: ["wasm32"],
+		resolved: "https://example.invalid/other.tgz",
+	};
+	lock.packages[`${parent}/node_modules/child`] = { version: "1.0.0", optional: true, inBundle: true };
+	lock.packages[`${parent}/node_modules/script`] = {
+		version: "1.0.0",
+		optional: true,
+		inBundle: true,
+		hasInstallScript: true,
+	};
+	writeFileSync(path, JSON.stringify(lock));
+	commit(device);
+	expect(installation.inspectProject(repo, "web-ui", ["node_modules/plain"]).reason).toBeNull();
+	expect((await check())["web-ui"]).toBeNull();
+	expect(differences(repo).size).toBe(0);
+	expect(existsSync(join(web, "node_modules/plain/package.json"))).toBe(true);
+}, 30000);

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { constants } from "node:os";
 import { reserveDependencies } from "./dependency-gate.mjs";
 
 const [mode, ...args] = process.argv.slice(2);
@@ -9,12 +10,11 @@ try {
 		const next = args.indexOf("--then");
 		const [command, ...argv] = args.splice(0, next < 0 ? args.length : next);
 		args.shift();
-		const child = spawn(command, argv, { stdio: "inherit", detached: process.platform !== "win32" });
+		const child = spawn(command, argv, { stdio: "inherit" });
 		const forward = (signal) => {
 			if (!child.pid) return;
 			try {
-				if (process.platform === "win32") child.kill(signal);
-				else process.kill(-child.pid, signal);
+				child.kill(signal);
 			} catch (error) {
 				if (error.code !== "ESRCH") throw error;
 			}
@@ -25,7 +25,7 @@ try {
 		try {
 			status = await new Promise((resolve, reject) => {
 				child.once("error", reject);
-				child.once("close", resolve);
+				child.once("close", (code, signal) => resolve(signal ? 128 + constants.signals[signal] : code));
 			});
 		} finally {
 			for (const signal of signals) process.off(signal, forward);

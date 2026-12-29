@@ -80,6 +80,7 @@ export interface LockedPackage {
 	os?: string[];
 	cpu?: string[];
 	hasInstallScript?: boolean;
+	inBundle?: boolean;
 	integrity?: string;
 	name?: string;
 	version?: string;

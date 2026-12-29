@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { reserveDependencies } from "../../scripts/dependency-gate.mjs";
 import {
 	compatibleTrainController,
 	controllerSource,
@@ -1047,6 +1048,7 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 		...(input.receiptStoreDirectory ? ["--receipt-store-dir", input.receiptStoreDirectory] : []),
 		...(input.disableReuse ? ["--no-reuse"] : []),
 	];
+	const release = await reserveDependencies("read");
 	const cliResult = await spawnStageChildProcess({
 		stage: "packaged-browser-acceptance",
 		worktreePath: harnessRepoRoot,
@@ -1058,7 +1060,7 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 		metrics: input.metrics,
 		onStageProcessStarted: input.onStageProcessStarted,
 		onStageProcessExited: input.onStageProcessExited,
-	});
+	}).finally(release);
 	if (!existsSync(receiptOutPath)) {
 		throw new Error(
 			`主线列车生产包浏览器验收未产出回执 (exitCode=${cliResult.exitCode}): ${(cliResult.stderr || cliResult.stdout).trim().slice(-800)}`,

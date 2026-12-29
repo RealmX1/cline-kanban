@@ -35,6 +35,7 @@ const failureSchema = z.object({
 	reason: z.string(),
 	packages: z.string(),
 	native: z.string().optional(),
+	attemptedState: z.string().optional(),
 });
 
 function manualInstall(project: Project) {
@@ -77,7 +78,12 @@ async function reconcile(target: Target, project: Project, paths: string[]) {
 	const previous = await readFailure(file);
 	if (!paths.length && !previous) return null;
 	const observed = inspectProject(repo, project, paths);
-	if (previous?.state === observed.state && (!previous.native || previous.native === (await nativeSnapshot(repo))))
+	if (
+		previous &&
+		((paths.length && previous.attemptedState === observed.state) ||
+			(previous.state === observed.state &&
+				(paths.length || !previous.native || previous.native === (await nativeSnapshot(repo)))))
+	)
 		return warning(project, previous.state, previous.packages, previous.reason);
 	if (paths.length && observed.reason) return warning(project, observed.state, packageLabel(paths), observed.reason);
 	if (paths.length && !(await autoInstallEnabled(repo)))
@@ -97,7 +103,7 @@ async function reconcile(target: Target, project: Project, paths: string[]) {
 			}
 			const packages = packageLabel(current);
 			const failed = await readFailure(file);
-			if (failed?.state === before.state && (!failed.native || failed.native === (await nativeSnapshot(repo))))
+			if (failed && (failed.state === before.state || failed.attemptedState === before.state))
 				return { issue: warning(project, failed.state, failed.packages, failed.reason) };
 			const reason = before.reason ?? (await unsafeCheckout(repo, project, before.lock));
 			if (reason) return { issue: warning(project, before.state, packages, reason) };
@@ -124,6 +130,7 @@ async function reconcile(target: Target, project: Project, paths: string[]) {
 			const residue = remaining.length ? packageLabel(remaining) : packages;
 			await writeJsonAtomically(file, {
 				state: after.state,
+				attemptedState: before.state,
 				packages: residue,
 				reason: failure,
 				native: afterNative !== native ? afterNative : undefined,

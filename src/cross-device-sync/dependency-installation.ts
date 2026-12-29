@@ -30,12 +30,19 @@ function nativePackage(name: string) {
 	return external.includes(name) || name.startsWith("@img/sharp-") || name.startsWith("@napi-rs/keyring-");
 }
 
-function risk(path: string, entry?: LockedPackage) {
+function risk(path: string, packages: Record<string, LockedPackage> | null): string | null {
+	const entry = packages?.[path];
 	if (!entry) return null;
 	if (nativePackage(path.split("node_modules/").at(-1) ?? "") || nativePackage(entry.name ?? ""))
 		return "运行时原生包变化";
 	if (/^(?:git|github:|bitbucket:|gitlab:|ssh:)|\.git(?:#|$)/iu.test(entry.resolved ?? "")) return "Git 来源变化";
 	if (entry.hasInstallScript) return "需要安装脚本";
+	if (entry.inBundle) {
+		const end = path.lastIndexOf("/node_modules/");
+		if (end < 0) return "无法确认打包来源";
+		const parent = path.slice(0, end);
+		return packages?.[parent] ? risk(parent, packages) : "无法确认打包来源";
+	}
 	if (entry.link || !entry.version || !/^(?:https:\/\/|file:.*\.tgz$)/u.test(entry.resolved ?? ""))
 		return "来源无法确认";
 	return null;
@@ -57,6 +64,19 @@ function applies(platform: string, filter?: string[]) {
 	);
 }
 
+// inBundle 子包可能没有自己的 os/cpu 或 resolved，平台约束和包来源都要向上追溯。
+function availableHere(path: string, packages: Record<string, LockedPackage>) {
+	let current = path;
+	while (current) {
+		const entry = packages[current];
+		if (!applies(process.platform, entry?.os) || !applies(process.arch, entry?.cpu)) return false;
+		const end = current.lastIndexOf("/node_modules/");
+		if (end < 0) break;
+		current = current.slice(0, end);
+	}
+	return true;
+}
+
 export function inspectProject(repo: string, project: Project, paths: string[]) {
 	const directory = join(repo, project);
 	const lockPath = join(directory, "package-lock.json");
@@ -68,22 +88,16 @@ export function inspectProject(repo: string, project: Project, paths: string[]) 
 	if (!locked || !locked[""]) return { state, lock, reason: "锁文件不完整" };
 	if (existsSync(hidden) && !installed) return { state, lock, reason: "安装记录损坏" };
 	for (const path of paths) {
-		const reason = risk(path, locked[path]) ?? risk(path, installed?.[path]);
+		const reason = risk(path, locked) ?? risk(path, installed);
 		if (reason) return { state, lock, reason: `${packageLabel([path])} ${reason}` };
 		if (!installed?.[path] && existsSync(join(directory, path)))
 			return { state, lock, reason: "已有目录缺少安装记录" };
 	}
 	// 预检允许未装可选包。增量安装却可能补入当前平台的可选包，须额外筛掉风险项。
 	for (const [path, entry] of Object.entries(locked)) {
-		if (
-			!path ||
-			installed?.[path] ||
-			!(entry.optional || entry.devOptional) ||
-			!applies(process.platform, entry.os) ||
-			!applies(process.arch, entry.cpu)
-		)
+		if (!path || installed?.[path] || !(entry.optional || entry.devOptional) || !availableHere(path, locked))
 			continue;
-		const reason = risk(path, entry);
+		const reason = risk(path, locked);
 		if (reason) return { state, lock, reason: `${packageLabel([path])} ${reason}` };
 	}
 	if (Object.values(locked).some((item) => item.link)) return { state, lock, reason: "包含本地链接包" };
@@ -130,7 +144,12 @@ export async function unsafeCheckout(repo: string, project: Project, lock: strin
 	for (const file of ["package.json", "package-lock.json"]) {
 		const path = join(directory, file);
 		const committed = await runGit(repo, ["show", `HEAD:${join(project, file)}`], { trimStdout: false });
-		if (!committed.ok || !(await lstat(path)).isFile() || committed.stdout !== (await readFile(path, "utf8")))
+		if (
+			!committed.ok ||
+			!existsSync(path) ||
+			!(await lstat(path)).isFile() ||
+			committed.stdout !== (await readFile(path, "utf8"))
+		)
 			return "依赖清单或锁文件未提交";
 	}
 	const status = await runGit(directory, [
@@ -190,7 +209,7 @@ export async function nativeSnapshot(repo: string) {
 
 export async function install(directory: string) {
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_/iu.test(key)));
-	await promisify(execFile)(
+	const run = promisify(execFile)(
 		process.execPath,
 		[
 			await realpath(join(dirname(process.execPath), "npm")),
@@ -210,4 +229,12 @@ export async function install(directory: string) {
 			maxBuffer: 4 * 1024 * 1024,
 		},
 	);
+	// 先让 npm 自行中止；若忽略终止信号，则强制回收，等进程退出后才释放依赖闸门。
+	const forceStop = setTimeout(() => run.child.kill("SIGKILL"), 125_000);
+	forceStop.unref();
+	try {
+		await run;
+	} finally {
+		clearTimeout(forceStop);
+	}
 }
