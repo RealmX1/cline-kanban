@@ -588,14 +588,14 @@ it.each([true, false])("有启动登记 %s，建卡人暂不可查时保留旧�
 	expect((await utterancesByText()).get(RECORDED_PROMPT)?.channel).toBe("kanban_task_creation");
 });
 
-it("旧版误收为终端键入的程序题面，转录未变也重看，只追加一次撤销", async () => {
+it.each([5, 10])("从分类版本 %i 升级时重看未变转录，误收的程序题面只撤销一次", async (version) => {
 	const state = startupState("undeterminable");
 	// 在独立目录造一份旧版的收录结果。之后仅改变规则版本，转录的大小和时间戳保持原样。
 	await collect({ ...state, deliveries: [], initialPrompt: undefined });
 	const old = (await utterancesByText()).get(RECORDED_PROMPT);
 	expect(old?.channel).toBe("terminal");
 	const coverage = await readUtteranceCoverage(storage);
-	for (const session of Object.values(coverage.sessions)) session.classifierVersion = 5;
+	for (const session of Object.values(coverage.sessions)) session.classifierVersion = version;
 	await writeJsonFileAtomic(recordsPaths.utteranceCoverage(directory), coverage);
 	expect(await collect(state)).toMatchObject({ sessionsLookedAt: 1, utterancesRetracted: 1, utterancesAdded: 0 });
 	const index = await loadUtteranceIndex(storage);

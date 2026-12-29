@@ -24,7 +24,7 @@ export const TASK_NAMING_CONVENTIONS_GUIDANCE = [
 ].join("\n");
 
 export function renderTaskAgentOverviewAndWorkProgressMaintenanceGuidance(): string {
-	return `Task 名称推荐格式：[类型,可选领域]具体结果（简体中文为主，最多 3 个大写 tag，≤80 字，不写过程/阶段）。仅在核对原始需求与批准范围后确需变化时用 task rename-current-task --title ... --reason ... 改名；Task Name 与独立 taskDescription 随批准目标更新，不覆盖 Initial Prompt。
-获准开始实施时：先 task get 取最新 task.updatedAt，再运行 task record-current-task-progress --implementation-started --title ... --description ... --expected-task-updated-at <updatedAt> --text ...。
-真实阶段变化用 task record-current-task-progress --progress-entry-id <幂等ID> --text ...（≤160 字；有上一条当前 in_progress 进展时带 --previous-entry-id 与 --previous-outcome completed|abandoned），不因换阶段推断成功；Progress 记实际进展，不重复细粒度 To-do。`;
+	return `建卡未填名称时由看板辅助 AI 命名。Task 名称推荐格式：[类型,可选领域]具体结果（简体中文为主，最多 3 个大写 tag，≤80 字，不写过程/阶段）。仅在核对原始需求与批准范围后确需变化时用 task rename-current-task --title ... --reason ... 改名；Task Name 与独立 taskDescription 随批准目标更新，不覆盖 Initial Prompt。
+获准开始实施时：先 task get-current-task 取 task.updatedAt（并发版本，照抄原值），再运行 task record-current-task-progress --implementation-started --title ... --description ... --expected-task-updated-at <updatedAt> --text ...。
+真实阶段变化用 task record-current-task-progress --text ...（≤160 字，自动幂等；回执 currentProgressEntryId 非空时带 --previous-entry-id 与 --previous-outcome completed|abandoned），不因换阶段推断成功；Progress 记实际进展，不重复细粒度 To-do。`;
 }

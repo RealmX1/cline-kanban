@@ -9,6 +9,7 @@ import {
 	detectActiveAgentConversationComposerToken,
 } from "@/components/detail-panels/agent-conversation-chat-composer-completion";
 import { type InlineCompletionItem, InlineCompletionPicker } from "@/components/inline-completion-picker";
+import { PromptMarkdownField, type PromptSelection } from "@/components/prompt-markdown-field";
 import {
 	ACCEPTED_TASK_IMAGE_INPUT_ACCEPT,
 	collectImageFilesFromDataTransfer,
@@ -22,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { usePersistentAgentPromptImageAttachments } from "@/hooks/use-persistent-agent-prompt-image-attachments";
 import { useTaskPromptAttachmentUploads } from "@/hooks/use-task-prompt-attachment-uploads";
+import type { FileExchangeUploadTarget } from "@/runtime/file-exchange-query";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeAgentId } from "@/runtime/types";
 import type { TaskImage } from "@/types";
@@ -34,6 +36,7 @@ const MENTION_QUERY_DEBOUNCE_MS = 120;
 const TEXTAREA_MAX_HEIGHT = 200;
 
 interface TaskPromptComposerProps {
+	markdown?: boolean;
 	id?: string;
 	value: string;
 	onValueChange: (value: string) => void;
@@ -51,6 +54,8 @@ interface TaskPromptComposerProps {
 	workspaceId?: string | null;
 	showAttachImageButton?: boolean;
 	allowFileAttachments?: boolean;
+	remoteFileExchangeUploadTarget?: FileExchangeUploadTarget | null;
+	remoteFileExchangeUnavailableReason?: string | null;
 	onAttachmentPreparationPendingChange?: (pending: boolean) => void;
 	showPseudoHtmlBlockInsertButton?: boolean;
 	"aria-label"?: string;
@@ -65,6 +70,7 @@ interface TaskPromptComposerProps {
 }
 
 export function TaskPromptComposer({
+	markdown = false,
 	id,
 	value: storedPromptValue,
 	onValueChange: onStoredPromptValueChange,
@@ -81,6 +87,8 @@ export function TaskPromptComposer({
 	workspaceId = null,
 	showAttachImageButton: requestedShowAttachImageButton = true,
 	allowFileAttachments: requestedAllowFileAttachments = false,
+	remoteFileExchangeUploadTarget = null,
+	remoteFileExchangeUnavailableReason = null,
 	onAttachmentPreparationPendingChange,
 	showPseudoHtmlBlockInsertButton = true,
 	"aria-label": ariaLabel,
@@ -92,14 +100,19 @@ export function TaskPromptComposer({
 	onImagePreparationPendingChange,
 	targetAgentId = null,
 }: TaskPromptComposerProps): ReactElement {
-	// 其他设备上的项目：文件附件与持久图片都只存在本机，所属设备上的 agent 读不到它们的路径。
+	// 其他设备上的项目：文件附件优先经受管跨实例流式通道上传到对端只读 Inbox（返回对端可读路径）；
+	// 对端未开启文件传输开关/离线/权限不足时才拒绝并显示明确原因。
 	// 卡片自带的内联图片（调用方接了 onImagesChange）随卡片一起由所属实例保存，不受影响。
 	const projectIsOnAnotherKanbanInstance = doesProjectBelongToAnotherKanbanInstance(workspaceId);
 	const persistentImagesWouldStayOnThisMachine = projectIsOnAnotherKanbanInstance && !onProvidedImagesChange;
-	const allowFileAttachments = requestedAllowFileAttachments && !projectIsOnAnotherKanbanInstance;
+	const remoteFileAttachmentsReady = Boolean(
+		projectIsOnAnotherKanbanInstance && workspaceId && remoteFileExchangeUploadTarget,
+	);
+	const allowFileAttachments =
+		requestedAllowFileAttachments && (!projectIsOnAnotherKanbanInstance || remoteFileAttachmentsReady);
 	const showAttachImageButton = requestedShowAttachImageButton && !persistentImagesWouldStayOnThisMachine;
 	const attachmentsRefusedForProjectOnAnotherInstance =
-		(requestedAllowFileAttachments && projectIsOnAnotherKanbanInstance) ||
+		(requestedAllowFileAttachments && projectIsOnAnotherKanbanInstance && !remoteFileAttachmentsReady) ||
 		(requestedShowAttachImageButton && persistentImagesWouldStayOnThisMachine);
 	const persistentAttachments = usePersistentAgentPromptImageAttachments({
 		value: storedPromptValue,
@@ -128,6 +141,10 @@ export function TaskPromptComposer({
 		onImagesPrepared: appendImages,
 		onPreparationPendingChange: onAttachmentPreparationPendingChange,
 		enabled: allowFileAttachments && enabled,
+		remoteFileExchangeUpload:
+			remoteFileAttachmentsReady && workspaceId && remoteFileExchangeUploadTarget
+				? { ...remoteFileExchangeUploadTarget, workspaceId }
+				: null,
 	});
 	const isPreparingAttachments = attachmentUploads.isPreparingAttachments || persistentAttachments.isPreparingImages;
 	const [isExpanded, setIsExpanded] = useState(false);
@@ -140,6 +157,23 @@ export function TaskPromptComposer({
 		if (!storedPromptValue && !images.length) setIsExpanded(false);
 	}, [storedPromptValue, images.length]);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+	const markdownSelection = useRef<PromptSelection>(null);
+	const [editorMode, setEditorMode] = useState<"source" | "live" | "preview">("source");
+	const previewing = editorMode === "preview";
+	const bindTextarea = useCallback(
+		(element: HTMLTextAreaElement | null) => {
+			textareaRef.current = element;
+			if (typeof providedTextareaRef === "function") providedTextareaRef(element);
+			else if (providedTextareaRef)
+				(providedTextareaRef as { current: HTMLTextAreaElement | null }).current = element;
+		},
+		[providedTextareaRef],
+	);
+	const focusInput = useCallback((from?: number, to = from) => {
+		if (markdownSelection.current) return markdownSelection.current.focus(from, to);
+		textareaRef.current?.focus();
+		if (from !== undefined) textareaRef.current?.setSelectionRange(from, to ?? from);
+	}, []);
 	const fileInputRef = useRef<HTMLInputElement | null>(null);
 	const mentionSearchRequestIdRef = useRef(0);
 	const [cursorIndex, setCursorIndex] = useState(0);
@@ -160,13 +194,13 @@ export function TaskPromptComposer({
 
 	const autoResizeTextarea = useCallback(() => {
 		const textarea = textareaRef.current;
-		if (!textarea || !manageTextareaHeight) {
+		if (!textarea || !manageTextareaHeight || editorMode !== "source") {
 			return;
 		}
 		textarea.style.height = "auto";
 		setHasOverflow(textarea.scrollHeight > TEXTAREA_MAX_HEIGHT);
 		textarea.style.height = `${Math.min(textarea.scrollHeight, isExpanded ? expandedMaximumHeight : TEXTAREA_MAX_HEIGHT)}px`;
-	}, [expandedMaximumHeight, isExpanded, manageTextareaHeight]);
+	}, [expandedMaximumHeight, isExpanded, manageTextareaHeight, editorMode]);
 
 	useEffect(() => {
 		autoResizeTextarea();
@@ -249,12 +283,11 @@ export function TaskPromptComposer({
 				return;
 			}
 			const cursor = textareaRef.current.value.length;
-			textareaRef.current.focus();
-			textareaRef.current.setSelectionRange(cursor, cursor);
+			focusInput(cursor);
 			setCursorIndex(cursor);
 			setSelectionEndIndex(cursor);
 		});
-	}, [autoFocus, disabled, enabled]);
+	}, [autoFocus, disabled, enabled, focusInput]);
 
 	const applySuggestion = useCallback(
 		(item: InlineCompletionItem) => {
@@ -268,17 +301,16 @@ export function TaskPromptComposer({
 				if (!textareaRef.current) {
 					return;
 				}
-				textareaRef.current.focus();
-				textareaRef.current.setSelectionRange(next.cursor, next.cursor);
+				focusInput(next.cursor);
 				setCursorIndex(next.cursor);
 				setSelectionEndIndex(next.cursor);
 			});
 		},
-		[activeToken, mentionInsertTextMap, onValueChange, value],
+		[activeToken, mentionInsertTextMap, onValueChange, value, focusInput],
 	);
 
 	const handleTextareaKeyDown = useCallback(
-		(event: KeyboardEvent<HTMLTextAreaElement>) => {
+		(event: KeyboardEvent<HTMLElement>) => {
 			// 输入法组字期间，按键属于输入法本身（上屏字符原文、翻候选页、取消组字），处理器必须整体让开。
 			if (isKeyboardEventEmittedDuringImeComposition(event)) {
 				return;
@@ -347,7 +379,7 @@ export function TaskPromptComposer({
 	);
 
 	const handlePaste = useCallback(
-		(event: ClipboardEvent<HTMLTextAreaElement>) => {
+		(event: ClipboardEvent<HTMLElement>) => {
 			if (!onImagesChange || !event.clipboardData) {
 				return;
 			}
@@ -449,9 +481,8 @@ export function TaskPromptComposer({
 		if (!textarea) {
 			return;
 		}
-		textarea.focus();
-		textarea.setSelectionRange(pendingSelectionRestore.start, pendingSelectionRestore.end);
-	}, [value]);
+		focusInput(pendingSelectionRestore.start, pendingSelectionRestore.end);
+	}, [value, focusInput]);
 
 	const handleInsertPseudoHtmlBlock = useCallback(
 		(blockName: string) => {
@@ -474,15 +505,18 @@ export function TaskPromptComposer({
 		[cursorIndex, onValueChange, selectionEndIndex, value],
 	);
 
-	const handlePseudoHtmlBlockPopoverCloseAutoFocus = useCallback((event: Event) => {
-		if (!shouldStealFocusBackFromPseudoHtmlBlockPopoverRef.current) {
-			// 用户按 Esc / 点外面关掉的，什么都没插入：让 Radix 照常把焦点还给触发按钮。
-			return;
-		}
-		shouldStealFocusBackFromPseudoHtmlBlockPopoverRef.current = false;
-		event.preventDefault();
-		textareaRef.current?.focus();
-	}, []);
+	const handlePseudoHtmlBlockPopoverCloseAutoFocus = useCallback(
+		(event: Event) => {
+			if (!shouldStealFocusBackFromPseudoHtmlBlockPopoverRef.current) {
+				// 用户按 Esc / 点外面关掉的，什么都没插入：让 Radix 照常把焦点还给触发按钮。
+				return;
+			}
+			shouldStealFocusBackFromPseudoHtmlBlockPopoverRef.current = false;
+			event.preventDefault();
+			focusInput();
+		},
+		[focusInput],
+	);
 
 	const handleFileInputChange = useCallback(
 		(event: ChangeEvent<HTMLInputElement>) => {
@@ -511,7 +545,28 @@ export function TaskPromptComposer({
 		[allowFileAttachments, appendImages, attachmentUploads.addAttachments, disabled, enabled, onImagesChange],
 	);
 
-	const showSuggestions = Boolean(enabled && isSuggestionPickerOpen && activeToken);
+	const showSuggestions = Boolean(enabled && !previewing && isSuggestionPickerOpen && activeToken);
+	const inputProps = {
+		id,
+		"aria-label": ariaLabel,
+		value,
+		onKeyDown: handleTextareaKeyDown,
+		onBlur: onValueBlur,
+		onPaste: handlePaste,
+		placeholder: placeholder ?? "Describe the task",
+		disabled,
+		className: cn(
+			"w-full rounded-md border bg-surface-3 p-3 text-base text-text-primary placeholder:text-text-primary/70 focus:border-border-focus focus:outline-none md:text-[13px]",
+			isDragOver ? "border-accent border-dashed" : "border-border-bright",
+			textareaClassName,
+		),
+		style: {
+			minHeight: minimumTextareaHeight,
+			maxHeight: manageTextareaHeight ? (isExpanded ? expandedMaximumHeight : TEXTAREA_MAX_HEIGHT) : undefined,
+			resize: "none",
+			overflowY: "auto",
+		} as const,
+	};
 	// 图片按钮的前提是调用方接了 onImagesChange（没接就无处安放选中的图）；插入块只受自己那个开关约束。
 	const isAttachImageButtonVisible = Boolean(onImagesChange) && showAttachImageButton;
 	const isComposerToolbarVisible = isAttachImageButtonVisible || showPseudoHtmlBlockInsertButton;
@@ -522,7 +577,7 @@ export function TaskPromptComposer({
 			data-image-preparation-pending={persistentAttachments.isPreparingImages || undefined}
 			data-attachment-preparation-pending={isPreparingAttachments || undefined}
 		>
-			<div className="relative" onDrop={handleDrop} onDragOver={handleDragOver} onDragLeave={handleDragLeave}>
+			<div className="relative" onDropCapture={handleDrop} onDragOver={handleDragOver} onDragLeave={handleDragLeave}>
 				<InlineCompletionPicker
 					open={showSuggestions}
 					items={suggestions}
@@ -533,45 +588,33 @@ export function TaskPromptComposer({
 					loadingMessage="Loading files..."
 					emptyMessage="No matching files."
 				>
-					<textarea
-						id={id}
-						aria-label={ariaLabel}
-						ref={(element) => {
-							textareaRef.current = element;
-							if (typeof providedTextareaRef === "function") providedTextareaRef(element);
-							else if (providedTextareaRef)
-								(providedTextareaRef as { current: HTMLTextAreaElement | null }).current = element;
-						}}
-						value={value}
-						onChange={(event) => {
-							onValueChange(event.target.value);
-							syncSelectionIndexesFromTextarea(event.target);
-						}}
-						onKeyDown={handleTextareaKeyDown}
-						onBlur={onValueBlur}
-						onClick={(event) => syncSelectionIndexesFromTextarea(event.currentTarget)}
-						onKeyUp={(event) => syncSelectionIndexesFromTextarea(event.currentTarget)}
-						// 拖选与 ⌘A 只有 onSelect 一定会报到；click/keyUp 覆盖不全。
-						onSelect={(event) => syncSelectionIndexesFromTextarea(event.currentTarget)}
-						onPaste={handlePaste}
-						placeholder={placeholder ?? "Describe the task"}
-						disabled={disabled}
-						className={cn(
-							"w-full rounded-md border bg-surface-3 p-3 text-base text-text-primary placeholder:text-text-primary/70 focus:border-border-focus focus:outline-none md:text-[13px]",
-							isDragOver ? "border-accent border-dashed" : "border-border-bright",
-							textareaClassName,
+					<div className="min-w-0">
+						{markdown ? (
+							<PromptMarkdownField
+								{...inputProps}
+								textareaRef={bindTextarea}
+								selectionRef={markdownSelection}
+								onValueChange={onValueChange}
+								onSelectionChange={(start, end) => {
+									setCursorIndex(start);
+									setSelectionEndIndex(end);
+								}}
+								onModeChange={setEditorMode}
+							/>
+						) : (
+							<textarea
+								{...inputProps}
+								ref={bindTextarea}
+								onChange={(event) => {
+									onValueChange(event.target.value);
+									syncSelectionIndexesFromTextarea(event.target);
+								}}
+								onClick={(event) => syncSelectionIndexesFromTextarea(event.currentTarget)}
+								onKeyUp={(event) => syncSelectionIndexesFromTextarea(event.currentTarget)}
+								onSelect={(event) => syncSelectionIndexesFromTextarea(event.currentTarget)}
+							/>
 						)}
-						style={{
-							minHeight: minimumTextareaHeight,
-							maxHeight: manageTextareaHeight
-								? isExpanded
-									? expandedMaximumHeight
-									: TEXTAREA_MAX_HEIGHT
-								: undefined,
-							resize: "none",
-							overflowY: "auto",
-						}}
-					/>
+					</div>
 				</InlineCompletionPicker>
 				{isDragOver ? (
 					<div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-md bg-accent/5">
@@ -604,7 +647,7 @@ export function TaskPromptComposer({
 						<TaskPromptPseudoHtmlBlockInsertControl
 							onInsertPseudoHtmlBlock={handleInsertPseudoHtmlBlock}
 							onPopoverCloseAutoFocus={handlePseudoHtmlBlockPopoverCloseAutoFocus}
-							disabled={disabled || !enabled}
+							disabled={disabled || !enabled || previewing}
 						/>
 					) : null}
 					{isAttachImageButtonVisible ? (
@@ -618,7 +661,7 @@ export function TaskPromptComposer({
 							{allowFileAttachments ? "添加附件" : "Attach image"}
 						</Button>
 					) : null}
-					{showExpandedEditingControl && (hasOverflow || isExpanded) ? (
+					{showExpandedEditingControl && (hasOverflow || isExpanded || editorMode !== "source") ? (
 						<Button
 							variant="ghost"
 							size="sm"
@@ -650,9 +693,11 @@ export function TaskPromptComposer({
 			) : null}
 			{attachmentsRefusedForProjectOnAnotherInstance ? (
 				<p className="mt-1 text-xs text-text-tertiary">
-					{onProvidedImagesChange
-						? "这个项目在另一台设备上：可以附图片，但暂不支持文件附件（文件会存在本机，所属设备上的 agent 读不到）。"
-						: "这个项目在另一台设备上，暂不支持附件：文件和图片会存在本机，所属设备上的 agent 读不到。"}
+					{remoteFileExchangeUnavailableReason
+						? remoteFileExchangeUnavailableReason
+						: onProvidedImagesChange
+							? "这个项目在另一台设备上：可以附图片，但暂不支持文件附件（文件会存在本机，所属设备上的 agent 读不到）。"
+							: "这个项目在另一台设备上，暂不支持附件：文件和图片会存在本机，所属设备上的 agent 读不到。"}
 				</p>
 			) : null}
 			{(attachmentUploads.errorMessage ?? persistentAttachments.errorMessage) ? (

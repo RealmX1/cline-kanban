@@ -60,27 +60,36 @@ describe("持久实例身份与本机设置", () => {
 		expect(new Set(identities.map((identity) => identity.persistentKanbanInstanceId)).size).toBe(1);
 	});
 
-	it("默认不接收新任务、不放任务被认领、不开对端入口；各项独立更新", async () => {
+	it("默认不接收新任务、不放任务被认领、不接收跨实例文件推送、不开对端入口；各项独立更新", async () => {
 		useIsolatedRuntimeHome();
 		expect(await readPeerKanbanInstanceAccessLocalSettings()).toEqual({
 			acceptsNewTasksFromPeerInstances: false,
 			releasesTasksToPeerInstances: false,
+			acceptsPeerFileTransfers: false,
 			ingressListener: null,
 		});
 		await updatePeerKanbanInstanceAccessLocalSettings({ ingressListener: { host: "127.0.0.1", port: 3611 } });
 		expect(await updatePeerKanbanInstanceAccessLocalSettings({ acceptsNewTasksFromPeerInstances: true })).toEqual({
 			acceptsNewTasksFromPeerInstances: true,
 			releasesTasksToPeerInstances: false,
+			acceptsPeerFileTransfers: false,
 			ingressListener: { host: "127.0.0.1", port: 3611 },
 		});
 		expect(await updatePeerKanbanInstanceAccessLocalSettings({ releasesTasksToPeerInstances: true })).toEqual({
 			acceptsNewTasksFromPeerInstances: true,
 			releasesTasksToPeerInstances: true,
+			acceptsPeerFileTransfers: false,
+			ingressListener: { host: "127.0.0.1", port: 3611 },
+		});
+		expect(await updatePeerKanbanInstanceAccessLocalSettings({ acceptsPeerFileTransfers: true })).toEqual({
+			acceptsNewTasksFromPeerInstances: true,
+			releasesTasksToPeerInstances: true,
+			acceptsPeerFileTransfers: true,
 			ingressListener: { host: "127.0.0.1", port: 3611 },
 		});
 	});
 
-	it("没有认领开关的旧设置文件按关读取", async () => {
+	it("没有认领开关和文件推送开关的旧设置文件按关读取", async () => {
 		useIsolatedRuntimeHome();
 		const path = `${getPeerKanbanInstanceAccessStorageDirectoryPath()}/peer-kanban-instance-access-local-settings.json`;
 		await mkdir(getPeerKanbanInstanceAccessStorageDirectoryPath(), { recursive: true });
@@ -91,7 +100,9 @@ describe("持久实例身份与本机设置", () => {
 				settings: { acceptsNewTasksFromPeerInstances: true, ingressListener: null },
 			}),
 		);
-		expect((await readPeerKanbanInstanceAccessLocalSettings()).releasesTasksToPeerInstances).toBe(false);
+		const loaded = await readPeerKanbanInstanceAccessLocalSettings();
+		expect(loaded.releasesTasksToPeerInstances).toBe(false);
+		expect(loaded.acceptsPeerFileTransfers).toBe(false);
 	});
 });
 

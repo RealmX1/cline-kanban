@@ -626,6 +626,8 @@ function SideSessionCreationWorkbenchForm({
 						/>
 						<div className="space-y-1">
 							<TaskPromptComposer
+								markdown
+								disabled={isSubmitting || Boolean(draft.pendingSubmission)}
 								key={`side-session-prompt:${draft.draftId}`}
 								id={`${sessionFieldIdPrefix}-creation-workbench-side-session-prompt`}
 								workspaceId={target.workspaceId}

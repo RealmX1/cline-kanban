@@ -1,6 +1,7 @@
 import { type DeviceAccountUsage, MAX_LOCAL_DEVICE_USAGE_ROWS } from "../core/device-account-usage-contract";
 import {
 	SUBSCRIPTION_QUOTA_PROVIDER_IDS,
+	type SubscriptionQuotaRawAccountObservation,
 	type SubscriptionQuotaWindowSnapshot,
 } from "../core/subscription-quota-contract";
 import {
@@ -57,10 +58,14 @@ export function createAntigravityDeviceUsageReader(
 		| { fingerprint: string; expires: number; reading: Promise<DeviceAccountUsage[]>; rows?: DeviceAccountUsage[] }
 		| undefined;
 
+	let passive: { fingerprint: string; rows: DeviceAccountUsage[]; expires: number } | undefined;
 	async function sample(identity: Identity): Promise<DeviceAccountUsage[]> {
 		const signal = AbortSignal.timeout(8_000);
 		const observation = await probeAntigravityQuotaReadOnly({ ...options, signal, forDeviceDisplay: true });
 		if (signal.aborted) return unknown("unavailable");
+		return project(identity, observation);
+	}
+	function project(identity: Identity, observation: SubscriptionQuotaRawAccountObservation): DeviceAccountUsage[] {
 		if (observation.accountFingerprint !== identity.accountFingerprint) return unknown("unknown");
 		const first = observation.pools[0];
 		if (first && first.status !== "ok") {
@@ -95,6 +100,27 @@ export function createAntigravityDeviceUsageReader(
 		}));
 	}
 
+	// 后台轮询与主动读取共享脱敏投影，禁止用无法核对的本地身份跨次复用。
+	function remember(identity: Identity, rows: DeviceAccountUsage[]) {
+		const first = rows[0];
+		if (
+			!identity.canShareIdentity ||
+			!first?.sampledAtEpochMs ||
+			first.antigravityStatus !== "signed_in" ||
+			first.accountFingerprint !== identity.accountFingerprint
+		)
+			return;
+		if ((passive?.rows[0]?.sampledAtEpochMs ?? 0) > first.sampledAtEpochMs) return;
+		passive = { fingerprint: identity.accountFingerprint, rows, expires: first.sampledAtEpochMs + 10 * 60_000 };
+	}
+	function observe(observation: SubscriptionQuotaRawAccountObservation) {
+		try {
+			const identity = resolveAntigravityAccountIdentity();
+			remember(identity, project(identity, observation));
+		} catch {
+			passive = undefined;
+		}
+	}
 	function startSample(identity: Identity, fingerprint: string) {
 		// 前台可能先拿到「正在采样」。完成时单独核验身份和有效期，不能依赖下一次查询。
 		const reading: Promise<DeviceAccountUsage[]> = sample(identity)
@@ -117,6 +143,8 @@ export function createAntigravityDeviceUsageReader(
 						if (reset && reset > completed) cache.expires = Math.min(cache.expires, reset);
 					}
 				}
+				if (rows[0]?.antigravityStatus !== "signed_in") passive = undefined;
+				remember(after, rows);
 				cache.rows = rows;
 				return rows;
 			})
@@ -127,21 +155,34 @@ export function createAntigravityDeviceUsageReader(
 		return { fingerprint, reading, expires: now() + 12_000 };
 	}
 
-	return async (sampleOnDemand = true): Promise<DeviceAccountUsage[]> => {
+	const read = async (sampleOnDemand = true): Promise<DeviceAccountUsage[]> => {
 		let timer: NodeJS.Timeout | undefined;
 		try {
-			if (!sampleOnDemand && !cache) return unknown("unknown");
+			if (!sampleOnDemand && !cache && !passive) return unknown("unknown");
 			const identity = resolveAntigravityAccountIdentity();
+			if (
+				passive &&
+				(!identity.canShareIdentity ||
+					passive.fingerprint !== identity.accountFingerprint ||
+					passive.expires <= now())
+			)
+				passive = undefined;
 			const fingerprint = `${String(identity.canShareIdentity)}:${identity.accountFingerprint}`;
-			if (!cache || cache.fingerprint !== fingerprint || cache.expires <= now()) {
-				if (!sampleOnDemand) {
-					cache = undefined;
-					return unknown("unknown");
-				}
-				cache = startSample(identity, fingerprint);
+			if (cache && (cache.fingerprint !== fingerprint || cache.expires <= now())) cache = undefined;
+			if (!sampleOnDemand) {
+				// 最新的失败状态优先。按窗口失效，过期短窗不遮住同组周窗。
+				if (cache?.rows && cache.rows[0]?.antigravityStatus !== "signed_in") return cache.rows;
+				const rows =
+					passive && (passive.rows[0]?.sampledAtEpochMs ?? 0) >= (cache?.rows?.[0]?.sampledAtEpochMs ?? 0)
+						? passive.rows
+						: cache?.rows;
+				if (!rows) return unknown(cache ? "sampling" : "unknown");
+				const current = (w: DeviceAccountUsage["fiveHour"]) =>
+					w?.resetsAtIso && Date.parse(w.resetsAtIso) <= now() ? null : w;
+				return rows.map((row) => ({ ...row, fiveHour: current(row.fiveHour), sevenDay: current(row.sevenDay) }));
 			}
+			if (!cache) cache = startSample(identity, fingerprint);
 			if (cache.rows) return cache.rows;
-			if (!sampleOnDemand) return unknown("sampling");
 			// 慢采样继续在后台运行，不能耗尽对端 5 秒的整机读取预算。
 			return await Promise.race([
 				cache.reading,
@@ -155,4 +196,5 @@ export function createAntigravityDeviceUsageReader(
 			clearTimeout(timer);
 		}
 	};
+	return Object.assign(read, { observe });
 }

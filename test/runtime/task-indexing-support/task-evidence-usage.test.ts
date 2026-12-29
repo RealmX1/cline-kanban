@@ -52,12 +52,51 @@ it("多项目结果只记录一次计数，不保留查询、引文、身份或�
 		scope: "same_repository",
 		includeToolOutput: true,
 		outcome: "partial",
+		taskFilterMode: "none",
+		projectsUnavailable: 0,
+		sessions: 4,
+		indexed: 2,
+		reusedSessions: null,
+		pendingSessions: null,
 		durationMs: expect.any(Number),
 		projectsSearched: 2,
 		hits: 1,
 		exactHits: 1,
 		excerptCharacters: 4,
 	});
+	expect(JSON.stringify(append.mock.calls)).not.toContain("私有");
+});
+
+it("累加已上报的会话数，空项目缺省计数不影响汇总，卡号只记筛选模式", async () => {
+	const common = { project: "私有项目", device: "私有设备", searched: true, cards: 1, gaps: [] };
+	const result: EvidenceResult = {
+		scope: "same_repository",
+		coverageStatus: "partial",
+		includeToolOutput: true,
+		gaps: [],
+		hits: [],
+		coverage: [
+			{ ...common, workspaceId: "a", sessions: 6, indexed: 5, reusedSessions: 2, pendingSessions: 1 },
+			{ ...common, workspaceId: "b", sessions: 5, indexed: 3, reusedSessions: 3, pendingSessions: 2 },
+			{ ...common, workspaceId: "c", sessions: 0, indexed: 0 },
+		],
+	};
+	await measureEvidenceSearch(
+		"web",
+		{ ...input, taskFilter: { mode: "only", taskId: "私有卡号" } },
+		async () => result,
+	);
+	expect(append).toHaveBeenCalledWith(
+		"task-evidence-search-usage",
+		expect.objectContaining({
+			taskFilterMode: "only",
+			projectsSearched: 3,
+			sessions: 11,
+			indexed: 8,
+			reusedSessions: 5,
+			pendingSessions: 3,
+		}),
+	);
 	expect(JSON.stringify(append.mock.calls)).not.toContain("私有");
 });
 

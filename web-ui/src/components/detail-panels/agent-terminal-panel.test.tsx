@@ -502,10 +502,9 @@ describe("AgentTerminalPanel", () => {
 		expect(mockExitCodexPlanMode).not.toHaveBeenCalled();
 	});
 
-	it("手机导航收起时，取消自动动作默认可用，搜索可见且不联动上方导航", async () => {
+	it("手机导航收起时，搜索可见且不联动上方导航", async () => {
 		mockUseIsMobile.mockReturnValue(true);
 		const toolbarHost = document.body.appendChild(document.createElement("div"));
-		const onCancelAutomaticAction = vi.fn();
 		function MobileTerminalSearchHarness() {
 			const controls = useMobileFocusViewCollapsibleControls({ enabled: true, focusedTaskIdentity: "task-1" });
 			return (
@@ -518,8 +517,6 @@ describe("AgentTerminalPanel", () => {
 							showSessionToolbar={false}
 							headerInformationContent={<span>会话信息</span>}
 							mobileHeaderToolbarElement={toolbarHost}
-							onCancelAutomaticAction={onCancelAutomaticAction}
-							cancelAutomaticActionLabel="取消自动动作"
 						/>
 					</TooltipProvider>
 				</MobileFocusViewCollapsibleControlsProvider>
@@ -528,11 +525,6 @@ describe("AgentTerminalPanel", () => {
 		try {
 			await act(async () => root.render(<MobileTerminalSearchHarness />));
 			expect(container.querySelector<HTMLElement>("[data-mobile-focus-view-terminal-toolbar]")?.hidden).toBe(true);
-			const cancelAutomaticAction = container.querySelector<HTMLButtonElement>('[aria-label="取消自动动作"]');
-			expect(cancelAutomaticAction).not.toBeNull();
-			expect(cancelAutomaticAction!.closest('[hidden], [role="dialog"]')).toBeNull();
-			await act(async () => cancelAutomaticAction!.click());
-			expect(onCancelAutomaticAction).toHaveBeenCalledTimes(1);
 			await act(async () =>
 				toolbarHost.querySelector<HTMLButtonElement>('[aria-label="终端工具与更多信息"]')!.click(),
 			);

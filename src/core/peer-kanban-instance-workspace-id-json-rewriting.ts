@@ -58,6 +58,8 @@ const KEY_NAMES_OF_OPAQUE_SUBTREES_NOT_REWRITTEN = new Set([
 	"protocolMetadata",
 	"evidence",
 	"actorAsResolvedByOriginKanbanInstance",
+	// 文件清单的来源项目由来源实例标识，可能与本次返回清单的实例不同。
+	"sourceAttribution",
 	"workUnitInOwningKanbanInstanceNamespace",
 	"claimedTaskOnPeerInstance",
 	"sourceTask",

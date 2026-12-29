@@ -238,7 +238,7 @@ Backlog 的门禁在服务端，卡片启动、直接 runtime 启动及首次建
 
 ## 共享创建工作台与启动回执
 
-Task、Backlog 编辑、Peer 与 By the way 共用非模态浮窗、名称候选、附件正文、Agent／模型／Plan／权限／profile 控件和设置显示偏好。侧会话固定完整宿主身份和工作目录，不显示任务分支、关系、工作树与自动评审；暂不开放独立探索模式。
+Task、Backlog 编辑、Peer 与 By the way 共用非模态浮窗、名称候选、附件正文、Agent／模型／Plan／权限／profile 控件和设置显示偏好。侧会话固定完整宿主身份和工作目录，不显示任务分支、关系与工作树；暂不开放独立探索模式。
 
 新建默认全部允许，By the way 另有持续只读角色限制。Peer 和 By the way 的 Plan 偏好独立保存，初始关闭；它们不继承宿主临时模型或 profile。`create` 和 `--preview` 返回 `resolvedSettings` 及来源，分别说明请求权限、Harness 映射、profile 和角色限制。模型选择实际到达 PTY argv 或 ACP `session/set_config_option`，先于首条 prompt；恢复继续使用自身原生身份和快照。
 

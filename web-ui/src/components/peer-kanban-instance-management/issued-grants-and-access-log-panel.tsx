@@ -86,7 +86,9 @@ export function IssuedGrantsAndAccessLogPanel({
 	const [copiedKey, setCopiedKey] = useState<string | null>(null);
 	const [copyError, setCopyError] = useState<string | null>(null);
 
-	const [isUpdatingPolicySwitch, setIsUpdatingPolicySwitch] = useState<"accepts" | "releases" | null>(null);
+	const [isUpdatingPolicySwitch, setIsUpdatingPolicySwitch] = useState<
+		"accepts" | "releases" | "file_transfers" | null
+	>(null);
 	const [policySwitchError, setPolicySwitchError] = useState<string | null>(null);
 
 	const [pendingPermissionChange, setPendingPermissionChange] = useState<{
@@ -123,14 +125,16 @@ export function IssuedGrantsAndAccessLogPanel({
 		}
 	};
 
-	const handleTogglePolicySwitch = async (field: "accepts" | "releases", nextValue: boolean) => {
+	const handleTogglePolicySwitch = async (field: "accepts" | "releases" | "file_transfers", nextValue: boolean) => {
 		setIsUpdatingPolicySwitch(field);
 		setPolicySwitchError(null);
 		try {
 			const updated = await updateLocalInstancePeerAccessSettings(
 				field === "accepts"
 					? { acceptsNewTasksFromPeerInstances: nextValue }
-					: { releasesTasksToPeerInstances: nextValue },
+					: field === "releases"
+						? { releasesTasksToPeerInstances: nextValue }
+						: { acceptsPeerFileTransfers: nextValue },
 			);
 			onOverviewUpdated(updated);
 		} catch (error) {
@@ -199,15 +203,15 @@ export function IssuedGrantsAndAccessLogPanel({
 			>
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<div>
-						<h4 className="text-sm font-semibold text-text-primary">本机实例级任务接收与释放开关</h4>
+						<h4 className="text-sm font-semibold text-text-primary">本机实例级任务与文件接收开关</h4>
 						<p className="mt-0.5 text-xs text-text-secondary">
-							以下两项属于<strong>本机实例全局策略</strong>（对全部已授权来访设备统一生效），并非单条 Grant
+							以下三项属于<strong>本机实例全局策略</strong>（对全部已授权来访设备统一生效），并非单条 Grant
 							的属性。
 						</p>
 					</div>
 				</div>
 
-				<div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+				<div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
 					<label className="flex cursor-pointer items-start justify-between gap-3 rounded-md border border-border bg-surface-1 p-3">
 						<div className="min-w-0">
 							<div className="text-xs font-semibold text-text-primary">允许其他设备在本机新建任务</div>
@@ -246,6 +250,27 @@ export function IssuedGrantsAndAccessLogPanel({
 								checked={overview.settings.releasesTasksToPeerInstances}
 								disabled={isUpdatingPolicySwitch !== null}
 								onChange={(event) => void handleTogglePolicySwitch("releases", event.target.checked)}
+								className="h-4 w-4 accent-accent"
+							/>
+						</div>
+					</label>
+
+					<label className="flex cursor-pointer items-start justify-between gap-3 rounded-md border border-border bg-surface-1 p-3">
+						<div className="min-w-0">
+							<div className="text-xs font-semibold text-text-primary">允许其他设备向本机推送文件</div>
+							<p className="mt-0.5 text-[11px] leading-relaxed text-text-secondary">
+								<code className="font-mono">acceptsPeerFileTransfers</code> · 仅落入受管只读隔离
+								Inbox（绝不直写任务工作树）；关闭时仍允许 read 档拉取已发布 Outbox。
+							</p>
+						</div>
+						<div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+							{isUpdatingPolicySwitch === "file_transfers" ? <Spinner size={12} /> : null}
+							<input
+								type="checkbox"
+								aria-label="允许其他设备向本机推送文件"
+								checked={overview.settings.acceptsPeerFileTransfers}
+								disabled={isUpdatingPolicySwitch !== null}
+								onChange={(event) => void handleTogglePolicySwitch("file_transfers", event.target.checked)}
 								className="h-4 w-4 accent-accent"
 							/>
 						</div>

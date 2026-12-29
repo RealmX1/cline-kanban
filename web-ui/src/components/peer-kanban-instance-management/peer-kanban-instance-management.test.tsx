@@ -21,7 +21,9 @@ import type {
 	PeerIngressAccessLogEntry,
 } from "@/utils/peer-kanban-instance-access-presentation";
 import { useDeviceUsage } from "./device-account-usage";
+import { DevicePaceIndicator } from "./device-pace-indicator";
 import { PeerKanbanInstanceManagementDialog } from "./peer-kanban-instance-management-dialog";
+import { windowReading } from "./usage-window";
 
 const adminQueryMocks = vi.hoisted(() => ({
 	fetchLocalInstancePeerAccessOverview: vi.fn(),
@@ -115,6 +117,7 @@ function makeOverview(overrides: Partial<LocalInstancePeerAccessOverview> = {}):
 		settings: {
 			acceptsNewTasksFromPeerInstances: false,
 			releasesTasksToPeerInstances: false,
+			acceptsPeerFileTransfers: false,
 			ingressListener: { host: "127.0.0.1", port: 3611, tls: { mode: "self_signed" } },
 		},
 		peerProtocolVersion: 1,
@@ -289,6 +292,86 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).toHaveBeenCalledTimes(1);
 	});
 
+	it("满额读数过期或已重置后不显示耗尽告警", () => {
+		const account = usageOverview().local[0]!;
+		const now = Date.now();
+		account.sampledAtEpochMs = now;
+		account.fiveHour = {
+			utilizationPercent: 100,
+			isPrecise: true,
+			resetsAtIso: new Date(now + 3600000).toISOString(),
+		};
+		expect(windowReading(account, false, now).warning).toBe("额度已耗尽");
+		expect(windowReading(account, false, now + 1900000).warning).toBeNull();
+		expect(windowReading(account, false, now + 3600000).warning).toBeNull();
+	});
+	it("节拍器被动读数，切页不采样，点击定位且主动读数仅由管理窗接管", async () => {
+		vi.useFakeTimers();
+		try {
+			const data = usageOverview();
+			const local = data.local[0]!;
+			const remote = data.peers[0]!;
+			remote.displayName = "客厅 Mac mini";
+			remote.accounts = [
+				{
+					...local,
+					fiveHour: {
+						utilizationPercent: 45,
+						isPrecise: false,
+						resetsAtIso: new Date(Date.now() - 1).toISOString(),
+					},
+					sevenDay: {
+						utilizationPercent: 40,
+						isPrecise: false,
+						resetsAtIso: new Date(Date.now() + 604801000).toISOString(),
+					},
+				},
+			];
+			local.sampledAtEpochMs = Date.now();
+			local.fiveHour = {
+				utilizationPercent: 30,
+				isPrecise: false,
+				resetsAtIso: new Date(Date.now() + 10800000).toISOString(),
+			};
+			local.shortPace = { expectedUsedPercent: 72, percentPerHour: 14, exhaustsAtEpochMs: null };
+			data.local = [
+				local,
+				{ ...local, providerId: "antigravity", poolLabel: "Gemini" },
+				{ ...local, providerId: "antigravity", poolLabel: "Claude Models" },
+				{ ...local, providerId: "antigravity", poolLabel: "Other" },
+			];
+			usageQuery.mockResolvedValue(data);
+			function Harness() {
+				const controller = usePeerKanbanInstanceManagementPanel([]);
+				return (
+					<>
+						<DevicePaceIndicator controller={controller} isMobile />
+						<PeerKanbanInstanceManagementDialog controller={controller} />
+					</>
+				);
+			}
+			await act(async () => root.render(<Harness />));
+			const trigger = () =>
+				container.querySelector<HTMLButtonElement>('[data-verification-anchor="device-pace-indicator"]')!;
+			expect(usageQuery).toHaveBeenCalledWith(false);
+			expect(trigger().getAttribute("aria-label")).toContain(
+				"额度余 70%，时间余 60%，距重置 3h00m 预计期末已用 72%",
+			);
+			expect(trigger().querySelectorAll("[data-pace-forecast]")).toHaveLength(3);
+			await act(async () => vi.advanceTimersByTimeAsync(6000));
+			expect(trigger().getAttribute("aria-label")).toContain("Other");
+			await act(async () => vi.advanceTimersByTimeAsync(6000));
+			expect(trigger().getAttribute("aria-label")).toContain("客厅 Mac mini");
+			expect(trigger().getAttribute("aria-label")).toContain("周，");
+			expect(trigger().getAttribute("aria-label")).toContain("时间余 100%");
+			expect(usageQuery).toHaveBeenCalledTimes(1);
+			await act(async () => trigger().click());
+			expect(usageQuery).toHaveBeenLastCalledWith(true);
+			expect(document.activeElement?.getAttribute("data-usage-device")).toBe("peer22222222");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 	it.each(["状态总览", "管理页"])(
 		"%s 按设备、模型组展示 Antigravity，共用只按设备计数且不增加监测入口",
 		async (surface) => {
@@ -360,13 +443,30 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 				expect(icon.getAttribute("aria-label")).toBe("Antigravity");
 				expect(icon.closest("strong")?.classList.contains("w-full")).toBe(false);
 			}
-			expect(text.match(/Gemini Models5h 未知周 27\.5%/gu)).toHaveLength(2);
-			expect(text.match(/Claude and GPT models5h 41\.0%周 未知/gu)).toHaveLength(2);
-			expect(text.match(/a\*\*\*@example.com已登录采样/gu)).toHaveLength(4);
+			for (const icon of agyIcons) {
+				const line = icon.closest("[data-provider]")!;
+				expect(line.querySelectorAll("[data-window]")).toHaveLength(2);
+				expect(line.textContent).toContain("a***@example.com");
+				expect(line.textContent).toContain("已登录");
+				const geminiLine = line.textContent?.includes("Gemini Models");
+				expect(line.querySelector('[data-window="short"]')?.textContent).toContain(
+					geminiLine ? "5h 未知" : "5h 41.0%",
+				);
+				expect(line.querySelector('[data-window="week"]')?.textContent).toContain(
+					geminiLine ? "周 27.5%" : "周 未知",
+				);
+			}
 			expect(text.match(/2 台共用/gu)).toHaveLength(6);
 			expect(text).toContain("3h 未知周 未知");
 			expect(text).not.toContain("读数来自");
 			expect(text).not.toMatch(/3 台共用|cccccccccccccccccccccccc/u);
+			expect(document.body.querySelector('[data-provider="antigravity"] time')).toBeNull();
+			await act(async () => {
+				for (const btn of document.querySelectorAll<HTMLButtonElement>(
+					'[data-provider="antigravity"] [data-window] button',
+				))
+					btn.click();
+			});
 			expect(document.body.querySelectorAll('time[datetime="2026-12-21T00:00:00.000Z"]')).toHaveLength(2);
 			expect(document.body.querySelectorAll('time[datetime="2026-12-16T10:00:00.000Z"]')).toHaveLength(2);
 			expect(document.body.querySelector('[aria-label*="Antigravity"][aria-label*="异常监测"]')).toBeNull();
@@ -498,8 +598,14 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		expect(text).toContain("3h 未知");
 		expect(text).toContain("周 61%");
 		expect(text).not.toContain("c".repeat(24));
-		expect(text).toContain("3h 重置");
-		expect(text).toContain("周重置");
+		expect(text).not.toContain("3h 重置");
+		expect(document.querySelector('[data-provider="codex"] time')).toBeNull();
+		await act(async () => {
+			for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-provider="codex"] [data-window] button'))
+				btn.click();
+		});
+		expect(document.body.textContent).toContain("3h 重置");
+		expect(document.body.textContent).toContain("周 重置");
 		expect(document.querySelectorAll('time[datetime="2023-11-14T22:13:21.000Z"]')).toHaveLength(2);
 		expect(document.querySelector('[aria-label*="Codex 异常监测"]')).toBeNull();
 		expect(document.querySelector('[aria-label*="Claude 异常监测"]')).toBeTruthy();
@@ -552,7 +658,11 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			container.querySelector<HTMLButtonElement>('[data-testid="top-bar-peer-instance-status-trigger"]')?.click(),
 		);
 		const button = document.body.querySelector<HTMLButtonElement>('[aria-label^="查看客厅 Mac mini Claude"]');
-		expect(button).toBeTruthy();
+		expect(
+			button?.querySelector(
+				'[data-agent-brand-icon="claude"] [data-testid="claude-account-usage-monitor-anomaly-badge"]',
+			)?.textContent,
+		).toBe("2");
 		await act(async () => button?.click());
 		expect(document.body.querySelector('[aria-label="跨实例互联状态"]')).toBeTruthy();
 		expect(document.body.textContent).toContain("客厅 Mac mini · Claude 异常监测（只读）");
@@ -1173,6 +1283,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			settings: {
 				acceptsNewTasksFromPeerInstances: false,
 				releasesTasksToPeerInstances: false,
+				acceptsPeerFileTransfers: false,
 				ingressListener: {
 					host: "127.0.0.1",
 					port: 3611,
@@ -1386,6 +1497,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			settings: {
 				acceptsNewTasksFromPeerInstances: false,
 				releasesTasksToPeerInstances: false,
+				acceptsPeerFileTransfers: false,
 				ingressListener: null,
 			},
 			activeIngressListenerInThisRuntimeProcess: null,

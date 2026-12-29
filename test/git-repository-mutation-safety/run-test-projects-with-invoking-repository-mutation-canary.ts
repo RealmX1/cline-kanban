@@ -34,12 +34,14 @@ import {
 	acquireHostTestResourceSlot,
 	type CanaryStructuredOutcome,
 	classifyVitestResourcePool,
+	clearTestRunIdentity,
 	evaluateFullTestSuiteExecutionGuard,
 	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
 	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
 	type InvokingRepositoryMutationCategory,
+	identifyTestRun,
 	isVitestWatchMode,
 	normalizeTestColorEnvironment,
 	resolveExplicitHostTestResourcePoolOverride,
@@ -423,6 +425,7 @@ function createIsolatedChildTestEnvironment(
 	}
 	const environmentVariables = createGitEnvironmentWithoutInheritedRepositoryLocationVariables();
 	normalizeTestColorEnvironment(environmentVariables);
+	clearTestRunIdentity(environmentVariables);
 	delete environmentVariables.TMUX;
 	delete environmentVariables.TMUX_PANE;
 	delete environmentVariables[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR];
@@ -622,6 +625,7 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 	} else {
 		try {
 			resourceSlot = await acquireHostTestResourceSlot({
+				testRun: identifyTestRun("root", effectiveArguments),
 				pool: resourcePool,
 				priority: resourcePriority,
 				commandLabel: `${basename(options.command)} ${effectiveArguments.slice(0, 4).join(" ")}`.trim(),

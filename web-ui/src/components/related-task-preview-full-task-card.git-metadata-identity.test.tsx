@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { RelatedTaskPreviewFullTaskCard } from "@/components/related-task-preview-full-task-card";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import type { RuntimeCrossProjectTaskWorktreeGitMetadata } from "@/runtime/types";
+import type { RuntimeCrossProjectTaskWorktreeGitMetadata, RuntimeTaskSessionSummary } from "@/runtime/types";
 import {
 	applyCrossProjectTaskWorktreeGitMetadataPollResults,
 	getCrossProjectTaskWorktreeGitMetadataPollObservation,
@@ -15,6 +15,8 @@ import {
 const readGitMetadata = vi.hoisted(() => vi.fn());
 const documentVisibility = vi.hoisted(() => vi.fn());
 const cardSnapshotError = vi.hoisted(() => ({
+	live: undefined as RuntimeTaskSessionSummary | null | undefined,
+	persisted: null as RuntimeTaskSessionSummary | null,
 	message: null as string | null,
 	columnId: "review" as "review" | "backlog",
 }));
@@ -35,6 +37,8 @@ vi.mock("@/hooks/use-qualified-task-card-snapshot-for-related-preview", () => ({
 				updatedAt: task.taskIncarnationCreatedAtEpochMs,
 			},
 			boardColumnIdContainingTaskCard: cardSnapshotError.columnId,
+			taskSessionSummaryLiveInRuntimeProcessMemory: cardSnapshotError.live,
+			taskSessionSummaryPersistedInWorkspaceSessionsFile: cardSnapshotError.persisted,
 		},
 		isLoading: false,
 		error: cardSnapshotError.message,
@@ -106,6 +110,8 @@ beforeEach(() => {
 	readGitMetadata.mockReset().mockResolvedValue({ tasks: [] });
 	documentVisibility.mockReset().mockReturnValue(true);
 	cardSnapshotError.message = null;
+	cardSnapshotError.live = undefined;
+	cardSnapshotError.persisted = null;
 	cardSnapshotError.columnId = "review";
 	resetCrossProjectTaskWorktreeGitMetadataStore();
 	container = document.createElement("div");
@@ -117,6 +123,41 @@ afterEach(() => {
 	container.remove();
 	resetCrossProjectTaskWorktreeGitMetadataStore();
 	vi.useRealTimers();
+});
+
+it("仅在所属运行时明确没有主会话时将落盘 agent 回合呈现为失联，真实活会话和未声明的旧端不降级", async () => {
+	const summary: RuntimeTaskSessionSummary = {
+		taskId: "same-id",
+		state: "running",
+		agentId: "codex",
+		workspacePath: "/isolated/repository",
+		turnOwner: "agent",
+		liveness: "live",
+		userTurnKind: null,
+		runtimeSessionIncarnationId: "process-a",
+		agentResponseGenerationTurnSequence: 2,
+		pid: 11,
+		startedAt: 1_100,
+		updatedAt: 1_200,
+		lastOutputAt: 1_190,
+		reviewReason: null,
+		exitCode: null,
+		lastHookAt: null,
+		latestHookActivity: null,
+	};
+	cardSnapshotError.persisted = summary;
+	const notice = () => container.querySelector("[data-task-card-interrupted-notice]");
+	await renderPreview();
+	expect(notice()).toBeNull();
+	cardSnapshotError.live = null;
+	await renderPreview();
+	expect(notice()?.textContent).toBe("运行时失联");
+	expect(container.textContent).not.toContain("Agent 回合进行中");
+	cardSnapshotError.live = summary;
+	await renderPreview();
+	expect(notice()).toBeNull();
+	expect(container.textContent).toContain("Agent 回合进行中");
+	expect(summary.turnOwner).toBe("agent");
 });
 
 describe("完整关联卡片的 Git 元数据身份隔离", () => {

@@ -15,7 +15,7 @@ kanban cross-device-sync remote-first
 kanban cross-device-sync remote-first --enable-v1 <fingerprint> --legacy-writers-stopped
 ```
 
-新建工作树从本次刷新固定的 SHA 检出，专用引用 `refs/kanban-public-first/<指纹>/origin/main` 只接受快进。离线或关闭自动刷新时使用这个缓存并告警，无缓存则暂停。普通 Git fetch 不更新这份证据。卡片仍声明 main，历史归属和账本按有效引用区分。列车、自动结案及部署核实远端是否已接收候选。保留 Current checkout，人工 main 提交需从单独任务工作树复核。
+新建工作树从本次刷新固定的 SHA 检出，专用引用 `refs/kanban-public-first/<指纹>/origin/main` 只接受快进。离线或关闭自动刷新时使用这个缓存并告警，无缓存则暂停。普通 Git fetch 不更新这份证据。卡片仍声明 main，历史归属和账本按有效引用区分。列车及部署核实远端是否已接收候选。保留 Current checkout，人工 main 提交需从单独任务工作树复核。
 
 ### 已启用项目与新旧客户端
 
@@ -45,7 +45,16 @@ kanban cross-device-sync remote-first --enable-v1 <fingerprint> --legacy-writers
 - **本机路径例外**：只要求命中行原样保留、次数不增。这类值通常都在行内，又大量存在于既有测试和文档。
 - **绝不复用**：私钥头、高危令牌前缀、私有仓地址、二进制，以及一处命中本身就跨行的写法。
 
-诊断里的 `preexistingOnBase` 为 true，表示命中行或片段在基线里出现过，这次拦截通常是因为附近有改动。处理办法是把示例改写成不命中规则的写法，或把改动挪到 10 行以外且用空行隔开。
+诊断里的 `preexistingOnBase` 为 true，只表示命中行或片段在基线里出现过。修改过的文件里即使只有基线已有的高危令牌前缀，仍须清除。暂存预检和提交链检查会优先列出该文件的高危命中，再列出其他未获豁免的命中，合计至多 20 条。
+
+测试文件也可能误放真实凭据。目录、变量名和注释里的 mock 或 fake 都不能证明值无效。测试脱敏时使用纯占位字符，在用例运行时生成样例，并同时断言保留了脱敏标记、移除了样例值。下面的写法会在测试执行时构造请求头。
+
+```ts
+const sample = "x".repeat(24);
+const header = `Bearer ${sample}`;
+```
+
+不要把真实凭据拆开写进源码。若环境禁用了 Git hooks，提交前在任务目录运行 `kanban cross-device-sync check-publication --staged`，提交后、发起交回前再运行 `kanban cross-device-sync check-publication` 核对完整提交链。追加删除提交无法清除历史命中。
 
 这样做的取舍：
 
@@ -86,7 +95,7 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 4. publish 核对已验证的 candidate 和项目确认方式。命令重新检查历史、工作树和目标，证明是快进后以预期旧值为条件只更新 main。远端抢先前进时重新 prepare 并验证，不能复用旧摘要。
 5. 断网时检查 outcome。pending 表示本机 `refs/kanban-pending/` 引用保护候选，保留工作树。重启后在原工作树重新 prepare，若远端已包含提交则直接确认 integrated。若决定不发布或已改写提交，执行 `kanban cross-device-sync sync-task cancel --candidate <完整旧 SHA>`。取消会归档原引用以保留对象。进程意外退出后若仍有本机锁，先核对持有者和在途操作。
 
-本模式下内置 Commit 和自动评审只在任务中提交并准备交回，Open PR 和裸 Push 暂停。看板无法阻止外部 shell 使用已有凭据，必须在服务端限制写权限、强推和删除。回退前停止写入、确认没有待发布项和分叉且本机包含远端，再逐机移除协议配置。下文有关旧技能和本地回退的说明仅适用于未启用本模式的项目。
+本模式下独立 main 工作树的手动 Commit 只在任务中提交并准备交回，Open PR 和裸 Push 暂停。看板无法阻止外部 shell 使用已有凭据，必须在服务端限制写权限、强推和删除。回退前停止写入、确认没有待发布项和分叉且本机包含远端，再逐机移除协议配置。下文有关旧技能和本地回退的说明仅适用于未启用本模式的项目。
 
 ### 并行交回和测试列车
 
@@ -232,7 +241,7 @@ B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平�
 
 ws-b 保留配对、授权与任务归属。普通部署不向离线端索取即时确认。话题操作每次重连都检查兼容协议、实例身份、配对授权和能力声明。缺少能力的旧端无法接收话题请求。任务认领与执行权交接仍走原有围栏。
 
-分类保留 peer-protocol 风险。旧版话题能力沿用已核验的协议增量、探测代码和旧端回归测试。其他协议变更在落地提交用 `declare-impact --category peer-protocol --peer-compatibility '<JSON>'` 附上复核证据。字段 `guardPath` 为能力探测或隔离实现，`testPath` 为相应兼容性测试，`kind` 为 `optional_capability` 或 `isolated_incompatible`。协议版本变化只能采用后者。复核者负责确认测试覆盖对应风险。程序核对证据文件存在且到候选期间内容未变化，并依赖同候选完整前验。若文件已有变化，可在当前候选提交上重新声明，将 `reviewedLandingOid` 设为复核所覆盖的原落地完整提交号。证据仅适用于这一对候选与落地。缺证时暂停派发及普通发布。同一归属的落地、策略版本、类别与兼容证据均相同则复用已有声明，原始风险仍计入并集。
+分类保留 peer-protocol 风险。旧版话题能力沿用已核验的协议增量、探测代码和旧端回归测试。其他协议变更在落地提交用 `declare-impact --category peer-protocol --peer-compatibility '<JSON>'` 附上复核证据。字段 `guardPath` 为能力探测或隔离实现，`testPath` 为相应兼容性测试，`kind` 为 `optional_capability` 或 `isolated_incompatible`。协议版本变化只能采用后者。复核者负责确认测试覆盖对应风险。程序核对证据文件存在且到候选期间内容未变化，并依赖同候选完整前验。若文件已有变化，可在当前候选提交上重新声明，将 `reviewedLandingOid` 设为复核所覆盖的原落地完整提交号。证据仅适用于这一对候选与落地。缺证时暂停派发及普通发布。自动跟进进入兼容复核时，会在 `blockedReason` 中一次列出全部缺证落地，同时由工作监控去重提醒。补齐声明后等下一轮同步重新评估，不需要重置游标。同一归属的落地、策略版本、类别与兼容证据均相同则复用已有声明，原始风险仍计入并集。
 
 ## 跟进部署（`deploy-follow.ts`）
 

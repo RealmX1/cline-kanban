@@ -15,6 +15,11 @@ import type {
 	RuntimeAgentRaisedUserQuestionResolvedInAgentTerminalPayload,
 } from "../core/api-contract";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
+import {
+	type CodexQuestionHooks,
+	matchLatestCodexExecQuestion,
+	mayCallCodexQuestion,
+} from "./codex-exec-user-question";
 import { listKnownCodexTranscriptSegmentPaths } from "./codex-native-conversation-transcript-location-for-resume";
 import {
 	codexTranscriptJsonlPath,
@@ -34,8 +39,8 @@ export interface CodexUserQuestionTranscriptExchange {
 function projectCodexUserQuestionTranscriptRecords(
 	records: ReadonlyArray<Record<string, unknown> | null>,
 	nativeSessionId?: string,
+	exchanges = new Map<string, CodexUserQuestionTranscriptExchange>(),
 ): CodexUserQuestionTranscriptExchange[] {
-	const exchanges = new Map<string, CodexUserQuestionTranscriptExchange>();
 	for (const record of records) {
 		if (!record) continue;
 		const payload = readTranscriptRecord(record.payload);
@@ -134,6 +139,17 @@ function projectCodexUserQuestionTranscriptRecords(
 	return [...exchanges.values()];
 }
 
+// 嵌套问题的 verified_answer 使用 hook 的内层编号。仅对已有记录进行精确回填。
+export function resolveVerifiedExecAnswer(
+	records: Record<string, unknown>[],
+	initial: CodexUserQuestionTranscriptExchange,
+) {
+	return projectCodexUserQuestionTranscriptRecords(
+		records,
+		initial.payload.nativeConversationSessionId,
+		new Map([[initial.callId, initial]]),
+	)[0];
+}
 export function projectCodexUserQuestionTranscriptLines(
 	lines: readonly string[],
 	nativeSessionId?: string,
@@ -194,6 +210,8 @@ interface CodexTranscriptSegment {
 export interface RecoveredCodexUserQuestions {
 	exchanges: CodexUserQuestionTranscriptExchange[];
 	coverage: "complete" | "incomplete" | "unavailable";
+	execQuestionUnverified?: boolean;
+	verifiedExecAnswers?: Record<string, unknown>[];
 }
 
 export interface CodexUserQuestionTranscriptRecoveryInput {
@@ -201,6 +219,7 @@ export interface CodexUserQuestionTranscriptRecoveryInput {
 	transcriptPath?: string | null;
 	homeDirectoryPath?: string;
 	maximumTranscriptBytesToRead?: number;
+	questionHooks?: CodexQuestionHooks;
 }
 
 export async function resolveCodexUserQuestionTranscriptRecoveryStorageBinding(
@@ -391,6 +410,18 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 			}
 			const payload = readTranscriptRecord(parsedRecord.payload);
 			if (!payload) continue;
+			if (
+				input.questionHooks &&
+				parsedRecord.type === "response_item" &&
+				payload.type === "custom_tool_call" &&
+				payload.name === "exec" &&
+				typeof payload.input === "string" &&
+				mayCallCodexQuestion(payload.input)
+			) {
+				relevantRecords.push(parsedRecord);
+				if (typeof payload.call_id === "string") knownQuestionCallIds.add(payload.call_id);
+				continue;
+			}
 			if (payload.name === "request_user_input") {
 				if (
 					parsedRecord.type === "response_item" &&
@@ -404,7 +435,7 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 			}
 			if (
 				parsedRecord.type === "response_item" &&
-				payload.type === "function_call_output" &&
+				(payload.type === "function_call_output" || payload.type === "custom_tool_call_output") &&
 				typeof payload.call_id === "string" &&
 				knownQuestionCallIds.has(payload.call_id)
 			) {
@@ -423,6 +454,21 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 		const relevantRecords = recoveredCurrentSegment.relevantRecords;
 		let complete = recoveredCurrentSegment.complete;
 		const exchanges = projectCodexUserQuestionTranscriptRecords(relevantRecords, input.sessionId);
+		if (input.questionHooks) {
+			const nested = matchLatestCodexExecQuestion(relevantRecords, input.sessionId, input.questionHooks);
+			if (nested === null) return { exchanges, coverage: "incomplete", execQuestionUnverified: true };
+			if (nested) {
+				if (nested.requiresTerminalAnswer) {
+					const answer = resolveVerifiedExecAnswer(
+						relevantRecords.filter((r) => r.type === "retained_context"),
+						nested.exchange,
+					);
+					if (answer?.resolution?.resolutionKind !== "answered_in_agent_terminal")
+						return { exchanges, coverage: "incomplete", execQuestionUnverified: true };
+					exchanges.push(answer);
+				} else exchanges.push(nested.exchange);
+			}
+		}
 		const recoveredCallIds = new Set(exchanges.map((exchange) => exchange.callId));
 		for (const record of relevantRecords) {
 			const payload = readTranscriptRecord(record.payload);
@@ -434,7 +480,17 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 			)
 				complete = false;
 		}
+		const verifiedExecAnswers = relevantRecords.filter((record) => {
+			const p = readTranscriptRecord(record.payload);
+			return (
+				record.type === "retained_context" &&
+				p?.type === "verified_answer" &&
+				typeof p.call_id === "string" &&
+				p.call_id.startsWith("exec-")
+			);
+		});
 		return {
+			...(verifiedExecAnswers.length ? { verifiedExecAnswers } : {}),
 			exchanges,
 			coverage: complete ? "complete" : "incomplete",
 		};

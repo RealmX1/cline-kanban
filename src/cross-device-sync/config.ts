@@ -86,7 +86,10 @@ export function parseAutoDeployInterval(raw: string): number | null {
 	return /^[1-9][0-9]*$/u.test(raw) && Number.isSafeInteger(minutes * 60_000 + Date.now()) ? minutes : null;
 }
 
-export async function readCrossDeviceSyncConfig(repoPath: string): Promise<CrossDeviceSyncConfig> {
+export async function readCrossDeviceSyncConfig(
+	repoPath: string,
+	options: { requireReadable?: boolean } = {},
+): Promise<CrossDeviceSyncConfig> {
 	// 目录不存在时不启动 git（避免进程级 spawn 失败告警），按全默认处理。
 	if (
 		!(await stat(repoPath).then(
@@ -94,6 +97,7 @@ export async function readCrossDeviceSyncConfig(repoPath: string): Promise<Cross
 			() => false,
 		))
 	) {
+		if (options.requireReadable) throw new Error("无法读取跨设备同步仓库目录");
 		return { ...DEFAULT_CONFIG };
 	}
 	const listed = await runGit(repoPath, [
@@ -102,6 +106,9 @@ export async function readCrossDeviceSyncConfig(repoPath: string): Promise<Cross
 		"--get-regexp",
 		`^${CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION.replace(".", "\\.")}\\.`,
 	]);
+	// 跟进监控需要区分明确关闭和读取失败，后者不能据此消警。
+	if (options.requireReadable && !listed.ok && (listed.exitCode !== 1 || listed.stderr || listed.stdout))
+		throw new Error("无法读取跨设备同步配置");
 	const values = new Map<string, string>();
 	// 没有任何键时 git config 以 1 退出，按空配置处理。
 	if (listed.ok) {

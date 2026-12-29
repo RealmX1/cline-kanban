@@ -412,16 +412,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 				onDeleteTask: isPeerProjectWriteDisabled
 					? undefined
 					: () => setPendingDeleteConfirmation({ workspaceId, taskCard }),
-				onCancelAutomaticTaskAction: isPeerProjectWriteDisabled
-					? undefined
-					: (taskId) => {
-							void updateTaskCardFieldValuesThroughRuntime({
-								workspaceId,
-								taskId,
-								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-								taskCardFieldValuePatch: { autoReviewEnabled: false },
-							}).then((result) => reportTaskCardActionCommandFailure("cancel the automatic action", result));
-						},
 				onSaveTitle: isPeerProjectWriteDisabled
 					? undefined
 					: (taskId, title) => {

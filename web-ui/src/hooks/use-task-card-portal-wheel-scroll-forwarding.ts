@@ -74,7 +74,7 @@ function findTaskCardScrollOwner(source: HTMLElement | null, deltaY: number): HT
 	let nearestScrollable: HTMLElement | null = null;
 	let nearestColumnScrollContainer: HTMLElement | null = null;
 	for (const [index, element] of taskCardSourceAncestors.entries()) {
-		// 预览卡所在的 Portal 仍可接续；真正来源卡的首个滚动祖先才是列边界。
+		// 仅沿已登记的浮层入口接续。最外层来源卡的首个滚动祖先是默认边界，显式指定的容器可接手余量。
 		if (
 			!nearestColumnScrollContainer &&
 			!element.classList.contains("kb-stage-header-rail") &&

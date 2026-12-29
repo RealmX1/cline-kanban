@@ -22,8 +22,6 @@ function seededTaskCard(overrides: Partial<BoardCard> = {}): BoardCard {
 		startInPlanMode: false,
 		taskAgentPermissionMode: "ask_for_every_tool_use",
 		taskConversationMode: "operational",
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		baseRef: "main",
 		worktreeMode: "branch",
 		createdAt: 0,
@@ -39,8 +37,6 @@ function submittedValuesMatching(card: BoardCard): TaskEditorSubmittedTaskCardFi
 		startInPlanMode: card.startInPlanMode,
 		taskAgentPermissionMode: card.taskAgentPermissionMode ?? "ask_for_every_tool_use",
 		taskConversationMode: card.taskConversationMode ?? "operational",
-		autoReviewEnabled: card.autoReviewEnabled === true,
-		autoReviewMode: card.autoReviewMode ?? "commit",
 		baseRef: card.baseRef,
 		worktreeMode: card.worktreeMode ?? "branch",
 		agentId: card.agentId,
@@ -62,8 +58,6 @@ describe("buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor", 
 			prompt: "草稿",
 			images: [],
 			startInPlanMode: false,
-			autoReviewEnabled: false,
-			autoReviewMode: "commit",
 			branchRef: "main",
 			savedAt: 1,
 			taskAgentPermissionMode: "ask_for_every_tool_use",
@@ -219,16 +213,12 @@ describe("buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor", 
 		const card = seededTaskCard({
 			taskAgentPermissionMode: undefined,
 			taskConversationMode: undefined,
-			autoReviewEnabled: undefined,
-			autoReviewMode: undefined,
 			worktreeMode: undefined,
 		});
 		expect(
 			buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor(card, submittedValuesMatching(card)),
 		).toEqual({
 			taskConversationMode: "operational",
-			autoReviewEnabled: false,
-			autoReviewMode: "commit",
 			worktreeMode: "branch",
 		});
 	});

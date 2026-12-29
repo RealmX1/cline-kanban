@@ -54,7 +54,7 @@ export function usePostDeployVerificationDoneEntryClosureDialogForBoardMovesInto
 	const [dialogRequest, setDialogRequest] =
 		useState<PostDeployVerificationDoneEntryClosureDialogRequestForBoardMoveIntoDone | null>(null);
 	const [isClosureForBoardMoveIntoDoneSubmitting, setIsClosureForBoardMoveIntoDoneSubmitting] = useState(false);
-	// 自动化（自动 review 完成、会话中断流转）撞上门禁的卡：每张卡在本页面生命周期里只提示一次。
+	// 自动化撞上门禁的卡：每张卡在本页面生命周期里只提示一次。
 	const taskIdsAlreadyNoticedForAutomationSkippingGatedTaskCardRef = useRef(new Set<string>());
 	// 提示里带上任务标题：提示函数身份要稳定（自动流转 effect 依赖它），标题从最新 board 现取。
 	const latestBoardForNoticeTaskTitleRef = useRef(board);

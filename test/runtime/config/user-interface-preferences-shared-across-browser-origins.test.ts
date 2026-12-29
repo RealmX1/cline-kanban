@@ -21,8 +21,9 @@ describe("跨浏览器 origin 共享的界面偏好", () => {
 			),
 		).toBe(false);
 		expect(
-			mergeUserInterfacePreferencesSharedAcrossBrowserOriginsUpdate(preferences, { newTaskAutoReviewEnabled: true })
-				.taskConversationTranscriptDocumentVisibility,
+			mergeUserInterfacePreferencesSharedAcrossBrowserOriginsUpdate(preferences, {
+				newPeerSessionStartInPlanMode: true,
+			}).taskConversationTranscriptDocumentVisibility,
 		).toBe("conversation_only");
 		expect(
 			mergeUserInterfacePreferencesSharedAcrossBrowserOriginsUpdate(preferences, {
@@ -31,10 +32,10 @@ describe("跨浏览器 origin 共享的界面偏好", () => {
 		).toBe("all_records");
 		const invalid = normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins({
 			taskConversationTranscriptDocumentVisibility: "invalid",
-			newTaskAutoReviewEnabled: true,
+			newPeerSessionStartInPlanMode: true,
 		});
 		expect(invalid.taskConversationTranscriptDocumentVisibility).toBeNull();
-		expect(invalid.newTaskAutoReviewEnabled).toBe(true);
+		expect(invalid.newPeerSessionStartInPlanMode).toBe(true);
 	});
 	describe("项目归属自动分析偏好", () => {
 		it.each([undefined, null, "true"])("旧配置或坏值 %s 保持未设置", (value) => {
@@ -59,7 +60,7 @@ describe("跨浏览器 origin 共享的界面偏好", () => {
 			).toBe(false);
 			expect(
 				mergeUserInterfacePreferencesSharedAcrossBrowserOriginsUpdate(preferences, {
-					newTaskAutoReviewEnabled: true,
+					newPeerSessionStartInPlanMode: true,
 				}).taskProjectAssignmentAutomaticAnalysisEnabled,
 			).toBe(enabled);
 			expect(
@@ -86,25 +87,26 @@ describe("跨浏览器 origin 共享的界面偏好", () => {
 
 		it("单个坏字段只把它自己降级成 null，其余字段照常读出", () => {
 			const normalized = normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins({
-				newTaskAutoReviewEnabled: "not-a-boolean",
-				newTaskAutoReviewMode: "pr",
+				newPeerSessionStartInPlanMode: "not-a-boolean",
 				taskCreateDialogPrimaryStartAction: "start_and_open",
 				workspaceOpenTargetPreferredApplicationId: "zed",
 			});
 
-			expect(normalized.newTaskAutoReviewEnabled).toBeNull();
-			expect(normalized.newTaskAutoReviewMode).toBe("pr");
+			expect(normalized.newPeerSessionStartInPlanMode).toBeNull();
 			expect(normalized.taskCreateDialogPrimaryStartAction).toBe("start_and_open");
 			expect(normalized.workspaceOpenTargetPreferredApplicationId).toBe("zed");
 		});
 
-		it("沿用契约的 autoReviewMode 兼容映射：历史值 move_to_trash 读成 commit", () => {
-			expect(
-				normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins({ newTaskAutoReviewMode: "move_to_trash" })
-					.newTaskAutoReviewMode,
-			).toBe("commit");
+		it("旧自动评审偏好不再生效，也不覆盖其他设置", () => {
+			const normalized = normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins({
+				newTaskAutoReviewEnabled: true,
+				newTaskAutoReviewMode: "move_to_trash",
+				workspaceOpenTargetPreferredApplicationId: "zed",
+			});
+			expect(normalized).not.toHaveProperty("newTaskAutoReviewEnabled");
+			expect(normalized).not.toHaveProperty("newTaskAutoReviewMode");
+			expect(normalized.workspaceOpenTargetPreferredApplicationId).toBe("zed");
 		});
-
 		it("字典逐条丢弃坏值而不是整份作废", () => {
 			const normalized = normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins({
 				projectNumericSlotGroupAssignmentsBySlotNumber: { "1": "alpha", "2": 7, "3": "", "4": "delta" },
@@ -115,8 +117,8 @@ describe("跨浏览器 origin 共享的界面偏好", () => {
 
 		it("false 不是坏值——布尔偏好可以被显式设成 false", () => {
 			expect(
-				normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins({ newTaskAutoReviewEnabled: false })
-					.newTaskAutoReviewEnabled,
+				normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins({ newPeerSessionStartInPlanMode: false })
+					.newPeerSessionStartInPlanMode,
 			).toBe(false);
 		});
 	});
@@ -134,7 +136,7 @@ describe("跨浏览器 origin 共享的界面偏好", () => {
 			expect(
 				hasNoUserInterfacePreferenceSharedAcrossBrowserOriginsSet({
 					...USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET,
-					newTaskAutoReviewEnabled: false,
+					newPeerSessionStartInPlanMode: false,
 				}),
 			).toBe(false);
 		});
@@ -152,19 +154,19 @@ describe("跨浏览器 origin 共享的界面偏好", () => {
 	describe("部分更新合并", () => {
 		const current = {
 			...USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET,
-			newTaskAutoReviewEnabled: true,
-			newTaskAutoReviewMode: "pr" as const,
+			newPeerSessionStartInPlanMode: true,
+			taskCreateDialogPrimaryStartAction: "start" as const,
 			workspaceOpenTargetPreferredApplicationId: "zed",
 			projectNumericSlotGroupAssignmentsBySlotNumber: { "1": "alpha" },
 		};
 
 		it("字段缺席时保留当前值——漏传绝不能顺手清掉偏好", () => {
 			const merged = mergeUserInterfacePreferencesSharedAcrossBrowserOriginsUpdate(current, {
-				newTaskAutoReviewEnabled: false,
+				newPeerSessionStartInPlanMode: false,
 			});
 
-			expect(merged.newTaskAutoReviewEnabled).toBe(false);
-			expect(merged.newTaskAutoReviewMode).toBe("pr");
+			expect(merged.newPeerSessionStartInPlanMode).toBe(false);
+			expect(merged.taskCreateDialogPrimaryStartAction).toBe("start");
 			expect(merged.workspaceOpenTargetPreferredApplicationId).toBe("zed");
 			expect(merged.projectNumericSlotGroupAssignmentsBySlotNumber).toEqual({ "1": "alpha" });
 		});
@@ -321,7 +323,7 @@ describe("跨浏览器 origin 共享的界面偏好", () => {
 					USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET,
 					{
 						...USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET,
-						newTaskAutoReviewEnabled: false,
+						newPeerSessionStartInPlanMode: false,
 					},
 				),
 			).toBe(false);

@@ -1,4 +1,5 @@
 import {
+	hasPendingPostDeployVerificationItems,
 	isPostDeployVerificationTaskAwaitingVerification,
 	isPostDeployVerificationTaskClosed,
 } from "@runtime-post-deploy-verification-task-closed-and-awaiting-verification-predicates";
@@ -10,7 +11,11 @@ import type {
 } from "@/runtime/types";
 
 // 「已结案 / 待核对」判据与服务端是同一份（src/core，容忍旧 runtime JSON 缺字段）；这里转出，面板与门禁预检照旧从本模块引用。
-export { isPostDeployVerificationTaskAwaitingVerification, isPostDeployVerificationTaskClosed };
+export {
+	hasPendingPostDeployVerificationItems,
+	isPostDeployVerificationTaskAwaitingVerification,
+	isPostDeployVerificationTaskClosed,
+};
 
 // ---- 读模型字段读取：容忍字段缺失 ----
 // 读模型是服务端 JSON。2026-10-11 新增的字段在服务端靠 zod default 补齐，但旧 runtime（回滚 / 版本错位）与
@@ -29,11 +34,11 @@ export function isPostDeployVerificationTaskIncludedAsReadOnlyBecauseAlreadyInDo
 	return task.includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded === true;
 }
 
-// 顶栏 badge、面板标题与分区计数都只数「待核对」（判据见 isPostDeployVerificationTaskAwaitingVerification）。
+// 顶栏 badge、面板标题与分区计数都只数有核对项的待核对任务。
 export function countPostDeployVerificationTasksAwaitingVerification(
 	tasks: readonly RuntimePostDeployVerificationTask[],
 ): number {
-	return tasks.filter(isPostDeployVerificationTaskAwaitingVerification).length;
+	return tasks.filter(hasPendingPostDeployVerificationItems).length;
 }
 
 export function readDeploymentsRecordedWhileTaskAwaitingVerificationCount(
@@ -86,7 +91,7 @@ export interface PostDeployVerificationActiveDeploymentGroupTasksGroupedByDeploy
 }
 
 function rankPostDeployVerificationTaskForOrderingWithinZone(task: RuntimePostDeployVerificationTask): number {
-	if (isPostDeployVerificationTaskAwaitingVerification(task)) {
+	if (hasPendingPostDeployVerificationItems(task)) {
 		return 0;
 	}
 	return task.droppedReason === null ? 1 : 2;

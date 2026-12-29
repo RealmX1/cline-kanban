@@ -1,4 +1,4 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import type { DirectlyRelatedTaskPreviewEntry } from "../../src/core/work-unit-relation-read-api-contract";
 import { fulfillIsolatedRuntimeTrpcRequest, readIsolatedRuntimeTrpcRequest } from "./isolated-runtime-trpc-route";
 
@@ -32,7 +32,11 @@ function entry(
 
 type RelatedTaskPreviewSourceHost = "home" | "focus" | "sticky" | "mobile";
 
-async function openIsolatedPreview(page: Page, host: RelatedTaskPreviewSourceHost = "sticky") {
+async function openIsolatedPreview(
+	page: Page,
+	host: RelatedTaskPreviewSourceHost = "sticky",
+	scrollFixture?: "short" | "long",
+) {
 	const reads: string[] = [];
 	const taskCardSnapshotReadRequests: Array<Record<string, unknown>> = [];
 	const mutations: Array<{ procedure: string; input: Record<string, unknown> }> = [];
@@ -51,7 +55,9 @@ async function openIsolatedPreview(page: Page, host: RelatedTaskPreviewSourceHos
 			},
 		}),
 		entry("muted", "review", { mutedOnly: true }),
+		...Array.from({ length: scrollFixture === "long" ? 20 : 0 }, (_, index) => entry(`extra-${index}`)),
 	];
+	if (scrollFixture === "short") entries.splice(1);
 	const taskCardSnapshots = new Map(
 		entries.map((selected) => [
 			selected.task.taskId,
@@ -85,7 +91,7 @@ async function openIsolatedPreview(page: Page, host: RelatedTaskPreviewSourceHos
 					subjectTask: input.task,
 					entries,
 					totalTaskCount: entries.length,
-					mutedOnlyTaskCount: 1,
+					mutedOnlyTaskCount: entries.filter((item) => item.mutedOnly).length,
 					standaloneSessionCount: 2,
 					neighborhoodRevision: "stable",
 					nextCursor: null,
@@ -137,6 +143,22 @@ async function openIsolatedPreview(page: Page, host: RelatedTaskPreviewSourceHos
 			"import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;",
 	});
 	await page.addScriptTag({ type: "module", url: "/tests/related-task-preview-browser-harness.tsx" });
+	const column = page
+		.getByTestId(
+			host === "home"
+				? /cross-project-task-switcher-section-column-scroll-container-/
+				: "cross-project-recently-active-task-switcher-panel",
+		)
+		.filter({ has: page.locator('[data-cross-project-task-switcher-task-id="subject"]') });
+	if (scrollFixture) {
+		// 隔离宿主只有一张来源卡，展开前给真实的列容器留出双向滚动余量。
+		await column.evaluate((element) => {
+			element.style.paddingTop = "24px";
+			const spacer = element.appendChild(document.createElement("div"));
+			spacer.style.minHeight = "1000px";
+			element.scrollTop = 24;
+		});
+	}
 	// 统一任务视图里的行先 hover 原地展开成完整卡片，来源卡就是展开后的卡体。
 	if (host === "home" || host === "focus") {
 		const row = page.locator('[data-cross-project-task-switcher-task-id="subject"]');
@@ -160,7 +182,97 @@ async function openIsolatedPreview(page: Page, host: RelatedTaskPreviewSourceHos
 	);
 	await expect(trigger).toBeVisible();
 
-	return { reads, taskCardSnapshotReadRequests, mutations, pageErrors, trigger, source };
+	return { reads, taskCardSnapshotReadRequests, mutations, pageErrors, trigger, source, column };
+}
+
+async function wheelOver(target: Locator, deltaY: number) {
+	await target.hover();
+	// 滚动后 Tooltip 可能立即卸载。等待目标收到 wheel 并完成渲染，再读取滚动位置。
+	const observation = await target.evaluateHandle((node) => ({
+		done: new Promise<void>((resolve) => {
+			node.addEventListener("wheel", () => requestAnimationFrame(() => requestAnimationFrame(() => resolve())), {
+				once: true,
+			});
+		}),
+	}));
+	await target.page().mouse.wheel(0, deltaY);
+	await observation.evaluate(({ done }) => done);
+	await observation.dispose();
+}
+
+for (const host of ["home", "focus"] as const) {
+	test(`${host} 关联预览不足一屏时主列表保持原位`, async ({ page }) => {
+		const { trigger, column, pageErrors } = await openIsolatedPreview(page, host, "short");
+		await trigger.click();
+		const row = page.locator('[data-related-task-open="review"]');
+		await expect(row).toBeVisible();
+		const list = page.getByRole("dialog", { name: "关联任务预览" }).getByRole("list").first().locator("..");
+		expect(await list.evaluate((node) => node.scrollHeight <= node.clientHeight)).toBe(true);
+		const before = await column.evaluate((node) => node.scrollTop);
+		expect(before).toBeGreaterThan(0);
+		expect(await column.evaluate((node) => node.scrollHeight - node.clientHeight)).toBeGreaterThan(before);
+		await wheelOver(row, -16);
+		expect(await column.evaluate((node) => node.scrollTop)).toBe(before);
+		await wheelOver(row, 16);
+		expect(await column.evaluate((node) => node.scrollTop)).toBe(before);
+		expect(pageErrors).toEqual([]);
+	});
+
+	test(`${host} 关联预览滚到上下边界时不带动来源列`, async ({ page }) => {
+		const { trigger, column, pageErrors } = await openIsolatedPreview(page, host, "long");
+		await trigger.click();
+		const panel = page.getByRole("dialog", { name: "关联任务预览" });
+		const list = panel.getByRole("list").first().locator("..");
+		const position = (element: Locator) => element.evaluate((node) => node.scrollTop);
+		await expect(list).toBeVisible();
+		const before = await position(column);
+		expect(before).toBeGreaterThan(0);
+		expect(await column.evaluate((node) => node.scrollHeight - node.clientHeight)).toBeGreaterThan(before);
+		const wheelInside = async (target: Locator, deltaY: number) => {
+			await wheelOver(target, deltaY);
+			expect(await position(column)).toBe(before);
+		};
+		const checkScrollBoundaries = async (pane: Locator) => {
+			expect(await position(pane)).toBe(0);
+			await wheelInside(pane, -16);
+			await wheelInside(pane, 80);
+			await expect.poll(() => position(pane)).toBeGreaterThan(0);
+			await pane.evaluate((node) => {
+				node.scrollTop = node.scrollHeight;
+			});
+			await wheelInside(pane, 16);
+		};
+		await checkScrollBoundaries(list);
+		await wheelInside(panel.getByText("关联任务", { exact: true }), 16);
+		await panel.locator('[data-related-task-preview="review"]').click();
+		const card = panel.locator('[data-task-card-render-role="task_card_copy_in_related_task_preview"]');
+		const preview = panel.getByRole("region", { name: "完整任务卡片预览" }).locator("..");
+		// 模拟长卡片和面板高度受限时的双层滚动，不依赖卡片当前的文字长度。
+		await card.evaluate((node) => {
+			node.style.minHeight = "800px";
+		});
+		await checkScrollBoundaries(preview);
+		await card.evaluate((node) => {
+			node.style.minHeight = "";
+		});
+		const grid = preview.locator("..");
+		await grid.evaluate((node) => {
+			node.style.gridTemplateRows = "600px";
+		});
+		const button = card.getByRole("button", { name: "Delete task permanently", exact: true });
+		await button.hover();
+		const tooltip = page.getByRole("tooltip").locator("..");
+		await expect(tooltip).toBeVisible();
+		expect(await preview.evaluate((node) => node.scrollHeight <= node.clientHeight)).toBe(true);
+		expect(await position(grid)).toBe(0);
+		await wheelInside(tooltip, -16);
+		await wheelInside(tooltip, 16);
+		expect(await position(grid)).toBeGreaterThan(0);
+		await column.hover({ position: { x: 2, y: 8 } });
+		await page.mouse.wheel(0, 32);
+		await expect.poll(() => position(column)).toBeGreaterThan(before);
+		expect(pageErrors).toEqual([]);
+	});
 }
 
 for (const host of ["home", "focus", "sticky"] as const) {

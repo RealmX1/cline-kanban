@@ -21,6 +21,7 @@ export interface RuntimePeerKanbanInstanceLiveObservation {
 	grantedPermissionLevel: "read" | "operate" | "act_as_user" | null;
 	acceptsNewTasksFromPeerInstances: boolean | null;
 	releasesTasksToPeerInstances: boolean | null;
+	acceptsPeerFileTransfers?: boolean | null;
 	peerProtocolVersionCompatible: boolean | null;
 	lastObservedRoundTripLatencyMs: number | null;
 }

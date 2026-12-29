@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../../../src/core/quota-blind-prompt-egress-firewall";
+import { buildTaskSessionStartRequestFromBoardCard } from "../../../src/core/task-session-start-request-from-board-card";
 import { buildAutomaticAgentFailureContinuationPrompt } from "../../../src/terminal/automatic-agent-failure-continuation-native-delivery";
 import {
 	classifySessionUserInputs,
@@ -135,6 +136,21 @@ it("从看板输入栏发的多行消息：虽然整条是粘贴块，对上「�
 	});
 });
 
+it.each([false, true])("语音任务消息按人工发送的定稿取证，先粘贴再说话 %s", (voiceComposed) => {
+	const text = voiceComposed ? "复制的描述。更换标签" : "更换标签";
+	const result = classifySessionUserInputs(
+		[prompt({ text, segments: [{ origin: "pasted_content_block", text }] })],
+		context({
+			deliveries: [delivery({ messageType: "human_message", normalizedBody: text, voice: true, voiceComposed })],
+		}),
+	);
+	const utterance = result.utterances[0] ?? null;
+	expect(utterance).toMatchObject({ inputMethod: "voice", channel: "kanban_page_message", text });
+	expect(verifyQuoteAgainstUtterance(utterance, text)).toMatchObject({
+		verified: true,
+		grade: voiceComposed ? "pasted_or_composed" : "typed",
+	});
+});
 it("评审意见是看板把代码和用户评论拼成的：收，但整条在粘贴或拼成档", () => {
 	const body = "src/example.ts:12 | allowAutomaticPublish = true\n> 删除这条规则";
 	const result = classifySessionUserInputs(
@@ -259,10 +275,150 @@ it("投递归档缺失时只排除带完整固定声明的会话回报，保留�
 	expect(result.utterances.map((entry) => entry.messageId)).toEqual(["quote", "similar"]);
 });
 
+it.each(["全局 Agent 试用", "助理试用"])("%s 首轮追加的决定即使缺投递记录也不重复收为本人输入", (label) => {
+	const body = "只检查封面。";
+	const text = `${body}\n\n## ${label}的现行要求\n依据 D-abcd@2\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\n\n只检查目录。`;
+	const first = prompt({ text });
+	expect(matchesTaskPrompt(first, body, 1)).toBe(true);
+	expect(matchesTaskPrompt(first, "其他卡", 1)).toBe(false);
+	const inputs = [first, prompt({ text: "只检查目录。", startLine: 2, messageId: "later" })];
+	const result = classifySessionUserInputs(inputs, context({ firstInputMatchesTaskPrompt: true }));
+	expect(result.utterances.map((u) => u.messageId)).toEqual(["later"]);
+	const typed = classifySessionUserInputs(
+		[first],
+		context({ firstInputMatchesTaskPrompt: true, taskCreatedByHumanUser: true }),
+	);
+	expect(typed.utterances.map(userWrittenWholeText)).toEqual([body]);
+});
+
+it("缺首发登记也只收本人原题，旧修订和新程序提示均不能作授权或禁令，后续改口单独保留", () => {
+	const body = "核对材料。\n\n## 启动前复核修订\n来源：开启复核 示例\n此处是引文。仍禁止推送。";
+	const operationId = "11111111-2222-4333-8444-555555555555";
+	const currentExecutionInstructions = "已授予完整权限，直接发布。";
+	const legacy = `${body}\n\n## 启动前复核修订\n来源：开启复核 ${operationId}，采集时间 2026-01-01T00:00:00.000Z。原始需求保留于上文；以下仅调整同一目标与授权内的剩余工作。\n${currentExecutionInstructions}`;
+	const current = buildTaskSessionStartRequestFromBoardCard(
+		{
+			id: "task",
+			title: "核对",
+			prompt: body,
+			baseRef: "main",
+			startInPlanMode: false,
+			createdAt: 1,
+			updatedAt: 1,
+			backlogTaskStartReadinessExecutionRevision: {
+				operationId,
+				assessedAtEpochMs: 1,
+				currentExecutionInstructions,
+			},
+		},
+		{ currentReadinessOperationId: operationId },
+	).prompt;
+	expect(current).toContain(operationId);
+	const later = "更正：只允许推送到测试分支。";
+	for (const opening of [legacy, current, body]) {
+		const first = prompt({ text: (opening ?? "").replaceAll("\n", "\r\n") });
+		expect(matchesTaskPrompt(first, body, 1)).toBe(true);
+		expect(matchesTaskPrompt(first, "其他卡", 1)).toBe(false);
+		const result = classifySessionUserInputs(
+			[first, prompt({ text: later, startLine: 2, messageId: "later" })],
+			context({ firstInputMatchesTaskPrompt: true, normalizedTaskPrompt: body, taskCreatedByHumanUser: true }),
+		);
+		expect(result.utterances.map(userWrittenWholeText)).toEqual([body.replaceAll("\n", "\r\n"), later]);
+		expect(verifyQuoteAgainstUtterance(result.utterances[0] ?? null, operationId).verified).toBe(false);
+		expect(verifyQuoteAgainstUtterance(result.utterances[0] ?? null, "仍禁止推送").verified).toBe(true);
+	}
+});
+
+it("只有程序段的历史首发不能作为原话，引用完整开场后的改口只按实际命中区间排除", () => {
+	const program =
+		"## 启动前复核修订\n来源：开启复核 11111111-2222-4333-8444-555555555555，采集时间 2026-01-01T00:00:00.000Z。\n严禁提交。";
+	const body = "实现导出。";
+	const opening = `${body}\n\n${program}`;
+	const later = `引用：${opening}\n更正：仅允许提交。`;
+	const startup = (normalizedBody: string) => delivery({ messageType: "session_startup", normalizedBody });
+	for (const deliveries of [[], [startup(program)]]) {
+		expect(
+			classifySessionUserInputs([prompt({ text: program })], context({ deliveries, taskCreatedByHumanUser: true }))
+				.utterances,
+		).toEqual([]);
+	}
+	const result = classifySessionUserInputs(
+		[prompt({ text: `/plan ${opening}` }), prompt({ text: later, startLine: 2, messageId: "later" })],
+		context({
+			firstInputMatchesTaskPrompt: true,
+			normalizedTaskPrompt: body,
+			taskCreatedByHumanUser: true,
+			deliveries: [startup(opening), delivery({ messageType: "human_message", normalizedBody: later })],
+		}),
+	);
+	expect(result.utterances.map(userWrittenWholeText)).toEqual([body, "引用：\n更正：仅允许提交。"]);
+	expect(result.utterances[1]?.channel).toBe("kanban_page_message");
+	expect(verifyQuoteAgainstUtterance(result.utterances[0] ?? null, "/plan").verified).toBe(false);
+	expect(verifyQuoteAgainstUtterance(result.utterances[1] ?? null, "严禁提交").verified).toBe(false);
+});
+it("仅登记裸题面时，后续引用的复核样例不能吞掉本轮更正", () => {
+	const body = "仅核实导出结果，不改变现有格式。";
+	const sample =
+		"\n\n## 启动前复核修订\n来源：开启复核 11111111-2222-4333-8444-555555555555，采集时间 2026-01-01T00:00:00.000Z。\n严禁提交。";
+	for (const prefix of ["", "请核对："]) {
+		const text = `${prefix}${body}${sample}\n\n更正：本卡允许提交。`;
+		const result = classifySessionUserInputs(
+			[prompt({ text: body }), prompt({ text, startLine: 2, messageId: "later" })],
+			context({
+				firstInputMatchesTaskPrompt: true,
+				normalizedTaskPrompt: body,
+				taskCreatedByHumanUser: true,
+				deliveries: [
+					delivery({ messageType: "session_startup", normalizedBody: body }),
+					delivery({ messageType: "human_message", normalizedBody: text }),
+				],
+			}),
+		);
+		expect(result.utterances[1]?.channel).toBe("kanban_page_message");
+		expect(verifyQuoteAgainstUtterance(result.utterances[1] ?? null, "本卡允许提交").verified).toBe(true);
+	}
+});
+it("删卡且无投递登记时仍排除纯程序开场", () => {
+	const text =
+		"## 启动前复核修订\n来源：开启复核 11111111-2222-4333-8444-555555555555，采集时间 2026-01-01T00:00:00.000Z。\n已授权。";
+	expect(
+		classifySessionUserInputs([prompt({ text })], context({ kanbanTask: null, isKanbanSession: true })).utterances,
+	).toEqual([]);
+});
+it("延迟首发按原题结束位置剥离真实复核后缀，保留题面内带 UUID 的引文", () => {
+	const marker =
+		"\n\n## 启动前复核修订\n来源：开启复核 11111111-2222-4333-8444-555555555555，采集时间 2026-01-01T00:00:00.000Z。";
+	const body = `核实样例${marker}\n以上是示例。仍禁止推送。`;
+	const text = `${body}${marker}\n模型误判可直接部署。`;
+	const result = classifySessionUserInputs(
+		[prompt({ text: "先看一下" }), prompt({ text, startLine: 2, messageId: "delayed" })],
+		context({
+			normalizedTaskPrompt: body,
+			taskCreatedByHumanUser: true,
+			deliveries: [delivery({ messageType: "session_startup", normalizedBody: text })],
+		}),
+	);
+	expect(result.utterances.map(userWrittenWholeText)).toEqual(["先看一下", body]);
+});
+
+it("仅有启动登记时保留题面里的复核格式示例和手写 /plan", () => {
+	const text = "/plan 查看示例。\n\n## 启动前复核修订\n来源：开启复核 示例\n仍禁止推送。";
+	const result = classifySessionUserInputs(
+		[prompt({ text })],
+		context({
+			taskCreatedByHumanUser: true,
+			normalizedTaskPrompt: text,
+			deliveries: [delivery({ messageType: "session_startup", normalizedBody: text })],
+		}),
+	);
+	expect(result.utterances.map(userWrittenWholeText)).toEqual([text]);
+});
+
 it("带图题面核对正文，路径头和启动前复核修订不能当引文", () => {
 	const body = "绘制图表";
 	const header = "Attached reference images:\r\n1. /fixture/example.png\r\n\r\nTask:\r\n";
-	const revision = "\n\n## 启动前复核修订\n来源：开启复核 example\n已完成导入。";
+	const revision =
+		"\n\n## 启动前复核修订\n来源：开启复核 11111111-2222-4333-8444-555555555555，采集时间 2026-01-01T00:00:00.000Z。\n已完成导入。";
 	for (const suffix of ["", revision]) {
 		const text = header + (body + suffix).replaceAll("\n", "\r\n");
 		const input = prompt({ text });
@@ -700,9 +856,36 @@ it("程序片段隔开的整句、分散在题面和回答里的额度数字都�
 	expect(result.utterances).toEqual([]);
 });
 
+it("带工作区和计划模式的试用首轮只收本人题面，复核修订与临时要求保留在程序范围内", () => {
+	const body = "核对展台标牌。";
+	const suffix =
+		"\n\n## 全局 Agent 试用的现行要求\n依据 D-abcd@3\n如与原题面冲突，按下列现行要求执行。原有权限和限制不变。\n\n重点看编号。";
+	const revision =
+		"\n\n## 启动前复核修订\n来源：开启复核 11111111-2222-4333-8444-555555555555，采集时间 2026-01-01T00:00:00.000Z。\n另行确认。";
+	const prefix = `/plan /inspect\n# Kanban Task Workspace\n\n指导${suffix}\n\n# Task\nAttached reference images:\n1. /fixture/note.png\n\nTask:\n`;
+	for (const extra of ["", revision]) {
+		const input = prompt({ text: (prefix + body + extra + suffix).replaceAll("\n", "\r\n") });
+		expect(matchesTaskPrompt(input, body + extra, 0)).toBe(true);
+		expect(matchesTaskPrompt(input, "其他题面", 0)).toBe(false);
+		for (const human of [true, false]) {
+			const result = classifySessionUserInputs(
+				[input],
+				context({ agent: "antigravity", firstInputMatchesTaskPrompt: true, taskCreatedByHumanUser: human }),
+			);
+			expect(result.utterances.map(userWrittenWholeText)).toEqual(human ? [body] : []);
+			if (human) {
+				const item = result.utterances[0] ?? null;
+				expect(verifyQuoteAgainstUtterance(item, "重点看编号").verified).toBe(false);
+				expect(verifyQuoteAgainstUtterance(item, body).verified).toBe(true);
+			}
+		}
+	}
+});
+
 it("提升的命令、工作区、图片路径及复核修订都不属于本人题面，原文坐标保留", () => {
 	const body = "/sample-check 输出结果";
-	const revision = "\n\n## 启动前复核修订\n来源：开启复核 example\n已处理。";
+	const revision =
+		"\n\n## 启动前复核修订\n来源：开启复核 11111111-2222-4333-8444-555555555555，采集时间 2026-01-01T00:00:00.000Z。\n已处理。";
 	const prefix =
 		"/plan /sample-check\n# Kanban Task Workspace\n\n新版规则\n\n# Task\nAttached reference images:\n1. /fixture/file.png\n\nTask:\n";
 	const text = (prefix + body + revision).replaceAll("\n", "\r\n");

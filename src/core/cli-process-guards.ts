@@ -1,31 +1,15 @@
 const DEFAULT_CLI_HARD_TIMEOUT_MS = 35_000;
 const DEFAULT_CLI_TRPC_TIMEOUT_MS = 28_000;
 export const DEFAULT_CLI_RUNTIME_HANDOVER_SUCCESSOR_WAIT_SECONDS = 60;
-/** Subcommand shutdown flush budget — must fit inside HARD − TRPC margin. */
-export const DEFAULT_CLI_TELEMETRY_FLUSH_MS = 500;
 export const CLI_TASK_GROUP_WATCH_INTERRUPTED_SHUTDOWN_TIMEOUT_MS = 2_000;
 
 let fatalHandlersInstalled = false;
 let handlingFatalError = false;
 type CliProcessExit = (code: number) => never;
-type CliFatalErrorReporter = (error: unknown) => void;
 let cliProcessExit: CliProcessExit | null = null;
-let fatalErrorReporter: CliFatalErrorReporter | null = null;
 
 export function registerCliProcessExit(exit: CliProcessExit): void {
 	cliProcessExit = exit;
-}
-
-export function registerCliFatalErrorReporter(reporter: CliFatalErrorReporter): void {
-	fatalErrorReporter = reporter;
-}
-
-function reportFatalError(error: unknown): void {
-	try {
-		fatalErrorReporter?.(error);
-	} catch {
-		// Telemetry must never block fatal CLI exit.
-	}
 }
 
 function exitCliProcess(code: number): never {
@@ -87,6 +71,7 @@ function readSyncTaskOperands(argv: readonly string[]): string[] {
 export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv): number {
 	const runtimeCommandIndex = argv.indexOf("runtime");
 	let fallback = isTaskIndexingSupportTriageInvocation(argv) ? 240_000 : DEFAULT_CLI_HARD_TIMEOUT_MS;
+	if (isTaskFileExchangeTransferInvocation(argv)) fallback = 615_000;
 	// 会话搜索允许冷建索引。覆盖 120 秒独立请求，并留出项目解析与输出时间。
 	const [group, action] = readSyncTaskOperands(argv);
 	if ((group === "task" || group === "tasks") && action === "search") fallback = 135_000;
@@ -121,7 +106,7 @@ export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv):
 			if (value !== undefined && Number.isFinite(Number(value)) && Number(value) >= 0)
 				successorWaitSeconds = Number(value);
 		}
-		// 等待从 tRPC 成功返回后才开始；还须覆盖一次 HTTP 探测及最终输出、遥测排空。
+		// 等待从 tRPC 成功返回后才开始；还须覆盖一次 HTTP 探测及最终输出排空。
 		fallback = Math.max(fallback, resolveCliTrpcTimeoutMs(argv) + successorWaitSeconds * 1000 + 5_000);
 	}
 	return resolveCliHardTimeoutOverrideMs() ?? fallback;
@@ -130,8 +115,18 @@ export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv):
 export function resolveCliTrpcTimeoutMs(argv: readonly string[] = process.argv): number {
 	return parsePositiveIntEnv(
 		"KANBAN_CLI_TRPC_TIMEOUT_MS",
-		isTaskIndexingSupportTriageInvocation(argv) ? 210_000 : DEFAULT_CLI_TRPC_TIMEOUT_MS,
+		isTaskFileExchangeTransferInvocation(argv)
+			? 600_000
+			: isTaskIndexingSupportTriageInvocation(argv)
+				? 210_000
+				: DEFAULT_CLI_TRPC_TIMEOUT_MS,
 	);
+}
+
+function isTaskFileExchangeTransferInvocation(argv: readonly string[]): boolean {
+	const [group, command, action] = readSyncTaskOperands(argv);
+	if ((group !== "task" && group !== "tasks") || command !== "file") return false;
+	return action === "send" || action === "pull" || action === "publish";
 }
 
 function isTaskIndexingSupportTriageInvocation(argv: readonly string[]): boolean {
@@ -222,12 +217,10 @@ export function installCliFatalErrorHandlers(): void {
 	fatalHandlersInstalled = true;
 
 	process.on("uncaughtException", (error) => {
-		reportFatalError(error);
 		writeFatalAndExit(formatCliFatalErrorText(error), 1);
 	});
 
 	process.on("unhandledRejection", (reason) => {
-		reportFatalError(reason);
 		writeFatalAndExit(formatCliFatalErrorText(reason), 1);
 	});
 }
@@ -247,7 +240,7 @@ export function installCliTaskGroupWatchInterruptionGuard(
 		if (controller.signal.aborted) return;
 		const exitCode = signalName === "SIGTERM" ? 143 : 130;
 		process.exitCode = exitCode;
-		// watch 没有整命令硬超时；首次中断后，连同遥测和最终 pipe 排空一起限时退出。
+		// watch 没有整命令硬超时；首次中断后，连同最终 pipe 排空一起限时退出。
 		interruptedShutdownTimeout = setTimeout(
 			() => exitCliProcess(exitCode),
 			CLI_TASK_GROUP_WATCH_INTERRUPTED_SHUTDOWN_TIMEOUT_MS,

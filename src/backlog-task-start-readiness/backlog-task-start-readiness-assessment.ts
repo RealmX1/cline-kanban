@@ -4,11 +4,19 @@ import {
 	backlogTaskStartReadinessDecisionSchema,
 } from "../core/backlog-task-start-readiness-contract";
 import type { TaskAssistanceModelProviderAttempt } from "../core/task-assistance-model-provider-routing-contract";
-import { auxiliaryAiSystemPromptDefaults } from "../model-provider-access/auxiliary-ai-system-prompts";
+import { buildBacklogTaskReadinessSystemPrompt } from "../model-provider-access/auxiliary-ai-system-prompts";
 import {
 	requestTaskAssistanceJsonObject,
 	type TaskAssistanceModelResult,
 } from "../model-provider-access/task-assistance-model-provider-routing";
+
+// 历史报告仍按原契约读取。新请求不向模型开放卡片元数据字段。
+const modelDecisionSchema = backlogTaskStartReadinessDecisionSchema.extend({
+	remainingWorkRevision: backlogTaskStartReadinessDecisionSchema.shape.remainingWorkRevision
+		.unwrap()
+		.pick({ currentExecutionInstructions: true })
+		.nullable(),
+});
 
 export const BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS = 24 * 60 * 60 * 1000;
 export const BACKLOG_TASK_START_READINESS_REQUEST_TIMEOUT_MS = 60_000;
@@ -239,11 +247,12 @@ export async function assessBacklogTaskStartReadiness(
 						operationId: dependencies.operationId ?? card.id,
 						stage,
 						requestTimeoutMs: BACKLOG_TASK_START_READINESS_REQUEST_TIMEOUT_MS,
-						systemPrompt: auxiliaryAiSystemPromptDefaults.backlog_task_start_readiness_assessment,
+						systemPrompt: buildBacklogTaskReadinessSystemPrompt(),
+						renderSystemPrompt: buildBacklogTaskReadinessSystemPrompt,
 						userPrompt: JSON.stringify(input),
 						questionImages: card.images,
 					},
-					backlogTaskStartReadinessDecisionSchema,
+					modelDecisionSchema,
 				);
 		return result.status === "completed"
 			? { status: "completed", decision: result.parsedJsonObject }
@@ -315,7 +324,8 @@ export async function assessBacklogTaskStartReadiness(
 				decision.evidenceReferences.some((reference) => !references.has(reference)) ||
 				(evidence.historyCoverage !== "complete" &&
 					!decision.evidenceReferences.some((reference) => verifiedReadOnlyReferences.has(reference))) ||
-				(decision.conclusion === "revise_remaining_work" && !decision.remainingWorkRevision)
+				(decision.conclusion === "revise_remaining_work" &&
+					!decision.remainingWorkRevision?.currentExecutionInstructions.trim())
 			)
 				decision = {
 					...waitingForBacklogTaskReadinessEvidence("复核缺少可核对的依据或剩余工作说明，等待定向补证。"),

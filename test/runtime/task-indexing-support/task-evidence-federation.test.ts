@@ -17,6 +17,163 @@ vi.mock("../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-o
 }));
 
 describe("跨设备会话检索范围", () => {
+	it("本机与目录探测并行且只运行一次，只有支持卡号筛选的设备才收到条件", async () => {
+		const peer = { persistentKanbanInstanceId: "aaaaaaaaaaaa", displayName: "配对设备" };
+		const project = { id: "a", name: "A", gitRemoteOriginUrl: "https://example.org/org/repo" };
+		const catalog = {
+			peer,
+			reachability: { status: "reachable" },
+			projects: [{ ...project, id: "aaaaaaaaaaaa~a" }],
+			owningInstanceAdvertisedAccess: { peerProtocolVersionCompatible: true, supportsTaskEvidenceSearch: true },
+		};
+		peers.list.mockResolvedValue([peer]);
+		peers.remote.mockReset().mockResolvedValue({ cards: 0, sessions: 0, indexed: 0, hits: [], gaps: [] });
+		const local = vi.fn().mockResolvedValue({ cards: 0, sessions: 0, indexed: 0, hits: [], gaps: [] });
+		let started = false;
+		peers.catalog.mockImplementationOnce(async () => {
+			started = local.mock.calls.length === 1;
+			return catalog;
+		});
+		const query = taskEvidenceSearchSchema.parse({
+			query: "证据",
+			workspaceId: "a",
+			taskFilter: { mode: "exclude", taskId: "abc12" },
+		});
+		const first = await searchTaskEvidence(query, [project], local);
+		expect(started).toBe(true);
+		expect(first.coverageStatus).toBe("partial");
+		expect(first.coverage[1].gaps.join()).toContain("不支持卡号筛选");
+		expect(local).toHaveBeenCalledTimes(1);
+		expect(peers.remote).not.toHaveBeenCalled();
+		peers.catalog.mockResolvedValueOnce({
+			...catalog,
+			owningInstanceAdvertisedAccess: {
+				...catalog.owningInstanceAdvertisedAccess,
+				supportsTaskEvidenceFilter: true,
+			},
+		});
+		const second = await searchTaskEvidence(query, [project], local);
+		expect(second.coverageStatus).toBe("complete");
+		expect(peers.remote).toHaveBeenCalledWith("a", expect.objectContaining({ taskFilter: query.taskFilter }));
+		peers.catalog.mockResolvedValue({
+			...catalog,
+			owningInstanceAdvertisedAccess: {
+				...catalog.owningInstanceAdvertisedAccess,
+				supportsTaskEvidenceFilter: true,
+			},
+		});
+		peers.remote.mockResolvedValueOnce({
+			cards: 1,
+			sessions: 1,
+			indexed: 1,
+			hits: [
+				{
+					taskId: "abc12",
+					createdAt: 1,
+					title: "不应返回",
+					sessionId: null,
+					messageId: null,
+					timestamp: 1,
+					kind: "overview",
+					excerpt: "不应返回",
+					exact: true,
+					score: 1,
+				},
+			],
+			gaps: [],
+		});
+		const rejected = await searchTaskEvidence(query, [project], local);
+		expect(rejected.coverage[1].gaps).toEqual(["对端检索结果与卡号筛选不符"]);
+		expect(rejected.hits).toHaveLength(0);
+		peers.remote.mockResolvedValueOnce({});
+		expect((await searchTaskEvidence(query, [project], local)).coverage[1].gaps).toEqual(["对端检索结果格式不兼容"]);
+		peers.remote.mockClear();
+	});
+	it("本机查询响应取消时不等待另一个未完成的设备请求", async () => {
+		const controller = new AbortController();
+		const peer = { persistentKanbanInstanceId: "aaaaaaaaaaaa", displayName: "设备" };
+		const project = { id: "a", name: "A", gitRemoteOriginUrl: "https://example.org/team/repo" };
+		peers.list.mockResolvedValue([peer]);
+		peers.catalog.mockResolvedValue({
+			peer,
+			reachability: { status: "reachable" },
+			projects: [{ ...project, id: "aaaaaaaaaaaa~a" }],
+			owningInstanceAdvertisedAccess: { peerProtocolVersionCompatible: true, supportsTaskEvidenceSearch: true },
+		});
+		let finish: () => void = () => {};
+		const slow = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		peers.remote.mockImplementationOnce(async () => {
+			controller.abort();
+			await slow;
+			return { cards: 0, sessions: 0, indexed: 0, hits: [], gaps: [] };
+		});
+		const run = async () =>
+			new Promise<never>((_, reject) =>
+				controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }),
+			);
+		try {
+			await expect(
+				searchTaskEvidence(
+					{ query: "词", workspaceId: "a", allProjects: false, includeToolOutput: false, limit: 5 },
+					[project],
+					run,
+					controller.signal,
+				),
+			).rejects.toMatchObject({ name: "AbortError" });
+		} finally {
+			finish();
+			peers.remote.mockClear();
+		}
+	});
+	it.each(["本机", "对端"])("%s成员恰在取消时正常返回，不等待其他未响应取消的成员", async (source) => {
+		const controller = new AbortController();
+		const devices = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"].map((persistentKanbanInstanceId) => ({
+			persistentKanbanInstanceId,
+			displayName: "设备",
+		}));
+		const projects = ["slow", "fast"].map((id) => ({ id, name: id, gitRemoteOriginUrl: null }));
+		peers.list.mockResolvedValue(source === "对端" ? devices : []);
+		peers.catalog.mockImplementation(async (peer: (typeof devices)[number]) => {
+			const project = projects[devices.indexOf(peer)];
+			return {
+				peer,
+				reachability: { status: "reachable" },
+				projects: [{ ...project, id: `${peer.persistentKanbanInstanceId}~${project.id}` }],
+				owningInstanceAdvertisedAccess: { peerProtocolVersionCompatible: true, supportsTaskEvidenceSearch: true },
+			};
+		});
+		let finish: () => void = () => {};
+		const slow = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const run = vi.fn(async (id: string) => {
+			if (id === "slow") await slow;
+			else controller.abort();
+			return { cards: 0, sessions: 0, indexed: 0, hits: [], gaps: [] };
+		});
+		peers.remote.mockImplementation(run);
+		try {
+			const search = searchTaskEvidence(
+				{ query: "词", allProjects: true, includeToolOutput: false, limit: 5 },
+				source === "本机" ? projects : [],
+				run,
+				controller.signal,
+			);
+			// 除 slow 外的所有桩仅用微任务。下一轮事件循环仍未结束就说明在等 slow。
+			await expect(
+				Promise.race([search, new Promise<void>((resolve) => setImmediate(resolve))]),
+			).rejects.toMatchObject({
+				name: "AbortError",
+			});
+			expect(run.mock.calls.map(([id]) => id)).toEqual(["slow", "fast"]);
+		} finally {
+			finish();
+			peers.remote.mockReset();
+			peers.catalog.mockReset();
+		}
+	});
 	it("已显式选择所有同源副本时，按最终实际覆盖判断，不误报重复缺口", async () => {
 		peers.list.mockResolvedValue([]);
 		const local = ["one", "two"].map((id) => ({

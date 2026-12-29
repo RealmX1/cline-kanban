@@ -1,11 +1,31 @@
 import { z } from "zod";
 export const trialAction = z
 	.object({
-		action: z.enum(["readOnly", "start", "sign", "freeze", "stop", "end"]),
+		action: z.enum([
+			"readOnly",
+			"start",
+			"sign",
+			"freeze",
+			"stop",
+			"end",
+			"reconsider",
+			"confirmChange",
+			"keepChange",
+		]),
+		inputId: z.string().uuid().optional(),
+		selectionId: z.string().uuid().optional(),
 		revision: z.string().uuid(),
 		ticket: z.string().max(128).optional(),
 	})
-	.strict();
+	.strict()
+	.refine((input) => {
+		const choice = input.action === "confirmChange" || input.action === "keepChange";
+		return (
+			(choice || input.action === "reconsider") === !!input.inputId &&
+			choice === !!input.selectionId &&
+			(!choice || input.ticket === undefined)
+		);
+	});
 export const trialTarget = z
 	.object({
 		workspaceId: z.string().min(1).max(128),
@@ -22,6 +42,7 @@ export type TrialView = {
 	ticket?: string;
 	basis?: string;
 	reason?: string;
+	questionsOnly?: true;
 	busy: boolean;
 	retryFreeze?: boolean;
 	deliveries: string[];

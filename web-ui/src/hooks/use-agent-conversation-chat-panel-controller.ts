@@ -39,8 +39,6 @@ interface UseAgentConversationChatPanelControllerInput {
 	onOpenPr?: () => void;
 	onMoveToTrash?: () => void;
 	onMoveToValidation?: () => void;
-	onCancelAutomaticAction?: () => void;
-	cancelAutomaticActionLabel?: string | null;
 	showMoveToTrash?: boolean;
 	showMoveToValidation?: boolean;
 }
@@ -60,7 +58,6 @@ interface UseAgentConversationChatPanelControllerResult {
 	showReviewActions: boolean;
 	showAgentProgressIndicator: boolean;
 	showActionFooter: boolean;
-	showCancelAutomaticAction: boolean;
 	handleSendText: (text: string, mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]) => Promise<boolean>;
 	handleSendDraft: (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]) => Promise<boolean>;
 	handleCancelTurn: () => void;
@@ -80,13 +77,13 @@ export function useAgentConversationChatPanelController({
 	onOpenPr,
 	onMoveToTrash,
 	onMoveToValidation,
-	onCancelAutomaticAction,
-	cancelAutomaticActionLabel,
 	showMoveToTrash = false,
 	showMoveToValidation = false,
 }: UseAgentConversationChatPanelControllerInput): UseAgentConversationChatPanelControllerResult {
 	const messageDraft = useTaskMessageDraft(messageDraftTarget);
 	const isDraftShared = messageDraftTarget !== null;
+	const localDraft =
+		messageDraftTarget && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(messageDraftTarget.workspaceId);
 	// 文字始终跟着它所属的会话：宿主换 taskId 时不会把上一张卡的内容带过来。
 	const [unsharedDraftByTaskId, setUnsharedDraftByTaskId] = useState<Readonly<Record<string, string>>>({});
 	const draft = isDraftShared ? messageDraft.text : (unsharedDraftByTaskId[taskId] ?? "");
@@ -128,7 +125,6 @@ export function useAgentConversationChatPanelController({
 	const showAgentProgressIndicator = isAgentTurn;
 	const showActionFooter =
 		(showMoveToTrash && Boolean(onMoveToTrash)) || (showMoveToValidation && Boolean(onMoveToValidation));
-	const showCancelAutomaticAction = Boolean(cancelAutomaticActionLabel && onCancelAutomaticAction);
 
 	const handleSendText = useCallback(
 		async (text: string, mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]): Promise<boolean> => {
@@ -149,13 +145,24 @@ export function useAgentConversationChatPanelController({
 		async (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]): Promise<boolean> => {
 			// 带图片的消息不进共享草稿（草稿不存附件），沿用面板自己的直接发送。
 			if (isDraftShared && !images?.length) return messageDraft.send("immediate");
-			const sent = await handleSendText(draft, mode, images);
+			const sent =
+				localDraft && messageDraft.voiceInput && images?.length
+					? await sendMessage(draft, {
+							mode,
+							images,
+							deliveryOrigin: {
+								messageType: "human_message",
+								sourceLabel: "语音",
+								voiceInput: messageDraft.voiceInput,
+							},
+						})
+					: await handleSendText(draft, mode, images);
 			if (sent) {
 				setDraft("");
 			}
 			return sent;
 		},
-		[draft, handleSendText, isDraftShared, messageDraft, setDraft],
+		[draft, handleSendText, isDraftShared, localDraft, messageDraft, setDraft, sendMessage],
 	);
 
 	const handleCancelTurn = useCallback(() => {
@@ -168,10 +175,7 @@ export function useAgentConversationChatPanelController({
 		messageDraft,
 		canEdit,
 		// 排队投递不对其他实例开放。
-		handleSendDraftAfterAgentTurn:
-			messageDraftTarget && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(messageDraftTarget.workspaceId)
-				? () => void messageDraft.send("after_agent_turn")
-				: undefined,
+		handleSendDraftAfterAgentTurn: localDraft ? () => void messageDraft.send("after_agent_turn") : undefined,
 		messages,
 		error,
 		isSending,
@@ -181,7 +185,6 @@ export function useAgentConversationChatPanelController({
 		showReviewActions,
 		showAgentProgressIndicator,
 		showActionFooter,
-		showCancelAutomaticAction,
 		handleSendText,
 		handleSendDraft,
 		handleCancelTurn,

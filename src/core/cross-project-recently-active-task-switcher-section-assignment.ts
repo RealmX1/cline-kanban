@@ -389,21 +389,21 @@ export function isCrossProjectTaskSwitcherEntryCountedAsLiveRunning(
 	);
 }
 
-// 工作到一半被打断（手动中断 / 异常崩溃 / 重启丢失活进程）：独立于 Running 与待审，不进入 Review 或 Cache warm。
-export function isCrossProjectTaskSwitcherEntryInterruptedMidWork(
-	entry: Pick<
-		RuntimeCrossProjectTaskSwitcherEntry,
-		| "columnId"
-		| "taskShelvingState"
-		| "taskPeerInstanceOwnershipTransfer"
-		| "turnOwner"
-		| "liveness"
-		| "userTurnKind"
-		| "automaticAgentFailureContinuation"
-		| "ownedBackgroundWorkWaitingStatus"
-		| "isParkedAwaitingDispatchedBackgroundWork"
-	>,
-): boolean {
+type InterruptionEntry = Pick<
+	RuntimeCrossProjectTaskSwitcherEntry,
+	| "interruption"
+	| "columnId"
+	| "taskShelvingState"
+	| "taskPeerInstanceOwnershipTransfer"
+	| "turnOwner"
+	| "liveness"
+	| "userTurnKind"
+	| "automaticAgentFailureContinuation"
+	| "ownedBackgroundWorkWaitingStatus"
+	| "isParkedAwaitingDispatchedBackgroundWork"
+>;
+
+function canShowInterruptionNotice(entry: InterruptionEntry): boolean {
 	if (
 		entry.columnId === "trash" ||
 		entry.columnId === "backlog" ||
@@ -416,10 +416,25 @@ export function isCrossProjectTaskSwitcherEntryInterruptedMidWork(
 	) {
 		return false;
 	}
-	return isSessionInterruptedMidWork({
-		liveness: entry.liveness,
-		userTurnKind: entry.userTurnKind,
-	});
+	return true;
+}
+
+// 已交棒后清理资源失败可单独提示，不能把一次正常交棒归为中断。
+export function isCrossProjectTaskSwitcherEntryReclamationFailed(entry: InterruptionEntry): boolean {
+	return entry.interruption?.kind === "reclamation_failed" && canShowInterruptionNotice(entry);
+}
+
+function hasInterruptionNotice(entry: InterruptionEntry): boolean {
+	return canShowInterruptionNotice(entry) && isSessionInterruptedMidWork(entry);
+}
+
+export function isCrossProjectTaskSwitcherEntryIdleReclaimed(entry: InterruptionEntry): boolean {
+	return entry.interruption?.kind === "idle_reclaimed" && hasInterruptionNotice(entry);
+}
+
+// 旧回收误报保留中性提示。实际回合仍然不能进入 Cache warm。
+export function isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry: InterruptionEntry): boolean {
+	return entry.interruption?.kind !== "idle_reclaimed" && hasInterruptionNotice(entry);
 }
 
 export function isCrossProjectTaskSwitcherEntryPreparingAgentStartup(
@@ -463,18 +478,7 @@ export function isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSecti
 // 处在「等人回复」之外的明确状态（搁置、已迁出、自动恢复等待、所属后台工作等待、工作中途被打断）的条目不估计缓存倒计时。
 // Action 分组按同一顺序先把它们分走，所以 Cache warm 分区与行上的倒计时药丸（两种分组共用）口径一致。
 export function isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser(
-	entry: Pick<
-		RuntimeCrossProjectTaskSwitcherEntry,
-		| "columnId"
-		| "taskShelvingState"
-		| "taskPeerInstanceOwnershipTransfer"
-		| "turnOwner"
-		| "liveness"
-		| "userTurnKind"
-		| "automaticAgentFailureContinuation"
-		| "ownedBackgroundWorkWaitingStatus"
-		| "isParkedAwaitingDispatchedBackgroundWork"
-	>,
+	entry: InterruptionEntry,
 ): boolean {
 	return (
 		entry.taskShelvingState?.isShelved === true ||
@@ -483,7 +487,7 @@ export function isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitin
 			(entry.liveness === "retrying" ||
 				isAutomaticAgentFailureContinuationWaiting(entry.automaticAgentFailureContinuation))) ||
 		Boolean(entry.ownedBackgroundWorkWaitingStatus) ||
-		isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry)
+		hasInterruptionNotice(entry)
 	);
 }
 
@@ -944,7 +948,10 @@ export function assignCrossProjectTaskSwitcherSections(
 			interruptedEntries.push(entryInProject);
 			continue;
 		}
-		if (!isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection(entry.columnId)) {
+		if (
+			entry.interruption?.kind === "idle_reclaimed" ||
+			!isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection(entry.columnId)
+		) {
 			// 非 In progress / Review 的任务不进 Cache warm，交给 Recent 的统一时间窗与阶段筛选。
 			remainingCandidates.push(entryInProject);
 			continue;

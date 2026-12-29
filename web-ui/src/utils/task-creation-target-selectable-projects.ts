@@ -19,6 +19,11 @@ export interface TaskCreationTargetOwningPeerInstanceAgentSettings {
 	installedAgentIds: RuntimeAgentId[] | null;
 }
 
+export interface TaskCreationTargetOwningPeerInstanceFileTransferAccess {
+	canUpload: boolean;
+	unavailableReason: string | null;
+}
+
 export interface TaskCreationTargetAvailability {
 	canOperateTasks: boolean;
 	taskCreationUnavailableReason: string | null;
@@ -27,6 +32,8 @@ export interface TaskCreationTargetAvailability {
 	owningKanbanInstanceDevice: OwningKanbanInstanceDevice;
 	// 仅其他已配对实例项目有值：所属实例当前通告的默认 Agent 与已安装列表，供建卡与编辑准确绘制。
 	owningPeerKanbanInstanceAgentSettings: TaskCreationTargetOwningPeerInstanceAgentSettings | null;
+	// 仅其他已配对实例项目有值：所属实例是否允许通过受管文件交换通道上传 Prompt 附件。
+	owningPeerKanbanInstanceFileTransferAccess?: TaskCreationTargetOwningPeerInstanceFileTransferAccess | null;
 }
 
 // 浮窗打开后项目从目录里消失（项目被移除、所属设备解除配对）：仍列出，但拦下，不沿用打开时「能建卡」的判断。
@@ -56,6 +63,36 @@ export function buildTaskCreationTargetAvailabilityByWorkspaceId(
 						defaultAgentId: project.owningPeerKanbanInstance.defaultAgentId ?? null,
 						installedAgentIds: project.owningPeerKanbanInstance.installedAgentIds ?? null,
 					}
+				: null,
+			owningPeerKanbanInstanceFileTransferAccess: project.owningPeerKanbanInstance
+				? (() => {
+						const owner = project.owningPeerKanbanInstance;
+						if (owner.reachabilityStatus !== "reachable") {
+							return {
+								canUpload: false,
+								unavailableReason: `所属设备「${owner.displayName}」当前不可达，暂不能上传跨实例文件附件。`,
+							};
+						}
+						if (owner.peerProtocolVersionCompatible === false) {
+							return {
+								canUpload: false,
+								unavailableReason: `所属设备「${owner.displayName}」的跨实例协议版本不一致，请先升级两边版本后再上传文件附件。`,
+							};
+						}
+						if (owner.grantedPermissionLevel === "read" || !owner.grantedPermissionLevel) {
+							return {
+								canUpload: false,
+								unavailableReason: `对「${owner.displayName}」的授权档位为只读（read），上传跨实例文件附件至少需要 operate 档位。`,
+							};
+						}
+						if (owner.acceptsPeerFileTransfers !== true) {
+							return {
+								canUpload: false,
+								unavailableReason: `所属设备「${owner.displayName}」未开启「允许其他设备向本机推送文件」（acceptsPeerFileTransfers）开关，暂不支持文件附件。`,
+							};
+						}
+						return { canUpload: true, unavailableReason: null };
+					})()
 				: null,
 		});
 	}

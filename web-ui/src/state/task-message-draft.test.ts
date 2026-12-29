@@ -685,3 +685,42 @@ describe("发送与送达", () => {
 		expect(target.written).toEqual(["第一条"]);
 	});
 });
+
+describe("先键入再录音的本页证据", () => {
+	it("键入标记不写本机副本和运行时，旧端忽略扩展字段时也仅保存一次", async () => {
+		const save = vi.fn((request: TaskMessageDraftSaveRequest) =>
+			runtime.save(taskMessageDraftSaveRequestSchema.parse(request)),
+		);
+		const { session } = openPage({ list: runtime.list, save });
+		session.setText(keyA, "任务 A", "先", undefined, true);
+		session.setText(keyA, "任务 A", "先写", undefined, true);
+		await settle(3000);
+		expect(save).toHaveBeenCalledTimes(1);
+		expect(save.mock.calls[0]?.[0].content).not.toHaveProperty("keyboardOnly");
+		expect(JSON.stringify(localStorage)).not.toContain("keyboardOnly");
+		expect(session.getView(keyA).syncStatus).toBe("synced");
+		session.setText(keyA, "任务 A", "先写再说", "再说");
+		expect(session.getView(keyA).voiceInput).toEqual({ original: "再说", composed: false });
+	});
+	it("重载后同文草稿缺少当页证据，继续键入不改变保守判定", async () => {
+		const first = openPage();
+		first.session.setText(keyA, "任务 A", "先写", undefined, true);
+		await settle();
+		const second = openPage();
+		second.session.setText(keyA, "任务 A", "先写字", undefined, true);
+		second.session.setText(keyA, "任务 A", "先写字再说", "再说");
+		expect(second.session.getView(keyA).voiceInput?.composed).toBe(true);
+	});
+	it("粘贴和程序填入打断键入证据，清空后可重新开始", () => {
+		const { session } = openPage();
+		session.setText(keyA, "任务 A", "手写", undefined, true);
+		session.setText(keyA, "任务 A", "手写粘贴");
+		session.setText(keyA, "任务 A", "手写粘贴补字", undefined, true);
+		session.setText(keyA, "任务 A", "手写粘贴补字语音", "语音");
+		expect(session.getView(keyA).voiceInput?.composed).toBe(true);
+		session.setText(keyA, "任务 A", "");
+		session.setText(keyA, "任务 A", "键入", undefined, true);
+		session.setText(keyA, "任务 A", "键入语音", "语音");
+		expect(session.getView(keyA).voiceInput?.composed).toBe(false);
+	});
+});

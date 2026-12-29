@@ -223,6 +223,30 @@ describe("PostDeployVerificationTaskEntryWrappingRealTaskCard", () => {
 		expect(onMoveToTrashTask).toHaveBeenCalledWith("task-1");
 	});
 
+	it("空清单结案显示无核对项，不显示全勾、通过或带原因结案", () => {
+		const task = createPostDeployVerificationTaskReadModelTestFixture({
+			taskId: "task-1",
+			checklist: [],
+			postDeployVerificationClosure: {
+				postDeployVerificationClosureOutcome: "no_checklist_items",
+				closedAtIso: "2026-10-11T02:00:00.000Z",
+				postDeployVerificationCompletionPath:
+					"kanban_runtime_task_card_action_move_into_done_through_post_deploy_verification_done_entry_gate",
+				uncheckedChecklistItemClosureReasons: [],
+				confirmedAcknowledgements: [],
+				taskDeploymentAttributionZoneAtClosure: null,
+				deferredNaturalUsageObservationRecordIds: [],
+			},
+		});
+		renderEntry({
+			task,
+			board: boardWithCardInColumn(createCard("task-1", "空清单"), "trash"),
+			realTaskCardRenderingInputs: renderingInputsFor(vi.fn()),
+		});
+		expect(container.textContent).toContain("无核对项");
+		expect(container.textContent).not.toMatch(/已核对通过|带原因结案|0\/0 已核对/u);
+	});
+
 	it("有未勾项时完成区是「带原因结案」，清单标题显示已核对计数", () => {
 		const card = createCard("task-1", "有未勾项的任务");
 		const board = boardWithCardInColumn(card, "validation");

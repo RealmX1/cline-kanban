@@ -30,6 +30,7 @@ import {
 	type RuntimeTaskEditDraft,
 	runtimeSupersededTaskEditDraftCopySchema,
 	runtimeTaskEditDraftSchema,
+	serializeWorkspaceTaskEditDrafts,
 	type WorkspaceTaskEditDraftMutation,
 	type WorkspaceTaskEditDraftsSnapshot,
 } from "../core/api-contract";
@@ -332,7 +333,7 @@ export async function mutateWorkspaceTaskEditDrafts(
 		if (currentRead.filePresentButUnreadable) {
 			await quarantineUnreadableTaskEditDraftsFileBeforeOverwrite(draftsPath, nowEpochMs);
 		}
-		await lockedFileSystem.writeJsonFileAtomic(draftsPath, next, { lock: null });
+		await lockedFileSystem.writeJsonFileAtomic(draftsPath, serializeWorkspaceTaskEditDrafts(next), { lock: null });
 		return next;
 	});
 }

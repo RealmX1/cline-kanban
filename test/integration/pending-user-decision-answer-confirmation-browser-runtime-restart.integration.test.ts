@@ -64,7 +64,10 @@ describe("待确认答案的打包态浏览器恢复", { timeout: 120_000 }, () 
 						sessionTransport: "pty_terminal",
 						decisionKind: "ordinary_user_question",
 						questionMarkdown: "重启后不要重复询问",
-						options: [],
+						options: [
+							{ optionId: "first", label: "稍后处理", description: "保留原记录" },
+							{ optionId: "second", label: "已经完成" },
+						],
 						allowsFreeformAnswer: true,
 						askedAt: Date.now(),
 						graceDeadlineAt: null,
@@ -81,7 +84,7 @@ describe("待确认答案的打包态浏览器恢复", { timeout: 120_000 }, () 
 					}).answerPendingUserDecision({
 						workspaceId,
 						decisionId,
-						selectedOptionIds: [],
+						selectedOptionIds: ["second"],
 						freeformText: "已经在终端处理",
 					});
 				} finally {
@@ -140,8 +143,24 @@ describe("待确认答案的打包态浏览器恢复", { timeout: 120_000 }, () 
 					});
 				expect(await panel.getByText("补充说明：已经在终端处理").count()).toBe(0);
 				await panel.getByRole("button", { name: "展开问题", exact: true }).click();
+				await panel.getByText("保留原记录", { exact: true }).waitFor();
+				expect(await panel.getByRole("button", { name: "填入终端" }).isDisabled()).toBe(true);
+				await page.evaluate(() =>
+					Object.defineProperty(navigator, "clipboard", {
+						value: {
+							writeText: async (text: string) => {
+								Reflect.set(navigator, "copiedAnswer", text);
+							},
+						},
+					}),
+				);
+				await panel.getByRole("button", { name: "复制完整问答" }).click();
+				const copied = await page.evaluate(() => Reflect.get(navigator, "copiedAnswer"));
+				expect(copied).toContain("[未选] 稍后处理");
+				expect(copied).toContain("[已选] 已经完成");
+				expect(copied).toContain("已经在终端处理");
 				await panel.getByRole("button", { name: "重新核验送达", exact: true }).click();
-				await page.getByText("暂未取得送达证据，已保留答案与核验进度。", { exact: true }).waitFor();
+				await page.getByText("答案已保存，送达待确认。请先检查终端，避免重复发送。", { exact: true }).waitFor();
 				expect(await panel.getByRole("button", { name: "重试投递", exact: true }).count()).toBe(0);
 				await panel.getByRole("button", { name: "我已在终端确认处理", exact: true }).click();
 				await panel.waitFor({ state: "hidden" });

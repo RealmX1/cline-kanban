@@ -1,3 +1,4 @@
+import { renameSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -181,6 +182,19 @@ describe("Codex 转录缺失与轮换后的自动补证恢复", { timeout: 60_00
 		});
 		observers.push(observer);
 		const observe = () => observer.observeTaskSessionSummary("workspace", state.summary, () => state.summary);
+		const waitForMetadataRead = async () => {
+			const metadata = await stat(transcriptPath);
+			await vi.waitFor(
+				() =>
+					expect(
+						state.summary.agentConversationPromptSubmissionAcceptance?.verification?.transcriptCursor,
+					).toMatchObject({
+						fileIdentity: `${metadata.dev}:${metadata.ino}`,
+						nextByteOffset: metadata.size,
+					}),
+				{ timeout: 25_000, interval: 50 },
+			);
+		};
 		const exhaustOrdinaryRetries = async () => {
 			for (const elapsedMs of [0, 15_000, 30_000, 60_000]) {
 				state.nowMs += elapsedMs;
@@ -195,6 +209,7 @@ describe("Codex 转录缺失与轮换后的自动补证恢复", { timeout: 60_00
 			acceptedLine,
 			observer,
 			observe,
+			waitForMetadataRead,
 			exhaustOrdinaryRetries,
 			readNativeActivity,
 			onAccepted,
@@ -219,16 +234,9 @@ describe("Codex 转录缺失与轮换后的自动补证恢复", { timeout: 60_00
 		const target = await recoveryFixture(true, true);
 		await target.exhaustOrdinaryRetries();
 		await mkdir(dirname(target.transcriptPath), { recursive: true });
-		await writeFile(target.transcriptPath, target.metadataLine);
-		const metadata = await stat(target.transcriptPath);
-		await vi.waitFor(
-			() =>
-				expect(
-					target.state.summary.agentConversationPromptSubmissionAcceptance?.verification?.transcriptCursor
-						?.fileIdentity,
-				).toBe(`${metadata.dev}:${metadata.ino}`),
-			{ timeout: 25_000, interval: 50 },
-		);
+		await writeFile(`${target.transcriptPath}.replacement`, target.metadataLine);
+		await rename(`${target.transcriptPath}.replacement`, target.transcriptPath);
+		await target.waitForMetadataRead();
 		target.state.nowMs += 10_000;
 		await target.exhaustOrdinaryRetries();
 		await appendFile(target.transcriptPath, target.acceptedLine);
@@ -244,21 +252,14 @@ describe("Codex 转录缺失与轮换后的自动补证恢复", { timeout: 60_00
 		const target = await recoveryFixture(false);
 		await target.exhaustOrdinaryRetries();
 		if (replacement === "rename") {
-			await rename(target.transcriptPath, `${target.transcriptPath}.rotated`);
-			await writeFile(target.transcriptPath, target.metadataLine);
+			// 同一轮事件循环内完成轮换，避免目录监听先看到空文件，随后迟到的写入通知重置重试计数。
+			renameSync(target.transcriptPath, `${target.transcriptPath}.rotated`);
+			writeFileSync(target.transcriptPath, target.metadataLine);
 		} else {
 			await writeFile(`${target.transcriptPath}.replacement`, target.metadataLine);
 			await rename(`${target.transcriptPath}.replacement`, target.transcriptPath);
 		}
-		const metadata = await stat(target.transcriptPath);
-		await vi.waitFor(
-			() =>
-				expect(
-					target.state.summary.agentConversationPromptSubmissionAcceptance?.verification?.transcriptCursor
-						?.fileIdentity,
-				).toBe(`${metadata.dev}:${metadata.ino}`),
-			{ timeout: 25_000, interval: 50 },
-		);
+		await target.waitForMetadataRead();
 		target.state.nowMs += 10_000;
 		await target.exhaustOrdinaryRetries();
 		await appendFile(target.transcriptPath, target.acceptedLine);

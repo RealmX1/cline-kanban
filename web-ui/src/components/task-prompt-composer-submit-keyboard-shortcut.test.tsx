@@ -36,6 +36,7 @@ it("有匹配回调时由编辑器提交，否则交给宿主；图片准备和�
 		return (
 			<div onKeyDown={handleHostKeyDown}>
 				<TaskPromptComposer
+					markdown
 					value="正文"
 					onValueChange={() => {}}
 					onSubmit={composerHandlesSubmit ? submitComposer : undefined}

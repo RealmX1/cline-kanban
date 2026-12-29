@@ -61,6 +61,16 @@
 
 分组纯函数与渲染器保持完全正交（不含范围 × 分组分支）；仅分组偏好按项目范围分别记忆（All projects 默认 `action_grouping`，单项目默认 `task_stage_grouping`，对应键 `ViewingSystemGroupingModeAllProjects` / `ViewingSystemGroupingModeSingleProject`，各自在 sessionStorage 按标签页独立持久化，localStorage 作新标签页默认值，并兼容旧键 `ViewingSystemGroupingMode` 的迁移读入）。
 
+### Interrupted 的原因与历史空闲回收
+
+悬停或聚焦任务卡上的原因标签可以查看本轮详情、发生时刻、退出码和可复制的脱敏错误原文。点击或轻触标签可固定详情，按 Esc 或点击外部关闭。详情里的告警历史按任务展示，可能含其他会话。标签仅解释当前主会话。
+
+旧版在回收已交棒的 PTY 时，可能把 143、129 写成会话出错。统一视图和 CLI 分组只对修复提交 96ac12ecb 之前的旧记录做展示纠偏。主会话同代宽限期回收成功、当前回合有可信交棒和进程待命记录、后续无冲突证据时，显示中性「已回收」，继续按原时间窗、置顶和阶段展示。回收不完整或缺少交棒证据时，保留「回收异常」或「回收待核实」。原始会话、自动评审、Cache warm 和移列判据不变。
+
+资源回收失败与任务执行失败分别判断。已正常交棒的任务如有残留进程，卡片单独提示「回收异常」，保持原来的分组。
+
+常驻摘要只传结构化分类和详情定位信息。展开时通过 `runtime.getTaskInterruptionDetails` 向所属实例按需取证，核对卡片创建时间、当前主会话、进程代次和回合。诊断只用于展示，不能决定分组。原文缺失、过期、无法安全提取、设备不支持或不可达时，保留已知信息，不用其他轮次的错误补齐。
+
 ## 话题库与关系图
 
 全项目、所有历史任务和搁置卡共同参与归组。未启用模型时用中英文分词、词频和直接关系给出本地建议。每张卡最多两个次话题，地图只画一个节点。轮廓表示话题覆盖范围，箭头沿关系主语指向锚点，静音或失效的关系不显示。操作类连线默认关闭。拖动只影响布局。切换筛选和时间窗沿用全库坐标。话题不写回标题、Initiative、阶段或关系账本。
@@ -118,7 +128,7 @@ Backlog 行可勾选，或 Shift / ⌘ / Ctrl 点击，在范围内跨项目、�
 - 单项目 `KanbanBoard` 管线：拖放与列内手动排序、程序化移卡动画、列宽与列折叠偏好、看板 Pinned 横条、Focus View 阶段列表与 `StageHeaderRails`、单项目相邻热键。跨阶段移动、启动、搁置由卡片 hover 动作承担：Start（Backlog→In Progress）、Move to review（In Progress→Review 交还回合）、Move to validation（Review→Validation）、Move back to review（Validation→Review，原本只有拖放能做，与 Move to review 共用同一个按来源列分派的 handler）、结案（Review / Validation→Done）、重新打开（Done→Review）。原来只能拖放的 In Progress→Validation / Done 改为先移到 Review 再操作。
 - 9256f 的同源合成看板：复合 ID `same-repository-sibling:*`、兄弟卡组件、按成员换算拖放、两种合成排序、设备筛选控件、跨设备在途冻结列表。同源分组工具、设备标识、成员整板读取（改作数据源）保留。
 - 阶段批量动作的 UI 与热键：Start all ready backlog（按钮、⌘⇧B、确认框）、Clear done、Done 折叠头上的「重新打开最近结案」（Done 行的卡片动作仍可逐张重新打开）。AI 接口沿用 CLI：`kanban task list --column backlog` + `kanban task start --task-id`、`kanban task delete --column done`。⌘⇧B 不再拦截。
-- git 元数据探测范围不再随范围变化：两种范围都只声明焦点任务（+ 服务端并上的 auto-review 任务），行上的 git 状态走按需轮询。
+- git 元数据探测范围不再随范围变化：两种范围都只声明焦点任务，行上的 git 状态走按需轮询。
 - PDV 旧锚点由新锚点承接（`resolveRetiredVerificationAnchorKeySuccessors`）：`board-column:<id>` → 同名 Stage 分区，Action 分组下没有阶段分区时落到 View 控件（在那里切到 Stage 分组）；`same-repository-merged-board-view-controls` → 项目 / 设备筛选，筛选隐藏时落到 View 控件；`board-task-card:<taskId>` → 任一项目里同号任务的主行。
 
 ## 已知边界与后续

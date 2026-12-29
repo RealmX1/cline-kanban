@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import type { RuntimeProjectSummary } from "@/runtime/types";
+import type { DeviceUsageOverview, RuntimeProjectSummary } from "@/runtime/types";
 import type {
 	PeerInstancePermissionLevel,
 	PeerInstanceReachabilityFailureReasonCode,
@@ -11,6 +11,7 @@ export type PeerKanbanInstanceManagementTab = "overview" | "local" | "peers" | "
 export type PeerPairingWizardRole = "issue" | "pair";
 
 export interface PeerKanbanInstanceManagementFocusTarget {
+	deviceUsageId?: string;
 	peerId?: string | null;
 	expandEndpoints?: boolean;
 	highlightReason?: "permission_upgrade" | "disconnected" | "access_denied" | null;
@@ -114,7 +115,10 @@ export function deriveTopBarPeerStatusSummaryFromProjects(
 	};
 }
 
+export type UsageSnapshot = { overview: DeviceUsageOverview; streamKey: string; received: number };
 export interface PeerKanbanInstanceManagementPanelController {
+	usageSnapshot?: [UsageSnapshot | null, (value: UsageSnapshot | null) => void];
+	streamKey?: string;
 	isOpen: boolean;
 	activeTab: PeerKanbanInstanceManagementTab;
 	focusTarget: PeerKanbanInstanceManagementFocusTarget | null;
@@ -142,6 +146,7 @@ export interface PeerKanbanInstanceManagementPanelController {
 export function usePeerKanbanInstanceManagementPanel(
 	projects: readonly RuntimeProjectSummary[],
 ): PeerKanbanInstanceManagementPanelController {
+	const usageSnapshot = useState<UsageSnapshot | null>(null);
 	const [isOpen, setIsOpenState] = useState(false);
 	const [activeTab, setActiveTab] = useState<PeerKanbanInstanceManagementTab>("peers");
 	const [focusTarget, setFocusTarget] = useState<PeerKanbanInstanceManagementFocusTarget | null>(null);
@@ -204,6 +209,10 @@ export function usePeerKanbanInstanceManagementPanel(
 		isPairingWizardOpen,
 		pairingWizardInitialRole,
 		topBarStatusSummary,
+		usageSnapshot,
+		streamKey: JSON.stringify(
+			topBarStatusSummary.peers.map((p) => [p.persistentKanbanInstanceId, p.grantId, p.reachabilityStatus]),
+		),
 		setIsOpen,
 		setActiveTab,
 		openManagementDialog,

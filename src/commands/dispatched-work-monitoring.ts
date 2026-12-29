@@ -56,7 +56,7 @@ function compactPendingItem(item: PendingItem) {
 		category: item.category,
 		confidence: item.confidence,
 		status: item.status,
-		subject: item.subject.taskId ? { workspaceId: item.subject.workspaceId, taskId: item.subject.taskId } : null,
+		subject: item.subject.workspaceId ? { workspaceId: item.subject.workspaceId, taskId: item.subject.taskId } : null,
 		source: item.source.kind === "rule" ? item.source.ruleId : `patrol:${item.source.patrolRunId}`,
 		detectedAt: new Date(item.detectedAt).toISOString(),
 		earliestSignAt: new Date(item.earliestSignAt).toISOString(),

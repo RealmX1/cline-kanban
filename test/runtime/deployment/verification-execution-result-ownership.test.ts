@@ -144,6 +144,9 @@ describe("执行结果身份与结案门禁", () => {
 		expect(
 			(await readVerificationExecutionAttempt(fixture.attempt.verificationExecutionAttemptId)).cancellationIntent,
 		).not.toBeNull();
-		expect((await readState()).deploymentGroups[0]?.tasks[0]?.checklist[0]?.run).toBeNull();
+		expect((await readState()).deploymentGroups[0]?.tasks[0]).toMatchObject({
+			taskIncarnationCreatedAtEpochMs: 124,
+			checklist: [],
+		});
 	});
 });

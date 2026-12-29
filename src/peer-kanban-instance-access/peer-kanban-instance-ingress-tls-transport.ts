@@ -1,5 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
-import type { IncomingHttpHeaders } from "node:http";
+import {
+	type RequestOptions as HttpRequestOptions,
+	request as httpRequest,
+	type IncomingHttpHeaders,
+	type IncomingMessage,
+} from "node:http";
 import { Agent as HttpsAgent, type RequestOptions as HttpsRequestOptions, request as httpsRequest } from "node:https";
 import { connect as connectTcp, isIP, type Socket } from "node:net";
 import { type Duplex, Readable } from "node:stream";
@@ -262,13 +267,17 @@ function toResponseHeaders(rawHeaders: IncomingHttpHeaders, stripContentEncoding
 	return headers;
 }
 
-async function normalizeFetchRequestBody(body: RequestInit["body"]): Promise<Buffer | null> {
+async function normalizeFetchRequestBody(body: RequestInit["body"]): Promise<Buffer | Readable | null> {
 	if (body === undefined || body === null) return null;
 	if (typeof body === "string") return Buffer.from(body, "utf8");
 	if (Buffer.isBuffer(body)) return body;
 	if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
 	if (body instanceof ArrayBuffer) return Buffer.from(body);
 	if (body instanceof URLSearchParams) return Buffer.from(body.toString(), "utf8");
+	if (body instanceof Readable) return body;
+	if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) {
+		return Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0]);
+	}
 	throw new Error("对端入口出站 TLS 请求暂不支持该请求体类型。");
 }
 
@@ -279,7 +288,7 @@ async function extractPinnedFetchRequestParams(
 	url: URL;
 	method: string;
 	headers: Record<string, string>;
-	bodyBuffer: Buffer | null;
+	bodyPayload: Buffer | Readable | null;
 	signal: AbortSignal | undefined;
 }> {
 	if (urlInput instanceof Request) {
@@ -292,19 +301,19 @@ async function extractPinnedFetchRequestParams(
 			});
 		}
 		const signal = init?.signal ?? urlInput.signal ?? undefined;
-		const bodyBuffer =
+		const bodyPayload =
 			init?.body !== undefined
 				? await normalizeFetchRequestBody(init.body)
 				: urlInput.body !== null && method !== "GET" && method !== "HEAD"
-					? Buffer.from(await urlInput.arrayBuffer())
+					? Readable.fromWeb(urlInput.body as Parameters<typeof Readable.fromWeb>[0])
 					: null;
-		return { url, method, headers: toNodeRequestHeaders(mergedHeaders), bodyBuffer, signal };
+		return { url, method, headers: toNodeRequestHeaders(mergedHeaders), bodyPayload, signal };
 	}
 	const url = urlInput instanceof URL ? urlInput : new URL(urlInput);
 	const method = (init?.method ?? "GET").toUpperCase();
 	const headers = toNodeRequestHeaders(init?.headers);
-	const bodyBuffer = await normalizeFetchRequestBody(init?.body);
-	return { url, method, headers, bodyBuffer, signal: init?.signal ?? undefined };
+	const bodyPayload = await normalizeFetchRequestBody(init?.body);
+	return { url, method, headers, bodyPayload, signal: init?.signal ?? undefined };
 }
 
 function executePinnedHttpsFetch(
@@ -322,17 +331,21 @@ function executePinnedHttpsFetch(
 			return;
 		}
 		void extractPinnedFetchRequestParams(urlInput, init)
-			.then(({ url, method, headers, bodyBuffer, signal }) => {
+			.then(({ url, method, headers, bodyPayload, signal }) => {
 				// 二次检查：防止异步提取请求体微任务期间已中止导致发出孤儿请求且不再收到 abort 事件。
 				if (signal?.aborted) {
+					if (bodyPayload instanceof Readable && !bodyPayload.destroyed) {
+						bodyPayload.destroy();
+					}
 					reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
 					return;
 				}
-				if (bodyBuffer !== null && !("content-length" in headers)) {
-					headers["content-length"] = String(bodyBuffer.length);
+				if (Buffer.isBuffer(bodyPayload) && !("content-length" in headers)) {
+					headers["content-length"] = String(bodyPayload.length);
 				}
 				let settled = false;
 				let activeResponseStream: Readable | null = null;
+				const activeRequestStream: Readable | null = bodyPayload instanceof Readable ? bodyPayload : null;
 				const settleResolve = (response: Response, keepAbortListenerForStream = false) => {
 					if (settled) return;
 					settled = true;
@@ -343,6 +356,9 @@ function executePinnedHttpsFetch(
 					if (settled) return;
 					settled = true;
 					cleanupAbort();
+					if (activeRequestStream && !activeRequestStream.destroyed) {
+						activeRequestStream.destroy();
+					}
 					reject(error);
 				};
 				const requestOptions: HttpsRequestOptions & {
@@ -372,6 +388,14 @@ function executePinnedHttpsFetch(
 					const statusCode = res.statusCode ?? 502;
 					if (options.streamResponseBody) {
 						activeResponseStream = decompressedStream;
+						// 必须绑定原始 IncomingMessage error 事件并桥接到解压流，防止压缩响应断流触发 Node 未捕获异常崩溃。
+						if (decompressedStream !== res) {
+							res.on("error", (resErr) => {
+								if (!decompressedStream.destroyed) decompressedStream.destroy(resErr);
+							});
+						} else {
+							res.on("error", () => undefined);
+						}
 						res.once("close", cleanupAbort);
 						decompressedStream.once("close", cleanupAbort);
 						decompressedStream.once("end", cleanupAbort);
@@ -410,6 +434,9 @@ function executePinnedHttpsFetch(
 				const onAbort = () => {
 					const reason =
 						signal?.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError");
+					if (activeRequestStream && !activeRequestStream.destroyed) {
+						activeRequestStream.destroy(reason);
+					}
 					if (activeResponseStream && !activeResponseStream.destroyed) {
 						activeResponseStream.destroy(reason);
 					}
@@ -422,10 +449,238 @@ function executePinnedHttpsFetch(
 				signal?.addEventListener("abort", onAbort, { once: true });
 
 				req.once("error", settleReject);
-				if (bodyBuffer !== null) req.write(bodyBuffer);
-				req.end();
+				if (bodyPayload instanceof Readable) {
+					bodyPayload.once("error", (streamError) => {
+						req.destroy(streamError);
+						settleReject(streamError);
+					});
+					bodyPayload.pipe(req);
+				} else {
+					if (bodyPayload !== null) req.write(bodyPayload);
+					req.end();
+				}
 			})
 			.catch(reject);
+	});
+}
+
+export interface PeerKanbanInstanceStreamingResponse {
+	status: number;
+	statusText: string;
+	headers: Headers;
+	bodyStream: Readable;
+	abort: () => void;
+}
+
+// 仅限尚未建立连接的错误。此时 POST 没有发到对端，可以改用备用端点。
+export class PeerIngressConnectionError extends Error {}
+
+// 面向大文件交换与浏览器流式代理的专用零缓冲 HTTP/HTTPS 流式请求：
+// - 支持 Readable 请求体直连 req（不把大文件读进内存），同时保留 TLS 证书指纹固定与明文降级硬拦截；
+// - 返回原始 Node Readable 响应流，调用方可直接 pipe 到磁盘或浏览器响应。
+export function executePeerKanbanInstanceStreamingRequest(input: {
+	url: string | URL;
+	method: "GET" | "HEAD" | "POST";
+	headers?: Record<string, string>;
+	body?: Buffer | Readable | null;
+	tlsCertificateSha256Fingerprint?: string | null;
+	signal?: AbortSignal;
+	connectTimeoutMs?: number;
+}): Promise<PeerKanbanInstanceStreamingResponse> {
+	return new Promise<PeerKanbanInstanceStreamingResponse>((resolve, reject) => {
+		const url = input.url instanceof URL ? input.url : new URL(input.url);
+		const pinnedFingerprint = input.tlsCertificateSha256Fingerprint ?? null;
+		if (pinnedFingerprint && url.protocol !== "https:") {
+			if (input.body instanceof Readable && !input.body.destroyed) {
+				input.body.destroy();
+			}
+			reject(new PeerKanbanInstanceInsecureDowngradeRejectedError());
+			return;
+		}
+		if (url.protocol !== "https:" && url.protocol !== "http:") {
+			if (input.body instanceof Readable && !input.body.destroyed) {
+				input.body.destroy();
+			}
+			reject(new Error(`不支持的对端传输协议：${url.protocol}`));
+			return;
+		}
+		const signal = input.signal;
+		if (signal?.aborted) {
+			if (input.body instanceof Readable && !input.body.destroyed) {
+				input.body.destroy();
+			}
+			reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+			return;
+		}
+
+		const headers: Record<string, string> = {};
+		if (input.headers) {
+			for (const [key, value] of Object.entries(input.headers)) {
+				headers[key.toLowerCase()] = value;
+			}
+		}
+		if (Buffer.isBuffer(input.body) && !("content-length" in headers)) {
+			headers["content-length"] = String(input.body.length);
+		}
+
+		let settled = false;
+		let activeResponseStream: Readable | null = null;
+		const activeRequestStream: Readable | null = input.body instanceof Readable ? input.body : null;
+		let connected = false;
+		let connectTimer: NodeJS.Timeout | undefined;
+		const onConnected = () => {
+			connected = true;
+			clearTimeout(connectTimer);
+		};
+
+		const cleanupAbort = () => {
+			clearTimeout(connectTimer);
+			signal?.removeEventListener("abort", onAbort);
+		};
+		const settleReject = (error: unknown) => {
+			if (settled) return;
+			settled = true;
+			cleanupAbort();
+			if (activeRequestStream && !activeRequestStream.destroyed) {
+				activeRequestStream.destroy();
+			}
+			reject(error);
+		};
+
+		const hostname = url.hostname.replace(/^\[|\]$/gu, "");
+		const path = `${url.pathname}${url.search}`;
+		const handleResponse = (res: IncomingMessage) => {
+			onConnected();
+			// 对端可能在请求体传完前已拒收。停止读文件，保留响应流以读取错误详情。
+			if (activeRequestStream && !activeRequestStream.readableEnded) {
+				// 提前拒收后，连接上仍有未发完的 Content-Length，不能交给下一笔请求。
+				req.shouldKeepAlive = false;
+				const socket = req.socket;
+				res.once("close", () => socket?.destroy());
+				activeRequestStream.unpipe(req);
+				activeRequestStream.destroy();
+				if (!req.writableEnded) req.end();
+			}
+			const encodingHeader = (res.headers["content-encoding"] ?? "").toString().trim().toLowerCase();
+			const shouldDecompress = encodingHeader === "gzip" || encodingHeader === "br" || encodingHeader === "deflate";
+			const bodyStream: Readable =
+				encodingHeader === "gzip"
+					? res.pipe(createGunzip())
+					: encodingHeader === "br"
+						? res.pipe(createBrotliDecompress())
+						: encodingHeader === "deflate"
+							? res.pipe(createInflate())
+							: res;
+			activeResponseStream = bodyStream;
+			// Node.js pipe 不会转发源流 error：必须立刻在原始 IncomingMessage 绑 error 监听，防止断流导致进程崩溃。
+			if (bodyStream !== res) {
+				res.on("error", (resErr) => {
+					if (!bodyStream.destroyed) bodyStream.destroy(resErr);
+				});
+			}
+			// 保护 resolve → 调用方挂监听的微任务空窗期：捕获极早错误并在调用方挂载首个 error 监听时重放，不吞错也不崩溃。
+			let earlyStreamError: Error | null = null;
+			const earlyBodyStreamErrorGuard = (err: Error) => {
+				earlyStreamError = err;
+			};
+			const onNewBodyStreamListener = (eventName: string | symbol) => {
+				if (eventName !== "error") return;
+				bodyStream.off("newListener", onNewBodyStreamListener);
+				bodyStream.off("error", earlyBodyStreamErrorGuard);
+				if (earlyStreamError) {
+					const replayed = earlyStreamError;
+					earlyStreamError = null;
+					queueMicrotask(() => bodyStream.emit("error", replayed));
+				}
+			};
+			bodyStream.on("error", earlyBodyStreamErrorGuard);
+			bodyStream.on("newListener", onNewBodyStreamListener);
+			res.once("close", cleanupAbort);
+			bodyStream.once("close", cleanupAbort);
+			bodyStream.once("end", cleanupAbort);
+			if (settled) {
+				bodyStream.destroy();
+				return;
+			}
+			settled = true;
+			resolve({
+				status: res.statusCode ?? 502,
+				statusText: res.statusMessage ?? "",
+				headers: toResponseHeaders(res.headers, shouldDecompress),
+				bodyStream,
+				abort: () => {
+					cleanupAbort();
+					if (activeRequestStream && !activeRequestStream.destroyed) activeRequestStream.destroy();
+					if (!bodyStream.destroyed) bodyStream.destroy();
+					if (!req.destroyed) req.destroy();
+				},
+			});
+		};
+
+		const req =
+			url.protocol === "https:"
+				? httpsRequest(
+						{
+							protocol: "https:",
+							hostname,
+							port: url.port ? Number(url.port) : 443,
+							path,
+							method: input.method,
+							headers,
+							...(pinnedFingerprint
+								? { agent: getPinnedPeerIngressHttpsAgent(pinnedFingerprint), abortSignal: signal }
+								: {}),
+						} as HttpsRequestOptions & { abortSignal?: AbortSignal },
+						handleResponse,
+					)
+				: httpRequest(
+						{
+							protocol: "http:",
+							hostname,
+							port: url.port ? Number(url.port) : 80,
+							path,
+							method: input.method,
+							headers,
+						} satisfies HttpRequestOptions,
+						handleResponse,
+					);
+
+		const onAbort = () => {
+			const reason = signal?.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError");
+			if (activeRequestStream && !activeRequestStream.destroyed) {
+				activeRequestStream.destroy(reason);
+			}
+			if (activeResponseStream && !activeResponseStream.destroyed) {
+				activeResponseStream.destroy(reason);
+			}
+			req.destroy(reason);
+			settleReject(reason);
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+
+		if (input.connectTimeoutMs) {
+			connectTimer = setTimeout(() => {
+				req.destroy(new Error("对端文件传输连接超时。"));
+			}, input.connectTimeoutMs);
+			connectTimer.unref();
+		}
+		req.once("socket", (socket) => {
+			if (socket.connecting) socket.once(url.protocol === "https:" ? "secureConnect" : "connect", onConnected);
+			else onConnected();
+		});
+		req.once("error", (error) => {
+			settleReject(connected ? error : new PeerIngressConnectionError(error.message, { cause: error }));
+		});
+		if (input.body instanceof Readable) {
+			input.body.once("error", (streamError) => {
+				req.destroy(streamError);
+				settleReject(streamError);
+			});
+			input.body.pipe(req);
+		} else {
+			if (Buffer.isBuffer(input.body)) req.write(input.body);
+			req.end();
+		}
 	});
 }
 

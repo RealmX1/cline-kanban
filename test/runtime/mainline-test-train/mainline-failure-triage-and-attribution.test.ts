@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { writeDeployImpactDeclaration } from "../../../src/cross-device-sync/deploy-impact";
 import { DEPLOY_IMPACT_NOTES_REF } from "../../../src/cross-device-sync/notes";
 import {
@@ -362,6 +362,58 @@ describe("mainline-failure-triage-and-attribution (Monitor AI Workstream 4)", ()
 		});
 		expect(failedRun.outcome).toBe("failed");
 		if (failedRun.outcome !== "failed" || !failedRun.isolatedWorktreePath) return;
+
+		// 用隔离的 npm 记录默认探针实际收到的归属。手工复核历史记录不沿用列车身份。
+		const bin = fixture.fixtureRootDirectoryPath;
+		const probes = join(bin, "probes");
+		writeFileSync(
+			join(bin, "npm"),
+			'#!/bin/sh\necho "$2 $KANBAN_OBSERVED_TRAIN_ID/$KANBAN_TEST_STAGE" >> "$PROBE_LOG"\n',
+			{ mode: 0o755 },
+		);
+		vi.stubEnv("PATH", bin + ":" + process.env.PATH);
+		vi.stubEnv("PROBE_LOG", probes);
+		vi.stubEnv("KANBAN_OBSERVED_TRAIN_ID", "inherited");
+		vi.stubEnv("KANBAN_TEST_STAGE", "root-tests");
+		try {
+			const params = {
+				repositoryPath: root,
+				isolatedWorktreePath: failedRun.isolatedWorktreePath,
+				stateRootDirectory: stateRoot,
+				runRecord: failedRun.runRecord,
+			};
+			const observedTrainId = failedRun.runRecord.runId;
+			await triageAndAttributeMainlineFailure({
+				...params,
+				observedTrainId,
+				runRecord: {
+					...params.runRecord,
+					failingTestFiles: ["test/sample.test.ts", "web-ui/sample.test.ts"],
+				},
+			});
+			await triageAndAttributeMainlineFailure({
+				...params,
+				observedTrainId,
+				runRecord: {
+					...params.runRecord,
+					failingTestFiles: [],
+					stages: params.runRecord.stages.map((s) => ({ ...s, stage: "typecheck" as const })),
+				},
+			});
+			await triageAndAttributeMainlineFailure(params);
+			const id = observedTrainId + "/triage";
+			expect(readFileSync(probes, "utf8").trim().split("\n")).toEqual([
+				"test:guarded " + id,
+				"test:guarded " + id,
+				"web:test " + id,
+				"web:test " + id,
+				"typecheck " + id,
+				"test:guarded /",
+				"test:guarded /",
+			]);
+		} finally {
+			vi.unstubAllEnvs();
+		}
 
 		// 1. 端到端活跃非 Stop 深层回归 → 生成 task message 回派
 		const activeDispatch = await triageAndAttributeMainlineFailure({

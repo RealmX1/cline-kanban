@@ -83,6 +83,49 @@ it("只合并当前工作区、代次和原生身份仍匹配的已核验台账�
 		excerpt: expect.stringContaining("D-test@1"),
 	});
 	expect((await run("local", "有效")).hits).toEqual([]);
+	const secondary = { ...card, id: "def34" };
+	const otherSession = {
+		...session,
+		taskId: secondary.id,
+		agentNativeConversationSessionIdentity: {
+			...session.agentNativeConversationSessionIdentity,
+			nativeSessionId: "native2",
+		},
+	};
+	const second = {
+		...u,
+		utteranceId: "u2",
+		messageId: "m2",
+		nativeSessionId: "native2",
+		kanbanTask: { ...u.kanbanTask, taskId: secondary.id, conversationSessionId: secondary.id },
+	};
+	const filtered = async (taskId: string, mode: "only" | "exclude") => {
+		store.read.mockResolvedValueOnce({
+			records: [
+				{
+					...record,
+					quotes: [
+						...record.quotes,
+						{ source: "utterance_index", quoteText: second.text, utteranceId: second.utteranceId },
+					],
+				},
+			],
+			unreadableLineCount: 0,
+		});
+		store.utterances.mockResolvedValueOnce({ utterances: [u, second], unreadableLineCount: 0 });
+		return mergeWorkspaceDecisions(
+			"local",
+			[card, secondary],
+			{ abc12: session, def34: otherSession },
+			{ query: "全局样式", taskFilter: { taskId, mode }, includeToolOutput: false, limit: 5 },
+			{ cards: 1, sessions: 1, indexed: 1, hits: [], gaps: [] },
+		);
+	};
+	expect((await filtered(card.id, "only")).hits[0]?.taskId).toBe(card.id);
+	expect((await filtered(secondary.id, "exclude")).hits[0]?.taskId).toBe(card.id);
+	expect((await filtered(card.id, "exclude")).hits).toEqual([]);
+	secondary.createdAt = 2;
+	expect((await filtered(card.id, "only")).hits).toEqual([]);
 	store.read.mockResolvedValueOnce({ records: [record, { ...record, decisionId: "D-pair" }], unreadableLineCount: 0 });
 	const decisions = (await run("local")).hits;
 	expect(decisions.map((hit) => hit.excerpt).sort()).toEqual([

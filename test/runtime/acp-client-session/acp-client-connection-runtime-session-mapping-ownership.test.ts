@@ -26,10 +26,14 @@ function deferredResponse() {
 	return { promise, resolve, reject };
 }
 
-function prepareConnection() {
+function prepareConnection(spawnError?: Error) {
 	const loadResponse = deferredResponse();
 	const loadStarted = deferredResponse();
-	const child = Object.assign(new EventEmitter(), { stderr: new PassThrough(), kill: vi.fn() });
+	const child = Object.assign(new EventEmitter(), {
+		stderr: new PassThrough(),
+		kill: vi.fn(),
+		pid: spawnError ? undefined : 0,
+	});
 	const connection = {
 		close: vi.fn(),
 		agent: {
@@ -44,7 +48,10 @@ function prepareConnection() {
 		},
 	};
 	let handlers!: AcpClientHandlers;
-	connectionMocks.spawn.mockReturnValueOnce(child);
+	connectionMocks.spawn.mockImplementationOnce(() => {
+		queueMicrotask(() => (spawnError ? child.emit("error", spawnError) : child.emit("spawn")));
+		return child;
+	});
 	connectionMocks.connect.mockImplementationOnce((_stream: unknown, callbacks: AcpClientHandlers) => {
 		handlers = callbacks;
 		return connection;
@@ -54,6 +61,7 @@ function prepareConnection() {
 
 function createRuntime() {
 	const onSessionUpdate = vi.fn();
+	const onConnectionClosed = vi.fn();
 	const onPermissionRequest = vi.fn<AcpConnectionRuntimeHandlers["onPermissionRequest"]>(async () => ({
 		outcome: { outcome: "cancelled" as const },
 	}));
@@ -64,9 +72,9 @@ function createRuntime() {
 		onSessionUpdate,
 		onPermissionRequest,
 		onElicitationRequest,
-		onConnectionClosed: vi.fn(),
+		onConnectionClosed,
 	});
-	return { runtime, onSessionUpdate, onPermissionRequest, onElicitationRequest };
+	return { runtime, onSessionUpdate, onPermissionRequest, onElicitationRequest, onConnectionClosed };
 }
 
 const resumeInput = {
@@ -85,6 +93,35 @@ const notification: AcpSessionNotification = {
 beforeEach(() => vi.clearAllMocks());
 
 describe("ACP 原生会话映射的连接所有权", () => {
+	it("预检后启动失败时保留系统错误，不发握手并清理连接", async () => {
+		const { runtime } = createRuntime();
+		const failed = prepareConnection(new Error("spawn omp ENOENT"));
+		await expect(runtime.startTaskConnection({ ...resumeInput, taskId: "missing" })).rejects.toThrow(
+			"spawn omp ENOENT",
+		);
+		expect(failed.connection.agent.request).not.toHaveBeenCalled();
+		expect(failed.connection.close).toHaveBeenCalledOnce();
+		expect(runtime.getConnection("missing")).toBeNull();
+	});
+
+	it("启动后进程错误进入诊断，实际退出时才删除连接", async () => {
+		const { runtime, onConnectionClosed } = createRuntime();
+		const pending = prepareConnection();
+		pending.loadResponse.resolve({});
+		const connection = await runtime.startTaskConnection({ ...resumeInput, taskId: "live" });
+		pending.child.emit("error", new Error("kill EPERM"));
+		expect(runtime.getConnection("live")).toBe(connection);
+		expect(onConnectionClosed).not.toHaveBeenCalled();
+		pending.child.emit("exit", 1, null);
+		expect(onConnectionClosed).toHaveBeenCalledWith(
+			"live",
+			expect.objectContaining({
+				stderrDiagnostics: expect.stringContaining("kill EPERM"),
+			}),
+		);
+		expect(runtime.getConnection("live")).toBeNull();
+	});
+
 	it("相同原生 ID 的重播各归本任务；旧 load 失败不移除新连接的映射", async () => {
 		const { runtime, onSessionUpdate, onPermissionRequest, onElicitationRequest } = createRuntime();
 		const older = prepareConnection();

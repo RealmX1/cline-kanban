@@ -5,6 +5,7 @@ import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban
 import {
 	type EvidenceQuery,
 	type EvidenceResult,
+	matchesTaskFilter,
 	type TaskEvidenceSearch,
 	type WorkspaceEvidence,
 	workspaceEvidenceSchema,
@@ -20,6 +21,7 @@ import {
 import { readPeerKanbanInstanceProjectCatalog } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
 import { hitRelevance } from "./task-evidence-index";
 import { createDecisionReader } from "./workspace-decision-evidence";
+import type { EvidenceSearchContext } from "./workspace-evidence-search";
 
 type Project = Pick<RuntimeProjectSummary, "id" | "name" | "gitRemoteOriginUrl">;
 type Search = (
@@ -27,7 +29,7 @@ type Search = (
 	query: EvidenceQuery,
 	deadline?: number,
 	signal?: AbortSignal,
-	readDecisions?: ReturnType<typeof createDecisionReader>,
+	context?: EvidenceSearchContext,
 ) => Promise<WorkspaceEvidence>;
 interface Member {
 	project: Project;
@@ -36,6 +38,7 @@ interface Member {
 	search: Search | null;
 	reason?: string;
 }
+class InvalidPeerEvidence extends Error {}
 
 export function selectEvidenceMembers<T extends Pick<Member, "project" | "instance">>(
 	members: T[],
@@ -63,6 +66,23 @@ export async function searchTaskEvidence(
 	const deadline = Date.now() + 90_000;
 	const gaps: string[] = [];
 	const members: Member[] = local.map((project) => ({ project, device: "本机", instance: "local", search }));
+	const query: EvidenceQuery = {
+		query: input.query,
+		includeToolOutput: input.includeToolOutput,
+		limit: input.limit,
+		...(input.taskFilter ? { taskFilter: input.taskFilter } : {}),
+	};
+	const context = {
+		readDecisions: createDecisionReader(),
+		retain: Boolean(input.workspaceId && !input.taskFilter && !input.includeToolOutput),
+	};
+	// 已登记的本机锚点必在最终范围内。与设备探测同时启动，仍在下方占用一个并发槽。
+	const anchor = members.find((m) => m.project.id === input.workspaceId);
+	const localResult = anchor
+		? Promise.resolve()
+				.then(() => search(anchor.project.id, query, deadline, signal, context))
+				.catch(() => null)
+		: null;
 	const peers = await listPairedPeerKanbanInstanceRecordsWithAccessToken().catch(() => {
 		gaps.push("配对设备目录不可读");
 		return [];
@@ -81,6 +101,7 @@ export async function searchTaskEvidence(
 			if (!catalog || catalog.reachability.status === "access_denied") return;
 			const access = catalog.owningInstanceAdvertisedAccess;
 			const supported = current && access?.peerProtocolVersionCompatible && access.supportsTaskEvidenceSearch;
+			const canFilter = !query.taskFilter || access?.supportsTaskEvidenceFilter === true;
 			for (const project of catalog.projects) {
 				const qualified = parsePeerKanbanInstanceQualifiedWorkspaceId(project.id);
 				if (!qualified || qualified.persistentKanbanInstanceId !== peer.persistentKanbanInstanceId) continue;
@@ -88,21 +109,30 @@ export async function searchTaskEvidence(
 					project,
 					device: catalog.peer.displayName,
 					instance: qualified.persistentKanbanInstanceId,
-					reason: !current ? "设备离线，不使用旧命中" : "对端未声明会话检索能力或协议不兼容",
-					search: supported
-						? async (_, query) => {
-								const client = createPeerKanbanInstanceIngressTrpcClient(
-									buildOutboundEndpointFromPairedPeerRecord(peer),
-									{
-										workspaceId: qualified.workspaceId,
-										requestTimeoutMs: Math.max(1, Math.min(deadline - Date.now(), 55000)),
-									},
-								);
-								return workspaceEvidenceSchema.parse(
-									await client.runtime.searchWorkspaceEvidence.mutate(query, { signal }),
-								);
-							}
-						: null,
+					reason: !current
+						? "设备离线，不使用旧命中"
+						: supported && !canFilter
+							? "对端不支持卡号筛选，未发送查询"
+							: "对端未声明会话检索能力或协议不兼容",
+					search:
+						supported && canFilter
+							? async (_, query) => {
+									const client = createPeerKanbanInstanceIngressTrpcClient(
+										buildOutboundEndpointFromPairedPeerRecord(peer),
+										{
+											workspaceId: qualified.workspaceId,
+											requestTimeoutMs: Math.max(1, Math.min(deadline - Date.now(), 55000)),
+										},
+									);
+									const raw = await client.runtime.searchWorkspaceEvidence.mutate(query, { signal });
+									signal?.throwIfAborted();
+									const response = workspaceEvidenceSchema.safeParse(raw);
+									if (!response.success) throw new InvalidPeerEvidence("对端检索结果格式不兼容");
+									if (response.data.hits.some((h) => !matchesTaskFilter(h.taskId, query.taskFilter)))
+										throw new InvalidPeerEvidence("对端检索结果与卡号筛选不符");
+									return response.data;
+								}
+							: null,
 				});
 			}
 		}),
@@ -133,8 +163,6 @@ export async function searchTaskEvidence(
 	const targets = [...selected];
 	if (!targets.length) gaps.push("没有可检索的项目，请检查项目登记与设备连接");
 	const limit = pLimit(4);
-	const readDecisions = createDecisionReader();
-	const query = { query: input.query, includeToolOutput: input.includeToolOutput, limit: input.limit };
 	const results = await Promise.all(
 		targets.map((member) =>
 			limit(async () => {
@@ -142,18 +170,24 @@ export async function searchTaskEvidence(
 				const workspaceId = member.project.id;
 				let reason = member.reason;
 				let result: WorkspaceEvidence | undefined;
-				if (Date.now() >= deadline) reason = "查询超时，未覆盖此项目";
+				if (member === anchor && localResult) {
+					result = (await localResult) ?? undefined;
+					if (!result) reason = "本地项目读取失败";
+				} else if (Date.now() >= deadline) reason = "查询超时，未覆盖此项目";
 				else if (member.search) {
 					try {
-						result = await member.search(workspaceId, query, deadline, signal, readDecisions);
+						result = await member.search(workspaceId, query, deadline, signal, context);
 					} catch (error) {
 						signal?.throwIfAborted();
 						reason =
 							member.instance === "local"
 								? "本地项目读取失败"
-								: classifyPeerKanbanInstanceIngressRequestFailure(error).reasonCode;
+								: error instanceof InvalidPeerEvidence
+									? error.message
+									: classifyPeerKanbanInstanceIngressRequestFailure(error).reasonCode;
 					}
 				}
+				signal?.throwIfAborted();
 				const { hits, ...coverage } = result ?? {
 					hits: [],
 					cards: 0,
@@ -188,6 +222,7 @@ export async function searchTaskEvidence(
 	return {
 		scope: input.allProjects ? "all_projects" : input.workspaceIds ? "selected_projects" : "same_repository",
 		includeToolOutput: query.includeToolOutput,
+		...(query.taskFilter ? { taskFilter: query.taskFilter } : {}),
 		gaps: [...new Set(gaps)],
 		coverage,
 		coverageStatus: !coverage.some((c) => c.searched) ? "unavailable" : incomplete ? "partial" : "complete",

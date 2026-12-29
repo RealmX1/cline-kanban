@@ -304,7 +304,7 @@ export function ConversationDock({
 		>
 			<DismissableLayer
 				role={wide ? "complementary" : "dialog"}
-				aria-label="助理对话"
+				aria-label="全局 Agent 对话"
 				aria-modal={modal || undefined}
 				id="cockpit-chat"
 				onEscapeKeyDown={(e) => {
@@ -352,6 +352,7 @@ export function ConversationDock({
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 					{(started || wide || open) && (
 						<CockpitConversation
+							panelVisible={wide || modal}
 							subject={view.online ? subjectOf(view.selected, part) : null}
 							restoreInputId={restoreInputId}
 							renderReference={(reference) => (

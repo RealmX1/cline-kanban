@@ -23,7 +23,6 @@ import {
 	useRef,
 	useState,
 } from "react";
-
 import { AntigravityInlineSlashSkillHintBanner } from "@/components/antigravity-inline-slash-skill-hint-banner";
 import {
 	type ActiveAgentConversationComposerToken,
@@ -46,8 +45,10 @@ import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useAgentPromptPseudoHtmlBlockInsertion } from "@/hooks/use-agent-prompt-pseudo-html-block-insertion";
+import type { TaskMessageDraftTarget } from "@/hooks/use-task-message-draft";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeAgentId, RuntimeTaskSessionMode } from "@/runtime/types";
+import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session";
 import type { TaskImage } from "@/types";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import {
@@ -56,6 +57,8 @@ import {
 } from "@/utils/keyboard-focus-handoff-to-agent-entry";
 import { isMacPlatform } from "@/utils/platform";
 import { useDebouncedEffect } from "@/utils/react-use";
+import { VoiceInput } from "@/voice/input";
+import { keyboardEdit } from "@/voice/source";
 
 const AGENT_CONVERSATION_CHAT_COMPOSER_MAX_HEIGHT = 160;
 const AGENT_CONVERSATION_CHAT_COMPOSER_COMPLETION_DEBOUNCE_MS = 120;
@@ -84,7 +87,13 @@ export function AgentConversationChatComposer({
 	targetAgentId = null,
 	canEdit = canSend,
 	onSendAfterAgentTurn,
+	originalLength,
+	voiceTarget,
+	onVoiceChange,
 }: {
+	voiceTarget?: TaskMessageDraftTarget | null;
+	originalLength?: number;
+	onVoiceChange?: (value: string, original?: string, typed?: boolean) => void;
 	taskId: string;
 	// 递增即表示「请把键盘焦点接过去」。key 不变就不重跑，所以不会重复抢焦；
 	// 请求到达时输入框可能还禁用着（`canSend` 尚未翻 true），此时请求保持挂起、待其可用再兑现。
@@ -476,7 +485,9 @@ export function AgentConversationChatComposer({
 					onSelect={(event) => blockInsertion.rememberSelection(event.currentTarget)}
 					value={draft}
 					onChange={(event) => {
-						onDraftChange(event.target.value);
+						if (voiceTarget && onVoiceChange)
+							onVoiceChange(event.target.value, undefined, keyboardEdit(event.nativeEvent));
+						else onDraftChange(event.target.value);
 						setCursorIndex(event.target.selectionStart ?? event.target.value.length);
 					}}
 					onPaste={handlePaste}
@@ -532,6 +543,19 @@ export function AgentConversationChatComposer({
 					</>
 				) : null}
 			</div>
+			{voiceTarget && onVoiceChange && (
+				<VoiceInput
+					value={draft}
+					originalLength={originalLength}
+					workspaceId={voiceTarget.workspaceId}
+					taskId={voiceTarget.taskId}
+					purpose="task_message"
+					target={serializeTaskMessageDraftKey(voiceTarget)}
+					textarea={textareaRef}
+					onChange={onVoiceChange}
+					disabled={!canEdit}
+				/>
+			)}
 			<div className="mt-2 flex min-w-0 items-center gap-2">
 				<div className="ml-auto flex shrink-0 items-center gap-2">
 					<Button

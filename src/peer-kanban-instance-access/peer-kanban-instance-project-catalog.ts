@@ -223,9 +223,12 @@ export async function readPeerKanbanInstanceProjectCatalog(
 				? {
 						grantedPermissionLevel: handshakeResponse.grantedPermissionLevel,
 						supportsTaskVisualizationRead: handshakeResponse.supportsTaskVisualizationRead,
+						supportsTaskInterruptionDetails: handshakeResponse.supportsTaskInterruptionDetails,
 						supportsTaskEvidenceSearch: handshakeResponse.supportsTaskEvidenceSearch,
+						supportsTaskEvidenceFilter: handshakeResponse.supportsTaskEvidenceFilter,
 						acceptsNewTasksFromPeerInstances: handshakeResponse.acceptsNewTasksFromPeerInstances,
 						releasesTasksToPeerInstances: handshakeResponse.releasesTasksToPeerInstances,
+						acceptsPeerFileTransfers: handshakeResponse.acceptsPeerFileTransfers,
 						peerProtocolVersionCompatible:
 							resolvePeerKanbanInstanceCompatibility(handshakeResponse) === "compatible",
 						...(handshakeResponse.defaultAgentId !== undefined

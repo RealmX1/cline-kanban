@@ -42,6 +42,7 @@ export type ChairReceipt = z.infer<typeof receipt>;
 export type Reading = { kind: "issue" | "revise" | "withdraw"; quote: string } | { kind: "clarify" | "unrelated" };
 interface InputProjection {
 	id: string;
+	selectionId?: string;
 	expected: string | null;
 	reference?: string;
 	result: string;

@@ -19,9 +19,19 @@ export async function measureEvidenceSearch(
 			verificationRun: input.verificationRun === true,
 			scope: input.allProjects ? "all_projects" : input.workspaceIds ? "selected_projects" : "same_repository",
 			includeToolOutput: input.includeToolOutput,
+			taskFilterMode: input.taskFilter?.mode ?? "none",
 			durationMs: Math.round(performance.now() - started),
 			outcome: signal?.aborted ? "cancelled" : (result?.coverageStatus ?? "failed"),
 			projectsSearched: result?.coverage.filter((c) => c.searched).length,
+			projectsUnavailable: result?.coverage.filter((c) => !c.searched).length,
+			sessions: result?.coverage.reduce((sum, c) => sum + c.sessions, 0),
+			indexed: result?.coverage.reduce((sum, c) => sum + c.indexed, 0),
+			reusedSessions: result?.coverage.some((c) => c.searched && c.sessions > 0 && c.reusedSessions === undefined)
+				? null
+				: result?.coverage.reduce((sum, c) => sum + (c.reusedSessions ?? 0), 0),
+			pendingSessions: result?.coverage.some((c) => c.searched && c.sessions > 0 && c.pendingSessions === undefined)
+				? null
+				: result?.coverage.reduce((sum, c) => sum + (c.pendingSessions ?? 0), 0),
 			hits: result?.hits.length,
 			exactHits: result?.hits.filter((hit) => hit.exact).length,
 			excerptCharacters: result?.hits.reduce((total, hit) => total + hit.excerpt.length, 0),

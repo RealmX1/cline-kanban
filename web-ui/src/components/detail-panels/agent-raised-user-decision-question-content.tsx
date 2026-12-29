@@ -65,3 +65,45 @@ export function AgentRaisedUserDecisionOptionPreview({ previewText }: { previewT
 		</figure>
 	);
 }
+
+export function RecordedQuestionOptions({
+	question,
+	selectedIds,
+	selectedLabels,
+}: {
+	question: RuntimeAgentRaisedDecisionQuestion;
+	selectedIds?: string[];
+	selectedLabels?: string[];
+}) {
+	if (!question.options.length) return null;
+	return (
+		<ul className="space-y-1.5">
+			{question.options.map((option) => {
+				const labelMatches = selectedLabels?.includes(option.label);
+				const ambiguous = labelMatches && question.options.filter((o) => o.label === option.label).length > 1;
+				const selected = selectedIds?.includes(option.optionId) ?? (labelMatches && !ambiguous);
+				return (
+					<li key={option.optionId} className="flex items-start gap-2 rounded-md bg-surface-1 p-2">
+						{selectedIds || selectedLabels ? (
+							<span
+								className={
+									selected
+										? "shrink-0 text-xs font-medium text-accent-2"
+										: "shrink-0 text-xs text-text-tertiary"
+								}
+							>
+								{selected ? "已选" : ambiguous ? "同名" : "未选"}
+							</span>
+						) : null}
+						<div className="min-w-0 flex-1">
+							<AgentRaisedUserDecisionOptionText option={option} />
+							{option.previewText ? (
+								<AgentRaisedUserDecisionOptionPreview previewText={option.previewText} />
+							) : null}
+						</div>
+					</li>
+				);
+			})}
+		</ul>
+	);
+}

@@ -182,6 +182,7 @@ function synthesizePendingPeerProjectSummary(
 			grantedPermissionLevel: null,
 			acceptsNewTasksFromPeerInstances: null,
 			releasesTasksToPeerInstances: null,
+			acceptsPeerFileTransfers: null,
 			peerProtocolVersionCompatible: null,
 		},
 	};

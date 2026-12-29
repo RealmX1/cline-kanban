@@ -9,6 +9,7 @@ export type TaskWorkbenchModule =
 	| "task_sessions"
 	| "prompt_tools"
 	| "task_files"
+	| "file_exchange"
 	| "exploration_map"
 	| "task_visualizations";
 export type TaskWorkbenchModuleSlots = readonly [TaskWorkbenchModule, TaskWorkbenchModule];
@@ -19,6 +20,7 @@ export const TASK_WORKBENCH_MODULE_LABELS: Record<TaskWorkbenchModule, string> =
 	task_sessions: "Sessions",
 	prompt_tools: "Prompts",
 	task_files: "任务文件",
+	file_exchange: "文件交换",
 	exploration_map: "探索地图",
 	task_visualizations: "可视化",
 };

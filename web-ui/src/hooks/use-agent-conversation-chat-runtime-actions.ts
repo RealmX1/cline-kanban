@@ -18,6 +18,7 @@ export interface AgentConversationChatActionResult {
 
 export interface SendAgentConversationChatMessageOptions {
 	deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
+	manualGitAction?: "commit" | "pr";
 	mode?: RuntimeTaskSessionMode;
 	images?: RuntimeTaskImage[];
 }
@@ -58,6 +59,7 @@ function describeTaskChatMessageForRetryIdentity(
 		text,
 		mode: options?.mode ?? null,
 		deliveryOrigin: options?.deliveryOrigin ?? null,
+		manualGitAction: options?.manualGitAction ?? null,
 		// 图片正文可能很大，只取能区分不同图片的摘要。
 		images: (options?.images ?? []).map((image) => [
 			image.mimeType,
@@ -99,6 +101,7 @@ export function useAgentConversationChatRuntimeActions({
 					text,
 					deliveryRequestId,
 					...(options?.deliveryOrigin ? { deliveryOrigin: options.deliveryOrigin } : {}),
+					...(options?.manualGitAction ? { manualGitAction: options.manualGitAction } : {}),
 					...(options?.images && options.images.length > 0 ? { images: options.images } : {}),
 					...(options?.mode ? { mode: options.mode } : {}),
 				});

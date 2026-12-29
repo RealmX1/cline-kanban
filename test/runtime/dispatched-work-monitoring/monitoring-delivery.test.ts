@@ -268,8 +268,7 @@ const card: PatrolCard = {
 	progress: "进行中",
 	gitAhead: 1,
 };
-const report = (runId: string, conclusion: string) =>
-	JSON.stringify({ runId, results: [{ card: patrolCardKey(card), conclusion }] });
+const report = (runId: string, conclusion: string) => JSON.stringify({ runId, results: [{ card: "1", conclusion }] });
 const observe = (at: number) => buildObservation({ observedAt: at, tasks: [child] });
 it("单飞、每小时不变也巡，拒绝迟到报告，保留未决项，连续失败告警并恢复", async () => {
 	const warn = vi.fn();
@@ -290,9 +289,13 @@ it("单飞、每小时不变也巡，拒绝迟到报告，保留未决项，连�
 	await patrol.tick(observe(NOW + HOUR - 1), []);
 	expect(run).toHaveBeenCalledTimes(1);
 	for (const i of [1, 2]) await patrol.tick(observe(NOW + i * HOUR), []);
-	expect(patrol.findings(observe(NOW + 2 * HOUR))[0]).toMatchObject({ facts: { timeouts: 1, streak: 2 } });
+	expect(patrol.findings(observe(NOW + 2 * HOUR))[0]).toMatchObject({
+		facts: { timeouts: 1, streak: 2, lastFailure: "wrong_run" },
+	});
 	await patrol.tick(observe(NOW + 3 * HOUR), []);
-	expect(run.mock.calls[3]?.[0]).toContain('"conclusion":"waiting"');
+	expect(run.mock.calls[3]?.[0]).toContain('"card":"1","conclusion":"waiting"');
+	expect(run.mock.calls[3]?.[0]).not.toContain(patrolCardKey(card));
+	expect(JSON.parse(readFileSync(join(tmp.path, "patrol.json"), "utf8"))).not.toHaveProperty("lastFailure");
 	expect(patrol.findings(observe(NOW + 3 * HOUR))).toMatchObject([{ facts: { variant: "watch_lost" } }]);
 	expect(warn).not.toHaveBeenCalled();
 	await patrol.stop();
@@ -301,8 +304,8 @@ it("按卡去除敏感文本，原件、报告和观察窗写前再扫，拒绝�
 	const leak = "每周剩余额度 92%";
 	expect(patrolMaterial({ ...card, progress: leak })).not.toHaveProperty("assistant");
 	const id = randomUUID();
-	expect(validateReport(report(randomUUID(), "done"), id, [patrolCardKey(card)])).toBeNull();
-	expect(validateReport(report(id, "done"), id, ["other"])).toBeNull();
+	expect(validateReport(report(randomUUID(), "done"), id, [patrolCardKey(card)])).toEqual({ failure: "wrong_run" });
+	expect(validateReport(report(id, "done"), id, [])).toEqual({ failure: "unknown_card" });
 	for (const value of [leak, "usage: 3", "tokens left 5", "配额", "usedPercent", "可用量"])
 		expect(safeForMonitoring(value)).toBe(false);
 	await expect(saveMonitorState(tmp.path, "bad.json", { unsafe: leak })).rejects.toThrow();
@@ -501,7 +504,7 @@ it("巡查区分新证据、同次重复、离场和短暂断网，恢复后再�
 		const runId = prompt.match(/"runId":"([^"]+)"/u)?.[1];
 		return {
 			status: "ok" as const,
-			raw: JSON.stringify({ runId, results: cards.map((c) => ({ card: patrolCardKey(c), conclusion: "blocked" })) }),
+			raw: JSON.stringify({ runId, results: cards.map((_, i) => ({ card: String(i + 1), conclusion: "blocked" })) }),
 		};
 	});
 	const deps = {
@@ -556,7 +559,7 @@ it("本机没有卡仍能查配对实例，一轮可检查超过 24 张等待卡
 		const runId = prompt.match(/"runId":"([^"]+)"/u)?.[1];
 		return {
 			status: "ok" as const,
-			raw: JSON.stringify({ runId, results: cards.map((c) => ({ card: patrolCardKey(c), conclusion: "done" })) }),
+			raw: JSON.stringify({ runId, results: cards.map((_, i) => ({ card: String(i + 1), conclusion: "done" })) }),
 		};
 	});
 	const patrol = createPatrol({
@@ -668,7 +671,7 @@ it("等待全部离场后不再积累连续失败；对端重新活动时保留�
 		if (!phase)
 			return {
 				status: "ok" as const,
-				raw: JSON.stringify({ runId, results: [{ card: patrolCardKey(remote), conclusion: "waiting" }] }),
+				raw: JSON.stringify({ runId, results: [{ card: "1", conclusion: "waiting" }] }),
 			};
 		return { status: "failed" as const, raw: "" };
 	});
@@ -699,8 +702,10 @@ it("超大一轮按字节预算轮转且保持同一覆盖缺口的起始时间"
 		warn: vi.fn(),
 		run: async (prompt) => {
 			const runId = prompt.match(/"runId":"([^"]+)"/u)?.[1];
-			const data = JSON.parse(prompt.slice(prompt.lastIndexOf("材料 ") + 3)) as { cards: { card: string }[] };
-			for (const c of data.cards) seen.add(c.card);
+			const data = JSON.parse(prompt.slice(prompt.lastIndexOf("材料 ") + 3)) as {
+				cards: { card: string; taskId: string }[];
+			};
+			for (const c of data.cards) seen.add(c.taskId);
 			return {
 				status: "ok",
 				raw: JSON.stringify({ runId, results: data.cards.map((c) => ({ card: c.card, conclusion: "unknown" })) }),
@@ -715,5 +720,150 @@ it("超大一轮按字节预算轮转且保持同一覆盖缺口的起始时间"
 	for (const i of [1, 2]) await patrol.tick(observe(NOW + i * HOUR), []);
 	expect(seen.size).toBe(256);
 	expect(patrol.findings(start)[0]).toMatchObject({ occurrenceKey: first, facts: { variant: "full" } });
+	await patrol.stop();
+});
+
+it("175 项报告按本轮编号还原相似的稳定键，重复和遗漏均不能部分采纳", () => {
+	const runId = randomUUID();
+	const keys = Array.from({ length: 175 }, (_, i) => `99f${i.toString(16).padStart(13, "0")}`);
+	const results = keys.map((_, i) => ({ card: String(i + 1), conclusion: "waiting" })).reverse();
+	const parse = () => validateReport(JSON.stringify({ runId, results }), runId, keys);
+	expect(parse()).toEqual({
+		report: { runId, results: keys.map((card) => ({ card, conclusion: "waiting" })).reverse() },
+	});
+	results.pop();
+	expect(parse()).toEqual({ failure: "missing_card" });
+	results.push({ card: "175", conclusion: "done" });
+	expect(parse()).toEqual({ failure: "duplicate_card" });
+	const full = Array.from({ length: 256 }, (_, i) => String(i + 1));
+	expect(
+		validateReport(
+			JSON.stringify({ runId, results: [...full, "1", "2"].map((card) => ({ card, conclusion: "unknown" })) }),
+			runId,
+			full,
+		),
+	).toEqual({ failure: "duplicate_card" });
+	expect(validateReport("", runId, keys)).toEqual({ failure: "empty" });
+	expect(validateReport("{}", runId, keys)).toEqual({ failure: "invalid_report" });
+});
+
+it("保留无正文失败的阶段，避免将超时、空回答和进程异常混为一谈", async () => {
+	let i = 0;
+	const patrol = createPatrol({
+		directory: tmp.path,
+		warn: vi.fn(),
+		owns: async () => true,
+		collect: async () => {
+			if (!i) throw new Error("private");
+			return { cards: [card], gaps: [] };
+		},
+		run: async () => ({ status: i === 1 ? "ok" : i === 2 ? "failed" : "timeout", raw: "" }),
+	});
+	for (const failure of ["collection", "empty", "failed", "timeout"]) {
+		await patrol.tick(observe(NOW + i * HOUR), []);
+		i++;
+		const stored = JSON.parse(readFileSync(join(tmp.path, "patrol-runs", `${i}.json`), "utf8"));
+		expect(stored).toMatchObject({ report: null, raw: "", failure });
+	}
+	await patrol.stop();
+});
+
+it("自动部署缺证按项目、候选和落地集合去重，缺样本不消警，只提醒用户", async () => {
+	const channels = { enqueue: vi.fn(), alert: vi.fn() };
+	const store = createInMemoryMonitoringStore();
+	let now = NOW;
+	const sample = {
+		repositoryKey: "repo",
+		workspaceId: WORKSPACE,
+		candidate: "f".repeat(40),
+		missing: ["a".repeat(40), "b".repeat(40)],
+		checkedAtEpochMs: NOW,
+	};
+	let records = [sample];
+	const observe = () => buildObservation({ observedAt: now, deployFollow: { complete: false, records } });
+	const loop = createDispatchedWorkMonitoringLoop({
+		store,
+		runtimeProcessInstanceId: "local",
+		now: () => now,
+		observe: async () => observe(),
+		tickIntervalMs: 11 * MINUTE,
+	});
+	await deliverNotifications(tmp.path, buildObservation({ observedAt: NOW + MINUTE }), [], channels);
+	now += 2 * MINUTE;
+	async function tick() {
+		expect(await loop.tickNow()).toBe("completed");
+		await deliverNotifications(tmp.path, observe(), store.items, channels);
+		now += 11 * MINUTE;
+	}
+	await tick();
+	await tick();
+	expect(channels.alert).toHaveBeenCalledTimes(1);
+	expect(channels.alert).toHaveBeenCalledWith(expect.stringContaining("自动部署暂停"));
+	expect(store.items).toMatchObject([
+		{ status: "open", subject: { workspaceId: WORKSPACE, taskId: null }, occurrenceCount: 1 },
+	]);
+	records = [{ ...sample, repositoryKey: "different", workspaceId: "other", missing: [] }];
+	await tick();
+	await tick();
+	expect(store.items[0]?.status).toBe("unknown");
+	records = [{ ...sample, workspaceId: "new-anchor" }];
+	await tick();
+	expect(store.items).toHaveLength(1);
+	expect(store.items[0]?.subject.workspaceId).toBe("new-anchor");
+	expect(channels.alert).toHaveBeenCalledTimes(1);
+	records = [{ ...sample, missing: ["a".repeat(40)] }];
+	await tick();
+	expect(channels.alert).toHaveBeenCalledTimes(2);
+	records = [{ ...sample, candidate: "e".repeat(40), missing: ["a".repeat(40)] }];
+	await tick();
+	expect(channels.alert).toHaveBeenCalledTimes(3);
+	now -= 6 * MINUTE;
+	records = [{ ...sample, candidate: "e".repeat(40) }];
+	await tick();
+	expect(channels.alert).toHaveBeenCalledTimes(3);
+	records = [{ ...sample, workspaceId: "new-anchor", missing: [] }];
+	await tick();
+	expect(channels.alert).toHaveBeenCalledTimes(3);
+	await tick();
+	expect(store.items[0]?.status).toBe("closed");
+	expect(channels.enqueue).not.toHaveBeenCalled();
+	await loop.stop();
+});
+
+it("旧观察窗带连续失败、无失败原因时仍能按稳定键继续巡查", async () => {
+	const key = patrolCardKey(card);
+	await saveMonitorState(tmp.path, "patrol.json", {
+		at: NOW - HOUR,
+		running: null,
+		attempts: 3,
+		failures: 2,
+		streak: 2,
+		timeouts: 0,
+		since: NOW - 2 * HOUR,
+		window: [
+			{ ...card, card: key, evidenceKey: "old", runId: randomUUID(), at: NOW - 3 * HOUR, conclusion: "waiting" },
+		],
+		cursor: 0,
+		full: null,
+		gaps: [],
+	});
+	const run = vi.fn(async (prompt: string) => ({
+		status: "ok" as const,
+		raw: report(prompt.match(/"runId":"([^"]+)"/u)?.[1] ?? "", "resolved"),
+	}));
+	const patrol = createPatrol({
+		directory: tmp.path,
+		warn: vi.fn(),
+		owns: async () => true,
+		collect: async () => ({ cards: [card], gaps: [] }),
+		run,
+	});
+	await patrol.tick(observe(NOW), []);
+	expect(run.mock.calls[0]?.[0]).toContain('"window":[{"card":"1","conclusion":"waiting"');
+	expect(JSON.parse(readFileSync(join(tmp.path, "patrol.json"), "utf8"))).toMatchObject({
+		streak: 0,
+		failures: 2,
+		window: [],
+	});
 	await patrol.stop();
 });

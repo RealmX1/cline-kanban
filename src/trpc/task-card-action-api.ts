@@ -15,7 +15,6 @@ import {
 	assertBacklogTaskStartInputStillCurrent,
 	assertBacklogTaskStartNotStoppedAtLaunchBoundary,
 	BacklogTaskStartReadinessRuntimeClosingError,
-	isBacklogTaskReadinessRevisionFromReport,
 	observeBacklogTaskInitialLaunchReceipt,
 	prepareBacklogTaskStartReadiness,
 } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
@@ -56,6 +55,7 @@ import type { WebUiBoardMutationInitiator } from "../core/kanban-web-ui-page-loa
 import { resolveTaskCardMainSessionNativeConversationDivergence } from "../core/peer-task-claim-contract";
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "../core/post-deploy-verification-done-entry-closure-contract";
 import { createPriorAgentConversationResumption } from "../core/prior-agent-conversation-resumption";
+import { isRetiredAutoReviewCompletion, RETIRED_AUTO_REVIEW_DONE_MESSAGE } from "../core/retired-auto-review";
 import {
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
 	isTaskCardMainSessionNeverSuccessfullyLaunched,
@@ -97,11 +97,14 @@ import {
 import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/task-main-session-handover-contract";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { pinTaskToTaskPinboard, unpinTaskFromTaskPinboard } from "../core/task-pinboard-pinning";
-import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
+import {
+	BACKLOG_REMAINING_WORK_NOTICE,
+	buildTaskSessionStartRequestFromBoardCard,
+} from "../core/task-session-start-request-from-board-card";
 import { isTaskCardShelved, setTaskCardShelvingState } from "../core/task-shelving-state";
 import { applyTaskStickerEntryMutationToTaskCard } from "../core/task-sticker-entry-mutation";
 import { buildTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
-import { publicMainRef, requirePublicCommitIfEnabled } from "../cross-device-sync/public-first";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import { assertNoPendingPublication } from "../cross-device-sync/task-sync";
 import type {
 	authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone,
@@ -166,7 +169,6 @@ import {
 	readSystemBootIdentity,
 } from "../task-command-execution/task-command-execution-supervisor";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
-import { runGit } from "../workspace/git-utils";
 import { removeTaskScratchDirectory } from "../workspace/task-scratch-directory";
 import { getTaskWorkspacePathInfo } from "../workspace/task-worktree";
 import { deleteAllTaskTurnCheckpointRefs } from "../workspace/turn-checkpoints";
@@ -211,7 +213,7 @@ export interface CreateTaskCardActionApiDependencies {
 		taskId: string,
 		operationId?: string,
 		card?: RuntimeBoardCard,
-	) => { previousStart?: string } | undefined;
+	) => { previousStart?: string; prompt: string; checkHanded: (actual: string) => void } | undefined;
 	// 永久删除丢弃排队 prompt 之后，让出队引擎刷新缓存并重发投影。
 	onQueuedTaskPromptDeliveriesDiscardedForPermanentlyDeletedTaskCards?: (
 		workspaceId: string,
@@ -373,8 +375,6 @@ export async function moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassif
 	);
 	return { saved: result.saved, workspacePath: context.repoPath, sessionCorrectionAllowed: result.value };
 }
-
-type AutoReviewSettingsOfTaskCard = Pick<RuntimeBoardCard, "autoReviewEnabled" | "autoReviewMode">;
 
 function findTaskCardWithBoardColumn(board: RuntimeBoardData, taskId: string): TaskCardFoundWithBoardColumn | null {
 	for (const column of board.columns) {
@@ -739,9 +739,6 @@ export function createTaskCardActionApi(
 	};
 
 	// 恢复失败的回滚：卡片仍在 review（没被别处挪走）才移回 Done，并发挪走的尊重对方。
-	// 恢复时若关掉过自动 review，在移回 Done 的同一次写盘里还原成恢复前的开关值：浏览器旧路径 resumeTaskFromTrash
-	// 只在续跑成功后才关自动 review，失败时卡片回到 Done、开关原样未动——以它为准，失败的恢复不在卡片上留痕迹。
-	// 恢复窗口里开关已被别处改过（不再是恢复写下的 false / "commit"）就尊重对方，不还原。
 	const moveTaskCardBackIntoDoneAfterFailedRestore = async (
 		workspaceScope: RuntimeTrpcWorkspaceScope,
 		taskId: string,
@@ -749,7 +746,6 @@ export function createTaskCardActionApi(
 		boardMutationInitiator: WebUiBoardMutationInitiator | undefined,
 		foundWithinRestoreBoardLock: TaskCardFoundWithBoardColumn,
 		taskSessionSummaryPersistedInWorkspaceSessionsFile: RuntimeTaskSessionSummary | null,
-		autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview: AutoReviewSettingsOfTaskCard | null,
 	): Promise<RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries> => {
 		const rollback = await mutateWorkspaceState<TaskCardFoundWithBoardColumn | null>(
 			workspaceScope.workspacePath,
@@ -768,32 +764,9 @@ export function createTaskCardActionApi(
 				if (!movedBack.moved || !movedBack.task) {
 					return { board: state.board, value: found, save: false };
 				}
-				const movedBackWithoutAutoReviewRestoration = {
+				return {
 					board: movedBack.board,
 					value: { taskCard: movedBack.task, boardColumnId: "trash" as const },
-				};
-				const autoReviewSettingsAreStillThoseWrittenByRestore =
-					movedBack.task.autoReviewEnabled === false && movedBack.task.autoReviewMode === "commit";
-				if (
-					!autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview ||
-					!autoReviewSettingsAreStillThoseWrittenByRestore
-				) {
-					return movedBackWithoutAutoReviewRestoration;
-				}
-				const autoReviewRestored = updateTask(
-					movedBack.board,
-					taskId,
-					buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch(
-						movedBack.task,
-						autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview,
-					),
-				);
-				if (!autoReviewRestored.updated || !autoReviewRestored.task) {
-					return movedBackWithoutAutoReviewRestoration;
-				}
-				return {
-					board: autoReviewRestored.board,
-					value: { taskCard: autoReviewRestored.task, boardColumnId: "trash" },
 				};
 			},
 		);
@@ -1758,6 +1731,11 @@ export function createTaskCardActionApi(
 					: null;
 				if (readinessWorktree?.ok)
 					await revalidateReadiness(initialFound.taskCard, initialFound.boardColumnId, readinessWorktree.path);
+				if (trialStart) {
+					if (!readinessOperation) throw new TRPCError({ code: "CONFLICT", message: "无法核实首启记录。" });
+					// 准备工作树可能耗时。只对试用原卡在移列前再核一次当任授权和当前决定。
+					await beforeAgentProcessLaunch?.();
+				}
 				// 先移列、再起会话：与浏览器一致，也守住「backlog 单向」——启动失败后卡留在 in_progress，
 				// 会话状态与错误保持可见，而不是悄悄回到 backlog 像从没点过。
 				const movement = await mutateWorkspaceState<{
@@ -1790,30 +1768,17 @@ export function createTaskCardActionApi(
 					)
 						throw new TRPCError({ code: "CONFLICT", message: "试用卡需复核或修订，原题未更改。" });
 					if (readinessOperation && readinessWorktree?.ok) {
-						const revision = report?.decision.remainingWorkRevision;
-						if (report && revision && !isBacklogTaskReadinessRevisionFromReport(found.taskCard, report)) {
-							const updated = updateTask(
-								state.board,
-								input.taskId,
-								buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch(found.taskCard, {
-									title: revision.title,
-									taskDescription: revision.taskDescription,
-								}),
-							);
-							boardBeforeMovement = updated.board;
-							const revised = boardBeforeMovement.columns
-								.flatMap((column) => column.cards)
-								.find((card) => card.id === input.taskId);
-							if (!revised) throw new Error("复核修订目标不存在。");
-							revised.backlogTaskStartReadinessExecutionRevision = {
-								operationId: report.operationId,
-								assessedAtEpochMs: report.assessedAtEpochMs,
-								currentExecutionInstructions: revision.currentExecutionInstructions,
-								revisedTaskFingerprint: fingerprintBacklogTaskStartReadinessInput(revised),
-							};
-							found = { ...found, taskCard: revised };
-						} else if (!revision && found.taskCard.backlogTaskStartReadinessExecutionRevision) {
-							const revised = { ...found.taskCard, backlogTaskStartReadinessExecutionRevision: undefined };
+						// 模型建议仅留在报告中，卡片只投影程序提示。兼容旧客户端读取必填字段。
+						const revision = report?.decision.remainingWorkRevision
+							? {
+									operationId: report.operationId,
+									assessedAtEpochMs: report.assessedAtEpochMs,
+									currentExecutionInstructions: BACKLOG_REMAINING_WORK_NOTICE,
+									revisedTaskFingerprint: fingerprintBacklogTaskStartReadinessInput(found.taskCard),
+								}
+							: undefined;
+						if (!isDeepStrictEqual(revision, found.taskCard.backlogTaskStartReadinessExecutionRevision)) {
+							const revised = { ...found.taskCard, backlogTaskStartReadinessExecutionRevision: revision };
 							boardBeforeMovement = {
 								...state.board,
 								columns: state.board.columns.map((column) =>
@@ -1990,10 +1955,18 @@ export function createTaskCardActionApi(
 						startedAgentSessionSummary: null,
 					});
 				}
+				// 试用首轮只影响本次启动参数及其确认依据。原题面、附件、启动复核指纹与后续续接均不改写。
+				const launchCard = trialStart
+					? { ...foundAfterMovement.taskCard, prompt: trialStart.prompt }
+					: foundAfterMovement.taskCard;
+				const launchHints = {
+					agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn,
+					currentReadinessOperationId: readinessOperation?.review.operationId,
+				};
 				const started = await startTaskSessionReportingFailure(
 					workspaceScope,
-					foundAfterMovement.taskCard,
-					{ agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn },
+					launchCard,
+					launchHints,
 					"Could not start task session.",
 					readinessOperation
 						? async (launchingSummary, launchContext) => {
@@ -2046,7 +2019,7 @@ export function createTaskCardActionApi(
 								readinessOperation.review.phase = "launching";
 								readinessOperation.launchingSessionSnapshot = launchingSummary;
 								const rawInitialPromptText = (
-									buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? ""
+									buildTaskSessionStartRequestFromBoardCard(launchCard, launchHints).prompt ?? ""
 								).trim();
 								const handedStartupPromptText = launchContext?.startupPromptTextAsHandedToAgent?.trim() ?? "";
 								readinessOperation.launchedWithoutInitialPrompt =
@@ -2060,6 +2033,7 @@ export function createTaskCardActionApi(
 								readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs = Date.now();
 								readinessOperation.agentProcessLaunchConfirmedAtEpochMs = undefined;
 								try {
+									trialStart?.checkHanded(handedStartupPromptText);
 									await writeBacklogTaskStartReadinessOperation(readinessOperation);
 									await beforeAgentProcessLaunch?.();
 									const immediatelyBeforeLaunch =
@@ -2526,6 +2500,8 @@ export function createTaskCardActionApi(
 				workspaceScope,
 				[input.taskId],
 				async (): Promise<RuntimeTaskCardActionMoveIntoDoneResponse> => {
+					if (isRetiredAutoReviewCompletion(input.boardMutationInitiator))
+						throw new TRPCError({ code: "PRECONDITION_FAILED", message: RETIRED_AUTO_REVIEW_DONE_MESSAGE });
 					const before = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
 						workspaceScope,
 						input.taskId,
@@ -2570,28 +2546,17 @@ export function createTaskCardActionApi(
 					)
 						throw new TRPCError({ code: "CONFLICT", message: "历史结案请使用更正入口，未重复执行清理。" });
 					// 在归档和移列前拦下未决交回，避免工作树清理失败时卡片已在 Done。
-					const autoReview = input.boardMutationInitiator?.startsWith("web_ui_client_automation_auto_review_");
 					const { baseRef, worktreeMode } = before.taskCard;
 					try {
 						const ref = await publicMainRef(workspaceScope.workspacePath);
-						const requirePublishedHead = autoReview && (baseRef === "main" || baseRef === "refs/heads/main");
-						if (ref && (requirePublishedHead || worktreeMode !== "inplace")) {
+						if (ref && worktreeMode !== "inplace") {
 							const source = await getTaskWorkspacePathInfo({
 								cwd: workspaceScope.workspacePath,
 								taskId: input.taskId,
 								baseRef,
 								worktreeMode,
 							});
-							if (requirePublishedHead) {
-								if (!source.exists || !source.path) throw new Error("不能核对任务工作树，已暂停自动结案。");
-								const head = await runGit(source.path, ["rev-parse", "--verify", "HEAD"]);
-								const dirty = await runGit(source.path, ["status", "--porcelain=v1"]);
-								if (!head.ok || !dirty.ok || dirty.stdout)
-									throw new Error("任务工作树尚未就绪，已暂停自动结案。");
-								await requirePublicCommitIfEnabled(workspaceScope.workspacePath, head.stdout, baseRef);
-							}
-							if (source.exists && source.path && worktreeMode !== "inplace")
-								await assertNoPendingPublication(source.path, ref);
+							if (source.exists && source.path) await assertNoPendingPublication(source.path, ref);
 						}
 					} catch (error) {
 						throw new TRPCError({
@@ -3047,7 +3012,6 @@ export function createTaskCardActionApi(
 					const restoration = await mutateWorkspaceState<{
 						foundAfterMovement: TaskCardFoundWithBoardColumn;
 						taskSessionSummaryPersistedInWorkspaceSessionsFile: RuntimeTaskSessionSummary | null;
-						autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview: AutoReviewSettingsOfTaskCard | null;
 					}>(
 						workspaceScope.workspacePath,
 						await resolveIntent(
@@ -3079,7 +3043,6 @@ export function createTaskCardActionApi(
 												state.sessions,
 												input.taskId,
 											),
-										autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview: null,
 									},
 									save: false,
 								};
@@ -3105,52 +3068,17 @@ export function createTaskCardActionApi(
 							}
 							const taskSessionSummaryPersistedInWorkspaceSessionsFile =
 								resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId);
-							const restoredWithoutAutoReviewChange = {
+							return {
 								board: restored.board,
 								value: {
 									foundAfterMovement: { taskCard: restored.task, boardColumnId: "review" as const },
 									taskSessionSummaryPersistedInWorkspaceSessionsFile,
-									autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview: null,
-								},
-							};
-							// 恢复出来的卡关掉自动 review 动作（与浏览器 resumeTaskFromTrash 一致）：否则它一回到 review
-							// 就会被自动提交 / 自动开 PR 再次带进 Done。必须与移回 review 在**同一次写盘**里关：这次写盘一广播，
-							// 浏览器的 useReviewAutoActions 就看得到这张 review 卡，而锁外的 ensure + 续跑常常超过它 500ms 的
-							// 触发延迟——等续跑成功再关，中间广播出去的就是一张开着自动动作的 review 卡。只在确实开着时改。
-							if (restored.task.autoReviewEnabled !== true) {
-								return restoredWithoutAutoReviewChange;
-							}
-							const autoReviewDisabled = updateTask(
-								restored.board,
-								input.taskId,
-								buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch(restored.task, {
-									autoReviewEnabled: false,
-									autoReviewMode: "commit",
-								}),
-								reopeningOperation?.reopening?.startedAtEpochMs,
-							);
-							if (!autoReviewDisabled.updated || !autoReviewDisabled.task) {
-								return restoredWithoutAutoReviewChange;
-							}
-							return {
-								board: autoReviewDisabled.board,
-								value: {
-									foundAfterMovement: { taskCard: autoReviewDisabled.task, boardColumnId: "review" },
-									taskSessionSummaryPersistedInWorkspaceSessionsFile,
-									autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview: {
-										autoReviewEnabled: restored.task.autoReviewEnabled,
-										autoReviewMode: restored.task.autoReviewMode,
-									},
 								},
 							};
 						},
 					);
 					broadcastWorkspaceStateUpdatedWhenBoardWasSaved(workspaceScope, restoration.saved);
-					const {
-						foundAfterMovement,
-						taskSessionSummaryPersistedInWorkspaceSessionsFile,
-						autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview,
-					} = restoration.value;
+					const { foundAfterMovement, taskSessionSummaryPersistedInWorkspaceSessionsFile } = restoration.value;
 					const respondWithRestoreFailureAfterMovingBackIntoDone = async (
 						taskCardRestoreFromDoneOutcome: Exclude<
 							RuntimeTaskCardRestoreFromDoneOutcome,
@@ -3166,7 +3094,6 @@ export function createTaskCardActionApi(
 							input.boardMutationInitiator,
 							foundAfterMovement,
 							taskSessionSummaryPersistedInWorkspaceSessionsFile,
-							autoReviewSettingsOfTaskCardBeforeRestoreDisabledAutoReview,
 						);
 						if (reopeningOperation.reopening) {
 							await recordTaskClosureAutomaticFailure(
@@ -3708,10 +3635,17 @@ export function createTaskCardActionApi(
 									),
 								);
 						}
+						const change = input.taskCardFieldUpdate;
+						const fields =
+							change.taskCardFieldUpdateInputKind === "three_state_task_card_field_value_patch"
+								? change.taskCardFieldValuePatch
+								: change.kanbanCliTaskCardFieldUpdateRawInput;
+						// 旧客户端可能只发退役字段。解析后为空时不写盘，避免干扰人工结案的版本校验。
 						const expected = input.expectedTaskTitleAndPromptForAiNameBackfill;
 						if (
-							expected &&
-							(found.taskCard.title !== expected.title || found.taskCard.prompt !== expected.prompt)
+							Object.keys(fields).length === 0 ||
+							(expected &&
+								(found.taskCard.title !== expected.title || found.taskCard.prompt !== expected.prompt))
 						) {
 							return {
 								board: state.board,

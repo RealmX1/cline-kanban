@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerTaskFileCommands } from "../../../src/commands/task-file";
@@ -15,6 +15,7 @@ import {
 	migrateTaskFileExchangeDirectoriesBetweenWorkspaces,
 	removeTaskFileExchangeDirectories,
 	removeWorkspaceFileExchangeDirectories,
+	resolveFileExchangeStagingRootDirectoryPath,
 	resolveWorkspaceInboxSettingsFilePath,
 } from "../../../src/file-exchange/file-exchange-storage-paths";
 import { writePortableFileSetArchive } from "../../../src/peer-kanban-instance-access/peer-task-native-conversation/portable-file-set-archive";
@@ -184,6 +185,107 @@ describe("file-exchange Slice 1: 双隔离信箱、Workspace Inbox 公开仓保�
 			entryId: pulled.manifest.transferId,
 		});
 		expect(inspected.kind).toBe("inbox_transfer");
+	});
+
+	it("Outbox 单文件下载只解包指定条目，暂存名额在清理或取消解包后归还", async () => {
+		const service = createTestService({
+			workspaces: { proj: tempRootDir },
+			tasks: { "proj:t1": { workspaceId: "proj", taskId: "t1", columnId: "review", createdAtEpochMs: 1 } },
+			limits: { instanceTotalQuotaBytes: 4096, maxExtractedBytes: 4096 },
+		});
+		const first = join(tempRootDir, "first.txt");
+		const second = join(tempRootDir, "second.txt");
+		await writeFile(first, "first");
+		await writeFile(second, "second");
+		const { manifest } = await service.publishFromTaskPaths({
+			workspaceId: "proj",
+			taskId: "t1",
+			sourcePaths: [first, second],
+		});
+		const request = {
+			scope: "task_outbox" as const,
+			workspaceId: "proj",
+			taskId: "t1",
+			entryId: manifest.packageId,
+			relativePath: "second.txt",
+		};
+		const file = await service.resolveEntryFileForDownload(request);
+		try {
+			expect(await readFile(file.filePath, "utf8")).toBe("second");
+			expect(await readdir(dirname(file.filePath))).toEqual(["second.txt"]);
+			await expect(service.resolveEntryFileForDownload(request)).rejects.toMatchObject({
+				code: "OUTBOX_DOWNLOAD_BUSY",
+			});
+			await expect(service.resolveEntryFileForDownload({ ...request, metadataOnly: true })).resolves.toMatchObject({
+				filePath: "",
+				byteLength: 6,
+			});
+		} finally {
+			await file.cleanup();
+		}
+		// 在解包流订阅取消事件后立即撤权，无需靠计时或大文件制造窗口。
+		const controller = new AbortController();
+		const listen = controller.signal.addEventListener.bind(controller.signal);
+		const subscription = vi
+			.spyOn(controller.signal, "addEventListener")
+			.mockImplementationOnce((type, listener, options) => {
+				listen(type, listener, options);
+				queueMicrotask(() => controller.abort());
+			});
+		try {
+			await expect(
+				service.resolveEntryFileForDownload({ ...request, signal: controller.signal }),
+			).rejects.toMatchObject({
+				name: "AbortError",
+			});
+		} finally {
+			subscription.mockRestore();
+		}
+		expect(await readdir(resolveFileExchangeStagingRootDirectoryPath())).toEqual([]);
+		const retry = await service.resolveEntryFileForDownload(request);
+		await retry.cleanup();
+		const pkg = await service.resolveOutboxPackageForStream({
+			workspaceId: "proj",
+			taskId: "t1",
+			packageId: manifest.packageId,
+		});
+		const packageDirectory = dirname(pkg.payloadPath);
+		await rename(packageDirectory, `${packageDirectory}.original`);
+		await symlink(`${packageDirectory}.original`, packageDirectory);
+		await expect(service.resolveEntryFileForDownload(request)).rejects.toThrow(/符号链接/u);
+	});
+
+	it("任务 Inbox 下载拒绝批次内文件互指及受管目录中的符号链接", async () => {
+		const service = createTestService({
+			workspaces: { proj: tempRootDir },
+			tasks: { "proj:t1": { workspaceId: "proj", taskId: "t1", columnId: "review", createdAtEpochMs: 1 } },
+		});
+		const source = join(tempRootDir, "note.txt");
+		await writeFile(source, "note");
+		const { manifest } = await service.sendLocal({
+			sourceWorkspaceId: "proj",
+			sourcePaths: [source],
+			targetKind: "task_inbox",
+			targetTaskId: "t1",
+		});
+		const request = {
+			scope: "task_inbox" as const,
+			workspaceId: "proj",
+			taskId: "t1",
+			entryId: manifest.transferId,
+			relativePath: "note.txt",
+		};
+		const path = join(manifest.landedDirectoryPath, "note.txt");
+		expect((await service.resolveEntryFileForDownload(request)).filePath).toBe(await realpath(path));
+		await rename(path, `${path}.original`);
+		await symlink(`${path}.original`, path);
+		await expect(service.resolveEntryFileForDownload(request)).rejects.toThrow(/符号链接/);
+		await rm(path);
+		await rename(`${path}.original`, path);
+		const batch = dirname(manifest.landedDirectoryPath);
+		await rename(batch, `${batch}.original`);
+		await symlink(`${batch}.original`, batch);
+		await expect(service.resolveEntryFileForDownload(request)).rejects.toThrow(/符号链接/);
 	});
 
 	it("双端安全门禁：硬拒 .env/私钥/Quota-Blind/软链，目录自动跳过 node_modules 且接收端独立拦截篡改归档", async () => {
@@ -381,6 +483,17 @@ describe("file-exchange Slice 1: 双隔离信箱、Workspace Inbox 公开仓保�
 
 		const statusAfter = privateRepo.runGit(["status", "--porcelain"]).stdout.trim();
 		expect(statusAfter).toBe("");
+		const request = {
+			scope: "workspace_inbox" as const,
+			workspaceId: "priv",
+			entryId: privDelivery.manifest.transferId,
+			relativePath: "dataset.json",
+		};
+		const landed = privDelivery.manifest.landedDirectoryPath;
+		expect((await privateService.resolveEntryFileForDownload(request)).filePath).toBe(join(landed, "dataset.json"));
+		await rename(landed, `${landed}.original`);
+		await symlink(`${landed}.original`, landed);
+		await expect(privateService.resolveEntryFileForDownload(request)).rejects.toThrow(/符号链接/);
 	});
 
 	it("生命周期（合并迁移、删卡/删项目清理、TTL 与配额 GC）与环境变量注入/擦除", async () => {

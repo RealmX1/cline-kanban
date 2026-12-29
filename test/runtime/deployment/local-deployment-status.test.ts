@@ -47,6 +47,13 @@ describe.sequential("顶栏本机部署与平台绿水位", () => {
 		repo.runGit(["commit", "--quiet", "-m", text]);
 		return repo.runGit(["rev-parse", "HEAD"]).stdout.trim();
 	}
+	it("Remote-first 指纹不匹配时隔离观测缓存", async () => {
+		const scope = { workspaceId, workspacePath: repo.repositoryPath };
+		const initial = commit("initial");
+		expect((await readLocalDeploymentStatus(scope)).originMain?.commit).toBe(initial);
+		repo.runGit(["config", "--local", "kanban.crossDeviceSync.publicFirst", "v1:" + "0".repeat(64)]);
+		expect((await readLocalDeploymentStatus(scope, true)).originMain).toBeNull();
+	});
 	it("区分相同、落后、领先、分叉和缺失对象", async () => {
 		const base = commit("base");
 		commit("middle");
@@ -65,6 +72,9 @@ describe.sequential("顶栏本机部署与平台绿水位", () => {
 		const deploymentId = randomUUID();
 		const deployed = commit("deployed");
 		const green = commit("green");
+		const remote = commit("remote");
+		mkdirSync(join(repo.repositoryPath, "push-only"));
+		repo.runGit(["remote", "set-url", "--push", "origin", repo.repositoryPath + "/push-only"]);
 		repo.runGit(["checkout", "--detach", deployed]);
 		mkdirSync(join(repo.repositoryPath, "dist", "web-ui"), { recursive: true });
 		writeFileSync(join(repo.repositoryPath, "dist", "cli.js"), "cli");
@@ -125,7 +135,13 @@ describe.sequential("顶栏本机部署与平台绿水位", () => {
 		const fresh = readLocalDeploymentStatus(scope, true);
 		expect(fresh).not.toBe(query);
 		expect(readLocalDeploymentStatus(scope, true)).toBe(fresh);
-		expect(await fresh).toEqual(status);
+		expect(await fresh).toMatchObject({
+			...status,
+			originMain: { commit: remote, stale: false },
+			greenDistance: { ahead: 0, behind: 1 },
+		});
+		repo.runGit(["branch", "-D", "main"]);
+		expect((await readLocalDeploymentStatus(scope, true)).originMain).toMatchObject({ commit: remote, stale: true });
 		expect(status.green?.commit).toBe(green);
 		expect(status.deployment).toEqual(mode === "match" ? { commit: deployed, deployedAtIso: at } : null);
 		expect(status.distance).toEqual(mode === "match" ? { ahead: 0, behind: 1 } : null);

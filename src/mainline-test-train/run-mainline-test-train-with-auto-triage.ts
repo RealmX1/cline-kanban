@@ -127,6 +127,7 @@ export async function runMainlineTestTrainWithAutoTriage(
 		onFailureInsideLock: autoTriage
 			? async ({ runRecord, isolatedWorktreePath }) => {
 					const triageResult = await triageAndAttributeMainlineFailure({
+						observedTrainId: runRecord.runId,
 						repositoryPath: repoRoot,
 						isolatedWorktreePath,
 						runRecord,

@@ -540,6 +540,7 @@ export async function runCommandStreaming(
 }
 
 async function runVitestBatchWithJsonCapture(options: {
+	testIdentity: NodeJS.ProcessEnv;
 	coverage?: HandbackCoverage;
 	observation: IncrementalInterruption;
 	cancellation: AbortSignal;
@@ -597,6 +598,9 @@ async function runVitestBatchWithJsonCapture(options: {
 			canaryOutcomePath,
 			expectedCleanTreeFingerprint: options.expectedCleanTreeFingerprint,
 			expectedEnvironmentKeySha256: options.expectedEnvironmentKeySha256,
+		});
+		Object.assign(batchEnv, options.testIdentity, {
+			KANBAN_TEST_STAGE: options.requirePackagedTest ? "packaged" : options.project,
 		});
 		if (options.requirePackagedTest) batchEnv[CANARY_PACKAGED_TEST_ENV_VAR] = DIST_TRIGGERED_RUNTIME_TEST;
 		const execute = (reporter?: string, env?: NodeJS.ProcessEnv) =>
@@ -691,6 +695,11 @@ async function runIncrementalRound(
 		}
 	}
 	const defaultLedgerId = `worktree-${createHash("sha1").update(repoRoot).digest("hex").slice(0, 12)}`;
+	const testIdentity = {
+		KANBAN_FULL_TEST_RUN_ID: randomUUID(),
+		KANBAN_FULL_TEST_STARTED_AT: String(Date.now()),
+		KANBAN_INCREMENTAL_FULL_SUITE: opts.directRoot ? "0" : "1",
+	};
 	const ledgerId = opts.directRoot ? "manual-check" : (opts.ledgerId ?? defaultLedgerId);
 	if (coverage && (opts.reset || opts.skipStatic || opts.dryRun)) throw new Error("交回采证必须执行完整静态检查");
 	const ledgerPath = resolveIncrementalLedgerFilePath({ ledgerId });
@@ -1179,6 +1188,7 @@ async function runIncrementalRound(
 					: expectedCleanTreeFingerprint;
 			const before = checkRound();
 			const batchResult = await runVitestBatchWithJsonCapture({
+				testIdentity,
 				coverage,
 				observation,
 				...options,
@@ -1538,7 +1548,7 @@ async function runIncrementalRound(
 						"npm",
 						["run", "web:test:full", ...(reporter ? ["--", "--reporter=default", reporter] : [])],
 						repoRoot,
-						env,
+						{ ...env, ...testIdentity },
 						observation,
 					);
 				const observed = coverage

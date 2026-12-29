@@ -13,10 +13,12 @@ import { isThemeId } from "@/hooks/use-theme";
 import { startLoadingUserInterfacePreferencesSharedAcrossBrowserOrigins } from "@/runtime/user-interface-preferences-shared-across-browser-origins-store";
 import { migrateRenamedLocalStorageKeysIntoCurrentKeys } from "@/storage/legacy-local-storage-key-rename-migration";
 import { TelemetryProvider } from "@/telemetry/posthog-provider";
-import { initializeSentry } from "@/telemetry/sentry";
 import "@/styles/globals.css";
 
-initializeSentry();
+import { expireClips } from "@/voice/retry";
+
+void expireClips().catch(() => {});
+window.addEventListener("pageshow", () => void expireClips().catch(() => {}));
 
 // 必须早于 React 渲染：任何消费者一旦先读到空值并把默认值写回新键，搬迁就再也搬不动了。
 migrateRenamedLocalStorageKeysIntoCurrentKeys();

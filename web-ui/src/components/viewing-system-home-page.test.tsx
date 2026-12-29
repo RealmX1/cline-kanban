@@ -1,7 +1,10 @@
 import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import {
+	CrossProjectRecentlyActiveTaskSwitcherHostContextProvider,
+	type CrossProjectRecentlyActiveTaskSwitcherHostContextValue,
+} from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { KanbanInstanceDeviceLabelProvider } from "@/components/kanban-instance-device-label";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ViewingSystemHomePage as ProductionViewingSystemHomePage } from "@/components/viewing-system-home-page";
@@ -12,6 +15,8 @@ import type {
 	RuntimeCrossProjectTaskSwitcherEntry,
 	RuntimeInProgressTaskDetail,
 	RuntimeProjectSummary,
+	RuntimeTaskInterruption,
+	RuntimeTaskInterruptionDetails,
 } from "@/runtime/types";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import { resetCrossProjectTaskSwitcherPanelViewContinuity } from "@/stores/cross-project-task-switcher-panel-view-continuity-store";
@@ -61,6 +66,38 @@ vi.mock("@/runtime/cross-project-task-worktree-git-metadata-query", () => ({
 }));
 
 const NOW_MS = Date.now();
+const fetchDetails = vi.hoisted(() => vi.fn());
+vi.mock("@/runtime/task-interruption-query", () => ({ fetchTaskInterruptionDetails: fetchDetails }));
+const interruption: RuntimeTaskInterruption = {
+	kind: "process_exit",
+	label: "异常退出 · 1",
+	exitCode: 1,
+	observedAtMs: NOW_MS - 800,
+	conversationSessionId: "new-main",
+	runtimeSessionIncarnationId: "proc-1",
+	turnSequence: 3,
+};
+const interruptionDetails: RuntimeTaskInterruptionDetails = {
+	label: "连接超时",
+	explanation: "连接未能在期限内建立。",
+	exitCode: 1,
+	observedAtMs: NOW_MS - 799,
+	phase: "执行",
+	signal: null,
+	source: "错误行",
+	raw: "timeout <host>\n[已脱敏]",
+	truncated: true,
+	unavailableReason: null,
+};
+
+function interruptedEntry(overrides: Partial<RuntimeTaskInterruption> = {}) {
+	return makeEntry("failed", {
+		turnOwner: "user",
+		liveness: "exited",
+		userTurnKind: "error",
+		interruption: { ...interruption, ...overrides },
+	});
+}
 
 function makeEntry(
 	taskId: string,
@@ -176,6 +213,7 @@ beforeEach(() => {
 	window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingMode, "action_grouping");
 	resetCrossProjectTaskSwitcherPanelViewContinuity();
 	readTaskCardWithBoardColumnInWorkspace.mockReset();
+	fetchDetails.mockReset().mockResolvedValue(interruptionDetails);
 	fetchTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries.mockReset();
 	fetchTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries.mockResolvedValue({ tasks: [] });
 	resetCrossProjectTaskWorktreeGitMetadataStore();
@@ -676,7 +714,215 @@ describe("ViewingSystemHomePage", () => {
 		);
 	});
 
-	it("因错误停下的卡片写明原因：触限单独说明，其余带错误类型", () => {
+	it("按需读取本轮详情，精确原因同步至置顶副本，不把原文写入卡片或激活任务", async () => {
+		const entry = { ...interruptedEntry(), pinnedToTaskPinboardAt: NOW_MS };
+		const host = makeHost({ projects: [makeProject("another-project", [entry])] });
+		renderBoard(host);
+		const notices = container.querySelectorAll<HTMLButtonElement>("[data-task-card-interrupted-notice]");
+		expect(notices).toHaveLength(2);
+		const firstNotice = notices.item(0);
+		expect(firstNotice.textContent).toBe(interruption.label);
+		expect(fetchDetails).not.toHaveBeenCalled();
+		await act(async () => firstNotice.focus());
+		expect(fetchDetails).toHaveBeenCalledTimes(1);
+		expect(fetchDetails).toHaveBeenCalledWith(
+			"another-project",
+			{
+				taskId: "failed",
+				createdAt: entry.createdAt,
+				conversationSessionId: "new-main",
+				runtimeSessionIncarnationId: "proc-1",
+				turnSequence: 3,
+				observedAtMs: interruption.observedAtMs,
+			},
+			expect.any(AbortSignal),
+		);
+		const panel = document.body.querySelector("[data-task-card-interruption-panel]");
+		expect(panel?.textContent).toContain(interruptionDetails.explanation);
+		expect(panel?.textContent).toContain("Claude");
+		expect(panel?.textContent).toContain("退出码 1");
+		expect(panel?.textContent).toContain("已截断");
+		expect(panel?.querySelector("pre")?.textContent).toBe(interruptionDetails.raw);
+		expect(panel?.querySelector("host")).toBeNull();
+		expect(container.textContent).not.toContain("timeout");
+		expect([...notices].map((button) => button.textContent)).toEqual(["连接超时", "连接超时"]);
+		act(() => firstNotice.click());
+		expect(host.onOpenTaskInProject).not.toHaveBeenCalled();
+		expect(fetchDetails).toHaveBeenCalledTimes(1);
+	});
+
+	it("快速划过不读取原文，同时悬停的同轮副本只读取一次，关闭最后一个浮层才释放", async () => {
+		vi.useFakeTimers();
+		try {
+			const entry = { ...interruptedEntry(), pinnedToTaskPinboardAt: NOW_MS };
+			renderBoard(makeHost({ projects: [makeProject("project-a", [entry])] }));
+			const notices = container.querySelectorAll<HTMLButtonElement>("[data-task-card-interrupted-notice]");
+			const pointer = (index: number, event: "pointerover" | "pointerout") => {
+				act(() => {
+					notices.item(index).dispatchEvent(new Event(event, { bubbles: true }));
+				});
+			};
+			const advance = (ms: number) =>
+				act(async () => {
+					await vi.advanceTimersByTimeAsync(ms);
+				});
+			pointer(0, "pointerover");
+			pointer(0, "pointerout");
+			await advance(250);
+			expect(fetchDetails).not.toHaveBeenCalled();
+			pointer(0, "pointerover");
+			await advance(155);
+			pointer(0, "pointerout");
+			pointer(1, "pointerover");
+			await advance(155);
+			expect(document.body.querySelectorAll("[data-task-card-interruption-panel]")).toHaveLength(2);
+			expect(fetchDetails).toHaveBeenCalledTimes(1);
+			const signal: AbortSignal = fetchDetails.mock.calls[0]![2];
+			await advance(100);
+			expect(signal.aborted).toBe(false);
+			pointer(1, "pointerout");
+			await advance(250);
+			expect(signal.aborted).toBe(true);
+			expect(document.body.querySelector("[data-task-card-interruption-panel]")).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("换轮终止读取，迟到的原文和标签不进入新一轮；缺失原文时说明原因", async () => {
+		let resolveOld!: (result: RuntimeTaskInterruptionDetails) => void;
+		fetchDetails.mockReturnValueOnce(
+			new Promise<RuntimeTaskInterruptionDetails>((resolve) => {
+				resolveOld = resolve;
+			}),
+		);
+		const renderTurn = (turnSequence: number) =>
+			renderBoard(makeHost({ projects: [makeProject("project-a", [interruptedEntry({ turnSequence })])] }));
+		const trigger = () => container.querySelector<HTMLButtonElement>("[data-task-card-interrupted-notice]")!;
+		renderTurn(3);
+		await act(async () => trigger().click());
+		const signal: AbortSignal = fetchDetails.mock.calls[0]![2];
+		renderTurn(4);
+		expect(signal.aborted).toBe(true);
+		await act(async () => resolveOld(interruptionDetails));
+		expect(document.body.querySelector("[data-task-card-interruption-panel]")).toBeNull();
+		expect(trigger().textContent).toBe(interruption.label);
+		fetchDetails.mockResolvedValueOnce({
+			...interruptionDetails,
+			raw: null,
+			source: "进程退出告警",
+			unavailableReason: "同次原文已过期",
+		});
+		await act(async () => trigger().click());
+		expect(document.body.textContent).toContain("同次原文已过期");
+		expect(document.body.textContent).toContain("来源 进程退出告警");
+		expect(document.body.textContent).not.toContain("timeout");
+		expect(document.body.textContent).not.toContain("复制原文");
+	});
+
+	it.each([
+		["reachable", true, null],
+		["reachable", false, "所属设备未声明支持"],
+		["unreachable", false, "所属设备暂时不可达"],
+		["unreachable", true, "所属设备暂时不可达"],
+		["access_denied", true, "所属设备拒绝访问"],
+	] as const)(
+		"所属设备 %s 且读取能力为 %s 时，查询与降级均只看所属项目",
+		async (reachabilityStatus, supported, reason) => {
+			const id = "m2m2m2m2m2m2~remote";
+			const host = makeHost({
+				projects: [
+					makeProject(id, [interruptedEntry()], {
+						owningPeerKanbanInstance: {
+							persistentKanbanInstanceId: "m2m2m2m2m2m2",
+							displayName: "M2",
+							reachabilityStatus,
+							lastSuccessfulReadAtEpochMs: NOW_MS,
+							supportsTaskInterruptionDetails: supported || undefined,
+						},
+					}),
+				],
+			});
+			act(() =>
+				root.render(
+					<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider value={host}>
+						<ViewingSystemHomePage host={host} currentProjectTaskCards={null} defaultAgentId={null} />
+					</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>,
+				),
+			);
+			await act(async () =>
+				container.querySelector<HTMLButtonElement>("[data-task-card-interrupted-notice]")!.click(),
+			);
+			if (reason === null) {
+				expect(fetchDetails.mock.calls[0]?.[0]).toBe(id);
+				expect(document.body.textContent).toContain("timeout");
+			} else {
+				expect(fetchDetails).not.toHaveBeenCalled();
+				expect(document.body.textContent).toContain(reason);
+			}
+		},
+	);
+
+	it("另一副本可重试已失败的请求，离开未固定详情后关闭并释放原文", async () => {
+		vi.useFakeTimers();
+		try {
+			const entry = { ...interruptedEntry(), pinnedToTaskPinboardAt: NOW_MS };
+			renderBoard(makeHost({ projects: [makeProject("project-a", [entry])] }));
+			const notices = container.querySelectorAll<HTMLButtonElement>("[data-task-card-interrupted-notice]");
+			fetchDetails.mockRejectedValueOnce(new Error("retryable"));
+			await act(async () => notices.item(0).focus());
+			expect(document.body.textContent).toContain("无法读取本轮详情");
+			await act(async () => notices.item(1).focus());
+			expect(fetchDetails).toHaveBeenCalledTimes(2);
+			expect(document.body.textContent).toContain("timeout");
+			const panels = document.body.querySelectorAll<HTMLElement>("[data-task-card-interruption-panel]");
+			const panel = panels.item(panels.length - 1);
+			act(() => panel.querySelector<HTMLButtonElement>("button")?.focus());
+			act(() => panel.querySelector<HTMLButtonElement>("button")?.blur());
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(300);
+			});
+			expect(document.body.textContent).not.toContain("timeout");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("已交棒的资源回收异常不进入中断分组；无错误原文时不额外报错", async () => {
+		const entry = {
+			...interruptedEntry({ kind: "reclamation_failed", label: "回收异常" }),
+			userTurnKind: "review" as const,
+		};
+		renderBoard(makeHost({ projects: [makeProject("project-a", [entry])] }));
+		expect(container.querySelector("[data-task-card-interrupted-notice]")).toBeNull();
+		const button = container.querySelector<HTMLButtonElement>("[data-task-card-reclamation-failed-notice]")!;
+		expect(button.textContent).toBe("回收异常");
+		fetchDetails.mockResolvedValueOnce({
+			...interruptionDetails,
+			label: "回收异常",
+			explanation: "后代进程仍存活",
+			raw: null,
+		});
+		await act(async () => button.click());
+		expect(document.body.textContent).toContain("后代进程仍存活");
+		expect(document.body.textContent).not.toContain("未找到可核实");
+	});
+
+	it("已回收仅作中性提示，读取失败不暴露错误响应或覆盖摘要", async () => {
+		const idle = interruptedEntry({ kind: "idle_reclaimed", label: "空闲回收", exitCode: 143 });
+		renderBoard(makeHost({ projects: [makeProject("project-a", [idle])] }));
+		expect(container.querySelector("[data-task-card-interrupted-notice]")).toBeNull();
+		const button = container.querySelector<HTMLButtonElement>("[data-task-card-idle-reclaimed-notice]")!;
+		expect(button.textContent).toBe("空闲回收");
+		expect(button.classList.contains("text-status-red")).toBe(false);
+		fetchDetails.mockRejectedValueOnce(new Error("private-message"));
+		await act(async () => button.click());
+		expect(document.body.textContent).toContain("无法读取本轮详情");
+		expect(document.body.textContent).not.toContain("private-message");
+		expect(button.textContent).toBe("空闲回收");
+	});
+
+	it("因错误停下的卡片写明原因：触限单独说明，其余带错误类型", async () => {
 		const failedEntry = (taskId: string, agentTurnFailureType?: string) =>
 			makeEntry(taskId, {
 				columnId: "in_progress",
@@ -703,6 +949,10 @@ describe("ViewingSystemHomePage", () => {
 		expect(notice("limited")?.textContent).toBe("触限");
 		expect(notice("limited")?.getAttribute("title")).toContain("已达到使用上限");
 		expect(notice("server")?.getAttribute("aria-label")).toBe("执行出错中断（server_error）");
+		expect(notice("server")?.textContent).toBe("服务端错误");
 		expect(notice("unknown-reason")?.getAttribute("aria-label")).toBe("执行出错中断");
+		await act(async () => notice("unknown-reason")?.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+		expect(document.body.textContent).toContain("无法核实原文");
+		expect(fetchDetails).not.toHaveBeenCalled();
 	});
 });

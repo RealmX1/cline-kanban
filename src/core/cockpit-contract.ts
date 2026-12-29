@@ -149,6 +149,7 @@ export const cockpitHandleSchema = z.discriminatedUnion("kind", [
 	operation
 		.extend({
 			kind: z.literal("comment"),
+			voiceInput: z.strictObject({ original: z.string().min(1).max(48000), composed: z.boolean() }).optional(),
 			expectedHandlingVersion: key.optional(),
 			text: z.string().min(1).max(12000),
 			partId: key.optional(),

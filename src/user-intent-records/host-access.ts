@@ -54,6 +54,8 @@ export interface HostTranscriptStat {
 }
 
 export interface HostDeliveryRecord {
+	voice?: boolean;
+	voiceComposed?: boolean;
 	/** 投给了哪个看板会话。 */
 	kanbanSessionId: string;
 	messageType: KanbanDeliveryMessageType;
@@ -179,6 +181,7 @@ export type ReadCockpitEvidence = (recordId: string) => {
 	} & (
 		| {
 				kind: "comment";
+				voiceInput?: { original: string; composed: boolean };
 				text: string;
 				partId?: string;
 				parentId?: string;

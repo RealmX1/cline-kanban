@@ -10,6 +10,7 @@ import {
 	committedInterWorkUnitRelationLedgerEventSchema,
 	type KanbanActor,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
+import { withoutRetiredAutoReview } from "../core/retired-auto-review";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { lockedFileSystem } from "../fs/locked-file-system";
@@ -81,7 +82,9 @@ async function completeTransferWithinWorkspaceLocks(receipt: TransferReceipt, re
 			.find((entry) => entry.card.id === receipt.taskId);
 	const sourceCard = locate(source);
 	const targetCard = locate(target);
-	if (sourceCard && JSON.stringify(sourceCard.card) !== JSON.stringify(receipt.taskCard)) {
+	// 旧收据保留原始快照，比较和迁入使用与看板相同的活动字段，避免误判并发修改。
+	const activeCard = withoutRetiredAutoReview(receipt.taskCard);
+	if (sourceCard && JSON.stringify(sourceCard.card) !== JSON.stringify(activeCard)) {
 		throw new Error("迁移期间来源任务被修改，保留两侧原文和恢复记录，未覆盖新内容。");
 	}
 	for (const entry of [sourceCard, targetCard])
@@ -141,7 +144,7 @@ async function completeTransferWithinWorkspaceLocks(receipt: TransferReceipt, re
 				...target.board,
 				columns: target.board.columns.map((column) =>
 					column.id === "backlog"
-						? { ...column, cards: [{ ...receipt.taskCard, baseRef: receipt.targetBaseRef }, ...column.cards] }
+						? { ...column, cards: [{ ...activeCard, baseRef: receipt.targetBaseRef }, ...column.cards] }
 						: column,
 				),
 			},

@@ -29,17 +29,15 @@ import { getVerificationAssetsDir } from "./verification-assets";
 
 // Post-Deploy Verification「结案」的唯一写法：Web 面板确认、CLI 完成动词、taskCardAction 移入 Done 的门禁、runtime 对账补完
 // 都经这里写 postDeployVerificationClosure，再在状态锁外做副作用（账本、待观察记录、资产清理）。
-// 两种结局：全部勾选 = 「PDV 通过」（写 verifiedAt）；有未勾项但每项都带了原因 = 带原因结案（verifiedAt 保持 null）。
+// 只有非空清单全勾才算通过。无核对项、未勾项均有原因时只记录结案。
 
 const DEFERRED_TO_NATURAL_USAGE_OBSERVATION_REASON_CODE =
 	"trigger_condition_random_or_rare_so_deferred_to_natural_usage_observation";
 
-// 「没有未勾项」即全勾（结局 = 通过）。空 checklist 按全勾处理：组装时保证至少一项、也不允许删掉最后一项，
-// 空清单只可能来自更早的历史数据——那时它没有任何待核对的断言，不该卡在「既无法全勾、也没有可给原因的项」。
 export function isChecklistOfPostDeployVerificationTaskFullyChecked(
 	task: Pick<RuntimePostDeployVerificationTask, "checklist">,
 ): boolean {
-	return task.checklist.every((item) => item.checked);
+	return task.checklist.length > 0 && task.checklist.every((item) => item.checked);
 }
 
 export function listUncheckedChecklistItemsOfPostDeployVerificationTask(
@@ -105,23 +103,22 @@ export type PostDeployVerificationClosureProvableFromCurrentChecklistResolution 
 
 /**
  * 按在途授权结案时（门禁 finalize、runtime 对账补完）在状态锁内重新核验：授权写下后 checklist 仍可能被勾选、取消勾选、
- * 增删项或被自动脚本重跑改写，结局只按**当前** checklist 能证明的事实定——全勾 ⇒ 通过；否则授权里的逐项原因覆盖全部
+ * 增删项或被自动脚本重跑改写，结局只按**当前** checklist 能证明的事实定——空清单 ⇒ 无核对项，非空全勾 ⇒ 通过；否则授权里的逐项原因覆盖全部
  * 当前未勾项 ⇒ 带原因结案（只带当前未勾项的原因）；都不成立 ⇒ 不可证明，绝不冒充通过。
  */
 export function resolvePostDeployVerificationClosureProvableFromCurrentChecklist(
 	task: Pick<RuntimePostDeployVerificationTask, "checklist">,
-	uncheckedChecklistItemClosureReasonsRecordedInAuthorization: RuntimePostDeployVerificationUncheckedChecklistItemClosureReason[],
+	closureRequest: RuntimePostDeployVerificationDoneEntryClosureRequest | undefined,
 ): PostDeployVerificationClosureProvableFromCurrentChecklistResolution {
-	if (isChecklistOfPostDeployVerificationTaskFullyChecked(task)) {
+	if (task.checklist.length === 0 || isChecklistOfPostDeployVerificationTaskFullyChecked(task)) {
 		return {
 			postDeployVerificationClosureProvableFromCurrentChecklist: true,
-			postDeployVerificationClosureOutcome: "all_checklist_items_checked",
+			postDeployVerificationClosureOutcome:
+				task.checklist.length === 0 ? "no_checklist_items" : "all_checklist_items_checked",
 			uncheckedChecklistItemClosureReasons: [],
 		};
 	}
-	const resolution = resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask(task, {
-		uncheckedChecklistItemClosureReasons: uncheckedChecklistItemClosureReasonsRecordedInAuthorization,
-	});
+	const resolution = resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask(task, closureRequest);
 	if (!resolution.uncheckedChecklistItemClosureReasonsCoverAllUncheckedItems) {
 		return {
 			postDeployVerificationClosureProvableFromCurrentChecklist: false,
@@ -350,7 +347,7 @@ export async function runPostDeployVerificationClosureSideEffectsOutsideStateLoc
 			verifiedPostDeployVerificationTask: closed.closedTask,
 			completionEvidence: closed.completionEvidence,
 		});
-	} else {
+	} else if (closure.postDeployVerificationClosureOutcome === "closed_into_done_with_unchecked_items_reasoned") {
 		try {
 			await appendPostDeployVerificationDeferredNaturalUsageObservationRecords(
 				buildDeferredNaturalUsageObservationRecordsForClosedTask(closed),

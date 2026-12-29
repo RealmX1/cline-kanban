@@ -25,7 +25,7 @@ import type {
 import { isLocalInterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { GetRelationNeighborhoodSummaryResponse } from "../core/work-unit-relation-read-api-contract";
 import { readLocalDeploymentStatus } from "../deployment/local-deployment-status";
-import { isChecklistOfPostDeployVerificationTaskFullyChecked } from "../deployment/post-deploy-verification-closure-application";
+import { resolvePostDeployVerificationClosureProvableFromCurrentChecklist } from "../deployment/post-deploy-verification-closure-application";
 import { listPostDeployVerificationDeferredNaturalUsageObservationRecords } from "../deployment/post-deploy-verification-deferred-natural-usage-observation-records";
 import { isPostDeployVerificationTaskClosed } from "../deployment/post-deploy-verification-deployment-group-task-assembly";
 import { resolveTaskPostDeployVerificationEntryNavigationTargetsFromSnapshot } from "../deployment/post-deploy-verification-entry-navigation-targets";
@@ -94,6 +94,8 @@ function describeConsumeFailure(reason: ConsumePendingConfirmationFailureReason 
 			return "无待确认 token（可能已过期被回收或已确认）";
 		case "token_mismatch":
 			return "确认 token 不匹配";
+		case "unchecked_items":
+			return "清单中有未勾项，请重新核对";
 		case "expired":
 			return "确认 token 已过期，请重新发起完成核对";
 		default:
@@ -410,7 +412,10 @@ export function createDeploymentApi(deps: CreateDeploymentApiDependencies): Runt
 			if (isPostDeployVerificationTaskClosed(task)) {
 				return { ok: true, task };
 			}
-			if (!isChecklistOfPostDeployVerificationTaskFullyChecked(task)) {
+			if (
+				!resolvePostDeployVerificationClosureProvableFromCurrentChecklist(task, undefined)
+					.postDeployVerificationClosureProvableFromCurrentChecklist
+			) {
 				return { ok: false, task, error: "checklist 未全部勾选（带原因结案请随移入 Done 的请求提交原因）" };
 			}
 			const pending = task.pendingConfirmation;

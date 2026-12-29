@@ -15,7 +15,13 @@ import {
 	type RuntimeEffectiveAgentConversationActivityKind,
 	type RuntimeTaskSessionSummary,
 } from "../core/api-contract";
-import { isParkedAwaitingDispatchedBackgroundWork, resolveSessionFacets } from "../core/session-activity";
+import {
+	buildTaskInterruptionEvidence,
+	currentTaskInterruptionEvidence,
+	isParkedAwaitingDispatchedBackgroundWork,
+	resolveSessionFacets,
+} from "../core/session-activity";
+import { classifyTaskInterruptionError } from "../core/task-interruption-message";
 import { recordTaskAgentConversationModelTokenUsageCumulativeSnapshotToJournal } from "../diagnostics/task-agent-conversation-model-token-usage-journal-recorder";
 import type { AcpSessionNotification, AcpSessionUpdate, AcpStopReason } from "./acp-protocol-boundary";
 import {
@@ -427,6 +433,7 @@ export function applyAcpPromptTurnCompletion(
 			withEffectiveAgentConversationActivity(
 				{
 					...deriveAcpFacetPatch("interrupted", null, { pid: context.pid, agentId: context.agentId }),
+					interruptionEvidence: buildTaskInterruptionEvidence(context.entry.summary, "interrupted", timestamp),
 					...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 					reviewReason: null,
 					lastOutputAt: timestamp,
@@ -442,6 +449,7 @@ export function applyAcpPromptTurnCompletion(
 			withEffectiveAgentConversationActivity(
 				{
 					...deriveAcpFacetPatch("awaiting_review", "error", { pid: context.pid, agentId: context.agentId }),
+					interruptionEvidence: buildTaskInterruptionEvidence(context.entry.summary, "turn_failed", timestamp),
 					...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 					reviewReason: "error",
 					lastOutputAt: timestamp,
@@ -517,6 +525,16 @@ export function applyAcpConnectionClosed(
 		pid: null,
 		exitCode: detail.exitCode,
 		reviewReason: detail.errorMessage ? "error" : "completion",
+		...(detail.errorMessage
+			? {
+					interruptionEvidence:
+						currentTaskInterruptionEvidence(context.entry.summary) ??
+						buildTaskInterruptionEvidence(
+							context.entry.summary,
+							classifyTaskInterruptionError(detail.errorMessage) ?? "process_exit",
+						),
+				}
+			: {}),
 	});
 }
 

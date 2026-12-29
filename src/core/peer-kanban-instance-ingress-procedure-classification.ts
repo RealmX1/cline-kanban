@@ -99,6 +99,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.previewTaskConversationSession": read(),
 	"runtime.getTaskPromptDeliveryQueue": read(),
 	"runtime.getTaskIncidentHistory": read(),
+	"runtime.getTaskInterruptionDetails": read(),
 	"runtime.getTaskMainSessionPlan": read(),
 	"runtime.prepareTaskMainSessionHandover": read(),
 	"runtime.getTaskMainSessionHandoverStatus": read(),
@@ -203,8 +204,16 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"taskTopicsPeer.readLocal": peerRuntimeDirect("read"),
 	"taskTopicsPeer.readSnapshot": peerRuntimeDirect("read"),
 	"taskTopicsPeer.correct": peerRuntimeDirect("operate"),
+	"deviceActivityPeer.readLocal": peerRuntimeDirect("read"),
 	"deviceUsagePeer.readLocal": peerRuntimeDirect("read"),
 	"deviceUsagePeer.checkClaudeActivity": peerRuntimeDirect("read"),
+
+	// ── 安全隔离文件交换（9bb1e）：只读元数据查询与来访幂等对账走 read 档，大文件二进制流走专用 HTTP 通道 ────
+	"fileExchange.list": read(),
+	"fileExchange.listTaskOutbox": read(),
+	"fileExchange.inspect": read(),
+	"fileExchange.getInboundTransferStatus": read(),
+	"fileExchange.getWorkspaceInboxSettings": read(),
 };
 
 export function resolvePeerKanbanInstanceIngressProcedureClassification(

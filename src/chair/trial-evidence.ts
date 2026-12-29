@@ -39,7 +39,7 @@ export type TrialEvidenceScope = DependentTask & {
 	liveSummary?: (sessionId: string) => RuntimeTaskSessionSummary | null;
 	readDeliveries?: () => Promise<Deliveries>;
 };
-type Deliveries = readonly { deliveryId: string; status: string }[];
+type Deliveries = readonly { deliveryId: string; status: string; revisionDigest?: string }[];
 
 // 回报只携带运行时核实的状态。原生文字、进展正文及监控详情均不送入模型。
 const descriptions = {
@@ -135,6 +135,12 @@ export function createTrialEvidence(target: TrialEvidenceScope) {
 	};
 	let probeAfter = 0;
 	async function collect(state: Evidence, deliveries?: Deliveries) {
+		// 首启前先封存已签发的合并正文。重启沿用原账，缺失时不能从现在的卡面反推出曾经交付的内容。
+		if (target.initialPromptSha256) {
+			state.prompt ??= target.initialPromptSha256;
+			if (state.prompt !== target.initialPromptSha256) throw new Error("首启内容已变化");
+		}
+		if (startId && !state.prompt) throw new Error("缺少原首启依据");
 		const snapshot = await readRegisteredWorkspaceBoardAndSessionsReadOnly(getRuntimeHomePath(), workspaceId);
 		const captured = Date.now();
 		const card = snapshot.board?.columns.flatMap((c) => c.cards).find((c) => c.id === taskId);
@@ -145,10 +151,13 @@ export function createTrialEvidence(target: TrialEvidenceScope) {
 			isTaskCardMovedOutToPeerInstance(card)
 		)
 			throw new Error("试用卡归属有变");
-		state.prompt ??= target.initialPromptSha256 ?? submittedPromptSha256(card.prompt);
+		state.prompt ??= submittedPromptSha256(card.prompt);
 		const seen = new Set(state.events.map((e) => e.source));
+		let received = state.events.some((e) => e.label === "initial");
 		let completed = false;
 		const record = ({ kind, key, label, at, delivery }: Observation) => {
+			if (label === "initial") received = true;
+			if (startId && !received && (label === "completed" || label === "progress")) return;
 			const source = sha256Hex(JSON.stringify([scope, label, key]));
 			if (seen.has(source)) return;
 			seen.add(source);
@@ -170,7 +179,7 @@ export function createTrialEvidence(target: TrialEvidenceScope) {
 		updateWindows(state.windows, card, activatedAt, captured);
 		let handed: string | null = null;
 		let verifiedFirst = true;
-		if (startId && !state.windows[0].gapBefore && !state.events.some((e) => e.label === "initial")) {
+		if (startId && !state.windows[0].gapBefore && !received) {
 			const launch = await readBacklogTaskStartReadinessOperation(workspaceId, taskId, taskCreatedAt).catch(
 				() => null,
 			);
@@ -190,17 +199,20 @@ export function createTrialEvidence(target: TrialEvidenceScope) {
 			}
 		}
 		const accepted = new Set(state.events.flatMap((e) => (e.delivery ? [e.delivery] : [])));
-		const delivered = new Set(
+		const delivered = new Map(
 			(deliveries ?? (await target.readDeliveries?.()) ?? [])
-				.filter((d) => d.status === "delivered" && !accepted.has(sha256Hex(d.deliveryId)))
-				.map((d) => d.deliveryId),
+				.filter((d) => (d.status === "delivered" || d.revisionDigest) && !accepted.has(sha256Hex(d.deliveryId)))
+				.map((d) => [d.deliveryId, d] as const),
 		);
 		const ledger = delivered.size
 			? (
 					await readTaskMessageInjectionLedger(
 						getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceId)),
 					)
-				).filter((r) => delivered.has(r.idempotency_key))
+				).filter((r) => {
+					const item = delivered.get(r.idempotency_key);
+					return item && (item.status === "delivered" || item.revisionDigest === r.prompt_sha256);
+				})
 			: [];
 		let complete = alerts && verifiedFirst;
 		for (const [i, window] of state.windows.entries()) {
@@ -232,13 +244,13 @@ export function createTrialEvidence(target: TrialEvidenceScope) {
 			if (!ready) complete = false;
 		}
 		state.events.sort((a, b) => a.at - b.at);
-		state.gap = !complete;
+		state.gap = !complete || (!!startId && !received);
 		const session = snapshot.sessions[resolveMainTaskConversationSessionId(card)];
 		if (
 			session?.workspacePath &&
 			card.worktreeMode !== "inplace" &&
 			complete &&
-			state.events.some((e) => e.label === "initial") &&
+			received &&
 			(completed || Date.now() >= probeAfter)
 		) {
 			state.candidate = await inspectCandidate(target, session.workspacePath, state.candidate);
@@ -309,21 +321,36 @@ export function createTrialEvidence(target: TrialEvidenceScope) {
 			.map(
 				(e) =>
 					descriptions[e.label] +
-					(e.confirmed ? "，助理已收到" : e.attemptedAt ? "，助理接收情况未知" : "，等待交给助理"),
+					(e.confirmed
+						? "，全局 Agent 已收到"
+						: e.attemptedAt
+							? "，全局 Agent 接收情况未知"
+							: "，等待交给全局 Agent"),
 			);
 		if (state.gap) reports.push("部分回报来源待核实");
+		const received = state.events.some((e) => e.label === "initial");
+		if (startId && !received)
+			reports.push(
+				state.windows[0]?.native?.observedInput
+					? "首条消息与确认的要求不符，已暂停向执行卡发消息。请核对原会话。"
+					: "还没有核实执行卡收到完整要求，暂不向执行卡发消息。",
+			);
 		const older = new Map<string, number>();
 		for (const e of state.events.slice(0, -6)) {
 			if (e.confirmed) continue;
-			const status = descriptions[e.label] + (e.attemptedAt ? "，助理接收情况未知" : "，等待交给助理");
+			const status = descriptions[e.label] + (e.attemptedAt ? "，全局 Agent 接收情况未知" : "，等待交给全局 Agent");
 			older.set(status, (older.get(status) ?? 0) + 1);
 		}
 		for (const [status, count] of older) reports.push(`较早的 ${count} 条回报中，${status}`);
 		return {
 			reports,
-			received: state.events.some((e) => e.label === "initial") || undefined,
+			received: received || undefined,
 			candidate: !state.gap && state.candidate?.ready ? "已核验，可交付" : unknown,
 		};
 	}
-	return { observe, readMonitoring, verifyReporter, readBack, pump, projection };
+	async function acknowledged() {
+		const state = await load();
+		return new Set(state.events.flatMap((e) => (e.delivery ? [e.delivery] : [])));
+	}
+	return { observe, readMonitoring, verifyReporter, readBack, pump, projection, acknowledged };
 }

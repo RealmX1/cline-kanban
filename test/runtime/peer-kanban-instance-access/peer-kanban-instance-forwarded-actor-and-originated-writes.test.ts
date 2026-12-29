@@ -190,10 +190,15 @@ describe("跨实例建卡", () => {
 			},
 		};
 		const peerOrigin = origin(cardActorOnOrigin);
-		const create = (idempotencyKey: string, prompt = "跨实例建卡回归", from = peerOrigin) =>
+		const create = (idempotencyKey: string, prompt = "跨实例建卡回归", from = peerOrigin, legacy = false) =>
 			createBacklogTaskCardForPeerKanbanInstance(deps, scope, from, evidenceFrom(from), {
 				idempotencyKey,
-				requested: { prompt, title: "来访实例建的卡", startInPlanMode: true },
+				requested: {
+					prompt,
+					title: "来访实例建的卡",
+					startInPlanMode: true,
+					...(legacy ? { autoReviewEnabled: true, autoReviewMode: "pr" as const } : {}),
+				},
 			});
 		const cardsOnBoard = async () =>
 			(await loadWorkspaceBoardById(scope.workspaceId)).columns.flatMap((column) => column.cards);
@@ -217,6 +222,21 @@ describe("跨实例建卡", () => {
 		expect(await cardsOnBoard()).toHaveLength(0);
 	});
 
+	it("旧实例建卡重试保留原始幂等判别，配置不传入活动卡", async () => {
+		const { create, cardsOnBoard } = await scenario();
+		await updatePeerKanbanInstanceAccessLocalSettings({ acceptsNewTasksFromPeerInstances: true });
+		const first = await create("legacy-key", "旧卡", undefined, true);
+		expect(first.ok).toBe(true);
+		expect(await create("legacy-key", "旧卡", undefined, true)).toMatchObject({
+			createdByEarlierRequestWithSameIdempotencyKey: true,
+			taskId: first.taskId,
+		});
+		expect(await create("legacy-key", "旧卡")).toMatchObject({ idempotencyConflict: true });
+		const cards = await cardsOnBoard();
+		expect(cards).toHaveLength(1);
+		expect(cards[0]).not.toHaveProperty("autoReviewEnabled");
+		expect(cards[0]).not.toHaveProperty("autoReviewMode");
+	});
 	it("同键重试返回同一张卡；同键不同内容是冲突；并发同键只建一张", async () => {
 		const { create, cardsOnBoard } = await scenario();
 		await updatePeerKanbanInstanceAccessLocalSettings({ acceptsNewTasksFromPeerInstances: true });

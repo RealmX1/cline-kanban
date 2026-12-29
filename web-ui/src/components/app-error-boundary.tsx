@@ -1,6 +1,5 @@
-import * as Sentry from "@sentry/react";
 import { RefreshCw, RotateCcw, TriangleAlert } from "lucide-react";
-import type { ReactElement, ReactNode } from "react";
+import { Component, type ReactElement, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 
@@ -48,15 +47,18 @@ function AppErrorFallback({ error, resetError }: { error: unknown; resetError: (
 	);
 }
 
-export function AppErrorBoundary({ children }: { children: ReactNode }): ReactElement {
-	return (
-		<Sentry.ErrorBoundary
-			beforeCapture={(scope) => {
-				scope.setTag("boundary", "root_app");
-			}}
-			fallback={({ error, resetError }) => <AppErrorFallback error={error} resetError={resetError} />}
-		>
-			{children}
-		</Sentry.ErrorBoundary>
-	);
+type BoundaryState = { failure: { error: unknown } | null };
+
+export class AppErrorBoundary extends Component<{ children: ReactNode }, BoundaryState> {
+	state: BoundaryState = { failure: null };
+
+	static getDerivedStateFromError(error: unknown): BoundaryState {
+		return { failure: { error } };
+	}
+
+	render(): ReactNode {
+		const { failure } = this.state;
+		if (!failure) return this.props.children;
+		return <AppErrorFallback error={failure.error} resetError={() => this.setState({ failure: null })} />;
+	}
 }

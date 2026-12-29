@@ -24,13 +24,6 @@ import {
 import type { SendTerminalInputOptions } from "@/terminal/terminal-input";
 import type { BoardCard, BoardData, CardSelection } from "@/types";
 
-type TaskGitActionSource = "automatic_review" | "agent";
-
-interface TaskGitActionLoadingState {
-	commitSource: TaskGitActionSource | null;
-	prSource: TaskGitActionSource | null;
-}
-
 interface UseGitActionsInput {
 	currentProjectId: string | null;
 	board: BoardData;
@@ -44,7 +37,11 @@ interface UseGitActionsInput {
 	sendTaskChatMessage: (
 		taskId: string,
 		text: string,
-		options?: { mode?: "plan" | "act"; deliveryOrigin?: ManagedTaskPromptDeliveryOrigin },
+		options?: {
+			mode?: "plan" | "act";
+			deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
+			manualGitAction?: TaskGitAction;
+		},
 	) => Promise<{ ok: boolean; message?: string }>;
 	fetchTaskWorkspaceInfo: (task: BoardCard) => Promise<RuntimeTaskWorkspaceInfoResponse | null>;
 	// 按 taskId 取当前活会话摘要。Commit / Open PR 的投递通道判定必须读它而不是卡片 agentId：
@@ -56,7 +53,6 @@ interface UseGitActionsInput {
 
 export interface UseGitActionsResult {
 	runningGitAction: RuntimeGitSyncAction | null;
-	taskGitActionLoadingByTaskId: Record<string, TaskGitActionLoadingState>;
 	agentCommitTaskLoadingById: Record<string, boolean>;
 	agentOpenPrTaskLoadingById: Record<string, boolean>;
 	isSwitchingHomeBranch: boolean;
@@ -74,7 +70,6 @@ export interface UseGitActionsResult {
 	discardHomeWorkingChanges: () => Promise<void>;
 	handleAgentCommitTask: (taskId: string) => void;
 	handleAgentOpenPrTask: (taskId: string) => void;
-	runAutoReviewGitAction: (taskId: string, action: TaskGitAction) => Promise<boolean>;
 	resetGitActionState: () => void;
 }
 
@@ -103,9 +98,8 @@ export function useGitActions({
 	const latestTaskGitActionStateRef = useRef({ board, taskConversationSessionSummariesByTaskId });
 	latestTaskGitActionStateRef.current = { board, taskConversationSessionSummariesByTaskId };
 	const [runningGitAction, setRunningGitAction] = useState<RuntimeGitSyncAction | null>(null);
-	const [taskGitActionLoadingByTaskId, setTaskGitActionLoadingByTaskId] = useState<
-		Record<string, TaskGitActionLoadingState>
-	>({});
+	const pendingActions = useRef(new Set<string>());
+	const [taskGitActionLoadingByTaskId, setTaskGitActionLoadingByTaskId] = useState<Record<string, TaskGitAction>>({});
 	const [isSwitchingHomeBranch, setIsSwitchingHomeBranch] = useState(false);
 	const [isDiscardingHomeWorkingChanges, setIsDiscardingHomeWorkingChanges] = useState(false);
 	const [gitActionError, setGitActionError] = useState<{
@@ -157,35 +151,10 @@ export function useGitActions({
 	});
 	const refreshGitHistory = gitHistory.refresh;
 
-	const setTaskGitActionLoading = useCallback(
-		(taskId: string, action: TaskGitAction, source: TaskGitActionSource | null) => {
-			setTaskGitActionLoadingByTaskId((current) => {
-				const existing = current[taskId] ?? { commitSource: null, prSource: null };
-				const key = action === "commit" ? "commitSource" : "prSource";
-				if (existing[key] === source) {
-					return current;
-				}
-				const nextEntry: TaskGitActionLoadingState = {
-					...existing,
-					[key]: source,
-				};
-				if (nextEntry.commitSource === null && nextEntry.prSource === null) {
-					const { [taskId]: _removed, ...rest } = current;
-					return rest;
-				}
-				return {
-					...current,
-					[taskId]: nextEntry,
-				};
-			});
-		},
-		[],
-	);
-
 	const agentCommitTaskLoadingById = useMemo(() => {
 		const next: Record<string, boolean> = {};
 		for (const [taskId, loading] of Object.entries(taskGitActionLoadingByTaskId)) {
-			if (loading.commitSource === "agent") {
+			if (loading === "commit") {
 				next[taskId] = true;
 			}
 		}
@@ -195,7 +164,7 @@ export function useGitActions({
 	const agentOpenPrTaskLoadingById = useMemo(() => {
 		const next: Record<string, boolean> = {};
 		for (const [taskId, loading] of Object.entries(taskGitActionLoadingByTaskId)) {
-			if (loading.prSource === "agent") {
+			if (loading === "pr") {
 				next[taskId] = true;
 			}
 		}
@@ -205,14 +174,12 @@ export function useGitActions({
 	// 快捷动作一律作为完整消息交给 runtime，transport 分派与回执由统一出口负责。
 
 	const runTaskGitAction = useCallback(
-		async (taskId: string, action: TaskGitAction, source: TaskGitActionSource) => {
+		async (taskId: string, action: TaskGitAction) => {
 			const { board } = latestTaskGitActionStateRef.current;
-			const taskLoadingState = taskGitActionLoadingByTaskId[taskId];
-			const actionInFlightSource = action === "commit" ? taskLoadingState?.commitSource : taskLoadingState?.prSource;
-			if (actionInFlightSource !== null && actionInFlightSource !== undefined) {
-				return false;
-			}
-			setTaskGitActionLoading(taskId, action, source);
+			const pending = pendingActions.current;
+			if (pending.has(taskId)) return false;
+			pending.add(taskId);
+			setTaskGitActionLoadingByTaskId((current) => ({ ...current, [taskId]: action }));
 			try {
 				const selection = findCardSelection(board, taskId);
 				if (!selection) {
@@ -276,6 +243,7 @@ export function useGitActions({
 				const sent = await sendTaskChatMessage(taskId, prompt, {
 					mode: "act",
 					deliveryOrigin: { messageType: "task_action", sourceLabel: action },
+					manualGitAction: action,
 				});
 				if (!sent.ok) {
 					showAppToast({
@@ -288,28 +256,27 @@ export function useGitActions({
 				}
 				return true;
 			} finally {
-				setTaskGitActionLoading(taskId, action, null);
+				pending.delete(taskId);
+				if (pending === pendingActions.current)
+					setTaskGitActionLoadingByTaskId((current) => {
+						const { [taskId]: _removed, ...rest } = current;
+						return rest;
+					});
 			}
 		},
-		[
-			fetchTaskWorkspaceInfo,
-			runtimeProjectConfig,
-			sendTaskChatMessage,
-			setTaskGitActionLoading,
-			taskGitActionLoadingByTaskId,
-		],
+		[fetchTaskWorkspaceInfo, runtimeProjectConfig, sendTaskChatMessage],
 	);
 
 	const handleAgentCommitTask = useCallback(
 		(taskId: string) => {
-			void runTaskGitAction(taskId, "commit", "agent");
+			void runTaskGitAction(taskId, "commit");
 		},
 		[runTaskGitAction],
 	);
 
 	const handleAgentOpenPrTask = useCallback(
 		(taskId: string) => {
-			void runTaskGitAction(taskId, "pr", "agent");
+			void runTaskGitAction(taskId, "pr");
 		},
 		[runTaskGitAction],
 	);
@@ -445,15 +412,9 @@ export function useGitActions({
 		}
 	}, [currentProjectId, isDiscardingHomeWorkingChanges, refreshGitHistory]);
 
-	const runAutoReviewGitAction = useCallback(
-		async (taskId: string, action: TaskGitAction) => {
-			return await runTaskGitAction(taskId, action, "automatic_review");
-		},
-		[runTaskGitAction],
-	);
-
 	const resetGitActionState = useCallback(() => {
 		setRunningGitAction(null);
+		pendingActions.current = new Set();
 		setTaskGitActionLoadingByTaskId({});
 		setIsSwitchingHomeBranch(false);
 		setIsDiscardingHomeWorkingChanges(false);
@@ -475,7 +436,6 @@ export function useGitActions({
 
 	return {
 		runningGitAction,
-		taskGitActionLoadingByTaskId,
 		agentCommitTaskLoadingById,
 		agentOpenPrTaskLoadingById,
 		isSwitchingHomeBranch,
@@ -491,7 +451,6 @@ export function useGitActions({
 		discardHomeWorkingChanges,
 		handleAgentCommitTask,
 		handleAgentOpenPrTask,
-		runAutoReviewGitAction,
 		resetGitActionState,
 	};
 }

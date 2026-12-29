@@ -22,6 +22,7 @@ import {
 } from "../core/api-validation";
 import { resolveCreationStartupSettings } from "../core/creation-startup-settings";
 import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
+import { isRetiredAutoReviewCompletion, RETIRED_AUTO_REVIEW_DONE_MESSAGE } from "../core/retired-auto-review";
 import { resolveSessionFacets } from "../core/session-activity";
 import { addTaskToColumn } from "../core/task-board-mutations";
 import { resolveTaskCreateBaseRef } from "../core/task-create-base-ref-resolution";
@@ -737,6 +738,12 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 		saveState: async (workspaceScope, requestInput, kanbanRequestOriginActorEvidence) => {
 			// 发起方标注只进关系账本，不随 board 落盘。
 			const { boardMutationInitiatorAnnotationsForTaskMutationEventCapture, ...input } = requestInput;
+			if (
+				boardMutationInitiatorAnnotationsForTaskMutationEventCapture?.some((entry) =>
+					isRetiredAutoReviewCompletion(entry.boardMutationInitiator),
+				)
+			)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: RETIRED_AUTO_REVIEW_DONE_MESSAGE });
 			// 在 board 锁之外先解析行动者：带页面 nonce 的请求先解析为「来自页面、缺标注」，漏斗再按标注逐条细化；
 			// 带 CLI 声明头的整份 PUT 按声明解析（标注一律不采信）；两者都没有的是裸 tRPC 调用方。
 			const taskMutationIntentWithResolvedActor = {

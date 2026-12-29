@@ -19,6 +19,11 @@ Terminal.prototype.open = function (parent) { openTerminal.call(this, parent); t
 Object.assign(window, {readWorkbenchTerminalCount: () => terminals.length, readWorkbenchTerminalColumns: () => terminals[0]?.cols});
 Object.assign(window, { readWorkbenchTerminalGeometry: () => [terminals[0]?.cols, terminals[0]?.rows] });
 Object.assign(window, {
+	scrollWorkbenchAway: async () => {
+		const terminal=terminals[0]!;
+		await new Promise<void>(resolve=>terminal.write("终端输出\r\n".repeat(160),resolve));
+		terminal.scrollToTop();
+	},
 	writeWorkbenchOptions: async () => {
 		const terminal = terminals[0]!;
 		const options = ["1. Continue", "2. Cancel", "3. Go back"];
@@ -45,7 +50,7 @@ Object.assign(window, {readTaskActionInvocations: () => actionInvocations});
 const card: BoardCard = {id: "workbench-test-task", title: "任务工作台布局验证", prompt: "隔离浏览器验证", agentId: "codex", startInPlanMode: false, baseRef: "main", createdAt: Date.now(), updatedAt: 1};
 const stage = scenario.get("column");
 const columnId = stage === "review" || stage === "validation" || stage === "trash" ? stage : "in_progress";
-if (scenario.has("auto_review")) { card.autoReviewEnabled = true; card.autoReviewMode = "commit"; }
+if (scenario.has("auto_review")) Object.assign(card, {autoReviewEnabled: true, autoReviewMode: "commit"});
 if (scenario.has("shelved")) card.taskShelvingState = {isShelved: true, lastChangedAt: 1};
 const column = {id: columnId, title: columnId, cards: [card]};
 Object.assign(window, {readWorkbenchTaskCard: () => card});
@@ -81,7 +86,7 @@ function Harness() {
 	const {resetLayoutCustomizations} = useLayoutCustomizations();
 	return <div className="flex h-dvh flex-col overflow-hidden bg-surface-0 text-text-primary">
 		<header className="flex h-10 shrink-0 gap-3 px-3"><button type="button" onClick={() => setChangesOpen((value) => !value)}>Changes</button><button type="button" onClick={resetLayoutCustomizations}>重置布局</button></header>
-		<CardDetailView boardScopeFocusedTaskProject={scenario.has("project_navigation") && isBoardScopeAllProjectsSelected ? focusedTaskProject : null} onNarrowToFocusedTaskProject={() => {actionInvocations.push(`project:${focusedTaskProject.id}`); setIsBoardScopeAllProjectsSelected(false);}} onBackToBoard={scenario.has("back_to_board") ? () => actionInvocations.push("back") : undefined} onCancelAutomaticTaskAction={scenario.has("auto_review") ? () => actionInvocations.push("cancel-automatic") : undefined} onRestoreTaskFromTrash={(taskId) => actionInvocations.push(`restore:${taskId}`)} selection={selection} currentProjectId="isolated-workbench" workspacePath="/isolated/workbench" selectedAgentId="codex" sessionSummary={workbenchSummary} taskSessions={{[card.id]: workbenchSummary, ...(scenario.has("side") ? {[sideSummary.taskId]: sideSummary} : {})}} onSessionSummary={() => {}} onMoveToTrash={() => actionInvocations.push("done")} onMoveToValidation={() => actionInvocations.push("validation")} onAgentCommitTask={() => actionInvocations.push("commit")} onAgentOpenPrTask={() => actionInvocations.push("pr")} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} isTaskChangesSidebarOpen={changesOpen} onCreateTaskConversationSession={async () => ({ok: false, message: "隔离环境：创建失败后保留草稿"})} explorationThreadGraph={{queryPhase: "ready", view: null, turnSourceUnavailableSessionIds: []}} />
+		<CardDetailView boardScopeFocusedTaskProject={scenario.has("project_navigation") && isBoardScopeAllProjectsSelected ? focusedTaskProject : null} onNarrowToFocusedTaskProject={() => {actionInvocations.push(`project:${focusedTaskProject.id}`); setIsBoardScopeAllProjectsSelected(false);}} onBackToBoard={scenario.has("back_to_board") ? () => actionInvocations.push("back") : undefined} onRestoreTaskFromTrash={(taskId) => actionInvocations.push(`restore:${taskId}`)} selection={selection} currentProjectId="isolated-workbench" workspacePath="/isolated/workbench" selectedAgentId="codex" sessionSummary={workbenchSummary} taskSessions={{[card.id]: workbenchSummary, ...(scenario.has("side") ? {[sideSummary.taskId]: sideSummary} : {})}} onSessionSummary={() => {}} onMoveToTrash={() => actionInvocations.push("done")} onMoveToValidation={() => actionInvocations.push("validation")} onAgentCommitTask={() => actionInvocations.push("commit")} onAgentOpenPrTask={() => actionInvocations.push("pr")} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} isTaskChangesSidebarOpen={changesOpen} onCreateTaskConversationSession={async () => ({ok: false, message: "隔离环境：创建失败后保留草稿"})} explorationThreadGraph={{queryPhase: "ready", view: null, turnSourceUnavailableSessionIds: []}} />
 	</div>;
 }
 createRoot(document.body.appendChild(document.createElement("div"))).render(<TooltipProvider><NonModalFloatingFormWindowHostProvider><LayoutCustomizationsProvider onResetBottomTerminalLayoutCustomizations={() => {}}><TaskCommentsDialogProvider currentWorkspaceId="isolated-workbench"><Harness /><SideSessionCreationWorkbench /></TaskCommentsDialogProvider></LayoutCustomizationsProvider></NonModalFloatingFormWindowHostProvider></TooltipProvider>);

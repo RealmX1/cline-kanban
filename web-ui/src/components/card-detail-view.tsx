@@ -55,6 +55,7 @@ import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/deta
 import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
 import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
+import { TaskFileExchangePanel } from "@/components/detail-panels/task-file-exchange-panel";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskLongRunningProgressPanel } from "@/components/detail-panels/task-long-running-progress-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
@@ -144,7 +145,7 @@ import { useTaskWorkspaceInfoValue, useTaskWorkspaceStateVersionValue } from "@/
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
 import { stashTerminalInputBoxToPromptLibrary } from "@/terminal/terminal-input-box-stash-shortcut";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
-import { type BoardCard, type CardSelection, getTaskAutoReviewCancelButtonLabel } from "@/types";
+import type { BoardCard, CardSelection } from "@/types";
 import {
 	type AgentInputShortcutInsertionFocusHandle,
 	shouldHandOffKeyboardFocusToAgentEntryNow,
@@ -787,7 +788,6 @@ export function CardDetailView({
 	onRestoreTaskFromTrash,
 	onStartFreshTaskSessionWithOriginalPrompt,
 	onDeleteTask,
-	onCancelAutomaticTaskAction,
 	onRequestPinToTaskPinboard,
 	onUnpinFromTaskPinboard,
 	initiatives,
@@ -878,7 +878,6 @@ export function CardDetailView({
 	// 「对话从未建立」时以卡片原 prompt 全新开局（终端面板的恢复提示条调用；面板负责先让人确认 prompt）。
 	onStartFreshTaskSessionWithOriginalPrompt?: (taskId: string) => Promise<void>;
 	onDeleteTask?: (taskId: string) => void;
-	onCancelAutomaticTaskAction?: (taskId: string) => void;
 	// Task Pinboard：Focus View 主卡上的置顶 / 取消置顶与搁置。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
@@ -2031,6 +2030,11 @@ export function CardDetailView({
 			: null;
 	const showsTerminalOverlay =
 		isTaskTerminalEnabled && !isTaskExecutionWriteDisabled && !showAgentConversationChatPanel;
+	const isAgentPanelVisible =
+		!taskLookupWorkbenchContent &&
+		(isMobile
+			? visibleMobileTab === "chat"
+			: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden));
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([
@@ -2056,6 +2060,7 @@ export function CardDetailView({
 		</div>
 	) : showAgentConversationChatPanel ? (
 		<AgentConversationChatPanel
+			isPanelVisible={isAgentPanelVisible}
 			ref={agentConversationChatPanelRef}
 			taskId={selectedTaskConversationSessionId}
 			messageDraftTarget={messageDraftTarget}
@@ -2100,18 +2105,6 @@ export function CardDetailView({
 			showMoveToValidation={isMainTaskConversationSessionSelected && showMoveToValidationActions}
 			onMoveToValidation={onMoveToValidation}
 			isMoveToValidationLoading={isMoveToValidationLoading}
-			onCancelAutomaticAction={
-				isMainTaskConversationSessionSelected &&
-				selection.card.autoReviewEnabled === true &&
-				onCancelAutomaticTaskAction
-					? () => onCancelAutomaticTaskAction(selection.card.id)
-					: undefined
-			}
-			cancelAutomaticActionLabel={
-				selection.card.autoReviewEnabled === true
-					? getTaskAutoReviewCancelButtonLabel(selection.card.autoReviewMode)
-					: null
-			}
 			// 「存为 finding」（蓝图 §D.2.1）：查重集合 + turn 投影（锚三元 commit 解析）；
 			// 不传 exploratoryFindings 时消息项不出该 affordance。聊天内锚 chip 已休眠：不传 resolver。
 			exploratoryFindings={exploratoryFindings}
@@ -2184,6 +2177,7 @@ export function CardDetailView({
 				</div>
 			) : null}
 			<TaskConversationTranscriptDocumentReaderPanel
+				answerStreaming={turnProjectionRefreshFacets?.turnOwner === "agent"}
 				key={JSON.stringify([
 					currentProjectId,
 					selection.card.id,
@@ -2201,7 +2195,7 @@ export function CardDetailView({
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.nativeSessionId,
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.transcriptPath,
 				])}
-				isVisible
+				isVisible={isAgentPanelVisible}
 				scrollContainerRef={peerTranscriptReaderScrollContainerRef}
 			/>
 			{isMobile && !taskLookupWorkbenchContent && mobileTab === "chat" ? (
@@ -2227,12 +2221,7 @@ export function CardDetailView({
 			workspaceId={currentProjectId}
 			terminalEnabled={isTaskTerminalEnabled}
 			messageComposer={showsTerminalOverlay ? messageComposer : null}
-			isVisible={
-				!taskLookupWorkbenchContent &&
-				(isMobile
-					? visibleMobileTab === "chat"
-					: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden))
-			}
+			isVisible={isAgentPanelVisible}
 			disableTerminalInput={isTaskExecutionWriteDisabled}
 			isMouseWheelScrollInteractionEnabled={!taskLookupWorkbenchContent && (!isMobile || mobileTab === "chat")}
 			isRestartHotkeyEnabled={isAgentTerminalRestartHotkeyEnabled}
@@ -2286,6 +2275,12 @@ export function CardDetailView({
 				</div>
 			}
 			autoFocus={!taskLookupWorkbenchContent}
+			showPendingTaskActions={
+				isMainTaskConversationSessionSelected &&
+				!isMovementWithheldForSelectedCard &&
+				selection.column.id === "in_progress" &&
+				Boolean(onMoveToTrash || onMoveToValidation)
+			}
 			showMoveToTrash={
 				!isTaskExecutionWriteDisabled && isMainTaskConversationSessionSelected && showMoveToTrashActions
 			}
@@ -2296,19 +2291,6 @@ export function CardDetailView({
 			}
 			onMoveToValidation={isTaskExecutionWriteDisabled ? undefined : onMoveToValidation}
 			isMoveToValidationLoading={isMoveToValidationLoading}
-			onCancelAutomaticAction={
-				!isTaskExecutionWriteDisabled &&
-				isMainTaskConversationSessionSelected &&
-				selection.card.autoReviewEnabled === true &&
-				onCancelAutomaticTaskAction
-					? () => onCancelAutomaticTaskAction(selection.card.id)
-					: undefined
-			}
-			cancelAutomaticActionLabel={
-				!isTaskExecutionWriteDisabled && selection.card.autoReviewEnabled === true
-					? getTaskAutoReviewCancelButtonLabel(selection.card.autoReviewMode)
-					: null
-			}
 			panelBackgroundColor="var(--color-surface-0)"
 			terminalBackgroundColor={terminalThemeColors.surfacePrimary}
 			cursorColor={terminalThemeColors.textPrimary}
@@ -2359,6 +2341,7 @@ export function CardDetailView({
 				(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null) ||
 			(pendingUserDecision.decision.agentId === "antigravity" &&
 				pendingUserDecisionSessionFacets?.liveness !== "live"));
+	const canOperateQuestion = !isTaskExecutionWriteDisabled && !isPeerInstanceTerminalAccessWithheld;
 	const agentChatPanel = (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 			{(isDoneTaskReadOnly || showAgentConversationChatPanel || isPeerTranscriptDocumentReaderDefaultMode) &&
@@ -2372,7 +2355,8 @@ export function CardDetailView({
 					{pendingUserDecision.transcriptRecoveryNotice}
 				</p>
 			) : null}
-			{pendingUserDecision.decision && !isTaskExecutionWriteDisabled && !isPeerInstanceTerminalAccessWithheld ? (
+			{pendingUserDecision.decision &&
+			(canOperateQuestion || (!isDoneTaskReadOnly && pendingUserDecision.decision.recordedAnswerQuestionAnswers)) ? (
 				<AgentRaisedPendingUserDecisionPanel
 					key={JSON.stringify([
 						currentProjectId,
@@ -2381,11 +2365,26 @@ export function CardDetailView({
 					])}
 					workspaceId={currentProjectId}
 					decision={pendingUserDecision.decision}
-					isSubmitting={pendingUserDecision.isSubmitting}
+					isSubmitting={!canOperateQuestion || pendingUserDecision.isSubmitting}
 					onAnswer={pendingUserDecision.answer}
 					onDismiss={pendingUserDecision.dismiss}
 					onReconcileDelivery={pendingUserDecision.reconcileDelivery}
 					onConfirmHandled={pendingUserDecision.confirmHandled}
+					onFillAnswer={
+						canOperateQuestion &&
+						pendingUserDecision.decision.taskId === selectedTaskConversationSessionId &&
+						(!pendingUserDecision.decision.nativeConversationSessionId ||
+							pendingUserDecision.decision.nativeConversationSessionId ===
+								activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity
+									?.nativeSessionId) &&
+						pendingUserDecisionSessionFacets?.liveness === "live" &&
+						(!pendingUserDecisionSessionFacets.userTurnKind ||
+							pendingUserDecisionSessionFacets.userTurnKind === "review") &&
+						!isPeerTranscriptDocumentReaderDefaultMode &&
+						(showAgentConversationChatPanel || (isTaskTerminalEnabled && onAddReviewComments))
+							? handleFillPromptIntoActiveInput
+							: undefined
+					}
 					onDecisionNoLongerPending={() => void pendingUserDecision.refresh()}
 					agentResponseGenerationTurnSequence={
 						activeTaskConversationSessionSummary?.agentResponseGenerationTurnSequence ?? 0
@@ -2422,7 +2421,7 @@ export function CardDetailView({
 			: visibleMobileTab === "visualizations"
 				? ["task_visualizations"]
 				: visibleMobileTab === "sessions"
-					? ["task_sessions", "exploration_map", "cross_task_relations"]
+					? ["task_sessions", "file_exchange", "exploration_map", "cross_task_relations"]
 					: visibleMobileTab === "queue"
 						? ["prompt_queue"]
 						: isDetailUtilityTab(visibleMobileTab)
@@ -2566,9 +2565,6 @@ export function CardDetailView({
 										onMoveToReviewTask: isPeerInstanceWriteDisabled ? undefined : onMoveCardToReview,
 										onRestoreFromTrashTask: isPeerInstanceWriteDisabled ? undefined : onRestoreTaskFromTrash,
 										onDeleteTask: isPeerInstanceWriteDisabled ? undefined : onDeleteTask,
-										onCancelAutomaticTaskAction: isPeerInstanceWriteDisabled
-											? undefined
-											: onCancelAutomaticTaskAction,
 										onRequestPinToTaskPinboard: isPeerInstanceWriteDisabled
 											? undefined
 											: onRequestPinToTaskPinboard,
@@ -3067,6 +3063,48 @@ export function CardDetailView({
 															{sessionFindingsSection}
 														</>
 													),
+													file_exchange: (headerNavigationContent, headerEndActions, isModuleVisible) => {
+														const isRemoteProject = looksLikePeerKanbanInstanceQualifiedWorkspaceId(
+															currentProjectId ?? "",
+														);
+														const isTaskOwnershipWithheld =
+															isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card);
+														const isTaskDone = isDoneTaskReadOnly || selection.column.id === "trash";
+														const isRemoteFileTransferSwitchDisabled =
+															isRemoteProject &&
+															owningPeerKanbanInstance?.acceptsPeerFileTransfers !== true;
+														const isRemoteUploadBlocked =
+															isPeerInstanceWriteDisabled || isRemoteFileTransferSwitchDisabled;
+														const canUploadToTask =
+															!isTaskDone && !isTaskOwnershipWithheld && !isRemoteUploadBlocked;
+														const canUploadToWs = !isRemoteUploadBlocked;
+														const uploadDisabledReason = isPeerInstanceWriteDisabled
+															? "当前远端项目为只读或离线状态，暂不支持上传文件（仍可浏览与下载已发布文件）。"
+															: isRemoteFileTransferSwitchDisabled
+																? `所属设备「${owningPeerKanbanInstance?.displayName ?? "远端实例"}」未开启「允许其他设备向本机推送文件」（acceptsPeerFileTransfers）开关，当前仅支持浏览与下载。`
+																: isTaskOwnershipWithheld
+																	? "当前任务受跨实例认领单活围栏保护（已迁出或流转中），不允许向本实例任务 Inbox 写入文件（仍可下载或上传至 Workspace Inbox）。"
+																	: isTaskDone
+																		? "当前任务处于只读状态（Done），不允许继续向任务 Inbox 写入文件（仍可下载或上传至 Workspace Inbox）。"
+																		: null;
+														return (
+															<TaskFileExchangePanel
+																key={`${currentProjectId ?? ""}:${selection.card.id}:${selection.card.createdAt}`}
+																workspaceId={currentProjectId}
+																taskId={selection.card.id}
+																taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
+																isRemotePeerProject={isRemoteProject}
+																isVisible={
+																	isModuleVisible && (isMobile || !isFocusViewWorkbenchSidebarHidden)
+																}
+																canUploadToTaskInbox={canUploadToTask}
+																canUploadToWorkspaceInbox={canUploadToWs}
+																uploadDisabledReason={uploadDisabledReason}
+																headerNavigationContent={headerNavigationContent}
+																headerEndActions={headerEndActions}
+															/>
+														);
+													},
 													task_visualizations: taskVisualizationPanel,
 												}}
 											/>

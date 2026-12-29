@@ -167,6 +167,75 @@ export function updateAlphaCalibration(
 	};
 }
 
+type ShortSample = Pick<
+	PersistedQuotaSamplePoint,
+	"sampledAtEpochMs" | "secondaryUsedPercent" | "secondaryResetsAtEpochMs"
+>;
+
+// 对相邻读数间的匀速段积分。半衰期 30 分钟，等速段细分不影响权重。
+export function recentShortPace(
+	samples: readonly ShortSample[],
+	now: number,
+	expectedReset?: number | null,
+): { percentPerHour: number; expectedUsedPercent: number; exhaustsAtEpochMs: number | null } | undefined {
+	// 采集端通常已排序，仅兼容旧状态中的乱序读数。
+	if (samples.some((sample, i) => i > 0 && sample.sampledAtEpochMs < (samples[i - 1]?.sampledAtEpochMs ?? 0))) {
+		return recentShortPace(
+			[...samples].sort((a, b) => a.sampledAtEpochMs - b.sampledAtEpochMs),
+			now,
+			expectedReset,
+		);
+	}
+	const last = samples.at(-1);
+	if (
+		!last ||
+		last.secondaryUsedPercent == null ||
+		!last.secondaryResetsAtEpochMs ||
+		(expectedReset !== undefined && !isSameResetCycle(last.secondaryResetsAtEpochMs, expectedReset)) ||
+		last.sampledAtEpochMs > now ||
+		now - last.sampledAtEpochMs > STALE_WARNING_MS ||
+		last.secondaryResetsAtEpochMs <= now
+	)
+		return;
+	const end = last.sampledAtEpochMs;
+	let right = last;
+	let weight = 0;
+	let sum = 0;
+	for (let i = samples.length - 2; i >= 0; i--) {
+		const left = samples[i];
+		if (!left) break;
+		const duration = right.sampledAtEpochMs - left.sampledAtEpochMs;
+		if (duration <= 0) continue;
+		if (
+			duration > IDLE_GAP_SPLIT_MS ||
+			!isSameResetCycle(left.secondaryResetsAtEpochMs, last.secondaryResetsAtEpochMs) ||
+			left.secondaryUsedPercent == null ||
+			right.secondaryUsedPercent == null ||
+			left.secondaryUsedPercent > right.secondaryUsedPercent
+		)
+			break;
+		const age = end - left.sampledAtEpochMs;
+		const w =
+			2 ** (-(end - right.sampledAtEpochMs) / (30 * 60_000)) -
+			2 ** (-Math.min(ROLLING_SHORT_WINDOW_MS, age) / (30 * 60_000));
+		sum += (w * (right.secondaryUsedPercent - left.secondaryUsedPercent) * HOUR_MS) / duration;
+		weight += w;
+		right = left;
+		if (age >= ROLLING_SHORT_WINDOW_MS) break;
+	}
+	if (end - right.sampledAtEpochMs < MIN_SESSION_OBSERVATION_MS || !weight) return;
+	const percentPerHour = sum / weight;
+	const expected = last.secondaryUsedPercent + (percentPerHour * (last.secondaryResetsAtEpochMs - end)) / HOUR_MS;
+	return {
+		percentPerHour,
+		expectedUsedPercent: Math.min(100, expected),
+		exhaustsAtEpochMs:
+			expected > 100 + EPSILON
+				? Math.round(end + ((100 - last.secondaryUsedPercent) * HOUR_MS) / percentPerHour)
+				: null,
+	};
+}
+
 interface ResetSafeRateSegment {
 	deltaPercent: number;
 	durationMs: number;
@@ -680,12 +749,8 @@ export function evaluateSubscriptionQuotaPoolProjection(
 		rawPool.secondaryWindow?.resetsAtEpochMs ?? null,
 		rawPool.topWindow?.resetsAtEpochMs ?? null,
 	);
-	const rollingShortSec = computeRollingPercentPerHour(
-		mergedSamples,
-		(sample) => ({ usedPercent: sample.secondaryUsedPercent, resetsAtEpochMs: sample.secondaryResetsAtEpochMs }),
-		ROLLING_SHORT_WINDOW_MS,
-		nowEpochMs,
-	);
+	const recent = recentShortPace(mergedSamples, nowEpochMs, rawPool.secondaryWindow?.resetsAtEpochMs ?? null);
+	const rollingShortSec = recent?.percentPerHour ?? null;
 	const rollingLongTop = computeRollingPercentPerHour(
 		mergedSamples,
 		(sample) => ({ usedPercent: sample.topUsedPercent, resetsAtEpochMs: sample.topResetsAtEpochMs }),
@@ -706,10 +771,7 @@ export function evaluateSubscriptionQuotaPoolProjection(
 		rawPool.secondaryWindow && sessionPace.sessionSecondaryPercentPerHour !== null && tauSecHours !== null
 			? clamp(rawPool.secondaryWindow.usedPercent + sessionPace.sessionSecondaryPercentPerHour * tauSecHours, 0, 100)
 			: null;
-	const expectedSecondaryByRolling =
-		rawPool.secondaryWindow && rollingShortSec !== null && tauSecHours !== null
-			? clamp(rawPool.secondaryWindow.usedPercent + rollingShortSec * tauSecHours, 0, 100)
-			: null;
+	const expectedSecondaryByRolling = recent?.expectedUsedPercent ?? null;
 	const expectedTopByRolling =
 		rawPool.topWindow && rollingLongTop !== null && tauTopHours !== null
 			? clamp(rawPool.topWindow.usedPercent + rollingLongTop * tauTopHours, 0, 100)

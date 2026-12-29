@@ -75,6 +75,10 @@ export default defineConfig({
 				__dirname,
 				"../src/agent-conversation/agent-conversation-tool-call-display.ts",
 			),
+			"@runtime-spoken-form": resolve(
+				__dirname,
+				"../src/notifications/notification-speech-technical-text-to-spoken-form.ts",
+			),
 			"@runtime-agent-conversation-timeline-grouping": resolve(
 				__dirname,
 				"../src/agent-conversation/agent-conversation-timeline-grouping.ts",
@@ -130,6 +134,7 @@ export default defineConfig({
 				"../src/core/agent-conversation-activity-observation.ts",
 			),
 			"@runtime-session-activity": resolve(__dirname, "../src/core/session-activity.ts"),
+			"@runtime-task-interruption": resolve(__dirname, "../src/core/task-interruption.ts"),
 			"@runtime-state-stream-workspace-metadata-probe-scope-declaration": resolve(
 				__dirname,
 				"../src/core/runtime-state-stream-workspace-metadata-probe-scope-declaration.ts",

@@ -8,7 +8,7 @@ async function main(): Promise<void> {
 			process.stderr.write(`${error.message}\n`);
 			for (const item of error.diagnostics) {
 				const loc = item.path ? `${item.path}${item.line ? `:${item.line}` : ""}` : item.field;
-				const note = item.preexistingOnBase ? "（原有内容，请看附近的改动）" : "";
+				const note = item.preexistingOnBase ? "（基线已有）" : "";
 				process.stderr.write(`  - ${loc} [${item.ruleId}]${note}\n`);
 			}
 		} else {
