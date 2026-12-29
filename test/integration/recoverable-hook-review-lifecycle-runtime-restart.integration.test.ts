@@ -10,6 +10,7 @@ import { setTaskCardShelvingState } from "../../src/core/task-shelving-state";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { nodeScriptHeader } from "../utilities/node-script-header";
+import { registerExistingProjectInIsolatedFixtureHome } from "./isolated-workspace-home-fixture";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	sigkillChildProcessAndWaitForExit,
@@ -95,6 +96,7 @@ describe.skipIf(!cliPath)("完成事件在真实运行时强杀后的自动对�
 					}),
 				],
 			});
+		await registerExistingProjectInIsolatedFixtureHome(fixture, repository.repositoryPath);
 		let runtime = await start();
 		try {
 			const workspaceId = (await client().projects.list.query()).projects.find(
