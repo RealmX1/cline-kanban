@@ -324,7 +324,8 @@ describe("cross-device-sync 跟进 deploy-ready", () => {
 			observe.mockRestore();
 		}
 	});
-	it("一次列出全部缺证落地，同步失败不消警，补齐后只派一次", async () => {
+	// 同一隔离仓库内连续评估 11 次，外层预算覆盖整段 Git 操作。
+	it("一次列出全部缺证落地，同步失败不消警，补齐后只派一次", { timeout: 45_000 }, async () => {
 		const { device, deployed, next } = await createDeviceWithDeployReady();
 		const repoPath = device.repositoryPath;
 		const guardPath = "src/a.ts",
