@@ -23,6 +23,8 @@ const item = z.object({
 		.optional(),
 });
 const checkpoint = z.object({ at: z.number(), hash }).optional();
+const relayFailures = ["relay", "relay_size", "relay_full", "relay_cache"] as const;
+type RelayFailure = (typeof relayFailures)[number];
 const schema = z.object({
 	v: z.literal(1),
 	repo: z.string().min(1),
@@ -32,12 +34,16 @@ const schema = z.object({
 	queue: z.array(item.extend({ published: z.boolean() })),
 	gitSuccess: checkpoint,
 	relaySuccess: checkpoint,
+	relayRetry: z
+		.object({ failures: z.number().int().positive(), next: z.number(), code: z.enum(relayFailures) })
+		.optional(),
 	bytes: z.number(),
 	attempt: z.number().optional(),
-	errors: z.array(z.enum(["snapshot", "private", "relay", "relay_full", "relay_size", "interrupted", "cache"])),
+	errors: z.array(z.enum(["snapshot", "private", ...relayFailures, "interrupted", "cache"])),
 });
 type State = z.infer<typeof schema>;
 const interval = 4 * 60 * 60 * 1000;
+const relayInterval = 24 * 60 * 60_000;
 
 export function backupDirectory(root: string) {
 	return resolve(root) + ".backup";
@@ -54,6 +60,7 @@ function describe(state: State, running = false) {
 		latestBytes: state.latest?.size,
 		private: destination(state.gitSuccess),
 		relay: state.relay ? destination(state.relaySuccess) : null,
+		relayRetryAt: state.relayRetry ? new Date(state.relayRetry.next).toISOString() : null,
 		lastAttempt: state.attempt ? new Date(state.attempt).toISOString() : null,
 		errors: running ? state.errors.filter((code) => code !== "interrupted") : state.errors,
 		overLimit: state.bytes > 500_000_000,
@@ -93,7 +100,12 @@ export function formatStatus(status: Awaited<ReturnType<typeof backupStatus>>) {
 	return [
 		...(status.running ? ["备份进行中"] : []),
 		"私有仓 " + label(status.private),
-		"ZoroCloud " + label(status.relay),
+		status.relay
+			? "ZoroCloud 每 24 小时最多自动上传一份，上次成功 " +
+				(status.relay.lastSuccess ?? "暂无") +
+				(status.relay.current ? "（最新快照）" : "")
+			: "ZoroCloud 未接入",
+		...(status.relayRetryAt ? ["中转机下次重试 " + status.relayRetryAt] : []),
 		...(status.latestBytes ? ["最近一份密文 " + Math.ceil(status.latestBytes / 1024) + " KiB"] : []),
 		...(status.errors.length
 			? [
@@ -107,7 +119,8 @@ export function formatStatus(status: Awaited<ReturnType<typeof backupStatus>>) {
 										relay: "中转机传输或回读失败，可能已满。请检查连接，或请管理员检查 448 MiB 空间和 64 MiB 临时配额",
 										relay_full:
 											"中转机空间或配额已满。请联系管理员检查 448 MiB 快照卷和 64 MiB 临时配额，腾出空间后会自动重试",
-										relay_size: "单份密文超过中转机 64 MiB 临时配额，仅私有仓已保存。请联系管理员扩容",
+										relay_size: "单份密文超过中转机 64 MiB 临时配额，请联系管理员扩容",
+										relay_cache: "本地密文缓存不可用，从私有仓取回失败",
 										cache: "缓存损坏，已跳过并安排补拍",
 										interrupted: "上次运行中断",
 									})[code],
@@ -138,26 +151,81 @@ export async function setRelay(root: string, enabled: boolean) {
 			if (state.relay === enabled) return;
 			if (!enabled) state.errors = state.errors.filter((error) => !error.startsWith("relay"));
 			state.relay = enabled;
-			const latest = state.latest;
-			if (enabled && latest && !state.queue.some((entry) => entry.hash === latest.hash))
-				state.queue.push({ hash: latest.hash, time: latest.time, version: latest.version, published: true });
+			state.relayRetry = undefined;
 			await save(dir, state);
 		},
 		{ acquireTimeoutMs: 60_000 },
 	);
 }
 
-// 一个变更只加密一次。队列与密文先在本机持久化，每端回读匹配后才推进各自的成功时间。
-export async function runBackup(
-	root: string,
-	options: {
-		manual?: boolean;
-		now?: number;
-		store?: typeof repository;
-		relay?: typeof publishRelay;
-		signal?: AbortSignal;
-	} = {},
-) {
+type BackupOptions = {
+	manual?: boolean;
+	now?: number;
+	store?: typeof repository;
+	relay?: typeof publishRelay;
+	signal?: AbortSignal;
+};
+
+async function readVerified(path: string, expected: string) {
+	const data = await readFile(path, "utf8");
+	if (digest(data) !== expected) throw new Error("待发密文损坏");
+	return data;
+}
+
+// 中转机只看最新密文，不排队追补逐版历史。手动立即传，但已成功的同一份不重复上传。
+async function uploadLatest(state: State, dir: string, options: BackupOptions) {
+	const latest = state.latest;
+	if (!state.relay || !latest || state.relaySuccess?.hash === latest.hash) return;
+	const now = options.now ?? Date.now();
+	if (!options.manual) {
+		if (state.relayRetry && now < state.relayRetry.next) {
+			state.errors.push(state.relayRetry.code);
+			return;
+		}
+		if (state.relaySuccess && now - state.relaySuccess.at < relayInterval) return;
+	}
+	const deadline = AbortSignal.timeout(180_000);
+	const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+	let code: RelayFailure = "relay_cache";
+	try {
+		signal.throwIfAborted();
+		const path = join(dir, latest.hash + ".age");
+		let data: string;
+		try {
+			data = await readVerified(path, latest.hash);
+		} catch {
+			if (!latest.version) throw new Error("无可回读版本");
+			data = await (options.store ?? repository)(state.repo, dir, undefined, signal).read(latest.version);
+			if (digest(data) !== latest.hash) throw new Error("私有仓密文不符");
+			const temp = join(dir, randomUUID() + ".tmp");
+			await writeFile(temp, data, { mode: 0o600, flag: "wx", flush: true });
+			await rename(temp, path);
+		}
+		if (Buffer.byteLength(data) > relayStagingBytes) {
+			code = "relay_size";
+			throw new Error("密文超过临时配额");
+		}
+		code = "relay";
+		signal.throwIfAborted();
+		await (options.relay ?? publishRelay)(dir, latest.time, data, undefined, signal);
+		signal.throwIfAborted();
+		state.relaySuccess = { at: options.now ?? Date.now(), hash: latest.hash };
+		state.relayRetry = undefined;
+	} catch (error) {
+		options.signal?.throwIfAborted();
+		if (error instanceof RelayQuotaError) code = "relay_full";
+		const failures = Math.min(5, (state.relayRetry?.failures ?? 0) + 1);
+		const delay = Math.min(60, 5 * 2 ** (failures - 1)) * 60_000;
+		const next = Math.max(
+			(options.now ?? Date.now()) + delay,
+			state.relaySuccess ? state.relaySuccess.at + relayInterval : 0,
+		);
+		state.relayRetry = { failures, next, code };
+		state.errors.push(code);
+	}
+}
+
+export async function runBackup(root: string, options: BackupOptions = {}) {
 	const dir = backupDirectory(root);
 	if (!(await load(dir))) return null;
 	return withRecordsFileLock(
@@ -202,64 +270,31 @@ export async function runBackup(
 				errors.push("snapshot");
 			}
 			const store = (options.store ?? repository)(state.repo, dir, undefined, options.signal);
-			async function read(id: string) {
-				const data = await readFile(file(id), "utf8");
-				if (digest(data) !== id) throw new Error("待发密文损坏");
-				return data;
-			}
-			// 坏缓存保留现场并报告。未发布的最新项下轮重拍，已发布的从私有仓找回同一份密文。
-			const cached = async (entry: State["queue"][number]) => {
-				try {
-					return await read(entry.hash);
-				} catch {
-					if (entry.published && entry.version) {
-						const remote = await store.read(entry.version);
-						if (digest(remote) === entry.hash) return remote;
-					}
-					if (!errors.includes("cache")) errors.push("cache");
-					state.queue = state.queue.filter((item) => item !== entry);
-					if (state.latest?.hash === entry.hash) state.latest = undefined;
-					await save(dir, state);
-					return null;
-				}
-			};
-			// 伴生仓不等中转机。每轮限制追补数量，长时间断网后逐轮恢复。
-			for (const entry of state.queue.filter((e) => !e.published).slice(0, 4)) {
-				try {
-					options.signal?.throwIfAborted();
-					const data = await cached(entry);
-					if (!data) continue;
-					const { bytes, oid } = await store.publish(data);
-					entry.version = oid;
-					if (state.latest?.hash === entry.hash) state.latest.version = oid;
-					state.bytes = bytes;
-					state.gitSuccess = { at: Date.now(), hash: entry.hash };
-					entry.published = true;
-				} catch {
-					options.signal?.throwIfAborted();
-					errors.push("private");
-					break;
-				}
-				await save(dir, state);
-			}
+			// 队列只服务于私有仓。已回读的旧版本释放本机副本，最新版本留给中转机。
 			for (const entry of state.queue.slice(0, 4)) {
-				if (!entry.published) break;
-				if (state.relay) {
+				options.signal?.throwIfAborted();
+				if (!entry.published) {
+					let data: string | undefined;
 					try {
+						data = await readVerified(file(entry.hash), entry.hash);
+					} catch {
+						if (!errors.includes("cache")) errors.push("cache");
+						if (state.latest?.hash === entry.hash) state.latest = undefined;
+					}
+					if (data === undefined) {
+						// 无法使用的缓存保留现场，移出队列，避免阻塞后续版本。
+						state.queue.shift();
+						await save(dir, state);
+						continue;
+					}
+					try {
+						const { bytes, oid } = await store.publish(data);
+						if (state.latest?.hash === entry.hash) state.latest.version = oid;
+						state.bytes = bytes;
+						state.gitSuccess = { at: options.now ?? Date.now(), hash: entry.hash };
+					} catch {
 						options.signal?.throwIfAborted();
-						const data = await cached(entry);
-						if (!data) continue;
-						if (Buffer.byteLength(data) > relayStagingBytes) {
-							// 超大版本仍由私有仓保留，不让它挡住后来的较小快照。
-							if (!errors.includes("relay_size")) errors.push("relay_size");
-							if (state.latest?.hash === entry.hash) break;
-						} else {
-							await (options.relay ?? publishRelay)(dir, entry.time, data, undefined, options.signal);
-							state.relaySuccess = { at: Date.now(), hash: entry.hash };
-						}
-					} catch (error) {
-						options.signal?.throwIfAborted();
-						errors.push(error instanceof RelayQuotaError ? "relay_full" : "relay");
+						errors.push("private");
 						break;
 					}
 				}
@@ -270,6 +305,8 @@ export async function runBackup(
 			}
 			options.signal?.throwIfAborted();
 			state.errors = errors;
+			await uploadLatest(state, dir, options);
+			options.signal?.throwIfAborted();
 			await save(dir, state);
 			return describe(state);
 		},
