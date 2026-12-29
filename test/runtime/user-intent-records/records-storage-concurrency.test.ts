@@ -60,7 +60,7 @@ function spawnScript(source: string): SpawnedScript {
 	const child = spawnedChildProcesses.register(
 		spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", source], {
 			cwd: repositoryRootPath,
-			env: { PATH: process.env.PATH, HOME: directory },
+			env: { PATH: process.env.PATH, HOME: directory, NODE_OPTIONS: process.env.NODE_OPTIONS },
 			stdio: ["pipe", "pipe", "pipe"],
 		}),
 	);

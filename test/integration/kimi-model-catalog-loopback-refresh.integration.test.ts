@@ -164,6 +164,7 @@ process.send({event:"ready"});
 			cwd: process.cwd(),
 			env: {
 				...fixture.options.env,
+				NODE_OPTIONS: process.env.NODE_OPTIONS,
 				KIMI_TEST_BINARY_PATH: fixture.options.binary,
 				KIMI_TEST_SERVICE_LABEL: "second-service",
 			},

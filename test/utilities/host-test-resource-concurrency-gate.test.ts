@@ -452,6 +452,7 @@ describe("host-test-resource-concurrency-gate", () => {
 			"run-test-projects-with-invoking-repository-mutation-canary.ts",
 		);
 		const minimalEnv: NodeJS.ProcessEnv = {
+			NODE_OPTIONS: process.env.NODE_OPTIONS,
 			PATH: process.env.PATH,
 			HOME: process.env.HOME,
 		};

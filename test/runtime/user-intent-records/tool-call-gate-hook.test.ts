@@ -318,6 +318,7 @@ it("无持久转录的 Codex 子线程拒绝受阻操作，普通命令不向父
 				encoding: "utf8",
 				timeout: 15000,
 				env: {
+					NODE_OPTIONS: process.env.NODE_OPTIONS,
 					HOME: directory,
 					KANBAN_TASK_ID: TASK.taskId,
 					KANBAN_HOOK_WORKSPACE_ID: TASK.workspaceId,
@@ -358,6 +359,7 @@ it.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.platfo
 			timeout: 90000,
 			encoding: "utf8",
 			env: {
+				NODE_OPTIONS: process.env.NODE_OPTIONS,
 				HOME: directory,
 				PATH: process.env.PATH,
 				KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY: process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY,

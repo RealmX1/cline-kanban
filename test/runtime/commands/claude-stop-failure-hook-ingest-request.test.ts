@@ -49,6 +49,7 @@ async function ingestThroughRealHookCli(
 		],
 		{
 			env: {
+				NODE_OPTIONS: process.env.NODE_OPTIONS,
 				HOME: home.path,
 				PATH: process.env.PATH,
 				KANBAN_RUNTIME_PORT: String((server.address() as AddressInfo).port),

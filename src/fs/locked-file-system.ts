@@ -85,10 +85,14 @@ function safeLockErrorMessage(error: unknown): string {
 	return String(error);
 }
 
+// 只接受加载模块前由测试代码安装的绑定。生产进程不能根据 HOME、VITEST 等环境变量切换锁域。
+const testLockDirectory = (globalThis as Record<symbol, string | undefined>)[
+	Symbol.for("cline-kanban.test-kernel-write-lock-directory")
+];
+
 // 数据库文件不能删除或原子替换；它的 inode 在 workspace 删除、重建后仍代表同一把内核锁。
 export function getFilesystemKernelWriteLockDirectoryPath(): string {
-	// 归属操作系统账号，不能随调用进程 HOME 改变，否则共享目标会被拆成两把锁。
-	return join(userInfo().homedir, ".cline", "kanban", "filesystem-kernel-write-locks");
+	return testLockDirectory ?? join(userInfo().homedir, ".cline", "kanban", "filesystem-kernel-write-locks");
 }
 
 async function canonicalizeLockPath(path: string, rejectDanglingSymlinks = false): Promise<string> {

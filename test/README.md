@@ -25,6 +25,12 @@ node -p 'process.execPath'
 
 > **向下兼容**：`--project runtime-integration` 由 canary runner 自动展开为 `--project runtime-integration-parallel --project runtime-integration-serial`，既有命令与单文件调用方式完全不变。
 
+## 内核写锁隔离
+
+根 Vitest 的 setup 为每个测试文件创建临时锁目录。默认 `LockedFileSystem` 与通过 Node 预加载启动的子进程、打包 CLI 共用这个目录，测试结束后一起回收。自行构造子进程环境时保留 `NODE_OPTIONS`，追加预加载参数时保留原值。跨进程竞争回归见 `test/runtime/filesystem-kernel-write-lock-isolation.test.ts`。需要校验目标路径边界的用例仍用 `LockedFileSystem.forIsolatedTestDirectory`。
+
+`test:policy` 对可静态识别的 Node 内联模块、tsx 脚本、打包 CLI 和 fork 调用检查手写环境里的预加载。扩展隔离 fixture 时保留它附加的 PTY 预加载参数。动态拼接的启动参数和环境须由相应的集成测试验证。生产锁位置由系统账号决定。只改 `HOME`、`NODE_ENV` 或 Vitest 标志无法隔离锁，禁止用这种方式在真实账号目录试写。
+
 ## 宿主测试资源并发闸门与受影响检查（Tier 1）
 
 为防止多 worktree / 同机多 Kanban 实例并发全量测试把宿主压至高负载假红，根测试、`web:test` 与 `typecheck`/`web:typecheck` 默认接入宿主机共享并发闸门（`test/utilities/host-test-resource-concurrency-gate.ts`，POSIX 锁根 `/tmp/cline-kanban-host-test-gate-<uid>/`）：
@@ -34,6 +40,8 @@ node -p 'process.execPath'
 - `light-test`（默认容量 `3`，`KANBAN_TEST_LIGHT_SLOT_LIMIT`）：显式传入 ≤ 12 个非串行测试文件的定向运行；
 - `typecheck`（默认容量 `2`，`KANBAN_TEST_TYPECHECK_SLOT_LIMIT`）：`tsc --noEmit`（自动启用工作树外增量缓存 `~/.cline/kanban-test-ephemeral/tsc-cache/`）。
 - 环境变量：`KANBAN_TEST_RESOURCE_GATE=off` 跳过闸门（CI 与隔离测试子进程默认豁免）、`KANBAN_TEST_RESOURCE_GATE_DIR` 覆盖锁根、`KANBAN_TEST_LOW_PRIORITY=1` 降低后台测试优先级、`KANBAN_TSC_INCREMENTAL=off` 关闭增量缓存、`KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES` 覆盖 `check:task` 的 `precommit-safe` 单测扇出上限（默认 `60`，`0` 为不设上限）。
+
+根 `package.json` 只改脚本、描述等字段时保留 `web:typecheck`，其他文件照常参与选测。依赖、引擎、模块解析或 Web 配置读取的版本号有变化，或无法比较基准和工作树时，仍跑全部网页测试。超预算清单只在 Tier 1 汇总中提示，高扇出路径和本机无法覆盖的平台由交回规划器统一提示。
 
 日常单卡开发与 RVF 前检优先使用受影响检查（Tier 1），避免重复全量回归与无关的 `web:test`：
 
