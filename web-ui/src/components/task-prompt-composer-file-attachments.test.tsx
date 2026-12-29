@@ -29,6 +29,7 @@ function Harness({
 	return (
 		<TooltipProvider>
 			<TaskPromptComposer
+				markdown
 				value={prompt}
 				onValueChange={setPrompt}
 				images={images}

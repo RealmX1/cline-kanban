@@ -198,6 +198,34 @@ describe("系统提示词编辑器", () => {
 		expect(saveAgentSystemPromptLayer).not.toHaveBeenCalled();
 	});
 
+	it("区分原生基础、显式追加与预备指导，未记录正文时保留来源", async () => {
+		const data = editorData();
+		data.nativeBaseEvidence = { status: "native_record", source: "session_meta.base_instructions", text: "原生底稿" };
+		data.recordedLaunch = {
+			harness: "codex",
+			kanbanGuidance: "已组装的指导",
+			explicitAppendOverride: true,
+			extraAppend: "额外说明",
+			generatedGuidance: [{ title: "会话说明", text: "会话内容" }],
+			base: data.nativeBaseEvidence,
+			append: { status: "handed_to_harness", source: "显式配置", text: "实际覆盖" },
+			nativeAppend: { status: "unrecorded", source: "待核对来源", text: null },
+		};
+		vi.mocked(readAgentSystemPromptEditor).mockResolvedValue(data);
+		await renderEditor("codex", true);
+		await click(container, "系统提示词");
+		const record = getDialog().querySelector('section[aria-label="本次启动记录"]');
+		expect([...record!.querySelectorAll("pre")].map((item) => item.textContent)).toEqual([
+			"原生底稿",
+			"实际覆盖",
+			"已组装的指导",
+			"会话内容",
+			"额外说明",
+		]);
+		expect(record?.textContent).toContain("显式配置覆盖");
+		expect(record?.textContent).toContain("未记录");
+		expect(record?.textContent).toContain("待核对来源");
+	});
 	it("supports Antigravity in task and settings editors with structured sections and nativeBase notice", async () => {
 		const customized = editorData(2);
 		customized.settings.extraAppend = "额外追加规则";
@@ -223,6 +251,11 @@ describe("系统提示词编辑器", () => {
 			"Antigravity",
 		);
 		expect(dialog.querySelector('section[aria-label="本次启动记录"]')?.textContent).toContain("只读");
+		expect(
+			[...dialog.querySelectorAll('section[aria-label="本次启动记录"] pre')].filter(
+				(item) => item.textContent === "记录的指导",
+			),
+		).toHaveLength(1);
 		expect(dialog.querySelector('section[aria-label="本次启动记录"]')?.textContent).toContain("已交给 Harness");
 		expect(dialog.querySelector('section[aria-label="提示词配置"]')?.textContent).toContain("已自定义");
 		expect(dialog.querySelector('section[aria-label="下次新会话预览"]')?.textContent).toContain("预览");

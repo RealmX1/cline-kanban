@@ -22,6 +22,7 @@ codex_home = root / "isolated-codex-home"
 codex_home.mkdir()
 observations_path = root / "native-compaction-hook-observations.jsonl"
 provider_observations = []
+guidance = "Kanban automatic compact probe: preserve the exact developer instructions once."
 compaction_requested = threading.Event()
 release_compaction = threading.Event()
 
@@ -78,6 +79,10 @@ class ModelProvider(http.server.BaseHTTPRequestHandler):
             "observed_at_ms": int(time.time() * 1000),
             "path": self.path,
             "is_compaction": is_compaction,
+            "guidance_roles": [
+                item.get("role") for item in items if isinstance(item, dict)
+                for _ in range(json.dumps(item).count(guidance))
+            ],
             "input_item_types": [item.get("type") for item in items if isinstance(item, dict)],
         })
         if is_compaction:
@@ -121,6 +126,7 @@ class ModelProvider(http.server.BaseHTTPRequestHandler):
 provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ModelProvider)
 threading.Thread(target=provider.serve_forever, daemon=True).start()
 (codex_home / "config.toml").write_text(
+    f'developer_instructions={json.dumps(guidance)}\n'
     'model="gpt-5.4"\nmodel_provider="isolated_loopback"\ncheck_for_update_on_startup=false\n'
     'model_auto_compact_token_limit=10000\n[features]\nhooks=true\n'
     '[model_providers.isolated_loopback]\nname="隔离压缩模型桩"\n'

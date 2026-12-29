@@ -830,6 +830,21 @@ describe("主会话交接入口", () => {
 		}
 	});
 
+	it("交接回执立即完成时清理仍在等待的查询计时器", async () => {
+		await click("交接主会话");
+		const scheduled = vi.spyOn(window, "setTimeout");
+		const cleared = vi.spyOn(window, "clearTimeout");
+		try {
+			await click("确认交接");
+			const poll = scheduled.mock.calls.findIndex(([, delay]) => delay === 1000);
+			expect(poll).toBeGreaterThanOrEqual(0);
+			expect(cleared).toHaveBeenCalledWith(scheduled.mock.results[poll]?.value);
+		} finally {
+			scheduled.mockRestore();
+			cleared.mockRestore();
+		}
+	});
+
 	it("交接已被后端受理等待停下期间允许用户手动关闭浮窗", async () => {
 		vi.useFakeTimers();
 		try {

@@ -161,6 +161,7 @@ export const systemPromptEditorResponseSchema = z.object({
 			guidanceTemplate: true,
 			usesCustomGuidance: true,
 		})
+		.extend({ explicitAppendOverride: z.boolean().optional() })
 		.nullable(),
 	nativeBaseEvidence: systemPromptEvidenceSchema,
 });

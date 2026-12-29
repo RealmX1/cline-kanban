@@ -13,19 +13,19 @@ Task Name 表达任务整体目标；`taskDescription` 简述问题或需求、�
 计划完成、获准开始实施时，Agent 必须核对 Task Name 并更新简介；后续更新进展时按已批准目标、范围或方案变化按需同步。新会话共享指导给出该要求，现有会话调用旧阶段目标入口时也会获得新入口提示。指导和 `implementationStarted` 声明不证明人类批准，更不改变权限档、Plan Mode、看板列或执行资格。
 
 ```sh
-kanban task get --task-id <自己的任务ID> --project-path <主仓库路径>
+kanban task get-current-task
 kanban task record-current-task-progress \
-  --progress-entry-id implementation-started \
   --implementation-started \
   --title '[FEAT,AGENT]压缩查卡上下文' \
   --description '全范围轻索引选择 0–10 个候选，仅阅读所选主会话的用户输入、问题作答与末次答复。' \
   --expected-task-updated-at <上次读取的task.updatedAt> \
   --text '开始实现分级上下文'
 kanban task record-current-task-progress \
-  --progress-entry-id verification-started \
-  --previous-entry-id implementation-started --previous-outcome completed \
+  --previous-entry-id <上次回执的currentProgressEntryId> --previous-outcome completed \
   --text '实现完成，验证分批与持久化'
 ```
+
+运行时按任务、会话及标准化请求（含上一条 ID 和版本）自动生成幂等键，原样重试即可。显式传入 `--progress-entry-id` 仍优先，适合刻意新增相同请求。回执 `progressEntryId` 指本次记录，`replayed` 表示复用，`currentProgressEntryId` 指可继续更新的条目，没有时为 null。重放旧请求时两项 ID 可以不同。无前驱的相同请求即使跨回合也会复用历史记录。
 
 `task get` 返回独立简介和 `task.session.agentWorkProgressEntries`，可读取上一条 ID。更新任务概况必须带读取时的 `task.updatedAt`；并发变化返回 CONFLICT，先读取最新概况，保留后来改动再提交。进展更新以预期上一条 ID 检查并发，条目 ID 是幂等键；同 ID 同内容不重复写，同 ID 不同内容拒绝。需要修正方案时，同一次调用可带 title / description 与相应版本。`--outcome completed` 可以记录最后一条已完成结果，不必制造新的待办。
 

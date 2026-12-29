@@ -9,6 +9,7 @@ import { ArrowRightLeft } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
+import { PromptMarkdownField } from "@/components/prompt-markdown-field";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
@@ -633,6 +634,8 @@ export function TaskMainSessionHandoverAction({
 				});
 			}
 		} finally {
+			// 写入回执可能先于延时查询返回，释放本次等待残留的计时器和只读请求。
+			controller.abort();
 			if (handoverPollAbortControllerRef.current === controller) {
 				handoverPollAbortControllerRef.current = null;
 				setBusy(false);
@@ -1248,9 +1251,10 @@ export function TaskMainSessionHandoverAction({
 												</p>
 											)}
 										</label>
-										<label className="block space-y-1 text-sm" htmlFor={notesInputId}>
-											<span>补充交接说明（可选）</span>
+										<div className="block space-y-1 text-sm">
+											<label htmlFor={notesInputId}>补充交接说明（可选）</label>
 											<TaskPromptComposer
+												markdown
 												id={notesInputId}
 												aria-label="补充交接说明"
 												workspaceId={workspaceId}
@@ -1258,7 +1262,7 @@ export function TaskMainSessionHandoverAction({
 												onImagePreparationPendingChange={setIsPreparingNoteImages}
 												onValueChange={setNotes}
 											/>
-										</label>
+										</div>
 										<details className="rounded-md border border-border bg-surface-2/50 p-3 text-sm">
 											<summary className="cursor-pointer font-medium text-text-primary">
 												自定义交接内容与提示词（可选）
@@ -1472,18 +1476,18 @@ export function TaskMainSessionHandoverAction({
 															<span>以 Plan Mode 启动新主会话</span>
 														</label>
 													)}
-													<label className="block space-y-1">
+													<div className="block space-y-1">
 														<span>交接提示词正文</span>
-														<textarea
+														<PromptMarkdownField
 															aria-label="交接提示词正文"
 															className="min-h-32 w-full rounded-md border border-border bg-surface-2 p-2 font-mono text-xs text-text-primary"
 															value={displayedPromptBody}
-															onChange={(event) => {
+															onValueChange={(value) => {
 																setCustomPromptEdited(true);
-																setCustomPromptText(event.target.value);
+																setCustomPromptText(value);
 															}}
 														/>
-													</label>
+													</div>
 													<p className="text-xs text-text-secondary">
 														系统会自动在首行附带协议追踪标记；{HANDOVER_MATERIAL_FILE_PATH_PLACEHOLDER}{" "}
 														会在交接时替换为 HANDOVER.md 实际路径。自定义提示词后，HANDOVER.md
