@@ -270,6 +270,9 @@ export interface MonitoringObservation {
 			repositoryKey: string;
 			workspaceId: string;
 			checkedAtEpochMs: number;
+			maintenance?: Partial<
+				Record<"root" | "web-ui" | "train", { state: string; headline: string; command: string } | null>
+			>;
 			candidate: string | null;
 			missing: readonly string[] | null;
 		}[];

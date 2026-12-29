@@ -17,6 +17,12 @@ interface RememberedIdempotencyKey {
 	inputFingerprint: string;
 }
 
+// 只有本页仍打开的窗口占用幂等键。刷新后按目标项目及内容重新认领，
+// 不靠远端指纹开空窗，也不要求从同一个来源项目重试。
+const claimedByWindow = new Map<string, string>();
+export function releasePeerCreationKeys(windowId: string) {
+	for (const [key, owner] of claimedByWindow) if (owner === windowId) claimedByWindow.delete(key);
+}
 function storageKeyFor(qualifiedWorkspaceId: string): string {
 	const ownerId = sessionStorage.getItem("reference-relation-modeling-browser-tab-identity") ?? "default";
 	return `${STORAGE_KEY_PREFIX}${qualifiedWorkspaceId}:${ownerId}`;
@@ -60,12 +66,21 @@ function writeRemembered(storageKey: string, entries: RememberedIdempotencyKey[]
 export function reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(
 	qualifiedWorkspaceId: string,
 	requested: PeerKanbanInstanceBacklogTaskCreationRequest["requested"],
+	sessionId = "",
 ): { idempotencyKey: string; legacyFingerprint?: true } {
 	const storageKey = storageKeyFor(qualifiedWorkspaceId);
 	const inputFingerprint = fingerprintOf(JSON.stringify(requested));
 	const remembered = readRemembered(storageKey);
-	const reusable = remembered.find((entry) => entry.inputFingerprint === inputFingerprint);
-	if (reusable) return { idempotencyKey: reusable.idempotencyKey };
+	const candidates = remembered.filter(
+		({ idempotencyKey }) => !claimedByWindow.has(idempotencyKey) || claimedByWindow.get(idempotencyKey) === sessionId,
+	);
+	const claim = (idempotencyKey: string) => {
+		claimedByWindow.set(idempotencyKey, sessionId);
+		return { idempotencyKey };
+	};
+	const matching = candidates.filter((entry) => entry.inputFingerprint === inputFingerprint);
+	const reusable = matching.find((entry) => claimedByWindow.get(entry.idempotencyKey) === sessionId) ?? matching[0];
+	if (reusable) return claim(reusable.idempotencyKey);
 	// 旧页面把两个设置写在权限与 agentId 之间。仅用旧顺序匹配待确认键，不把设置重发给所属设备。
 	if (remembered.length > 0) {
 		const { agentId, modelId, worktreeMode, ...prefix } = requested;
@@ -78,17 +93,18 @@ export function reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(
 					),
 				);
 			}
-		const legacy = remembered.filter((entry) => legacyFingerprints.has(entry.inputFingerprint));
+		const legacy = candidates.filter((entry) => legacyFingerprints.has(entry.inputFingerprint));
 		if (legacy.length > 1)
 			throw new Error("匹配到多份旧建卡请求，未重新提交。请先到所属设备核对，确需另建时请修改标题或正文。");
-		if (legacy[0]) return { idempotencyKey: legacy[0].idempotencyKey, legacyFingerprint: true };
+		if (legacy[0]) return { ...claim(legacy[0].idempotencyKey), legacyFingerprint: true };
 	}
 	const idempotencyKey = `web-ui-${createRandomUuidV4WithInsecureContextFallback()}`;
 	writeRemembered(storageKey, [...remembered, { idempotencyKey, inputFingerprint }]);
-	return { idempotencyKey };
+	return claim(idempotencyKey);
 }
 
 export function forgetPeerKanbanInstanceCreationIdempotencyKey(qualifiedWorkspaceId: string, idempotencyKey: string) {
+	claimedByWindow.delete(idempotencyKey);
 	const storageKey = storageKeyFor(qualifiedWorkspaceId);
 	writeRemembered(
 		storageKey,

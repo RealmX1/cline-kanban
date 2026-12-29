@@ -33,6 +33,7 @@ import * as relationModelingQueries from "@/runtime/work-unit-relation-modeling-
 import * as workspaceStateQueries from "@/runtime/workspace-state-query";
 import * as taskCardActionCommands from "@/state/task-card-action-commands-for-any-workspace";
 import * as creationBrowserRecovery from "@/state/task-editor-creation-submission-browser-recovery";
+import { releasePeerCreationKeys } from "@/state/task-editor-peer-kanban-instance-creation-idempotency-key";
 import * as taskProjectAssignmentPreflight from "@/state/task-project-assignment-preflight";
 import {
 	type NewTaskFieldsForOwningPeerKanbanInstanceCreation,
@@ -1331,6 +1332,32 @@ describe("TaskEditorDialog interactions", () => {
 			expect(props.onOpenChange).toHaveBeenCalledWith(false);
 		});
 
+		it("并存创建窗口提交相同远端内容，各自重试仅复用本窗口的幂等键", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			resolveDraftRead(null);
+			const create = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockRejectedValue(new Error("结果未确认"));
+			for (const id of ["", "second", "", "second"]) {
+				const props = remoteProps();
+				await render({ ...props, taskCreationSession: { id, isSubmitting: () => false } });
+				await act(async () => findButtonByText("创建任务")?.click());
+				await render({ ...props, open: false });
+			}
+			const keys = create.mock.calls.map(([, request]) => request.idempotencyKey);
+			expect(keys).toHaveLength(4);
+			expect(keys[0]).not.toEqual(keys[1]);
+			expect(keys.slice(2)).toEqual(keys.slice(0, 2));
+			releasePeerCreationKeys(JSON.stringify([null, "second"]));
+			const props = remoteProps();
+			await render({
+				...props,
+				taskCreationSession: { id: "different", workspaceId: "another-source", isSubmitting: () => false },
+			});
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(create.mock.calls[4]?.[1].idempotencyKey).toBe(keys[1]);
+		});
+
 		it("所属实例收不下的设置明确拒绝，不发请求", async () => {
 			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
 			const createOnOwner = vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance");
@@ -1868,6 +1895,104 @@ describe("TaskEditorDialog interactions", () => {
 		});
 	});
 
+	it.each(["并行恢复", "已放弃", "远端目标"] as const)("预留本机提交与再次开窗隔离：%s", async (scenario) => {
+		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "two-projects");
+		const deferred = prepareDeferredRelationDraftRead();
+		const open = async (workspaceId: string) => {
+			const input = makeProps({
+				openingRequestIdentity: Symbol(),
+				workspaceId: scenario === "远端目标" ? "bbbbbbbbbbbb~proj" : workspaceId,
+				taskCreationDraftSeed: scenario === "已放弃" ? followUpSeed() : null,
+				editorSessionWorkspaceId: workspaceId,
+			});
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<NonModalFloatingFormWindowHostProvider>
+							<TaskEditorDialog {...input} />
+						</NonModalFloatingFormWindowHostProvider>
+					</TooltipProvider>,
+				),
+			);
+		};
+		for (const workspaceId of scenario === "并行恢复" ? ["project-1", "project-2"] : ["project-1"]) {
+			const key = creationBrowserRecovery.taskEditorPendingCreationStorageKey(workspaceId);
+			creationBrowserRecovery.savePendingTaskEditorCreationSubmission(key, {
+				workspaceId,
+				editorDraftWasExplicitlyDiscarded: scenario === "已放弃",
+				editorInputSnapshot: "",
+				openTaskAfterPersistence: false,
+				keepEditorOpenAfterPersistence: false,
+				batchPromptsAfterCurrentCard: null,
+				keepEditorOpenAfterBatchCompletion: false,
+				request: {
+					submissionId:
+						workspaceId === "project-1"
+							? "11111111-1111-4111-8111-111111111111"
+							: "22222222-2222-4222-8222-222222222222",
+					newTaskCard: {
+						id: workspaceId === "project-1" ? "new11" : "new22",
+						title: workspaceId,
+						prompt: workspaceId,
+						baseRef: "main",
+						createdAt: 99,
+						updatedAt: 99,
+						startInPlanMode: false,
+					},
+					referenceRelationDrafts: [],
+					relationRevocations: [],
+					startAgentAfterCreation: false,
+					webUiUserDecisionClientCharacteristics: {
+						triggeringDomEventIsTrusted: true,
+						navigatorWebdriver: false,
+						navigatorUserAgent: "vitest",
+					},
+				},
+			});
+			if (scenario === "已放弃")
+				vi.mocked(creationQueries.readTaskEditorCreationSubmissionStatus).mockReturnValue(new Promise(() => {}));
+			await open(workspaceId);
+		}
+		if (scenario !== "并行恢复") {
+			await act(async () => deferred.resolveDraftRead(null));
+			await open("project-1");
+			expect(document.querySelectorAll('[data-verification-anchor="task-editor-floating-window"]')).toHaveLength(1);
+			expect(getPromptTextarea().value).toBe(scenario === "已放弃" ? followUpSeed().prompt : "");
+			return;
+		}
+		vi.mocked(creationQueries.readTaskEditorCreationSubmissionStatus).mockReturnValue(new Promise(() => {}));
+		await act(async () => deferred.resolveDraftRead(null));
+		expect(
+			Array.from(
+				document.querySelectorAll<HTMLTextAreaElement>('textarea[aria-label="任务正文"]'),
+				(node) => node.value,
+			),
+		).toEqual(["project-1", "project-2"]);
+		await open("project-2");
+		expect(document.querySelectorAll('[data-verification-anchor="task-editor-floating-window"]')).toHaveLength(3);
+	});
+	it("托管浮窗恢复原批量队列时单独开启续接预填，不覆盖旧队列", async () => {
+		const deferred = prepareDeferredRelationDraftRead();
+		const seed = followUpSeed();
+		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "batch-tab");
+		const key = `${creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1")}:remaining-batch-prompts`;
+		localStorage.setItem(key, JSON.stringify(["尚未提交的一项"]));
+		const props = makeProps({ editorSessionWorkspaceId: "project-1", taskCreationDraftSeed: seed });
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<NonModalFloatingFormWindowHostProvider>
+						<TaskEditorDialog {...props} />
+					</NonModalFloatingFormWindowHostProvider>
+				</TooltipProvider>,
+			),
+		);
+		await act(async () => deferred.resolveDraftRead(null));
+		expect(document.querySelectorAll('[data-verification-anchor="task-editor-floating-window"]')).toHaveLength(2);
+		expect(getPromptTextarea().value).toBe(seed.prompt);
+		expect(localStorage.getItem(key)).toContain("尚未提交的一项");
+		expect(document.body.textContent).not.toContain("放弃未保存的更改");
+	});
 	it("PDV 预填等待关系草稿恢复，且只初始化一次", async () => {
 		const deferred = prepareDeferredRelationDraftRead();
 		const seed = followUpSeed();

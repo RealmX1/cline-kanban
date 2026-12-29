@@ -279,9 +279,8 @@ export function TaskPromptComposer({
 			return;
 		}
 		window.requestAnimationFrame(() => {
-			if (!textareaRef.current) {
-				return;
-			}
+			// 提交结束会重新启用正文，延迟聚焦时用户可能已经在另一个窗口填写。
+			if (!textareaRef.current || textareaRef.current.closest('[data-floating-form-active="false"]')) return;
 			const cursor = textareaRef.current.value.length;
 			focusInput(cursor);
 			setCursorIndex(cursor);
