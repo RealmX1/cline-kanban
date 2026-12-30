@@ -1,6 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { PageActive } from "@/hooks/use-page-activity";
 import {
 	BrowserAccessLost,
 	ConversationPanel,
@@ -1277,6 +1278,46 @@ it("已恢复的语音草稿不响应回车，手改后只有点发送才提交�
 	expect(send).toHaveBeenCalledWith(
 		expect.objectContaining({ text: "手改后的文字", voiceInput: { original, composed: false } }),
 	);
+});
+
+it("来访浮窗保持打开时切回看板会取消长等待，返回驾驶舱先取最新快照再续等", async () => {
+	let generation = "first";
+	const snapshot = vi.fn(async () => ({
+		cursor: 0,
+		generation,
+		messages: [],
+		gaps: [],
+		asOf: "now",
+		writable: true,
+		inputStatus: "not_found" as const,
+	}));
+	const wait = vi.fn(
+		(_after: string, signal: AbortSignal) =>
+			new Promise<string>((resolve) => {
+				signal.addEventListener("abort", () => resolve("discarded"), { once: true });
+			}),
+	);
+	const embedded = { snapshot, wait, send: vi.fn(), stop: vi.fn() };
+	const showCockpit = (active: boolean) =>
+		act(async () =>
+			root.render(
+				<PageActive.Provider value={active}>
+					<ConversationPanel peer={{ id: "studio", label: "画室" }} embedded={embedded} panelVisible />
+				</PageActive.Provider>,
+			),
+		);
+	await showCockpit(true);
+	expect(wait).toHaveBeenCalledWith("first", expect.any(AbortSignal));
+	await showCockpit(false);
+	expect(wait.mock.calls[0]?.[1].aborted).toBe(true);
+	expect(snapshot).toHaveBeenCalledOnce();
+	expect(wait).toHaveBeenCalledOnce();
+	generation = "second";
+	await showCockpit(true);
+	expect(snapshot).toHaveBeenCalledTimes(2);
+	expect(wait).toHaveBeenCalledTimes(2);
+	expect(wait).toHaveBeenLastCalledWith("second", expect.any(AbortSignal));
+	expect(wait.mock.calls[1]?.[1].aborted).toBe(false);
 });
 
 it("来访端按主持设备隔离语音草稿与待核号，收起取消长等待，查无记录只由本人原号重试", async () => {
