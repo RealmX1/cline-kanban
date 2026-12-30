@@ -35,6 +35,7 @@ import {
 } from "../core/task-assistance-model-provider-routing-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { validateNotificationSpeechConfiguration } from "../notifications/notification-speech-provider-catalog";
+import { withLocalModel } from "../provider-sync/preferences";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import {
 	auxiliaryAiProviderPresets,
@@ -71,13 +72,13 @@ const persistedSchema = z.object({
 	settings: notificationIntelligenceSettingsSchema.default(() => notificationIntelligenceSettingsSchema.parse({})),
 	profiles: z.array(persistedProfileSchema).default([]),
 });
-function settingsPath() {
+export function settingsPath() {
 	return join(
 		process.env.KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT ?? getRuntimeHomePath(),
 		"kanban-model-provider-settings.json",
 	);
 }
-async function readPersistedSettings() {
+export async function readPersistedSettings() {
 	try {
 		const raw: unknown = JSON.parse(await readFile(settingsPath(), "utf8"));
 		const persisted = persistedSchema.parse(raw);
@@ -97,7 +98,7 @@ async function readPersistedSettings() {
 		throw error;
 	}
 }
-function credentialEntry(reference: string) {
+export function credentialEntry(reference: string) {
 	const installation = createHash("sha256").update(getRuntimeHomePath()).digest("hex").slice(0, 24);
 	return new AsyncEntry(`cline-kanban-model-provider-${installation}`, reference, {
 		linux: { store: "secret-service" },
@@ -138,7 +139,10 @@ const NOTIFICATION_SPEECH_CONFIGURATION_FIELDS_VALIDATED_ON_CHANGE = [
 	"summaryLanguage",
 ] as const satisfies readonly (keyof NotificationIntelligenceSettings)[];
 export async function readNotificationIntelligenceSettings(): Promise<NotificationIntelligenceSettings> {
-	return (await readPersistedSettings()).settings;
+	const { settings } = await readPersistedSettings();
+	const speech = settings.notificationSpeechBinding;
+	if (speech) speech.modelId = (await withLocalModel(speech.modelProviderId)) ?? speech.modelId;
+	return settings;
 }
 export async function readTaskAssistanceModelProviderRoutingSettings(): Promise<TaskAssistanceModelProviderRoutingSettings> {
 	return (await readPersistedSettings()).taskAssistanceRoutingSettings;
@@ -569,7 +573,10 @@ export async function resolveKanbanChatCredential(
 	if (!providerId) return null;
 	const access = await resolveKanbanProviderAccess(providerId);
 	if (!access || access.profile.providerProtocol !== "openai_compatible") return null;
-	const modelId = binding?.modelProviderId === providerId ? binding.modelId : access.profile.defaultModelId;
+	const modelId = await withLocalModel(
+		providerId,
+		binding?.modelProviderId === providerId ? binding.modelId : access.profile.defaultModelId,
+	);
 	if (!modelId || !access.profile.baseUrl) return null;
 	return {
 		modelProviderId: providerId,
@@ -621,7 +628,7 @@ function routeFromLegacy(
 	};
 }
 
-function effectiveAuxiliaryAiSettings(persisted: z.infer<typeof persistedSchema>): AuxiliaryAiSettings {
+export function effectiveAuxiliaryAiSettings(persisted: z.infer<typeof persistedSchema>): AuxiliaryAiSettings {
 	if (persisted.auxiliaryAi) return persisted.auxiliaryAi;
 	const sharedRoute = routeFromLegacy(persisted.taskAssistanceRoutingSettings);
 	const purposeRoutes: AuxiliaryAiSettings["purposeRoutes"] = {};
@@ -676,16 +683,22 @@ export async function resolveKanbanProviderConnectionTestModel(input: {
 	defaultModelId?: string;
 }): Promise<ProviderConnectionTestModel | null> {
 	const routing = readProviderConnectionTestRouting(await readPersistedSettings());
-	return resolveProviderConnectionTestModel({ ...input, ...routing });
+	return resolveProviderConnectionTestModel({
+		...input,
+		...routing,
+		requestedModelId: input.requestedModelId?.trim() || (await withLocalModel(input.modelProviderId)),
+	});
 }
 
 export async function resolveAuxiliaryAiBinding(
-	binding: AuxiliaryAiBinding,
+	binding: AuxiliaryAiBinding & { testModel?: string },
 ): Promise<{ credential: ModelProviderCredential; supportsImages: boolean } | null> {
 	const access = await resolveKanbanProviderAccess(binding.modelProviderId, process.env, binding.modelId ?? undefined);
 	if (!access || access.profile.providerProtocol !== "openai_compatible") return null;
 	const { profile, apiKey } = access;
-	const modelId = binding.modelId ?? (profile.defaultModelId?.trim() || undefined);
+	const modelId =
+		binding.testModel ??
+		(await withLocalModel(binding.modelProviderId, binding.modelId ?? profile.defaultModelId?.trim()));
 	if (!profile.baseUrl || !modelId) return null;
 	const adapterId = resolveAuxiliaryAiProfileAdapter(profile);
 	const model = findAuxiliaryAiCatalogModel(adapterId, modelId);

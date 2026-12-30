@@ -99,6 +99,7 @@ export async function testKanbanModelProviderConnection(
 	let resolved: Awaited<ReturnType<typeof resolveAuxiliaryAiBinding>>;
 	try {
 		resolved = await resolveAuxiliaryAiBinding({
+			testModel: plannedModelId,
 			modelProviderId,
 			modelId: plannedModelId,
 			reasoning: "kanban_default",
