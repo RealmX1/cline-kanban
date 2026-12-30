@@ -178,6 +178,7 @@ import { createPeerKanbanInstanceTaskEstimatedCostFanout } from "../peer-kanban-
 import { createPeerTaskClaimService } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import { createPeerTaskReleaseService } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { providerSync } from "../provider-sync/service";
 import {
 	checkRateLimit,
 	clearRateLimit,
@@ -4050,6 +4051,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			dispatchedWorkMonitoringService.stop(),
 			cockpitBackfill.stop(),
 			backupScheduler.stop(),
+			providerSync.stop(),
 			deps.chiefConversation?.close(),
 			trialClose ?? trial?.close(),
 			recoveredCockpitAnswers,
@@ -4223,6 +4225,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		: getKanbanRuntimeOrigin();
 
 	backupScheduler.start();
+	providerSync.start();
 	recoveredCockpitAnswers = recoverHandlingRecords()
 		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
 		.finally(cockpitBackfill.request);
