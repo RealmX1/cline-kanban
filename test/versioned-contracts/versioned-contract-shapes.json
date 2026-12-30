@@ -39,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "0ba21d4354744f851939bf6f1e87a580a351953ba4046bed7c221fe337bb88e2",
-		"compatibleChangeReason": "握手和项目目录只增加可选的 supportsTaskInterruptionDetails。旧端忽略新增字段，新客户端仅在对端明确声明能力后才查询本轮中断详情，缺少能力时只展示已有摘要。原有读写权限和 v1 消息结构继续兼容。"
+		"shapeSha256": "362a57daa5468e60f628ee70dc3be91c16273585c0fe9b20206127c02355920f",
+		"compatibleChangeReason": "仅增加可选的 delegationCapabilities 与本机接收开关。旧版 z.object 忽略新增字段，新端缺失能力时拒绝专用 WS，原握手及其他读写不变。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

@@ -87,7 +87,7 @@ export function IssuedGrantsAndAccessLogPanel({
 	const [copyError, setCopyError] = useState<string | null>(null);
 
 	const [isUpdatingPolicySwitch, setIsUpdatingPolicySwitch] = useState<
-		"accepts" | "releases" | "file_transfers" | null
+		"accepts" | "releases" | "file_transfers" | "delegations" | null
 	>(null);
 	const [policySwitchError, setPolicySwitchError] = useState<string | null>(null);
 
@@ -125,16 +125,21 @@ export function IssuedGrantsAndAccessLogPanel({
 		}
 	};
 
-	const handleTogglePolicySwitch = async (field: "accepts" | "releases" | "file_transfers", nextValue: boolean) => {
+	const handleTogglePolicySwitch = async (
+		field: "accepts" | "releases" | "file_transfers" | "delegations",
+		nextValue: boolean,
+	) => {
 		setIsUpdatingPolicySwitch(field);
 		setPolicySwitchError(null);
 		try {
 			const updated = await updateLocalInstancePeerAccessSettings(
-				field === "accepts"
-					? { acceptsNewTasksFromPeerInstances: nextValue }
-					: field === "releases"
-						? { releasesTasksToPeerInstances: nextValue }
-						: { acceptsPeerFileTransfers: nextValue },
+				field === "delegations"
+					? { acceptsDelegations: nextValue }
+					: field === "accepts"
+						? { acceptsNewTasksFromPeerInstances: nextValue }
+						: field === "releases"
+							? { releasesTasksToPeerInstances: nextValue }
+							: { acceptsPeerFileTransfers: nextValue },
 			);
 			onOverviewUpdated(updated);
 		} catch (error) {
@@ -205,13 +210,29 @@ export function IssuedGrantsAndAccessLogPanel({
 					<div>
 						<h4 className="text-sm font-semibold text-text-primary">本机实例级任务与文件接收开关</h4>
 						<p className="mt-0.5 text-xs text-text-secondary">
-							以下三项属于<strong>本机实例全局策略</strong>（对全部已授权来访设备统一生效），并非单条 Grant
+							以下开关属于<strong>本机实例全局策略</strong>（对全部已授权来访设备统一生效），并非单条 Grant
 							的属性。
 						</p>
 					</div>
 				</div>
 
-				<div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+				<div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+					<label className="flex cursor-pointer items-start justify-between gap-3 rounded-md border border-border bg-surface-1 p-3">
+						<div className="min-w-0">
+							<div className="text-xs font-semibold text-text-primary">允许已授权设备委派 Claude</div>
+							<p className="mt-0.5 text-[11px] leading-relaxed text-text-secondary">
+								在本机运行 Claude。文件和命令由原任务设备管理，不新建任务。
+							</p>
+						</div>
+						<input
+							type="checkbox"
+							aria-label="允许已授权设备委派 Claude"
+							checked={overview.settings.acceptsDelegations ?? false}
+							disabled={isUpdatingPolicySwitch !== null}
+							onChange={(event) => void handleTogglePolicySwitch("delegations", event.target.checked)}
+							className="h-4 w-4 accent-accent"
+						/>
+					</label>
 					<label className="flex cursor-pointer items-start justify-between gap-3 rounded-md border border-border bg-surface-1 p-3">
 						<div className="min-w-0">
 							<div className="text-xs font-semibold text-text-primary">允许其他设备在本机新建任务</div>

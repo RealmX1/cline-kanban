@@ -333,6 +333,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		acceptsNewTasksFromPeerInstances: local.settings.acceptsNewTasksFromPeerInstances,
 		releasesTasksToPeerInstances: local.settings.releasesTasksToPeerInstances,
 		acceptsPeerFileTransfers: local.settings.acceptsPeerFileTransfers,
+		delegationCapabilities: { version: 1, acceptsDelegations: local.settings.acceptsDelegations === true },
 		fileExchangeCapabilities: {
 			version: 1,
 			acceptsPeerFileTransfers: local.settings.acceptsPeerFileTransfers,

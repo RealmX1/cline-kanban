@@ -19,6 +19,8 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 
 ## 2. 派审核者
 
+- 独立异构评审优先给 launch 加 `--delegate`，跨设备用 `--execution-instance <稳定实例 ID>`（隐含委派，仅 Claude）。先用 `kanban delegate discover --agent <宿主> [--execution-instance <ID>]` 核对目标可用性与模型，按下文席位策略传 `--model`，保留自审排除。委派席只读，脚本自动附本轮冻结补丁。把获准需求原文直接写入 prompt，不能只写外部文件路径。失败先查原执行，不得自动换机。未启用委派时保留原生路径。
+
 - 先 `node "$L" seats --exclude-model <主 Agent 模型>`（或 `seats`）查可用方与动态当代模型，优先并行派全部不同 provider 的非自审可用方（`codex`/`agy`/`claude`，同模型/同家族自审不计席）；跨 provider 已满两家不再同源补位。跨 provider 不足两家时，从**全部可用 provider（含主 Agent 所属 provider）**选取**当代不同模型家族**补位（如 `--seat agy --profile backup --seat-name agy-carbon`，默认以 Gemini 4 Carbon 对照 4 Neon；若主模型为 Carbon 则对调选 Neon，或直接按 `seats --exclude-model` 推荐组合派席），**严禁回退上一代模型**（已移除 `gpt-6.2-astra`/`gpt-6.2-sol` 硬编码）。
 - 各席同份 prompt（[review-prompt-template.md](references/review-prompt-template.md)）后台启动：
   `node "$L" launch --seat <codex|agy|claude> --worktree <工作树> --round-dir "$R" --prompt-file "$R/material/prompt.md"`（`claude` 加 `--claude-permission-mode <taskAgentPermissionMode>`）。脚本细节见 [reviewer-harnesses.md](references/reviewer-harnesses.md)。

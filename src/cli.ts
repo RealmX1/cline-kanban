@@ -10,6 +10,7 @@ import { registerBackupCommand } from "./commands/backup";
 import { registerClaudeUsageMonitorCommand } from "./commands/claude-usage-monitor";
 import { registerCodexConversationStorageCommand } from "./commands/codex-conversation-storage";
 import { registerCrossDeviceSyncCommand } from "./commands/cross-device-sync";
+import { registerDelegateCommand } from "./commands/delegate";
 import { registerDeploymentCommand } from "./commands/deployment";
 import { registerDiagnosticsCommand } from "./commands/diagnostics";
 import { registerDispatchedWorkMonitoringCommand } from "./commands/dispatched-work-monitoring";
@@ -964,6 +965,7 @@ function createProgram(invocationArgs: string[]): Command {
 	);
 
 	registerTaskCommand(program);
+	registerDelegateCommand(program);
 	registerProjectCommand(program);
 	registerInstanceCommand(program);
 	registerBackupCommand(program);

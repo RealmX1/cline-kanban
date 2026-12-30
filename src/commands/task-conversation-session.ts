@@ -24,6 +24,7 @@ import {
 	runtimeTerminalAgentModelSelectionAgentIdSchema,
 } from "../core/api-contract";
 import { assertCreationPlanModeWasExplicitlySelected } from "../core/creation-startup-settings";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { resolveRegisteredWorkspaceScopeByIdWithoutGitProbe } from "../state/workspace-state";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 import {
@@ -34,7 +35,7 @@ import {
 
 interface TaskConversationSessionCommandDependencies {
 	resolveWorkspace(projectPath: string | undefined): Promise<string>;
-	createClient(workspaceId: string | null): TRPCClient<RuntimeAppRouter>;
+	createClient(workspaceId: string | null, options?: { requestTimeoutMs?: number }): TRPCClient<RuntimeAppRouter>;
 	run(handler: () => Promise<Record<string, unknown>>): Promise<void>;
 }
 
@@ -57,6 +58,7 @@ interface TaskConversationSessionCommandOptions extends TaskEstimatedCostCliFlag
 	taskAgentPermissionMode?: string;
 	model?: string;
 	transport?: string;
+	executionInstance?: string;
 	name?: string;
 	preview?: boolean;
 	taskIncarnation?: string;
@@ -418,9 +420,16 @@ async function readCreationRequest(
 		] as const;
 		if (creationOptionNames.some((name) => options[name] !== undefined))
 			throw new Error("--request-file 不能与另一份创建正文或启动设置混用。");
-		const request = runtimeTaskConversationSessionCreateRequestSchema
-			.strict()
+		const raw = z
+			.object({ executionInstance: z.string().trim().min(1).optional(), contextSource: z.string().optional() })
+			.passthrough()
 			.parse(JSON.parse(await readFile(options.requestFile, "utf8")));
+		if (raw.executionInstance && options.executionInstance && raw.executionInstance !== options.executionInstance)
+			throw new Error("执行设备与冻结请求不一致。");
+		options.executionInstance = raw.executionInstance ?? options.executionInstance;
+		options.contextSource = raw.contextSource;
+		const { executionInstance: _execution, ...local } = raw;
+		const request = runtimeTaskConversationSessionCreateRequestSchema.strict().parse(local);
 		if (taskIdWasExplicitlySelected && options.taskId && options.taskId !== request.taskId)
 			throw new Error("请求文件与 --task-id 的宿主任务不一致。");
 		assertCreationPlanModeWasExplicitlySelected(request.startInPlanMode);
@@ -437,7 +446,9 @@ async function readCreationRequest(
 			options.taskIncarnation === undefined ? undefined : parseTaskIncarnation(options.taskIncarnation),
 		creatorTaskConversationSessionId: options.creatorSessionId,
 		sessionRole: options.role,
-		contextSource: options.contextSource ?? "creator",
+		contextSource:
+			options.contextSource ??
+			(options.executionInstance && options.executionInstance !== "local" ? "fresh" : "creator"),
 		agentId: options.agent,
 		startInPlanMode,
 		taskAgentPermissionMode: options.taskAgentPermissionMode,
@@ -686,10 +697,11 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			.option("--start-in-plan-mode [value]", "必须显式选择 true 或 false；单独旗标表示 true。")
 			.option("--task-agent-permission-mode <mode>", "单次权限档位，缺省全部允许。")
 			.option("--model <id>", "单次模型选择；缺省使用所选 Agent 当前默认配置。")
+			.option("--execution-instance <id>", "在已配对的目标设备执行 Claude，工作区留在原机。local 表示本机。")
 			.option("--transport <transport>", "pty_terminal 或 acp_stdio_subprocess。")
 			.option("--name <text>", "会话主题名，缺省异步命名。")
 			.option("--preview", "只预览启动设置，不创建会话。")
-			.option("--message <text>", "首条消息，可留空。")
+			.option("--message <text>", "首条消息，远程执行时必填。")
 			.option("--message-file <path>", "从 UTF-8 文件读取首条消息。")
 			.option("--reason <text>", "分出话题或协作分工的原因。")
 			.option("--idempotency-key <key>", "同一创建请求的稳定幂等键。")
@@ -698,7 +710,58 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 					const request = await readCreationRequest(options, command.getOptionValueSource("taskId") !== "default");
 					if (operation === "lookup" && request.expectedTaskIncarnationCreatedAtEpochMs === undefined)
 						throw new Error("lookup 必须绑定 --task-incarnation 或冻结请求中的宿主代次。");
-					const client = deps.createClient(await deps.resolveWorkspace(options.projectPath));
+					const workspaceId = await deps.resolveWorkspace(options.projectPath);
+					const peerOwner = looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
+					const client = deps.createClient(workspaceId, {
+						requestTimeoutMs: 180000,
+					});
+					let executionInstance = options.executionInstance;
+					if (executionInstance !== undefined && !executionInstance.trim()) throw new Error("执行设备不能为空。");
+					if (!peerOwner && executionInstance === undefined && request.agentId === "claude") {
+						const choice = await client.runtime.externalDelegation.query({
+							action: "targets",
+							taskId: request.taskId,
+						});
+						if (choice.action !== "targets") throw new Error("无法确认默认 Claude 执行设备。");
+						executionInstance = choice.defaultTarget;
+					}
+					if (executionInstance && executionInstance !== "local") {
+						if (peerOwner) throw new Error("跨设备委派须从原任务所属实例发起。");
+						if (!request.initialMessage.trim()) throw new Error("远程会话需要首条消息。");
+						if (!options.contextSource) request.contextSource = "fresh";
+						if (request.agentId && request.agentId !== "claude") throw new Error("远程侧会话只支持 Claude。");
+						if (
+							request.requestedAgentSessionTransport ||
+							request.images?.length ||
+							request.contextSource === "creator" ||
+							request.contextSource === "current_main"
+						)
+							throw new Error("远程会话仅支持结构化文本及全新或提取上下文。");
+						const input = {
+							taskId: request.taskId,
+							incarnation: request.expectedTaskIncarnationCreatedAtEpochMs,
+							executionInstance,
+							name: request.conversationSessionName,
+							agent: "claude" as const,
+							role: request.sessionRole,
+							model: request.modelId ?? request.terminalAgentModelOverrideSettings?.modelId,
+							prompt: request.initialMessage,
+							key: request.idempotencyKey,
+							context: request.contextSource,
+							creator: request.creatorTaskConversationSessionId,
+							source: request.contextSourceTaskConversationSessionId,
+							permission: request.taskAgentPermissionMode,
+							plan: request.startInPlanMode ?? false,
+						};
+						return operation === "create" && !options.preview
+							? { ...(await client.runtime.updateExternalDelegation.mutate({ ...input, action: "create" })) }
+							: {
+									...(await client.runtime.externalDelegation.query({
+										...input,
+										action: operation === "lookup" ? "lookup" : "preview",
+									})),
+								};
+					}
 					if (operation === "lookup") {
 						const found = await client.runtime.lookupTaskConversationSessionCreation.query(request);
 						return found ? { found: true, ...found } : { ok: true, found: false, creation: null, summary: null };
@@ -711,6 +774,43 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				}),
 			);
 	}
+	scoped(sessions.command("external").description("查询外部会话，或按原设备原身份追问、停止、回报。"))
+		.option("--session-id <id>", "外部会话 ID。")
+		.option("--expected-native-session-id <id>", "核对原生身份。")
+		.option("--task-incarnation <number>", "宿主任务 createdAt。")
+		.option("--message <text>", "在原会话续接新一轮。")
+		.option("--message-file <path>", "从文件读取续接消息。")
+		.option("--stop", "停止该会话。")
+		.option("--report", "向创建会话回报最近结果。")
+		.action((options: TaskConversationSessionCommandOptions & { stop?: boolean; report?: boolean }) =>
+			deps.run(async () => {
+				if (!options.taskId) throw new Error("需要宿主任务 ID。");
+				const runtime = deps.createClient(await deps.resolveWorkspace(options.projectPath), {
+					requestTimeoutMs: 180000,
+				}).runtime;
+				const input = {
+					taskId: options.taskId,
+					incarnation:
+						options.taskIncarnation === undefined ? undefined : parseTaskIncarnation(options.taskIncarnation),
+				};
+				const prompt = await readMessage(options);
+				if ([options.stop, options.report, prompt].filter(Boolean).length > 1)
+					throw new Error("一次只允许一种操作。");
+				if (!options.stop && !options.report && !prompt)
+					return { ...(await runtime.externalDelegation.query({ ...input, action: "list" })) };
+				if (!options.sessionId) throw new Error("需要 --session-id。");
+				const selected = { ...input, id: options.sessionId, nativeId: options.expectedNativeSessionId };
+				return {
+					...(await runtime.updateExternalDelegation.mutate(
+						options.stop
+							? { ...selected, action: "cancel" }
+							: options.report
+								? { ...selected, action: "report" }
+								: { ...selected, action: "continue", prompt },
+					)),
+				};
+			}),
+		);
 	for (const operation of ["resume", "stop"] as const) {
 		scoped(
 			sessions
@@ -724,8 +824,31 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			.requiredOption("--task-incarnation <number>", "宿主任务 createdAt。")
 			.requiredOption("--session-id <id>", "精确侧会话 ID。")
 			.option("--expected-native-session-id <id>", "已知原生会话身份；缺证或不匹配时拒绝执行。")
+			.option("--message <text>", "恢复远程会话时发送的新消息。")
 			.action((options: TaskConversationSessionCommandOptions) =>
-				deps.run(() => performConversationSessionLifecycle(operation, options, deps)),
+				deps.run(async () => {
+					if (!options.sessionId?.match(/^[a-f0-9]{64}$/))
+						return performConversationSessionLifecycle(operation, options, deps);
+					if (!options.taskId) throw new Error("需要宿主任务 ID。");
+					if (operation === "resume" && !options.message?.trim())
+						throw new Error("远程续接需要 --message，不能重放首条消息。");
+					const runtime = deps.createClient(await deps.resolveWorkspace(options.projectPath), {
+						requestTimeoutMs: 180000,
+					}).runtime;
+					const selected = {
+						taskId: options.taskId,
+						incarnation: parseTaskIncarnation(options.taskIncarnation),
+						id: options.sessionId,
+						nativeId: options.expectedNativeSessionId,
+					};
+					return {
+						...(await runtime.updateExternalDelegation.mutate(
+							operation === "stop"
+								? { ...selected, action: "cancel" }
+								: { ...selected, action: "continue", prompt: options.message ?? "" },
+						)),
+					};
+				}),
 			);
 	}
 	addTaskEstimatedCostCliOptions(
@@ -736,7 +859,33 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
 			const workspaceId = await deps.resolveWorkspace(options.projectPath);
 			const client = deps.createClient(workspaceId);
-			const listResult = await client.runtime.listTaskConversationSessions.query({ taskId: options.taskId });
+			const localSessions = await client.runtime.listTaskConversationSessions.query({ taskId: options.taskId });
+			const listResult: {
+				externalSessions?: unknown;
+				externalSessionsUnavailableReason?: string;
+			} & typeof localSessions = { ...localSessions };
+			if (!looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId))
+				try {
+					const external = await client.runtime.externalDelegation.query({
+						action: "list",
+						taskId: options.taskId,
+					});
+					if (external.action === "list" && external.records.length)
+						listResult.externalSessions = external.records.map(
+							({ id, executionInstance, name, status, agent, access, nativeId, approval }) => ({
+								id,
+								executionInstance,
+								name,
+								status,
+								agent,
+								access,
+								nativeId,
+								approval,
+							}),
+						);
+				} catch (error) {
+					listResult.externalSessionsUnavailableReason = error instanceof Error ? error.message : String(error);
+				}
 			if (!estimatedCostRequest.includeEstimatedCost) {
 				return { ok: true, ...listResult };
 			}
