@@ -4,6 +4,7 @@ import {
 	resolveWorkspaceMetadataProbeScopeDeclaredForWorkspace,
 } from "@runtime-state-stream-workspace-metadata-probe-scope-declaration";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { getDetailTerminalTaskId } from "@/hooks/use-terminal-panels";
 import {
 	attachPtyHostDiagnosticsSubscriptionSender,
 	notifyAgentSessionPtyHostDiagnosticsUpdated,
@@ -72,6 +73,33 @@ import {
 
 const STREAM_RECONNECT_BASE_DELAY_MS = 500;
 const STREAM_RECONNECT_MAX_DELAY_MS = 5_000;
+
+// 旧协议和主动刷新允许省略会话。只有旧看板上的卡片消失或被同号新卡取代，才丢弃它的历史摘要。
+export function discardSessionsOfReplacedCards(
+	sessions: RuntimeWorkspaceStateResponse["sessions"],
+	previousBoard: RuntimeWorkspaceStateResponse["board"] | undefined,
+	nextBoard: RuntimeWorkspaceStateResponse["board"],
+): RuntimeWorkspaceStateResponse["sessions"] {
+	if (!previousBoard || previousBoard === nextBoard) return sessions;
+	const nextIdentities = new Map<string, number>();
+	for (const column of nextBoard.columns) for (const card of column.cards) nextIdentities.set(card.id, card.createdAt);
+	const replaced = new Set<string>();
+	for (const column of previousBoard.columns) {
+		for (const card of column.cards) {
+			if (nextIdentities.get(card.id) === card.createdAt) continue;
+			replaced.add(card.id);
+			replaced.add(getDetailTerminalTaskId(card.id));
+		}
+	}
+	if (!replaced.size) return sessions;
+	let retained: typeof sessions | undefined;
+	for (const [id, summary] of Object.entries(sessions)) {
+		if (!replaced.has(summary.taskConversationSessionMetadata?.workspaceTaskId ?? id)) continue;
+		retained ??= { ...sessions };
+		delete retained[id];
+	}
+	return retained ?? sessions;
+}
 
 // 合并规则是「updatedAt 单调」：只接受不比手上更旧的记录。
 //
@@ -189,6 +217,7 @@ function resolveWorkspaceMetadataProbeScopeOfThisBrowserTabForWorkspace(
 }
 
 export interface UseRuntimeStateStreamResult {
+	streamServerError: string | null;
 	currentProjectId: string | null;
 	projects: RuntimeProjectSummary[];
 	initiatives: RuntimeInitiative[] | undefined;
@@ -226,6 +255,7 @@ export interface UseRuntimeStateStreamResult {
 }
 
 interface RuntimeStateStreamStore {
+	streamServerError: string | null;
 	requestedWorkspaceId: string | null;
 	currentProjectId: string | null;
 	projects: RuntimeProjectSummary[];
@@ -252,6 +282,7 @@ interface RuntimeStateStreamStore {
 type RuntimeStateStreamAction =
 	| { type: "connection_requested"; workspaceId: string | null; forceReset?: boolean }
 	| { type: "stream_connected" }
+	| { type: "stream_server_error"; message: string | null }
 	| { type: "initial_snapshot_recovery_exhausted" }
 	| { type: "snapshot"; payload: RuntimeStateStreamSnapshotMessage; authoritativeSessions?: boolean }
 	| {
@@ -280,6 +311,7 @@ type RuntimeStateStreamAction =
 
 function createInitialRuntimeStateStreamStore(requestedWorkspaceId: string | null): RuntimeStateStreamStore {
 	return {
+		streamServerError: null,
 		requestedWorkspaceId,
 		currentProjectId: requestedWorkspaceId,
 		projects: [],
@@ -337,6 +369,13 @@ function resolveProjectIdAfterProjectsUpdate(
 	return payload.currentProjectId;
 }
 
+function isPeerAccessDenied(project: RuntimeProjectSummary | undefined): boolean {
+	return (
+		project?.availability?.status === "unavailable" &&
+		project.availability.reason === "owning_peer_kanban_instance_access_denied"
+	);
+}
+
 function runtimeStateStreamReducer(
 	state: RuntimeStateStreamStore,
 	action: RuntimeStateStreamAction,
@@ -354,12 +393,14 @@ function runtimeStateStreamReducer(
 				latestTaskChatMessage: null,
 				taskChatMessagesByTaskId: {},
 				exploratoryFindings: null,
+				latestExplorationThreadGraphUpdate: null,
 				queuedTaskPromptDeliveryProjectionsByTaskId: null,
 				streamSnapshotGeneration: 0,
 				hasReceivedSnapshot: false,
 			}),
 			requestedWorkspaceId: action.workspaceId,
-			streamError: null,
+			streamServerError: null,
+			streamError: preserveWorkspace ? (state.streamError ?? state.streamServerError) : null,
 			isRuntimeDisconnected: false,
 			initialSnapshotRecoveryFailed: false,
 		};
@@ -367,14 +408,18 @@ function runtimeStateStreamReducer(
 	if (action.type === "stream_connected") {
 		return {
 			...state,
-			streamError: null,
+			// WS 握手完成时还没有新快照，已打开的任务继续显示同一条同步提示。
+			streamError: state.workspaceState && state.streamError ? "正在同步最新状态" : null,
 			isRuntimeDisconnected: false,
 			initialSnapshotRecoveryFailed: false,
 		};
 	}
 	if (action.type === "snapshot") {
-		const targetProjectInSnapshot =
-			action.payload.projects.find((project) => project.id === action.payload.currentProjectId) ?? null;
+		const targetProjectInSnapshot = action.payload.projects.find(
+			(project) => project.id === action.payload.currentProjectId,
+		);
+		const accessDenied = isPeerAccessDenied(targetProjectInSnapshot);
+		const sameWorkspace = !accessDenied && state.currentProjectId === action.payload.currentProjectId;
 		const shouldPreserveHydratedPeerWorkspaceOnTransientOfflineSnapshot =
 			action.payload.workspaceState === null &&
 			state.workspaceState !== null &&
@@ -383,19 +428,25 @@ function runtimeStateStreamReducer(
 			targetProjectInSnapshot?.owningPeerKanbanInstance !== undefined &&
 			targetProjectInSnapshot.availability.status === "unavailable" &&
 			targetProjectInSnapshot.availability.reason === "owning_peer_kanban_instance_unreachable";
-		const nextWorkspaceState = action.payload.workspaceState
-			? {
-					...action.payload.workspaceState,
-					sessions: action.authoritativeSessions
-						? action.payload.workspaceState.sessions
-						: mergeTaskSessionSummaries(
-								state.workspaceState?.sessions ?? {},
-								Object.values(action.payload.workspaceState.sessions ?? {}),
-							),
-				}
-			: shouldPreserveHydratedPeerWorkspaceOnTransientOfflineSnapshot
-				? state.workspaceState
-				: null;
+		const nextWorkspaceState =
+			!accessDenied && action.payload.workspaceState
+				? {
+						...action.payload.workspaceState,
+						sessions:
+							action.authoritativeSessions || !sameWorkspace
+								? action.payload.workspaceState.sessions
+								: mergeTaskSessionSummaries(
+										discardSessionsOfReplacedCards(
+											state.workspaceState?.sessions ?? {},
+											state.workspaceState?.board,
+											action.payload.workspaceState.board,
+										),
+										Object.values(action.payload.workspaceState.sessions ?? {}),
+									),
+					}
+				: shouldPreserveHydratedPeerWorkspaceOnTransientOfflineSnapshot
+					? state.workspaceState
+					: null;
 		return {
 			requestedWorkspaceId: state.requestedWorkspaceId,
 			currentProjectId: action.payload.currentProjectId,
@@ -404,7 +455,7 @@ function runtimeStateStreamReducer(
 			hasAuthoritativeInitiativeSnapshot:
 				action.payload.initiativeSnapshotIsAuthoritative ?? action.payload.initiatives !== undefined,
 			workspaceState: nextWorkspaceState,
-			workspaceMetadata: action.payload.workspaceMetadata,
+			workspaceMetadata: accessDenied ? null : action.payload.workspaceMetadata,
 			latestTaskChatMessage: null,
 			taskChatMessagesByTaskId: {},
 			latestTaskReadyForReview: state.latestTaskReadyForReview,
@@ -416,13 +467,16 @@ function runtimeStateStreamReducer(
 			// 每次快照 = 一次（重）连握手完成：递增代数给消费者做「重连后重查对齐」的触发
 			// （断连窗口的变更不补发）。findings 保留作 last-known（重连后由 use-exploratory-findings
 			// 经快照代数重拉对齐），查询落定前不出现空窗。
-			exploratoryFindings: state.exploratoryFindings,
+			exploratoryFindings: sameWorkspace ? state.exploratoryFindings : null,
 			// 图同样保留作 last-known：重连后由 use-exploration-thread-graph 经快照代数重拉对齐，
 			// 查询落定前不出现空窗（读图免费，重拉没有成本顾虑）。
-			latestExplorationThreadGraphUpdate: state.latestExplorationThreadGraphUpdate,
+			latestExplorationThreadGraphUpdate: sameWorkspace ? state.latestExplorationThreadGraphUpdate : null,
 			// 队列投影同样保留作 last-known，重连后由 use-queued-task-prompt-delivery-projection-sync 重拉对齐。
-			queuedTaskPromptDeliveryProjectionsByTaskId: state.queuedTaskPromptDeliveryProjectionsByTaskId,
+			queuedTaskPromptDeliveryProjectionsByTaskId: sameWorkspace
+				? state.queuedTaskPromptDeliveryProjectionsByTaskId
+				: null,
 			streamSnapshotGeneration: state.streamSnapshotGeneration + 1,
+			streamServerError: null,
 			streamError: null,
 			isRuntimeDisconnected: false,
 			hasReceivedSnapshot: true,
@@ -430,7 +484,9 @@ function runtimeStateStreamReducer(
 		};
 	}
 	if (action.type === "projects_updated") {
-		const didProjectChange = action.nextProjectId !== state.currentProjectId;
+		const didProjectChange =
+			action.nextProjectId !== state.currentProjectId ||
+			isPeerAccessDenied(action.payload.projects.find((project) => project.id === action.nextProjectId));
 		// project.id 即 workspaceId（通知桶键）；裁剪已移除 workspace 的桶（见 pruneNotificationLogToWorkspaces）。
 		const liveWorkspaceIds = new Set(action.payload.projects.map((project) => project.id));
 		return {
@@ -444,6 +500,7 @@ function runtimeStateStreamReducer(
 			workspaceMetadata: didProjectChange ? null : state.workspaceMetadata,
 			latestTaskChatMessage: didProjectChange ? null : state.latestTaskChatMessage,
 			taskChatMessagesByTaskId: didProjectChange ? {} : state.taskChatMessagesByTaskId,
+			exploratoryFindings: didProjectChange ? null : state.exploratoryFindings,
 			// 就绪通知是跨项目的（服务端投给所有客户端），切项目不清：单标签页切项目途中别的项目刚完成的任务
 			// 还要弹通知。事件本身 60 秒过期，消费侧按 candidateId 去重。
 			latestTaskReadyForReview: state.latestTaskReadyForReview,
@@ -541,14 +598,22 @@ function runtimeStateStreamReducer(
 			sessions: action.authoritativeSessions
 				? action.workspaceState.sessions
 				: mergeTaskSessionSummaries(
-						state.workspaceState?.sessions ?? {},
+						discardSessionsOfReplacedCards(
+							state.workspaceState?.sessions ?? {},
+							state.workspaceState?.board,
+							action.workspaceState.board,
+						),
 						Object.values(action.workspaceState.sessions ?? {}),
 					),
 		};
 		return {
 			...state,
 			workspaceState: mergedWorkspaceState,
+			streamServerError: null,
 		};
+	}
+	if (action.type === "stream_server_error") {
+		return { ...state, streamServerError: action.message };
 	}
 	if (action.type === "stream_error") {
 		return {
@@ -569,6 +634,7 @@ function runtimeStateStreamReducer(
 		return {
 			...state,
 			streamError: action.message,
+			streamServerError: null,
 			isRuntimeDisconnected: true,
 		};
 	}
@@ -591,8 +657,8 @@ export function useRuntimeStateStream(
 	const activeSocketRef = useRef<WebSocket | null>(null);
 	const currentProjectIdRef = useRef<string | null>(requestedWorkspaceId);
 	currentProjectIdRef.current = state.currentProjectId;
-	const initialSnapshotRecoveryFailedRef = useRef(false);
-	initialSnapshotRecoveryFailedRef.current = state.initialSnapshotRecoveryFailed;
+	const streamNeedsRecoveryRef = useRef(false);
+	streamNeedsRecoveryRef.current = state.streamError !== null || state.streamServerError !== null;
 	const forceRecheckOnNextConnectRef = useRef(false);
 	const previousPeerAccessByInstanceIdRef = useRef(
 		new Map<string, { reachabilityStatus: string; grantedPermissionLevel: string | null }>(),
@@ -641,12 +707,7 @@ export function useRuntimeStateStream(
 		const currentId = currentProjectIdRef.current ?? requestedWorkspaceId;
 		const isPeerProject = typeof currentId === "string" && currentId.includes("~");
 		const openSocket = activeSocketRef.current;
-		if (
-			isPeerProject &&
-			!initialSnapshotRecoveryFailedRef.current &&
-			openSocket &&
-			openSocket.readyState === WebSocket.OPEN
-		) {
+		if (isPeerProject && !streamNeedsRecoveryRef.current && openSocket && openSocket.readyState === WebSocket.OPEN) {
 			try {
 				openSocket.send(
 					JSON.stringify({
@@ -711,20 +772,38 @@ export function useRuntimeStateStream(
 			);
 			versionedReceiver?.resumeRecoveryAfterScopeChange();
 		};
-		const confirmStateWhenDocumentBecomesVisible = () => {
-			if (document.visibilityState !== "visible" || socket?.readyState !== WebSocket.OPEN) return;
-			if (versionedReceiver?.hasVersionedBaseline) versionedReceiver.confirmVersion();
+		let accessDenied = false;
+		const resumeStateSynchronization = () => {
+			if (socket?.readyState !== WebSocket.OPEN) {
+				if (interruptedInitialSnapshotAttempts >= MAX_SNAPSHOT_RECOVERY_ATTEMPTS && reconnectTimer === null) {
+					interruptedInitialSnapshotAttempts = 0;
+					connect();
+				}
+				return;
+			}
+			if (
+				versionedReceiver?.resumeExhaustedRecovery() ||
+				!versionedReceiver?.hasReceivedInitialSnapshot ||
+				accessDenied
+			)
+				return;
+			if (versionedReceiver.hasVersionedBaseline) versionedReceiver.confirmVersion();
 			else if (activeWorkspaceId) {
+				const requestingSocket = socket;
 				const workspaceId = activeWorkspaceId;
 				void fetchWorkspaceState(workspaceId)
 					.then((workspaceState) => {
-						if (!cancelled && workspaceId === activeWorkspaceId)
+						if (!cancelled && requestingSocket === socket && !accessDenied && workspaceId === activeWorkspaceId)
 							dispatch({ type: "workspace_state_updated", workspaceState });
 					})
 					.catch(() => {});
 			}
 		};
+		const confirmStateWhenDocumentBecomesVisible = () => {
+			if (document.visibilityState === "visible") resumeStateSynchronization();
+		};
 		document.addEventListener("visibilitychange", confirmStateWhenDocumentBecomesVisible);
+		window.addEventListener("online", resumeStateSynchronization);
 		const unsubscribeFromWorkspaceMetadataProbeScopeDeclarationInputs =
 			subscribeToWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab(
 				declareWorkspaceMetadataProbeScopeOnOpenSocketIfChanged,
@@ -807,6 +886,12 @@ export function useRuntimeStateStream(
 				scheduleReconnect();
 				return;
 			}
+			let serverErrorPending = false;
+			const clearServerError = () => {
+				if (!serverErrorPending) return;
+				serverErrorPending = false;
+				dispatch({ type: "stream_server_error", message: null });
+			};
 			versionedReceiver = new RuntimeStateStreamVersionedReceiver(
 				(message) => {
 					if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -815,6 +900,7 @@ export function useRuntimeStateStream(
 					dispatch({ type: "stream_error", message, isRecoveringInitialSnapshot }),
 				() => dispatch({ type: "initial_snapshot_recovery_exhausted" }),
 				interruptedInitialSnapshotAttempts,
+				clearServerError,
 			);
 			const connectedSocket = socket;
 			const isConnected = () =>
@@ -888,6 +974,8 @@ export function useRuntimeStateStream(
 					const receivedMessage = JSON.parse(String(event.data)) as RuntimeStateStreamMessage;
 					const payload = versionedReceiver?.receive(receivedMessage) ?? null;
 					if (!payload) return;
+					// 增量须通过版本校验才表示恢复。高频会话更新正常走旁路，不额外触发 reducer。
+					if (receivedMessage.type === "state_delta_v2") clearServerError();
 					if (payload.type === "system_load_and_runtime_status_updated") {
 						observeRuntimeSystemLoadAndRuntimeStatusSnapshot(payload.snapshot);
 						return;
@@ -921,7 +1009,11 @@ export function useRuntimeStateStream(
 						return;
 					}
 					if (payload.type === "snapshot") {
+						serverErrorPending = false;
 						interruptedInitialSnapshotAttempts = 0;
+						accessDenied = isPeerAccessDenied(
+							payload.projects.find((project) => project.id === payload.currentProjectId),
+						);
 						observePeerAccessTransitions(payload.projects);
 						observeDailyWorkProgressStatisticsUpdated(true);
 						notifySubscriptionQuotaForecastInvalidated();
@@ -936,6 +1028,7 @@ export function useRuntimeStateStream(
 						notifyPromptLibraryInvalidated(payload.currentProjectId);
 						switchActiveWorkspaceIdAndResetTaskResourceUsageSnapshotsOnChange(payload.currentProjectId);
 						if (
+							!accessDenied &&
 							receivedMessage.type === "state_snapshot_v2" &&
 							payload.currentProjectId &&
 							payload.workspaceState
@@ -956,6 +1049,8 @@ export function useRuntimeStateStream(
 						observePeerAccessTransitions(payload.projects);
 						const previousWorkspaceId = activeWorkspaceId;
 						const nextProjectId = resolveProjectIdAfterProjectsUpdate(activeWorkspaceId, payload);
+						accessDenied = isPeerAccessDenied(payload.projects.find((project) => project.id === nextProjectId));
+						if (accessDenied) resetTaskResourceUsageSnapshotStore();
 						switchActiveWorkspaceIdAndResetTaskResourceUsageSnapshotsOnChange(nextProjectId);
 						dispatch({
 							type: "projects_updated",
@@ -970,6 +1065,7 @@ export function useRuntimeStateStream(
 						}
 						return;
 					}
+					if (accessDenied && "workspaceId" in payload && payload.workspaceId === activeWorkspaceId) return;
 					if (payload.type === "workspace_state_updated") {
 						if (payload.workspaceId !== activeWorkspaceId) {
 							return;
@@ -1095,8 +1191,9 @@ export function useRuntimeStateStream(
 						return;
 					}
 					if (payload.type === "error") {
+						serverErrorPending = true;
 						dispatch({
-							type: "stream_error",
+							type: "stream_server_error",
 							message: payload.message,
 						});
 						versionedReceiver?.recoverMissingInitialSnapshot();
@@ -1154,6 +1251,7 @@ export function useRuntimeStateStream(
 			cancelled = true;
 			unsubscribeFromWorkspaceMetadataProbeScopeDeclarationInputs();
 			document.removeEventListener("visibilitychange", confirmStateWhenDocumentBecomesVisible);
+			window.removeEventListener("online", resumeStateSynchronization);
 			if (reconnectTimer != null) {
 				window.clearTimeout(reconnectTimer);
 			}
@@ -1179,7 +1277,8 @@ export function useRuntimeStateStream(
 		queuedTaskPromptDeliveryProjectionsByTaskId: state.queuedTaskPromptDeliveryProjectionsByTaskId,
 		notificationLogByWorkspaceId: state.notificationLogByWorkspaceId,
 		peerUnreadHandoffTaskIdsByWorkspaceId: state.peerUnreadHandoffTaskIdsByWorkspaceId,
-		streamError: state.streamError,
+		streamError: state.streamError ?? state.streamServerError,
+		streamServerError: state.streamServerError,
 		isRuntimeDisconnected: state.isRuntimeDisconnected,
 		hasReceivedSnapshot: isCurrentConnectionRequest && state.hasReceivedSnapshot,
 		initialSnapshotRecoveryFailed: isCurrentConnectionRequest && state.initialSnapshotRecoveryFailed,

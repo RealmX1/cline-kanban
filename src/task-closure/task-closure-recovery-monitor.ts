@@ -186,12 +186,12 @@ export function createTaskClosureRecoveryMonitor(
 						await writeTaskClosureOperation(current);
 						return current;
 					},
+					{ skipLockWait: true },
 				);
 				if (claimed) {
 					try {
 						await execute(claimed);
 					} catch (error) {
-						logTaskClosureRecoveryFailure(claimed.progress.closureRequestId, error);
 						await withTaskClosureLifecycleLocks(
 							claimed.taskIdentity.workspaceId,
 							[claimed.taskIdentity.taskId],
@@ -200,7 +200,16 @@ export function createTaskClosureRecoveryMonitor(
 									claimed.taskIdentity,
 									claimed.progress.closureRequestId,
 								);
-								if (!failed || !needsOperationRecovery(failed)) return;
+								// 入口可能已经把取消写入操作，再用 PRECONDITION_FAILED 返回。待回收的临时文件
+								// 只让下一轮继续回收，不应把外层异常记到已取消的请求或先前已完成的结案。
+								if (
+									!failed ||
+									(!isTaskClosureOperationProgressActive(failed.progress) &&
+										!isTaskReopeningOperationActive(failed.reopening)) ||
+									(await isTaskClosureLifecycleCancellationRequested(failed))
+								)
+									return;
+								logTaskClosureRecoveryFailure(claimed.progress.closureRequestId, error);
 								if (failed.reopening && !["completed", "cancelled"].includes(failed.reopening.phase))
 									failed.reopening.lastError = `自动恢复失败：${error instanceof Error ? error.message : String(error)}`;
 								else
@@ -214,7 +223,8 @@ export function createTaskClosureRecoveryMonitor(
 					}
 				}
 			} catch (error) {
-				logTaskClosureRecoveryFailure(operation.progress.closureRequestId, error);
+				if ((error as NodeJS.ErrnoException).code !== "ELOCKED")
+					logTaskClosureRecoveryFailure(operation.progress.closureRequestId, error);
 			}
 		}
 	};

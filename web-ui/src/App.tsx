@@ -237,7 +237,6 @@ export default function App(): ReactElement {
 	} | null>(null);
 	// useWorkspacePersistence 在本组件更下方才调用；切项目入口经这个 ref 先把旧项目防抖中的整板保存立刻发出。
 	const flushPendingWorkspaceStatePersistImmediatelyRef = useRef<() => void>(() => {});
-	const lastStreamErrorRef = useRef<string | null>(null);
 	const handleProjectSwitchStart = useCallback(() => {
 		flushPendingWorkspaceStatePersistImmediatelyRef.current();
 		setCanPersistWorkspaceState(false);
@@ -285,6 +284,7 @@ export default function App(): ReactElement {
 		notificationLogByWorkspaceId,
 		peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError,
+		streamServerError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
 		initialSnapshotRecoveryFailed,
@@ -367,8 +367,6 @@ export default function App(): ReactElement {
 	const projectRuntimeWorkspaceId = isCurrentProjectBlockingUnavailable ? null : currentProjectId;
 	const activeNotificationWorkspaceId = isCurrentProjectBlockingUnavailable ? null : navigationCurrentProjectId;
 	const isDocumentVisible = useDocumentVisibility();
-	const isInitialRuntimeLoad = !hasReceivedSnapshot;
-	const isAwaitingWorkspaceSnapshot = projectRuntimeWorkspaceId !== null && streamedWorkspaceState === null;
 	const {
 		config: runtimeProjectConfig,
 		isLoading: isRuntimeProjectConfigLoading,
@@ -488,6 +486,7 @@ export default function App(): ReactElement {
 		latestWorkspaceBoardHydrationFromRuntime,
 		recordWorkspaceBoardSavedByRuntime,
 		isWorkspaceStateRefreshing,
+		workspaceRefreshFailed,
 		isWorkspaceMetadataPending,
 		refreshWorkspaceState,
 		resetWorkspaceSyncState,
@@ -509,6 +508,10 @@ export default function App(): ReactElement {
 	// 凡消费 board + currentProjectId 的逻辑均须核验它，禁止把旧项目的卡片冠名到新项目。
 	const isCurrentProjectBoardHydrated =
 		projectRuntimeWorkspaceId !== null && projectIdOwningHydratedBoard === projectRuntimeWorkspaceId;
+	const hasUsableBoard = isCurrentProjectBoardHydrated && !isProjectSwitching && !isWorkspaceMetadataPending;
+	const isInitialRuntimeLoad = !hasReceivedSnapshot && !hasUsableBoard;
+	const isAwaitingWorkspaceSnapshot =
+		projectRuntimeWorkspaceId !== null && streamedWorkspaceState === null && !hasUsableBoard;
 
 	// 当前 workspace 内正处于连接重试的会话视图（驱动顶栏「重连中」指示器）。
 	const connectionRetrySessions = useMemo<ConnectionRetrySessionView[]>(() => {
@@ -987,15 +990,13 @@ export default function App(): ReactElement {
 		hasReceivedSnapshot,
 	});
 	const isTaskLoadFailureShown = shouldShowProjectLoadingState && initialSnapshotRecoveryFailed;
-	const showBoardConnectionStatus =
-		streamedWorkspaceState !== null &&
-		!shouldShowProjectLoadingState &&
-		(isRuntimeDisconnected || initialSnapshotRecoveryFailed);
-	const boardConnectionStatus = initialSnapshotRecoveryFailed
-		? "任务加载失败，正在显示上次加载的看板"
-		: streamError === KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE
+	const showBoardConnectionStatus = hasUsableBoard && (streamError !== null || workspaceRefreshFailed);
+	const boardConnectionStatus =
+		streamError === KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE
 			? "Kanban 正在热重启，会话继续运行。正在重连。"
-			: "Kanban 连接已断开，正在自动重连";
+			: isRuntimeDisconnected && !initialSnapshotRecoveryFailed
+				? "Kanban 连接已断开，正在自动重连"
+				: "后台同步暂未完成，已保留当前内容";
 
 	useReviewReadyNotifications({
 		activeWorkspaceId: activeNotificationWorkspaceId,
@@ -1487,21 +1488,6 @@ export default function App(): ReactElement {
 		onWorkspaceBoardSavedByRuntime: recordWorkspaceBoardSavedByRuntime,
 	});
 	flushPendingWorkspaceStatePersistImmediatelyRef.current = flushPendingWorkspaceStatePersistImmediately;
-
-	useEffect(() => {
-		if (!streamError) {
-			lastStreamErrorRef.current = null;
-			return;
-		}
-		if (isRuntimeDisconnected || initialSnapshotRecoveryFailed || shouldShowProjectLoadingState) {
-			lastStreamErrorRef.current = streamError;
-			return;
-		}
-		if (lastStreamErrorRef.current !== streamError) {
-			notifyError(streamError, { key: `error:${streamError}` });
-		}
-		lastStreamErrorRef.current = streamError;
-	}, [initialSnapshotRecoveryFailed, isRuntimeDisconnected, shouldShowProjectLoadingState, streamError]);
 
 	useEffect(() => {
 		if (!hasReceivedSnapshot || isProjectSwitching || !isCurrentProjectBlockingUnavailable) {
@@ -2521,15 +2507,21 @@ export default function App(): ReactElement {
 					<MainlineTestTrainWarningBanner projects={projects} currentProjectId={currentProjectId} />
 					{showBoardConnectionStatus ? (
 						<div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-2 text-sm text-text-primary">
-							<span role="status">{boardConnectionStatus}</span>
-							{initialSnapshotRecoveryFailed ? (
-								<Button size="sm" onClick={recheckProjectAvailability}>
-									重试
-								</Button>
-							) : null}
+							<span role="status" className="min-w-0 truncate" title={streamServerError ?? undefined}>
+								{boardConnectionStatus}
+								{streamServerError ? `（${streamServerError}）` : null}
+							</span>
+							<Button
+								size="sm"
+								onClick={streamError !== null ? recheckProjectAvailability : refreshWorkspaceState}
+							>
+								重试
+							</Button>
 						</div>
 					) : null}
-					{shouldRetainHydratedPeerProjectInPlace && currentUnavailableProject?.owningPeerKanbanInstance ? (
+					{!showBoardConnectionStatus &&
+					shouldRetainHydratedPeerProjectInPlace &&
+					currentUnavailableProject?.owningPeerKanbanInstance ? (
 						<div
 							role="status"
 							data-testid="peer-project-temporary-disconnect-banner"

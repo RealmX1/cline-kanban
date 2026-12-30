@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	assertSourceGitWorkingStateMatchesSnapshot,
 	captureSourceGitWorkingState,
@@ -22,6 +22,34 @@ import {
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 describe("独立任务的 Git 工作状态复制", () => {
+	it("打包 Git 对象时任务取消，保留生命周期取消原因", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const repo = fixture.createNonBareRepository({
+			repositoryDirectoryName: "cancel-pack",
+			initialBranchName: "main",
+		});
+		writeFileSync(join(repo.repositoryPath, "file.txt"), "content");
+		repo.commitAllRepositoryFilesAtDate({ message: "初始版本", authorAndCommitterIsoDate: "2026-01-01T00:00:00Z" });
+		const controller = new AbortController();
+		const reason = new Error("任务生命周期取消");
+		const combine = AbortSignal.any.bind(AbortSignal);
+		const packSignal = vi.spyOn(AbortSignal, "any").mockImplementation((signals) => {
+			const signal = combine(signals);
+			if (signals.includes(controller.signal)) queueMicrotask(() => controller.abort(reason));
+			return signal;
+		});
+		try {
+			await expect(
+				captureSourceGitWorkingState(repo.repositoryPath, join(fixture.fixtureRootDirectoryPath, "preserved"), [], {
+					maximumPayloadBytes: 1_000_000,
+					signal: controller.signal,
+				}),
+			).rejects.toBe(reason);
+		} finally {
+			packSignal.mockRestore();
+		}
+	});
+
 	it("显式选择 ignored 成果，并在清理前检出来源漂移", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const repo = fixture.createNonBareRepository({

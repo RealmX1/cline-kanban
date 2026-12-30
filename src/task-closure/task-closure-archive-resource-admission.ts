@@ -30,10 +30,14 @@ export async function prepareTaskClosureArchiveStorageLimits(operation: TaskClos
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 	}
-	if (sourceExists && operation.sourceWorktreePath)
-		sizes = await estimateSourceGitWorkingStateStorageRequirements(
-			operation.sourceWorktreePath,
-			operation.request.closure?.selectedArtifactRelativePaths ?? [],
+	const source = operation.sourceWorktreePath;
+	if (sourceExists && source)
+		sizes = await withTaskClosureLifecycleCancellationSignal(operation, (signal) =>
+			estimateSourceGitWorkingStateStorageRequirements(
+				source,
+				operation.request.closure?.selectedArtifactRelativePaths ?? [],
+				signal,
+			),
 		);
 	else {
 		const manifest = operation.archiveRepairManifest ?? operation.archiveManifest;

@@ -22,6 +22,9 @@ if (require("node:worker_threads").isMainThread) {
 	const gitProbeConcurrencyWaitChannel = require("node:diagnostics_channel").channel("cline-kanban.workspace-context-git-probe-concurrency-wait");
 	let gitProbeQueueWaits = [];
 	const observeGitProbeQueueWait = (message) => { if (enabled) gitProbeQueueWaits.push(message.waitDurationMs); };
+	const metadataWaitChannel = require("node:diagnostics_channel").channel("cline-kanban.workspace-metadata-git-probe-concurrency-wait");
+	let metadataQueueWaits = [];
+	const observeMetadataWait = (message) => { if (enabled) metadataQueueWaits.push(message.waitDurationMs); };
 	const childProcess = require("node:child_process");
 	const { promisify } = require("node:util");
 	const trackChildProcess = (child) => {
@@ -84,10 +87,13 @@ if (require("node:worker_threads").isMainThread) {
 				bytesRead = bytesWritten = readCalls = writeCalls = 0;
 				childProcessesStarted = 0;
 				gitProbeQueueWaits = [];
+				metadataQueueWaits = [];
 				peakTrackedChildProcessCount = trackedChildProcessIds.size;
 				enabled = message.instrumentationEnabled;
 				gitProbeConcurrencyWaitChannel.unsubscribe(observeGitProbeQueueWait);
 				if (enabled) gitProbeConcurrencyWaitChannel.subscribe(observeGitProbeQueueWait);
+				metadataWaitChannel.unsubscribe(observeMetadataWait);
+				if (enabled) metadataWaitChannel.subscribe(observeMetadataWait);
 				profiled = message.profileEnabled;
 				if (profiled) { await post("Profiler.enable"); await post("Profiler.start"); }
 				histogram.reset();
@@ -99,11 +105,15 @@ if (require("node:worker_threads").isMainThread) {
 				const cpu = process.cpuUsage(cpuBefore);
 				const resource = process.resourceUsage();
 				gitProbeQueueWaits.sort((a, b) => a - b);
+				metadataQueueWaits.sort((a, b) => a - b);
 				const metrics = {
 					cpuUserMs: cpu.user / 1000, cpuSystemMs: cpu.system / 1000,
 					workspaceContextGitProbeQueueWaitSampleCount: gitProbeQueueWaits.length,
 					workspaceContextGitProbeQueueWaitP95Ms: gitProbeQueueWaits[Math.ceil(gitProbeQueueWaits.length * 0.95) - 1] ?? null,
 					workspaceContextGitProbeQueueWaitMaxMs: gitProbeQueueWaits.at(-1) ?? null,
+					workspaceMetadataGitProbeQueueWaitSampleCount: metadataQueueWaits.length,
+					workspaceMetadataGitProbeQueueWaitP95Ms: metadataQueueWaits[Math.ceil(metadataQueueWaits.length * 0.95) - 1] ?? null,
+					workspaceMetadataGitProbeQueueWaitMaxMs: metadataQueueWaits.at(-1) ?? null,
 					trackedChildProcessesStarted: childProcessesStarted, peakTrackedChildProcessCount, remainingTrackedChildProcessCount: trackedChildProcessIds.size,
 					rssBytes: process.memoryUsage().rss,
 					eventLoopSampleCount: Number(histogram.count),
@@ -116,6 +126,7 @@ if (require("node:worker_threads").isMainThread) {
 				};
 				enabled = false;
 				gitProbeConcurrencyWaitChannel.unsubscribe(observeGitProbeQueueWait);
+				metadataWaitChannel.unsubscribe(observeMetadataWait);
 				histogram.disable();
 				if (profiled) {
 					const result = await post("Profiler.stop");

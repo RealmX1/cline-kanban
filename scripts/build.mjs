@@ -187,6 +187,10 @@ try {
 	);
 
 	await copyFile(
+		"src/independent-task-creation/git-working-state-file-worker.mjs",
+		join(stagingDirectoryPath, "git-working-state-file-worker.mjs"),
+	);
+	await copyFile(
 		"src/notifications/notification-lifecycle-database-worker.mjs",
 		join(stagingDirectoryPath, "notification-lifecycle-database-worker.mjs"),
 	);

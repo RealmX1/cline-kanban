@@ -108,6 +108,7 @@ describe(
 			await writeFile(join(packagedDirectory, "package.json"), '{"type":"module"}');
 			await symlink(resolve("node_modules"), join(packagedDirectory, "node_modules"), "dir");
 			for (const worker of [
+				"independent-task-creation/git-working-state-file-worker.mjs",
 				"notifications/notification-lifecycle-database-worker.mjs",
 				"inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker.mjs",
 			])
