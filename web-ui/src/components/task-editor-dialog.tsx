@@ -60,8 +60,12 @@ import {
 	FORM_PRIMARY_ACTION_SUBMIT_SHORTCUT_BUTTON_PROPS,
 	useFormPrimaryActionSubmitKeyboardShortcut,
 } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
-import { useGitRepositoryInfoOfOtherProjectForTaskEditorDialog } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
+import {
+	type TaskBranchLoad,
+	useGitRepositoryInfoOfOtherProjectForTaskEditorDialog,
+} from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
 import { useReferenceRelationModelingEditor } from "@/hooks/use-reference-relation-modeling-editor";
+import { buildTaskBranchOptions, resolveDefaultTaskBranchRef } from "@/hooks/use-task-branch-options";
 import { useTaskEditorClipboardTaskReference } from "@/hooks/use-task-editor-clipboard-task-reference";
 import { invalidateDirectlyRelatedTaskPreviewCacheForTask } from "@/runtime/directly-related-task-preview-query";
 import { createBacklogTaskCardOnOwningPeerKanbanInstance } from "@/runtime/peer-kanban-instance-backlog-task-creation-query";
@@ -294,6 +298,7 @@ export function TaskEditorDialogForm({
 	workspaceId,
 	branchRef,
 	branchOptions,
+	branchLoad,
 	onBranchRefChange,
 	taskCreateBaseRefRememberedForCurrentProject = null,
 	repositoryDefaultBranchRef = null,
@@ -365,6 +370,7 @@ export function TaskEditorDialogForm({
 	workspaceId: string | null;
 	branchRef: string;
 	branchOptions: BranchSelectOption[];
+	branchLoad?: TaskBranchLoad | null;
 	onBranchRefChange: (value: string) => void;
 	/** 本项目上次成功建卡用的 ref（跨 origin 偏好里记的）。仅用于说明文案，不参与解析。 */
 	taskCreateBaseRefRememberedForCurrentProject?: string | null;
@@ -663,12 +669,15 @@ export function TaskEditorDialogForm({
 		if (selectableTargetProjectField) selectableTargetProjectField.onSelectTargetWorkspaceId(nextWorkspaceId);
 		else setLocalSelectedTargetWorkspaceId(nextWorkspaceId);
 	};
-	const { gitRepositoryInfoOfOtherProject: selectedTargetGit } = useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(
-		targetWorkspaceId !== workspaceId ? targetWorkspaceId : null,
+	const { gitRepositoryInfoOfOtherProject: selectedTargetGit, branchLoad: selectedTargetBranchLoad } =
+		useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(
+			targetWorkspaceId !== workspaceId ? targetWorkspaceId : null,
+		);
+	const activeBranchLoad = selectedTargetBranchLoad ?? branchLoad;
+	const effectiveBranchOptions = useMemo(
+		() => (targetWorkspaceId !== workspaceId ? buildTaskBranchOptions(selectedTargetGit) : branchOptions),
+		[targetWorkspaceId, workspaceId, selectedTargetGit, branchOptions],
 	);
-	const effectiveBranchOptions = selectedTargetGit
-		? selectedTargetGit.branches.map((branch) => ({ value: branch.name, label: branch.name }))
-		: branchOptions;
 	const liveTaskCreationTargetAvailability = useTaskCreationTargetLiveAvailability();
 	const projectFieldWithSelection: TaskCreationTargetProjectField | undefined =
 		taskCreationTargetProjectField?.taskCreationTargetProjectFieldPresentation ===
@@ -781,14 +790,10 @@ export function TaskEditorDialogForm({
 		);
 	}, [selectedTaskCreationTargetUnavailableReason]);
 	useEffect(() => {
-		if (
-			!selectableTargetProjectField &&
-			selectedTargetGit &&
-			!selectedTargetGit.branches.some((branch) => branch.name === branchRef)
-		) {
-			onBranchRefChange(selectedTargetGit.defaultBranch ?? selectedTargetGit.branches[0]?.name ?? "");
-		}
-	}, [selectableTargetProjectField, selectedTargetGit, branchRef, onBranchRefChange]);
+		if (!selectedTargetGit || effectiveBranchOptions.some((option) => option.value === branchRef)) return;
+		const next = resolveDefaultTaskBranchRef(selectedTargetGit, effectiveBranchOptions);
+		if (next !== branchRef) onBranchRefChange(next);
+	}, [selectedTargetGit, effectiveBranchOptions, branchRef, onBranchRefChange]);
 
 	const creationSessionId = taskCreationSession?.id;
 	const submissionInFlightRef = useRef(false);
@@ -817,6 +822,8 @@ export function TaskEditorDialogForm({
 	const isPendingSeedForLocalSessionUnprocessed =
 		taskEditorMode === "create" &&
 		!!taskCreationDraftSeed &&
+		taskCreationDraftSeed.workspaceId === editorSessionWorkspaceId &&
+		relationModelingWorkspaceId === editorSessionWorkspaceId &&
 		!targetIsProjectOfAnotherKanbanInstance &&
 		processedSeedInitializationId !== taskCreationDraftSeed.initializationId;
 	const relationModeling = useReferenceRelationModelingEditor({
@@ -825,11 +832,7 @@ export function TaskEditorDialogForm({
 		taskId: taskEditorMode === "edit" ? editingTaskId : null,
 		draftTaskTitle: taskName || "待创建任务",
 		draftTaskPrompt: promptDraft,
-		active:
-			open &&
-			(mode === "single" ||
-				(isPendingSeedForLocalSessionUnprocessed &&
-					taskCreationDraftSeed?.workspaceId === editorSessionWorkspaceId)),
+		active: open && (mode === "single" || isPendingSeedForLocalSessionUnprocessed),
 	});
 	const [hasUnstagedRelationForm, setHasUnstagedRelationForm] = useState(false);
 	const activeSessionInitializationIncompleteReason: TaskAgentSessionInitializationIncompleteReason =
@@ -1798,10 +1801,10 @@ export function TaskEditorDialogForm({
 			setPendingCreationDraftHydratedForWorkspaceId(null);
 			return;
 		}
+		// 远端开窗后改选本机，关系草稿随本机目标读取，待确认提交仍按开窗来源和窗口 ID 恢复。
 		if (
 			!relationModeling.ready ||
 			targetIsProjectOfAnotherKanbanInstance ||
-			relationModelingWorkspaceId !== editorSessionWorkspaceId ||
 			pendingCreationDraftHydratedForWorkspaceId === editorSessionWorkspaceId
 		)
 			return;
@@ -1869,7 +1872,6 @@ export function TaskEditorDialogForm({
 		editorSessionWorkspaceId,
 		creationSessionId,
 		targetIsProjectOfAnotherKanbanInstance,
-		relationModelingWorkspaceId,
 		relationModeling.ready,
 		pendingCreationDraftHydratedForWorkspaceId,
 	]);
@@ -2302,6 +2304,12 @@ export function TaskEditorDialogForm({
 		inputRefs.current[index] = el;
 	}, []);
 
+	const showBranchStatus =
+		taskEditorMode === "create" &&
+		!selectedTaskCreationTargetUnavailableReason &&
+		(!branchRef || activeBranchLoad?.status === "failed" || activeBranchLoad?.status === "loading");
+	const needsBranchSelection = !branchRef && effectiveBranchOptions.length > 0;
+	const branchTarget = selectedTargetProjectDisplayName ?? "目标项目";
 	const primaryActionDisabled =
 		startupConflict ||
 		Boolean(editingUnavailable) ||
@@ -2676,11 +2684,11 @@ export function TaskEditorDialogForm({
 	];
 
 	const effectiveTemporarilyRevealedSettingKeys = useMemo(() => {
-		if (!isSessionInitializationBlocked || temporarilyRevealedSettingKeys.has("session_initialization")) {
-			return temporarilyRevealedSettingKeys;
-		}
-		return new Set([...temporarilyRevealedSettingKeys, "session_initialization"]);
-	}, [isSessionInitializationBlocked, temporarilyRevealedSettingKeys]);
+		const revealed = new Set(temporarilyRevealedSettingKeys);
+		if (isSessionInitializationBlocked) revealed.add("session_initialization");
+		if (showBranchStatus && needsBranchSelection) revealed.add("base_ref");
+		return revealed;
+	}, [isSessionInitializationBlocked, temporarilyRevealedSettingKeys, showBranchStatus, needsBranchSelection]);
 
 	return (
 		<>
@@ -3081,6 +3089,37 @@ export function TaskEditorDialogForm({
 								className="px-4 py-2 text-xs text-status-orange"
 							>
 								不能提交：{selectedTaskCreationTargetUnavailableReason}改选「所属项目」即可。
+							</p>
+						) : null}
+						{showBranchStatus ? (
+							activeBranchLoad?.status === "loading" ? (
+								<p role="status" className="px-4 py-2 text-xs text-text-secondary">
+									正在获取{branchTarget}的基础分支…{branchRef && `当前保留 ${branchRef}，尚未核实。`}
+								</p>
+							) : (
+								<div role="alert" className="flex items-center gap-2 px-4 py-2 text-xs text-status-orange">
+									{activeBranchLoad?.status === "failed"
+										? `读取${branchTarget}的基础分支失败。${branchRef ? `已保留 ${branchRef}，请确认分支仍可用。` : ""}`
+										: needsBranchSelection
+											? "请选择基础分支。"
+											: `${branchTarget}没有可用的基础分支。`}
+									{activeBranchLoad && !needsBranchSelection && (
+										<button
+											type="button"
+											className="cursor-pointer underline underline-offset-2"
+											onClick={activeBranchLoad.retry}
+										>
+											重试
+										</button>
+									)}
+								</div>
+							)
+						) : null}
+						{isTaskCreationWaitingForRelationDraftHydration &&
+						branchRef &&
+						!selectedTaskCreationTargetUnavailableReason ? (
+							<p role="status" className="px-4 py-2 text-xs text-text-secondary">
+								正在恢复任务关系草稿…
 							</p>
 						) : null}
 						{isSessionInitializationBlocked ? (
