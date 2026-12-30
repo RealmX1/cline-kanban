@@ -296,7 +296,7 @@ function requireSession(sessions: Record<string, RuntimeTaskSessionSummary>, ses
 }
 
 // CLI 身份由运行时核对宿主、会话与可用的原生声明。不能让正文里的来源 ID 覆盖调用环境。
-function resolveCreatorSessionId(
+export function resolveCreatorSessionId(
 	input: { taskId: string; creatorTaskConversationSessionId?: string },
 	evidence: KanbanRequestOriginActorEvidence,
 	sessions: Record<string, RuntimeTaskSessionSummary>,

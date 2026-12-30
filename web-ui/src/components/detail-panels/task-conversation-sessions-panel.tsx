@@ -3,6 +3,7 @@ import {
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
 } from "@runtime-agent-conversation-activity-observation";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveSessionFacets } from "@runtime-session-activity";
 import {
 	AlertCircle,
@@ -25,6 +26,7 @@ import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getAgentVisual } from "@/components/agent-visual";
 import { ConversationSessionNameEditor } from "@/components/conversation-session-name-editor";
+import { ExternalSessionsPanel } from "@/components/external-sessions";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { TruncatedIdentifierChipWithCopyOnClick } from "@/components/shared/truncated-identifier-chip-with-copy-on-click";
 import { describeSingleTaskConversationSessionTimeMetadata } from "@/components/task-conversation-session-activity-description";
@@ -443,6 +445,15 @@ export function TaskConversationSessionsPanel({
 				{headerEndActions}
 			</div>
 			<div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+				{workspaceId && taskCard && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId) && (
+					<ExternalSessionsPanel
+						readOnly={isTaskAgentExecutionDisabled}
+						key={displayedTaskIdentity}
+						workspaceId={workspaceId}
+						taskId={taskCard.id}
+						incarnation={taskCard.createdAt}
+					/>
+				)}
 				{workspaceId && taskCard?.independentTaskCreationProvenance && (
 					<a
 						className="mb-2 block break-words px-2 text-xs text-accent underline"

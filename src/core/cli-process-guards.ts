@@ -75,6 +75,14 @@ export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv):
 	// 会话搜索允许冷建索引。覆盖 120 秒独立请求，并留出项目解析与输出时间。
 	const [group, action] = readSyncTaskOperands(argv);
 	if (group === "user-intent" && action === "backup") fallback = 15 * 60_000;
+	if (
+		(group === "delegate" && !["get", "result", "devices", "cancel"].includes(action ?? "")) ||
+		(action === "conversation-session" &&
+			["external", "create", "preview", "lookup", "resume", "stop", "list"].includes(
+				readSyncTaskOperands(argv)[2] ?? "",
+			))
+	)
+		fallback = 195000;
 	if ((group === "task" || group === "tasks") && action === "search") fallback = 135_000;
 
 	if (argv.includes("cross-device-sync")) {
@@ -264,7 +272,13 @@ export function installCliTaskGroupWatchInterruptionGuard(
 
 export function installCliHardTimeoutIfNeeded(argv: string[], isServerStyleInvocation: boolean): () => void {
 	const taskSubcommand = readCliTaskSubcommand(argv);
-	if (isServerStyleInvocation || taskSubcommand === "watch") {
+	if (
+		isServerStyleInvocation ||
+		taskSubcommand === "watch" ||
+		(readSyncTaskOperands(argv)[0] === "delegate" &&
+			["run", "worker", "resume"].includes(readSyncTaskOperands(argv)[1] ?? "") &&
+			resolveCliHardTimeoutOverrideMs() === undefined)
+	) {
 		return () => {};
 	}
 	// 离线批量核验有自己的收口预算，默认允许输出已完成的部分结果。
