@@ -89,8 +89,9 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
 ② 同步确认的 transport 确认之后 summary 翻成 generating 之前的空档里，第二条会被塞进同一轮。
 
 被它挡住的条目 `dispatchBlockReason` 为 null（会话本身没有阻塞），投影另带
-`waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true`，界面据此说明要等 agent 再完成一轮；着急时直接给 agent
-发一条消息就会开启新的一轮。上一条因输入争用等原因失败也算用掉本轮，只有单条写前取消和监控离线退回会让位。
+`waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true`，界面据此说明要等 agent 再完成一轮。着急时先取消这条
+再直接发送；不取消的话，新消息开启的下一轮结束后它仍会发出。上一条因输入争用等原因失败也算用掉本轮，
+只有单条写前取消和监控离线退回会让位。
 
 每次出队 = 队首 + 被 `deliverTogetherWithNextQueuedEntry` 链住的**连续**一串，正文以空行拼接、
 **不插任何分隔标记**（agent 读到的每个字节都会被当成用户说的话）。默认没人开合并 ⇒ 一轮一条。

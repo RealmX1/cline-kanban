@@ -744,8 +744,9 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 				}),
 			]),
 		);
-		expect(container.textContent).toContain("要等 agent 再完成一轮后发送");
-		expect(container.textContent).toContain("直接给 agent 发一条消息");
+		expect(container.textContent).toContain("等 agent 再完成一轮后按顺序继续发送");
+		// 不先取消就另发一遍，同一内容会送达两次。
+		expect(container.textContent).toContain("先取消这条再直接发给 agent");
 	});
 
 	it("终态条目归到 Recent，失败的给 Requeue 并显示失败说明", () => {

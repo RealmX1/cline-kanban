@@ -213,7 +213,7 @@ export function describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt(
 	>,
 ): string | null {
 	return projection.waitsForNextAgentTurnAfterEarlierDeliveryAttempt && projection.dispatchBlockReason === null
-		? "本轮已投递过一条消息（无论是否成功），这条要等 agent 再完成一轮后发送。着急的话，直接给 agent 发一条消息即可。"
+		? "本轮已投递过一条消息（无论是否成功），等 agent 再完成一轮后按顺序继续发送。着急的话，先取消这条再直接发给 agent；不取消会发两遍。"
 		: null;
 }
 

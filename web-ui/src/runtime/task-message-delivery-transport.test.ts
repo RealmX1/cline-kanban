@@ -62,7 +62,7 @@ describe("投递状态与撤回结果的判定", () => {
 		];
 		expect(await taskMessageDeliveryTransport.readStatus(request, { trustPushedProgress: true })).toMatchObject({
 			status: "in_progress",
-			description: expect.stringContaining("要等 agent 再完成一轮"),
+			description: expect.stringContaining("等 agent 再完成一轮后按顺序继续发送"),
 		});
 	});
 

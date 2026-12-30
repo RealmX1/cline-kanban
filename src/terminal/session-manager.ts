@@ -434,8 +434,10 @@ import { backfillFoldedPastePlaceholdersFromPasteLedger } from "./terminal-input
 import {
 	CONSECUTIVE_CONFIRMED_EMPTY_SCREEN_READINGS_REQUIRED_TO_RECONCILE_INPUT_SIDE_LATCH,
 	createTerminalInputBoxOccupancyTrackerState,
+	isClaudeFrameProofOfEmptyInputBox,
 	type ProgrammaticDeliveryInputBoxContentionVerdict,
 	reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReading,
+	recordMouseReportThatMayMoveInputBoxCursor,
 	recordTerminalInputBytesIntoOccupancyTracker,
 	resetTerminalInputBoxOccupancyTrackerComposition,
 	resolveProgrammaticDeliveryInputBoxContention,
@@ -549,9 +551,6 @@ const TASK_CHAT_INPUT_DELIVERY_MAX_HUMAN_CONTENTION_YIELD_MS = 15_000;
 // 判据对争用分层的两个分支恰好都对：框非空 + 刚敲过 = 人正在打，绝不动他的框；
 // 框非空 + 很久没敲 = 人走开了、留了半句残字在框里，此时自动暂存抢占才是对他有利的处理。
 const HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS = 5 * 60_000;
-// Claude 输入侧闩与读屏对账前，要求人的最后一次按键已停稳这么久（其后还须有过重绘）。实测按键到重绘在
-// 0.5s 内；取 3s 给繁忙的 TUI 留余量，再加连续三拍读数，仍远短于一条投递约 75s 的预算。
-const CLAUDE_INPUT_SETTLED_BEFORE_LATCH_RECONCILIATION_MS = 3_000;
 // 人类打开任务、切回可见终端或持续打字时，每 60 秒至多推进一次持久化的待命起点，避免逐键触发 summary/账本写入风暴；
 // 节流窗口内的新活动保存在内存 lastUserInputAt / lastUserPresenceAt 中，并在回收前预检与同步门禁中实时生效。
 const USER_ACTIVITY_IDLE_RETENTION_REANCHOR_THROTTLE_MS = 60_000;
@@ -757,6 +756,10 @@ interface ProgrammaticDeliveryInputBoxContentionReading {
 	unrecoverablePasteCount: number;
 	// Claude 同一帧的读屏分类，只进日志：闩与屏幕不一致时，事后才分得清是真草稿还是闩没复位。
 	claudeComposer?: TerminalInputBoxOccupancy["claudeComposerForDelivery"];
+}
+
+function describeClaudeComposerForLog(reading: ProgrammaticDeliveryInputBoxContentionReading): string {
+	return reading.claudeComposer ? `composer=${reading.claudeComposer} ` : "";
 }
 
 // 一次投递 attempt 跨重探必须原样带走的全部输入。攒成一个对象而不是继续加参数：这些值一旦在某条
@@ -4419,7 +4422,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			logTuiFreezeError(
 				`[tui-freeze] task-chat-input-delivery-abandoned taskId=${taskId} ` +
 					`agentId=${entry.summary.agentId} reason=${contentionTimeoutReason} ` +
-					`verdict=${contention.verdict} composer=${contention.claudeComposer ?? "unknown"} ` +
+					`verdict=${contention.verdict} ${describeClaudeComposerForLog(contention)}` +
 					`humanPresent=${humanIsPresentAtThisTerminal} ` +
 					`lastPreemptionDeclineOutcome=${plan.lastPreemptionDeclineOutcome ?? "none"}`,
 			);
@@ -4517,6 +4520,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					`[tui-freeze] task-chat-input-delivery-abandoned taskId=${taskId} ` +
 						`agentId=${entryAfterStash.summary.agentId} reason=terminal_input_box_contended_but_unstashable ` +
 						`outcome=${preemptiveStashOutcome} verdict=${contention.verdict} ` +
+						describeClaudeComposerForLog(contention) +
 						`humanPresent=${humanIsPresentAtThisTerminal} ` +
 						`consecutive=${plan.consecutivePreemptionDeclineCount}`,
 				);
@@ -6120,6 +6124,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 置位非空白标记以便 Claude / Codex / Antigravity 在用户清框后仍可经 3 拍读屏空框自愈。
 			adoptedInputBoxOccupancyTracker.hasUncommittedInputFromInputSideByteTracking = true;
 			adoptedInputBoxOccupancyTracker.compositionHasEverContainedNonWhitespaceCharacterFromInputSideByteTracking = true;
+			// 接管前按过什么键已不可知，按光标移动过处理；接管后的第一块输出必然晚于那次输入。
+			adoptedInputBoxOccupancyTracker.cursorMayHaveLeftEndWithinCurrentComposition = true;
+			adoptedInputBoxOccupancyTracker.lastInputAtEpochMs = carriedFields?.lastUserInputAt ?? null;
+			adoptedInputBoxOccupancyTracker.outputChunkArrivalSequenceNumberAtLastContentInput = 0;
 		}
 		const active: ActiveProcessState = {
 			session: adoptedHandle,
@@ -10034,6 +10042,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// ponytail: 按当前 xterm 协议识别；若增加新的报告类型，在这里补协议及回归，不泛化豁免所有 ESC。
 
 		if (data.length === 0 || TERMINAL_PROTOCOL_ONLY.test(raw)) {
+			recordMouseReportThatMayMoveInputBoxCursor(entry.active.inputBoxOccupancyTracker, raw);
 			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "terminal_protocol_reply", data);
 			return cloneSummary(entry.summary);
 		}
@@ -10135,7 +10144,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.active.inputBoxOccupancyTracker,
 			data,
 			entry.active.lastUserInputAt,
-			entry.summary.agentId === "antigravity" ? { additionalSubmissionEscapeSequences: ["\u001bm"] } : undefined,
+			{
+				outputChunkArrivalSequenceNumber: entry.active.ptyOutputChunkArrivalSequenceNumber,
+				...(entry.summary.agentId === "antigravity" ? { additionalSubmissionEscapeSequences: ["\u001bm"] } : {}),
+			},
 		);
 		if (!entry.active.inputBoxOccupancyTracker.hasUncommittedInputFromInputSideByteTracking) {
 			entry.active.lastUncommittedInputTurnSequence = null;
@@ -10553,14 +10565,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const humanIsAbsentFromThisTerminal =
 			active.lastUserInputAt === null ||
 			now() - active.lastUserInputAt >= HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS;
-		// 删空后仍停留在终端前的人（或只是鼠标划过）会让「不在场」在 5 分钟内都不成立，而投递等不了那么久。
-		// Claude 的空框有同帧光标与样式佐证，只要最后一次按键已停稳且其后有重绘，这一帧就能作证。
-		const lastInputThatMayChangeInputBoxAt = active.inputBoxOccupancyTracker.lastInputThatMayChangeInputBoxAtEpochMs;
-		const claudeRepaintedAfterLatestInput =
+		// 删空后仍停留在终端前的人会让「不在场」在 5 分钟内都不成立，而投递等不了那么久。
+		const claudeFrameProvesInputBoxIsEmpty =
 			claudeComposerForDelivery !== undefined &&
-			lastInputThatMayChangeInputBoxAt !== null &&
-			(entry.summary.lastOutputAt ?? 0) > lastInputThatMayChangeInputBoxAt &&
-			now() - lastInputThatMayChangeInputBoxAt >= CLAUDE_INPUT_SETTLED_BEFORE_LATCH_RECONCILIATION_MS;
+			isClaudeFrameProofOfEmptyInputBox({
+				trackerState: active.inputBoxOccupancyTracker,
+				composer: claudeComposerForDelivery,
+				outputChunkArrivalSequenceNumber: active.ptyOutputChunkArrivalSequenceNumber,
+				nowEpochMs: now(),
+			});
 		if (
 			reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReading(active.inputBoxOccupancyTracker, {
 				screenReadingLocatedInputBox: inputBoxReading !== null || composerOccupancy !== "unreadable",
@@ -10570,11 +10583,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 				// 那段空白后面一并提交掉。真正空的框读回来就是空串（terminal-input-box-reader 的
 				// 「空框读成空文本」用例钉着这一点，真机探针也复核过 textLength=0）。
 				screenReadingSaysInputBoxIsEmpty:
+					claudeFrameProvesInputBoxIsEmpty ||
 					claudeComposerForDelivery === "empty" ||
-					composerOccupancy === "empty" ||
-					(claudeComposerForDelivery === "placeholder" && claudeRepaintedAfterLatestInput),
-				screenReadingReflectsLatestHumanInput: humanIsAbsentFromThisTerminal || claudeRepaintedAfterLatestInput,
-				screenReadingDistinguishesWhitespaceFromEmpty: readsDimmedComposer,
+					composerOccupancy === "empty",
+				screenReadingReflectsLatestHumanInput: humanIsAbsentFromThisTerminal || claudeFrameProvesInputBoxIsEmpty,
+				screenReadingDistinguishesWhitespaceFromEmpty: readsDimmedComposer || claudeFrameProvesInputBoxIsEmpty,
 			})
 		) {
 			active.lastUncommittedInputTurnSequence = null;
