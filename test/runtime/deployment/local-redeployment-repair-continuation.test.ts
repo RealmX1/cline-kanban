@@ -12,6 +12,7 @@ import {
 import {
 	matchesRecoveryRequest,
 	readAutomaticTrainWait,
+	readRemovedFollowTime,
 } from "../../../src/deployment/local-redeployment-cancelled-quality-failure";
 import * as preparation from "../../../src/deployment/local-redeployment-preparation";
 import {
@@ -38,6 +39,7 @@ import {
 	observeStandardLocalRedeploymentRecoveryEvidence,
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 } from "../../../src/deployment/local-redeployment-standard-execution";
+import * as preservation from "../../../src/deployment/local-redeployment-state-preservation";
 import {
 	type MainlineTrainRunRecord,
 	mainlineTrainStageNameSchema,
@@ -175,6 +177,89 @@ describe("部署修复分支接续", () => {
 		const terminal = { ...message, channel: "terminal" as const };
 		expect(matchesRecoveryRequest(current, terminal, 1000)).toBe(false);
 		expect(matchesRecoveryRequest(current, terminal, 1000, "cancelled_train_wait")).toBe(true);
+		const card = {
+			workUnitType: "kanban_board_card",
+			workspaceId: request.workspaceId,
+			taskId: "abcde",
+			taskIncarnationCreatedAtEpochMs: 1,
+		};
+		const previous = { ...current, request: { ...request, taskId: card.taskId } };
+		const deleted = {
+			kanbanBoardCard: card,
+			canonicalKanbanBoardCard: card,
+			workspaceIdsUsedByTaskIncarnation: [request.workspaceId],
+			workspaceRepositoryPath: null,
+			currentTitle: null,
+			promptFirstParagraph: null,
+			lastKnownBoardColumnId: null,
+			movedToTrashColumnAt: null,
+			permanentlyRemovedFromBoardAt: 1700,
+			creationActorKind: null,
+			kanbanBoardCardFirstObservationRoute: "task_card_created",
+			continuedOnOtherKanbanInstanceAfterPeerTaskRelease: null,
+		};
+		const query = vi.spyOn(preservation, "queryLocalRedeploymentRuntime");
+		onTestFinished(() => {
+			query.mockRestore();
+		});
+		const listener = { processId: 123, processStartTimeText: "original" };
+		const readListener = vi.fn(async () => listener);
+		const removed = (...candidates: unknown[]) => {
+			query.mockResolvedValue({ kanbanBoardCardIdentityCandidates: candidates });
+			return readRemovedFollowTime(previous, 1500, 1600, readListener);
+		};
+		expect(await readRemovedFollowTime(previous, 1500, 1600, async () => null)).toBeNull();
+		expect(query).not.toHaveBeenCalled();
+		readListener
+			.mockResolvedValueOnce(listener)
+			.mockResolvedValueOnce({ ...listener, processStartTimeText: "restarted" });
+		expect(await removed(deleted)).toBeNull();
+		const after = await removed(deleted);
+		expect(query).toHaveBeenCalledWith(
+			previous.request,
+			"workUnit.resolveKanbanBoardCardIdentityByBareTaskId",
+			undefined,
+			{ bareTaskId: card.taskId },
+		);
+		expect(after).toBe(1700);
+		if (after === null) throw new Error("未读到原卡删除记录");
+		expect(matchesRecoveryRequest(current, terminal, after, "cancelled_train_wait")).toBe(true);
+		expect(
+			matchesRecoveryRequest(
+				current,
+				{ ...terminal, utteredAt: new Date(1600).toISOString() },
+				after,
+				"cancelled_train_wait",
+			),
+		).toBe(false);
+		expect(await removed()).toBeNull();
+		expect(await removed(deleted, deleted)).toBeNull();
+		const other = { ...card, workspaceId: "unrelated" };
+		expect(
+			await removed(deleted, {
+				...deleted,
+				kanbanBoardCard: other,
+				workspaceIdsUsedByTaskIncarnation: undefined,
+			}),
+		).toBeNull();
+		expect(
+			await removed(deleted, {
+				...deleted,
+				kanbanBoardCard: other,
+				canonicalKanbanBoardCard: other,
+				workspaceIdsUsedByTaskIncarnation: [other.workspaceId],
+			}),
+		).toBe(1700);
+		for (const change of [
+			{ kanbanBoardCard: { ...card, taskIncarnationCreatedAtEpochMs: 2 } },
+			{ canonicalKanbanBoardCard: { ...card, workspaceId: "elsewhere" } },
+			{ workspaceIdsUsedByTaskIncarnation: [request.workspaceId, "elsewhere"] },
+			{ continuedOnOtherKanbanInstanceAfterPeerTaskRelease: undefined },
+			{ permanentlyRemovedFromBoardAt: null },
+			{ permanentlyRemovedFromBoardAt: 1400 },
+			{ permanentlyRemovedFromBoardAt: Date.now() + 60_000 },
+		])
+			expect(await removed({ ...deleted, ...change })).toBeNull();
 		expect(
 			matchesRecoveryRequest(
 				current,
