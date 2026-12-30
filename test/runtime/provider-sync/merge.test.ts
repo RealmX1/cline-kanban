@@ -79,6 +79,7 @@ describe("两机按项合并", () => {
 		}
 		run("e", 5, "exudEXUD");
 		run("eEuUdD", 4, "lpudrLPUDR");
-		expect(count).toBe(42768);
+		run("eEuUdD", 4, "exlpudrEXLPUDR");
+		expect(count).toBe(81184);
 	});
 });

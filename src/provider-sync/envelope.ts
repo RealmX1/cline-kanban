@@ -43,7 +43,8 @@ export function open(code: string, bytes: Buffer, kind: Header["kind"], slot?: S
 		if (end < 0 || bytes.length < end + 30) throw new Error();
 		const aad = bytes.subarray(0, end);
 		const raw = JSON.parse(aad.toString());
-		if (raw?.version !== 1) throw new SyncError(upgrade);
+		if (Number.isSafeInteger(raw?.version) && raw.version > 1)
+			throw new SyncError("无法识别文件版本，请核对升级需要或文件是否被篡改");
 		const header = headerSchema.parse(raw);
 		if (header.kind !== kind || (slot && slot !== header.slot)) throw new Error();
 		const data = bytes.subarray(end + 1);

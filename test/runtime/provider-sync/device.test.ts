@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+	getNotificationIntelligenceSettings,
 	resolveKanbanProviderAccess,
 	saveKanbanModelProviderProfile,
 	settingsPath,
@@ -11,6 +12,7 @@ import { open, relayName, seal } from "../../../src/provider-sync/envelope";
 import { devicePath } from "../../../src/provider-sync/preferences";
 import type { Relay } from "../../../src/provider-sync/relay";
 import { ProviderSync } from "../../../src/provider-sync/service";
+import { startRequest } from "../../../src/provider-sync/usage";
 import { createTempDir } from "../../utilities/temp-dir";
 
 const store = vi.hoisted(() => new Map<string, string>());
@@ -94,7 +96,11 @@ it("认证绑定类型、设备、序号及版本，拒绝调包、篡改和截�
 });
 it("两机同步和回执收敛，第三台无权导入、改写或占位", async () => {
 	const key = randomUUID();
-	await saveKanbanModelProviderProfile({ profile, apiKey: key });
+	await saveKanbanModelProviderProfile({
+		revision: (await getNotificationIntelligenceSettings()).revision,
+		profile,
+		apiKey: key,
+	});
 	const code = await pair();
 	expect((await resolveKanbanProviderAccess("example"))?.apiKey === key).toBe(true);
 	expect((await readFile(settingsPath(), "utf8")).includes(key)).toBe(false);
@@ -130,7 +136,11 @@ it("对方回放、断线及密文截断均保留当前配置", async () => {
 	const old = files.get(file);
 	const key = randomUUID();
 	machine(0);
-	await saveKanbanModelProviderProfile({ profile, apiKey: key });
+	await saveKanbanModelProviderProfile({
+		revision: (await getNotificationIntelligenceSettings()).revision,
+		profile,
+		apiKey: key,
+	});
 	await machine(0).act(sync);
 	await machine(1).act(sync);
 	if (!old) throw new Error("缺首发文件");
@@ -147,7 +157,11 @@ it("并发换钥，重启后选择一次即可，两台收敛且不再反复回�
 	const keys = [randomUUID(), randomUUID()];
 	for (const side of [0, 1]) {
 		machine(side);
-		await saveKanbanModelProviderProfile({ profile, apiKey: keys[side] });
+		await saveKanbanModelProviderProfile({
+			revision: (await getNotificationIntelligenceSettings()).revision,
+			profile,
+			apiKey: keys[side],
+		});
 	}
 	await machine(0).act(sync);
 	const b = await machine(1).act(sync);
@@ -167,7 +181,11 @@ it("并发换钥，重启后选择一次即可，两台收敛且不再反复回�
 });
 it("远端改名成功但本机未确认就中断，重启从待确认密文恢复", async () => {
 	await pair();
-	await saveKanbanModelProviderProfile({ profile, apiKey: randomUUID() });
+	await saveKanbanModelProviderProfile({
+		revision: (await getNotificationIntelligenceSettings()).revision,
+		profile,
+		apiKey: randomUUID(),
+	});
 	const broken = machine(1, {
 		...relay,
 		async put(...args) {
@@ -179,4 +197,141 @@ it("远端改名成功但本机未确认就中断，重启从待确认密文恢�
 	expect(!!(await loadDevice())?.state.prepared).toBe(true);
 	expect((await machine(1).act(sync)).error).toBeUndefined();
 	expect(!!(await loadDevice())?.state.prepared).toBe(false);
+});
+
+it("旧表单不能把刚同步的凭据引用或地址覆盖掉", async () => {
+	const before = await getNotificationIntelligenceSettings();
+	await pair();
+	machine(0);
+	await saveKanbanModelProviderProfile({ profile, apiKey: randomUUID(), revision: before.revision });
+	await machine(0).act(sync);
+	await machine(1).act(sync);
+	await expect(saveKanbanModelProviderProfile({ profile, revision: before.revision })).rejects.toThrow("配置已更新");
+});
+
+it("第二台排他占位后中断也能从钥匙串锚定的配对身份恢复", async () => {
+	const a = await machine(0).act({ action: "create", ...options });
+	const b = machine(1, {
+		...relay,
+		async put(...args) {
+			await relay.put(...args);
+			throw new Error("interrupted");
+		},
+	});
+	const result = await b.act({ action: "join", ...options, code: a.pairingCode ?? "" });
+	expect(result.paired).toBe(true);
+	expect((await machine(1).act(sync)).error).toBeUndefined();
+	expect(files.size).toBe(2);
+});
+it("已上报的零用量可相加，暂停与正常关闭均刷盘，禁用时不计", async () => {
+	const key = randomUUID();
+	await saveKanbanModelProviderProfile({ profile, apiKey: key });
+	await pair();
+	const a = machine(0);
+	await a.act(sync);
+	startRequest("example", key, "text")?.(true, 1, 2);
+	expect((await a.status()).usage?.keys[0].total?.requests).toBe(1);
+	await a.act({ action: "enabled", enabled: false });
+	startRequest("example", key, "text")?.(true, 1, 2);
+	expect((await loadDevice())?.state.usage.rows[0].requests).toBe(1);
+	await a.act({ action: "enabled", enabled: true });
+	startRequest("example", key, "text")?.(true, 1, 2);
+	await a.stop();
+	expect((await loadDevice())?.state.usage.rows[0].requests).toBe(2);
+});
+it("已配对设备的并发操作不显示成未配对；中转机丢文件不归咎于本机", async () => {
+	const code = await pair();
+	const busy = machine(0);
+	const first = busy.act(sync);
+	const result = await busy.act(sync);
+	expect(result.paired).toBe(true);
+	expect(result.error).toContain("正在同步");
+	await first;
+	files.delete(relayName(code, "a"));
+	expect((await busy.act(sync)).error).toContain("中转机上");
+});
+it("导入朗读绑定不启用付费朗读，切换为仅本机清除本机模型覆盖", async () => {
+	await writeFile(
+		settingsPath(),
+		JSON.stringify({
+			settings: {
+				speechProvider: "deepinfra",
+				notificationSpeechBinding: { modelProviderId: "example", modelId: "hexgrad/Kokoro-82M" },
+			},
+			profiles: [{ ...profile, providerProtocol: "deepinfra" }],
+		}),
+	);
+	await pair();
+	const snapshot = await getNotificationIntelligenceSettings();
+	expect(snapshot.settings.speechProvider).toBe("browser");
+	expect(snapshot.settings.notificationSpeechBinding?.modelProviderId).toBe("example");
+	const status = await machine(1).act({
+		action: "options",
+		...options,
+		excluded: ["example"],
+		models: { example: "override" },
+	});
+	expect(status.models.example).toBeUndefined();
+});
+it("并发加入者抢占失败不保存对端数据，也不覆盖本机旧配对", async () => {
+	const code = await pair();
+	const occupiedSlot = relayName(code, "b");
+	let first = true;
+	const raced = machine(2, {
+		...relay,
+		async get(name) {
+			if (first && name === occupiedSlot) {
+				first = false;
+				return null;
+			}
+			return relay.get(name);
+		},
+	});
+	const result = await raced.act({ action: "join", ...options, code });
+	expect(result.error).toContain("第三台");
+	expect(result.paired).toBe(false);
+	expect((await loadDevice()) === null).toBe(true);
+});
+it("第二台抢占完成后无法回读，重新输入原配对码仍能续接", async () => {
+	const a = await machine(0).act({ action: "create", ...options });
+	let offline = false;
+	const b = machine(1, {
+		async put(...args) {
+			await relay.put(...args);
+			offline = true;
+		},
+		async get(name) {
+			if (offline) throw new Error("offline");
+			return relay.get(name);
+		},
+	});
+	const action = { action: "join", ...options, code: a.pairingCode ?? "" } as const;
+	expect((await b.act(action)).paired).toBe(false);
+	expect((await machine(1).act(action)).error).toBeUndefined();
+});
+it("新档案按保存时的最终 ID 登记仅本机，地址和密钥都不进入共享", async () => {
+	await pair();
+	const b = machine(1);
+	await b.keepLocal(profile.modelProviderId);
+	await saveKanbanModelProviderProfile({
+		profile,
+		revision: (await getNotificationIntelligenceSettings()).revision,
+		apiKey: randomUUID(),
+	});
+	expect((await b.act(sync)).error).toBeUndefined();
+	await machine(0).act(sync);
+	expect(
+		(await getNotificationIntelligenceSettings()).providers.some(
+			(p) => p.modelProviderId === profile.modelProviderId,
+		),
+	).toBe(false);
+});
+it("旧管理页面不能清除新档案的本机范围", async () => {
+	await pair();
+	const device = machine(1);
+	const scope = (await device.status()).scope;
+	await device.keepLocal("new-profile");
+	const result = await device.act({ action: "options", ...options, scope, models: {} });
+	expect(result.error).toContain("范围已变化");
+	expect(result.excluded).toContain("new-profile");
 });

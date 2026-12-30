@@ -24,7 +24,7 @@ export function sftp(alias: string, signal: AbortSignal): Relay {
 		const file = join(cwd, "transfer.bin");
 		const target = `/config/${name}`;
 		const temporary = `/config/.tmp-${randomUUID()}`;
-		async function batch(commands: string[]) {
+		async function batch(commands: string[], deadline = signal) {
 			const child = spawn(
 				"/usr/bin/sftp",
 				[
@@ -39,7 +39,12 @@ export function sftp(alias: string, signal: AbortSignal): Relay {
 					"-oServerAliveCountMax=2",
 					alias,
 				],
-				{ cwd, stdio: ["pipe", "ignore", "pipe"], env: { LC_ALL: "C", PATH: "/usr/bin:/bin" }, signal },
+				{
+					cwd,
+					stdio: ["pipe", "ignore", "pipe"],
+					env: { LC_ALL: "C", PATH: "/usr/bin:/bin", SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK },
+					signal: deadline,
+				},
 			);
 			let tail = "",
 				tooLarge = false;
@@ -66,7 +71,13 @@ export function sftp(alias: string, signal: AbortSignal): Relay {
 				});
 				if (tooLarge) throw new SyncError(oversized);
 				if (result === 0) return true;
-				if (!data && result === 1 && tail.trim().endsWith(`File "${target}" not found.`)) return false;
+				if (
+					!data &&
+					result === 1 &&
+					tail.trim().endsWith(`/${name}" not found.`) &&
+					tail.trim().split("\n").at(-1)?.startsWith('File "')
+				)
+					return false;
 				if (/quota exceeded|no space left/iu.test(tail)) throw new SyncError("中转机空间不足");
 				if (first && /file exists/iu.test(tail)) throw new SyncError(occupied);
 				throw new SyncError(failure);
@@ -81,10 +92,14 @@ export function sftp(alias: string, signal: AbortSignal): Relay {
 				try {
 					await batch([
 						`put transfer.bin ${temporary}`,
-						first ? `ln ${temporary} ${target}` : `rename ${temporary} ${target}`,
+						// 仅远端密文可供另一受限账号读取，本地文件仍为 0600。
+						`chmod 0644 ${temporary}`,
+						...(first ? [`ln ${temporary} ${target}`, `-rm ${temporary}`] : [`rename ${temporary} ${target}`]),
 					]);
-				} finally {
-					if (!signal.aborted) await batch([`-rm ${temporary}`]).catch(() => undefined);
+				} catch (error) {
+					if (!signal.aborted || signal.reason?.name === "TimeoutError")
+						await batch([`-rm ${temporary}`], AbortSignal.timeout(5000)).catch(() => undefined);
+					throw error;
 				}
 				return null;
 			}

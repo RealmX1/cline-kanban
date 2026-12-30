@@ -1,7 +1,7 @@
 import type * as ChildProcess from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import { sftp } from "../../../src/provider-sync/relay";
 import { createTempDir } from "../../utilities/temp-dir";
@@ -32,7 +32,9 @@ it.skipIf(!existsSync("/usr/libexec/sftp-server"))(
 		const relay = sftp("kanban-config", AbortSignal.timeout(10000));
 		const name = `${randomBytes(32).toString("hex")}-b.bin`;
 		const data = randomBytes(256);
+		expect(await relay.get(name)).toBeNull();
 		await relay.put(name, data, true);
+		expect((await stat(`${directory.path}/${name}`)).mode & 0o777).toBe(0o644);
 		await expect(relay.put(name, randomBytes(256), true)).rejects.toThrow();
 		expect((await relay.get(name))?.equals(data)).toBe(true);
 		const newer = randomBytes(100);

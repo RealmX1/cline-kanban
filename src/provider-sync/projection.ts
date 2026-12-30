@@ -1,9 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { auxiliaryAiPurposeSchema, auxiliaryAiRouteSchema } from "../core/auxiliary-ai-settings-contract";
 import {
-	type KanbanModelProviderProfile,
 	kanbanModelProviderProfileSchema,
 	kanbanModelPurposeBindingSchema,
 } from "../core/notification-intelligence-settings-contract";
@@ -16,26 +15,9 @@ import {
 } from "../model-provider-access/kanban-model-provider-settings";
 import { getModelProviderApiKeyEnvironmentVariableName } from "../model-provider-access/model-provider-credentials-from-environment";
 import { edit, type LocalItem, receive } from "./merge";
+import { portable, shareable } from "./preferences";
 
 const providerId = kanbanModelProviderProfileSchema.shape.modelProviderId;
-function portable(url?: string) {
-	if (!url) return true;
-	const parsed = URL.parse(url);
-	return Boolean(
-		parsed &&
-			parsed.protocol === "https:" &&
-			!parsed.username &&
-			!parsed.password &&
-			!parsed.search &&
-			!parsed.hash &&
-			!/^(localhost|127\..+|\[::1\])\.?$/iu.test(parsed.hostname),
-	);
-}
-
-export function shareable(profile: KanbanModelProviderProfile) {
-	return profile.credentialSource === "system_credential_store" && portable(profile.baseUrl);
-}
-
 const connection = kanbanModelProviderProfileSchema.omit({ defaultModelId: true, credentialSource: true }).strict();
 const valueSchema = z.discriminatedUnion("kind", [
 	z.strictObject({
@@ -60,7 +42,7 @@ export const itemSchema = z.strictObject({
 	id: z.uuid(),
 	accepted: z.uuid().optional(),
 	pending: z.boolean(),
-	value: valueSchema,
+	value: valueSchema.refine((v) => v.kind !== "route" || v.purpose !== "shared" || v.route !== null),
 });
 export const localItems = z.array(itemSchema.extend({ conflict: itemSchema.optional() }));
 type Settings = Awaited<ReturnType<typeof readPersistedSettings>>;
@@ -127,7 +109,22 @@ async function project(settings: Settings, excluded: string[]) {
 	return { values, allowed, blocked };
 }
 
-async function apply(settings: Settings, changes: Value[]) {
+// 导入恢复不依赖本机音色、提示词等无关偏好。
+export function projectionRevision(settings: Settings, excluded: string[]) {
+	const ai = effectiveAuxiliaryAiSettings(settings);
+	const included = settings.profiles.filter((p) => !excluded.includes(p.modelProviderId) && shareable(p));
+	return createHash("sha256")
+		.update(
+			JSON.stringify([
+				included.map((p) => [kanbanModelProviderProfileSchema.parse(p), p.credentialReference]),
+				ai.sharedRoute,
+				ai.purposeRoutes,
+				settings.settings.notificationSpeechBinding,
+			]),
+		)
+		.digest("hex");
+}
+async function apply(settings: Settings, changes: Value[], stage: (settings: Settings) => Promise<void>) {
 	let committing = false;
 	const added: string[] = [],
 		retired: string[] = [];
@@ -175,11 +172,12 @@ async function apply(settings: Settings, changes: Value[]) {
 						fallbackModelProviderId: v.route.fallback?.modelProviderId ?? null,
 					};
 				} else ai.purposeRoutes[v.purpose] = v.route;
-			} else if (v.kind === "speech" && settings.settings.speechProvider !== "browser") {
-				settings.settings.speechProvider = v.provider;
+			} else if (v.kind === "speech") {
+				if (settings.settings.speechProvider !== "browser") settings.settings.speechProvider = v.provider;
 				settings.settings.notificationSpeechBinding = v.binding;
 			}
 		}
+		await stage(settings);
 		committing = true;
 		await lockedFileSystem.writeJsonFileAtomic(settingsPath(), settings, {
 			lock: null,
@@ -199,6 +197,7 @@ export async function reconcile(
 	remote: z.infer<typeof itemSchema>[],
 	excluded: string[],
 	resolve?: (items: Map<string, Cell>) => void,
+	stage?: (revision: string, items: Cell[]) => Promise<void>,
 ) {
 	return lockedFileSystem.withLock({ path: settingsPath() }, async () => {
 		const settings = await readPersistedSettings();
@@ -222,11 +221,14 @@ export async function reconcile(
 		const changes = result
 			.filter(
 				(item) =>
-					(item.value.kind !== "speech" || settings.settings.speechProvider !== "browser") &&
+					(item.value.kind !== "speech" ||
+						settings.settings.speechProvider !== "browser" ||
+						!isDeepStrictEqual(item.value.binding, settings.settings.notificationSpeechBinding)) &&
 					!isDeepStrictEqual(values.get(field(item.value)), item.value),
 			)
 			.map((item) => item.value);
-		if (changes.length) await apply(settings, changes);
+		if (changes.length)
+			await apply(settings, changes, async (next) => stage?.(projectionRevision(next, excluded), result));
 		return result;
 	});
 }
