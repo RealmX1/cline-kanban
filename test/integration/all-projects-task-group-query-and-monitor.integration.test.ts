@@ -374,10 +374,10 @@ process.stdout.write = (chunk, encodingOrCallback, callback) => {
 				await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
 				const address = server.address();
 				if (!address || typeof address === "string") throw new Error("未取得隔离端口");
-				const environment = fixture.createIsolatedChildProcessEnvironment();
-				for (const key of Object.keys(environment))
-					if (/^(KANBAN_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_)/u.test(key))
-						delete environment[key];
+				const environment = fixture.createIsolatedChildProcessEnvironment(
+					{},
+					{ stripInheritedAgentEnvironment: true },
+				);
 				Object.assign(environment, {
 					PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
 					KANBAN_RUNTIME_HOST: "127.0.0.1",
@@ -506,10 +506,10 @@ process.stdout.write = (chunk, encodingOrCallback, callback) => {
 				const port = address.port;
 				await new Promise<void>((done) => reservation.close(() => done()));
 				expect(port).not.toBe(3484);
-				const environment = fixture.createIsolatedChildProcessEnvironment();
-				for (const key of Object.keys(environment))
-					if (/^(KANBAN_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_)/u.test(key))
-						delete environment[key];
+				const environment = fixture.createIsolatedChildProcessEnvironment(
+					{},
+					{ stripInheritedAgentEnvironment: true },
+				);
 				Object.assign(environment, {
 					PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
 					KANBAN_RUNTIME_PORT: String(port),

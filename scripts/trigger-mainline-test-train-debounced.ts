@@ -4,6 +4,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
 import { isDedicatedTrain, refreshAfterTrain } from "../src/mainline-test-train/dedicated-train";
+import { integrationSummary, readIntegrationResults } from "../src/mainline-test-train/integration-results";
 import {
 	resolveCanonicalMainRepositoryRoot,
 	runDebouncedMainlineTestTrainTrigger,
@@ -335,7 +336,15 @@ export async function main(): Promise<void> {
 		process.stderr.write("未能唤醒专机 LaunchAgent，等待巡检。\n");
 	}
 	if (result.outcome === "base_ref_unresolvable") await warn("stalled");
-	process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+	const integrationTests = result.lastRunId
+		? integrationSummary(
+				await readIntegrationResults(
+					resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory }),
+					result.lastRunId,
+				),
+			)
+		: null;
+	process.stdout.write(`${JSON.stringify({ ...result, integrationTests }, null, 2)}\n`);
 	if (
 		result.outcome === "interrupted" ||
 		result.outcome === "completed_failed" ||

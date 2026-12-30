@@ -26,6 +26,7 @@ import {
 	type MainlineTrainStageName,
 	resolveMainlineTestTrainRepoStateDirectory,
 } from "./mainline-test-train-watermark-store";
+import { runPackagedIntegration } from "./packaged-integration";
 import {
 	attributeCommitByDeployImpactEvidence,
 	collectDeployImpactEvidenceIntroducedByCommit,
@@ -314,6 +315,7 @@ async function runProcessCollectingOutput(
 	args: readonly string[],
 	cwd: string,
 	envOverrides?: NodeJS.ProcessEnv,
+	isolatedEnvironment = false,
 ): Promise<{ passed: boolean; errorExcerpt: string | null; infraOrSignalFailure: boolean }> {
 	return await new Promise((resolvePromise) => {
 		let stdout = "";
@@ -324,7 +326,7 @@ async function runProcessCollectingOutput(
 			settled = true;
 			resolvePromise(outcome);
 		};
-		const env = { ...process.env };
+		const env = isolatedEnvironment ? {} : { ...process.env };
 		clearTestRunIdentity(env);
 		Object.assign(env, envOverrides);
 		normalizeTestColorEnvironment(env);
@@ -394,6 +396,48 @@ async function defaultIsolatedTestRunner(
 		input.worktreePath,
 		env,
 	);
+}
+
+/** 打包文件裸跑可能全跳过。两次复验、前序基线及二分都随当前检出的提交重新构建。 */
+export function isolatedRunnerForTrain(record: MainlineTrainRunRecord, env = TRAIN_CHILD_ENV): IsolatedTestFileRunner {
+	const packaged = new Set(
+		record.stages.find((stage) => stage.stage === "packaged-browser-acceptance")?.failingTestFiles,
+	);
+	return async (input) => {
+		if (!packaged.has(input.testFile)) return defaultIsolatedTestRunner(input, env);
+		const root = await mkdtemp(join(tmpdir(), "kanban-packaged-probe-"));
+		try {
+			const build = await runProcessCollectingOutput("npm", ["run", "build"], input.worktreePath, {
+				...TRAIN_CHILD_ENV,
+				KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY: join(root, "web-ui-dist"),
+				KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: join(root, "dist"),
+			});
+			if (!build.passed) return { ...build, infraOrSignalFailure: true };
+			const stats = await runPackagedIntegration({
+				root,
+				worktreePath: input.worktreePath,
+				testFile: input.testFile,
+				env,
+				execute: async ({ argv, env }) => {
+					const result = await runProcessCollectingOutput(argv[0], argv.slice(1), input.worktreePath, env, true);
+					return {
+						exitCode: result.passed ? 0 : result.infraOrSignalFailure ? 2 : 1,
+						stderr: result.errorExcerpt ?? "",
+					};
+				},
+			});
+			const problem = stats.problems[0] ?? stats.missing[0];
+			return {
+				passed: !problem && !stats.failingTestFiles.length,
+				infraOrSignalFailure: Boolean(problem),
+				errorExcerpt: problem ?? stats.failures[0]?.message ?? stats.failingTestFiles[0] ?? null,
+			};
+		} catch (error) {
+			return { passed: false, infraOrSignalFailure: true, errorExcerpt: String(error).slice(0, 800) };
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	};
 }
 
 async function defaultStageBisectProbeRunner(
@@ -859,8 +903,7 @@ export async function triageAndAttributeMainlineFailure(options: {
 	const probeEnv = options.observedTrainId
 		? { ...TRAIN_CHILD_ENV, KANBAN_OBSERVED_TRAIN_ID: options.observedTrainId, KANBAN_TEST_STAGE: "triage" }
 		: TRAIN_CHILD_ENV;
-	const isolatedRunner: IsolatedTestFileRunner =
-		options.isolatedRunner ?? ((input) => defaultIsolatedTestRunner(input, probeEnv));
+	const isolatedRunner = options.isolatedRunner ?? isolatedRunnerForTrain(options.runRecord, probeEnv);
 	const isolationTriages =
 		options.runRecord.failingTestFiles.length > 0
 			? await triageFailingTestFilesTwoOfTwo({

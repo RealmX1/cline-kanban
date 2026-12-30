@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildSignedPackagedBrowserAcceptanceReceipt } from "../../../src/core/packaged-browser-acceptance-receipt-contract";
+import { emptyIntegrationCounts } from "../../../src/mainline-test-train/integration-results";
 import {
 	hasCompleteBrowserEvidence,
 	type MainlineTrainPackagedBrowserAcceptanceExecutor,
@@ -209,13 +210,26 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 		expect(existsSync(join(observedWorktree, "dist"))).toBe(false);
 	});
 
-	it("前 5 阶段 + 第 6 阶段全绿后推进水位并记录回执，二次同提交复用识别 already_green", async () => {
+	it("浏览器回执可复用，打包集成仍须每趟实跑，缺结果不能签绿", async () => {
 		const ctx = createTrainFixtureWithPackagedBrowserConfig();
 		let calls = 0;
 		const retained: boolean[] = [];
 
 		const browserExecutor: MainlineTrainPackagedBrowserAcceptanceExecutor = async (input) => {
 			calls++;
+			if (calls <= 2)
+				input.onPackagedTests(
+					{
+						...emptyIntegrationCounts(),
+						files: 12,
+						executed: 25,
+						passed: 25,
+						expected: 25,
+						missing: [],
+						problems: [],
+					},
+					new Date().toISOString(),
+				);
 			const reused = calls > 1;
 			const receipt = buildSignedPackagedBrowserAcceptanceReceipt({
 				kind: "cline-kanban-packaged-browser-acceptance-receipt",
@@ -287,15 +301,17 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 			};
 		};
 
-		const run1 = await runMainlineTestTrain({
-			repositoryPath: ctx.root,
-			stateRootDirectory: ctx.stateRoot,
-			receiptStoreRootDirectory: ctx.receiptRoot,
-			packagedBrowserAcceptanceReceiptStoreDir: ctx.pbaReceiptRoot,
-			env: ctx.env,
-			stageExecutor: passingStageExecutor,
-			packagedBrowserAcceptanceExecutor: browserExecutor,
-		});
+		const run = () =>
+			runMainlineTestTrain({
+				repositoryPath: ctx.root,
+				stateRootDirectory: ctx.stateRoot,
+				receiptStoreRootDirectory: ctx.receiptRoot,
+				packagedBrowserAcceptanceReceiptStoreDir: ctx.pbaReceiptRoot,
+				env: ctx.env,
+				stageExecutor: passingStageExecutor,
+				packagedBrowserAcceptanceExecutor: browserExecutor,
+			});
+		const run1 = await run();
 		expect(run1.outcome).toBe("passed");
 		if ("runRecord" in run1) {
 			const watermark = Object.values(run1.watermarks.watermarksByPlatform)[0];
@@ -303,16 +319,52 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 			expect(watermark?.receiptPaths["packaged-browser-acceptance"]).toContain("pass-1.json");
 		}
 
-		const run2 = await runMainlineTestTrain({
+		const run2 = await run();
+		expect(run2.outcome).toBe("passed");
+		if ("runRecord" in run2)
+			expect(run2.integrationTests).toMatchObject({ browserReused: true, packaged: { executed: 25 } });
+		expect(retained).toEqual([true, false, false, false]);
+		const missing = await run();
+		expect(missing.outcome).toBe("aborted");
+		if ("runRecord" in missing && "runRecord" in run2)
+			expect(Object.values(missing.watermarks.watermarksByPlatform)[0]?.trainRunId).toBe(run2.runRecord.runId);
+	});
+
+	it("后批缺证保留先前确证的失败，但不继续归因或推进水位", async () => {
+		const ctx = createTrainFixtureWithPackagedBrowserConfig();
+		const file = "test/integration/duplicate-project-consolidation-packaged-runtime.integration.test.ts";
+		const result = await runMainlineTestTrain({
 			repositoryPath: ctx.root,
 			stateRootDirectory: ctx.stateRoot,
 			receiptStoreRootDirectory: ctx.receiptRoot,
 			packagedBrowserAcceptanceReceiptStoreDir: ctx.pbaReceiptRoot,
 			env: ctx.env,
 			stageExecutor: passingStageExecutor,
-			packagedBrowserAcceptanceExecutor: browserExecutor,
+			packagedBrowserAcceptanceExecutor: async (input) => {
+				input.onPackagedTests(
+					{
+						...emptyIntegrationCounts(),
+						expected: 25,
+						files: 11,
+						executed: 24,
+						passed: 23,
+						failed: 1,
+						failingTestFiles: [file],
+						missing: [],
+						problems: ["后批缺报告"],
+					},
+					new Date().toISOString(),
+				);
+				throw new Error("不应继续验收");
+			},
+			onFailureInsideLock: async () => {
+				throw new Error("缺证不得复验");
+			},
 		});
-		expect(run2.outcome).toBe("already_green");
-		expect(retained).toEqual([true, false, false, false]);
+		expect(result).toMatchObject({ outcome: "failed", interrupted: true, runRecord: { failingTestFiles: [file] } });
+		if ("runRecord" in result) {
+			expect(Object.values(result.watermarks.watermarksByPlatform)).toHaveLength(0);
+			expect(result.watermarks.latestRunIdByPlatform[result.runRecord.platformKey]).toBe(result.runRecord.runId);
+		}
 	});
 });

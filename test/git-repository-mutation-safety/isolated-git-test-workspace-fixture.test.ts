@@ -334,6 +334,11 @@ describe("isolated Git test workspace fixture", () => {
 			{ independentPtyHostLaunchIsExcluded: true },
 		);
 		expect(sweptKanbanEnv[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]).toBe("1");
+		const packaged = fixture.createIsolatedChildProcessEnvironment({}, { stripInheritedAgentEnvironment: true });
+		expect(packaged[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]).toBe("1");
+		expect(packaged.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_DISABLED).toBe("1");
+		expect(packaged.HOME).toBe(fixture.isolatedHomeDirectoryPath);
+		expect(packaged.KANBAN_TRAIN_PACKAGED_ROOT).toBeUndefined();
 
 		const optedInEnv = fixture.createIsolatedChildProcessEnvironment(
 			{},

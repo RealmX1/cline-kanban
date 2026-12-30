@@ -3330,6 +3330,45 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 	// 手动停止、已结案和从没启动过的会话仍不唤醒，并把原因直接告诉用户。
 	it.each([
 		{ label: "空闲回收", summary: {}, column: "review", stopped: false, expectedError: null },
+		...(["claude", "cline"] as const).flatMap((agentId) =>
+			(["原生身份", "最近启动记录"] as const).map((source) => ({
+				label: `${source} 为 ${agentId} 时优先于卡片选择`,
+				summary: {
+					agentId: null,
+					agentNativeConversationSessionIdentity:
+						source === "原生身份"
+							? {
+									sourceAgentId: agentId,
+									nativeSessionId: "11111111-2222-4333-8444-555555555555",
+									transcriptPath: null,
+									observedAt: 1,
+								}
+							: undefined,
+				},
+				card: {
+					agentId: agentId === "claude" ? "cline" : "claude",
+					mostRecentlyLaunchedAgentSessionAgentId: source === "最近启动记录" ? agentId : undefined,
+				},
+				column: "review",
+				stopped: false,
+				expectedError: agentId === "cline" ? "Cline agent 已退役" : null,
+			})),
+		),
+		{
+			label: "旧 Cline 卡的实际会话已换成 Claude",
+			summary: {},
+			card: { agentId: "cline" },
+			column: "review",
+			stopped: false,
+			expectedError: null,
+		},
+		{
+			label: "卡片已改选 Claude，实际仍是退役会话",
+			summary: { agentId: "cline" as const, sessionTransport: "in_process_cline_sdk" as const },
+			column: "review",
+			stopped: false,
+			expectedError: "Cline agent 已退役",
+		},
 		{
 			label: "Kanban 重启后没有回收记录",
 			summary: { agentSessionRuntimeReclamationOutcome: undefined },
@@ -3448,6 +3487,43 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).not.toHaveBeenCalled();
 			expect(response).toMatchObject({ ok: false, error: expect.stringContaining(expectedError) });
 		}
+	});
+
+	it.each(["card", "session"] as const)("冷启动从持久 %s 识别退役会话，聊天不尝试唤醒或投递", async (source) => {
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
+			columns: [{ id: "review", cards: [{ id: "task-1", agentId: source === "card" ? "cline" : "claude" }] }],
+		});
+		if (source === "session") {
+			workspaceStateMocks.loadPersistedConversationSessions.mockReturnValue({
+				"task-1": createSummary({ agentId: "cline", pid: null, liveness: "exited", startedAt: 1 }),
+			});
+		}
+		const terminalManager = {
+			getSummary: () => null,
+			resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery: vi.fn(),
+			submitTaskChatInputWhenReady: vi.fn(),
+		};
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: () => scope.workspaceId,
+			loadScopedRuntimeConfig: async () => createRuntimeConfigState(),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: async () => terminalManager as never,
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const result = await api.sendTaskChatMessage(
+			scope,
+			{ taskId: "task-1", text: "继续" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+		);
+		expect(result).toMatchObject({
+			ok: false,
+			error: expect.stringContaining("Cline agent 已退役"),
+			terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+		});
+		expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).not.toHaveBeenCalled();
+		expect(terminalManager.submitTaskChatInputWhenReady).not.toHaveBeenCalled();
 	});
 
 	// 2026-12-01 RVF：唤醒在 closure 锁内核过 Stop 之后、进程启动之前，用户按了 Stop——启动前回调必须拦下。

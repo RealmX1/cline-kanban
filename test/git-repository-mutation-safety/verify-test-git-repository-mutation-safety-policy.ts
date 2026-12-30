@@ -1,8 +1,9 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import ts from "typescript";
+import { checkPackagedIntegrationSources } from "../packaged-integration-policy";
 
 export type TestGitRepositoryMutationSafetyPolicyViolationCode =
 	| "direct-git-binary-execution"
@@ -402,20 +403,27 @@ function collectTypeScriptFiles(directoryPath: string): string[] {
 
 export function analyzeRepositoryTestGitRepositoryMutationSafetyPolicy(
 	repositoryRootDirectoryPath: string,
+	integrationSources?: Map<string, string>,
 ): TestGitRepositoryMutationSafetyPolicyViolation[] {
 	const repositoryRoot = resolve(repositoryRootDirectoryPath);
-	return collectTypeScriptFiles(resolve(repositoryRoot, "test")).flatMap((filePath) =>
-		analyzeTestSourceGitRepositoryMutationSafetyPolicy({
-			filePath: normalizePolicyPath(relative(repositoryRoot, filePath)),
-			sourceText: readFileSync(filePath, "utf8"),
-		}),
-	);
+	return collectTypeScriptFiles(resolve(repositoryRoot, "test")).flatMap((path) => {
+		const filePath = normalizePolicyPath(relative(repositoryRoot, path));
+		const sourceText = readFileSync(path, "utf8");
+		if (filePath.startsWith("test/integration/") && filePath.endsWith(".integration.test.ts"))
+			integrationSources?.set(filePath, sourceText);
+		return analyzeTestSourceGitRepositoryMutationSafetyPolicy({ filePath, sourceText });
+	});
 }
 
 function runPolicyCommand(): void {
-	const violations = analyzeRepositoryTestGitRepositoryMutationSafetyPolicy(process.cwd());
-	if (violations.length === 0) {
+	const integrationSources = new Map<string, string>();
+	const violations = analyzeRepositoryTestGitRepositoryMutationSafetyPolicy(process.cwd(), integrationSources);
+	// 部分最小仓库夹具借用宿主的绝对路径运行 Git 安全检查，不能套用宿主的打包清单。
+	const localPolicy = realpathSync(process.cwd()) === realpathSync(resolve(import.meta.dirname, "../.."));
+	const packagedErrors = localPolicy ? checkPackagedIntegrationSources(integrationSources) : [];
+	if (violations.length === 0 && packagedErrors.length === 0) {
 		process.stdout.write("Git 测试安全策略检查通过。\n");
+		if (localPolicy) process.stdout.write("打包集成测试标题和条件文件登记检查通过。\n");
 		return;
 	}
 	for (const violation of violations) {
@@ -423,6 +431,7 @@ function runPolicyCommand(): void {
 			`${violation.filePath}:${violation.line}:${violation.column} [${violation.code}] ${violation.message}\n`,
 		);
 	}
+	for (const error of packagedErrors) process.stderr.write(`[packaged-integration] ${error}\n`);
 	process.exitCode = 1;
 }
 

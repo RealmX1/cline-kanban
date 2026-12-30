@@ -87,7 +87,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 3. **基线集中测试列车与分平台水位（`src/mainline-test-train/`、`scripts/run-mainline-test-train.ts`）**：
    - 入口：`npm run train:run` / `npm run train:status` / `npm run train:triage`（独立 producer，可直接运行或交由通用 `task command-execution` 托管，不在 Kanban 运行时内置调度器）；
    - 执行槽锁隔离新旧目标；在独立 detached worktree（`~/.cline/kanban-test-ephemeral/mainline-test-train/<repoKey>/worktrees/<platformKey>[-overlap]`）合批验证 `main`，不污染主工作区及任何任务 worktree；
-   - 按 `platformKey` 独立落盘水位槽位文件（`watermarks-<baseRef>/<platformKey>.json`，防跨平台 RMW 覆盖，仅全部必跑阶段通过时推进 `last_green_<platform>_sha`，失败绝不推进），同提交再次运行 0 秒返回 `already_green`；失败时在释放执行槽前完成排抖与归因，防并发列车改写隔离 worktree；列车跑根全量走 `heavy-test(1)` 期间，并行任务卡的 `web:test` 与 `check:task` 继续在 `medium-test(1)` / `light-test(3)` 顺畅执行。
+   - 按 `platformKey` 独立落盘水位槽位文件（`watermarks-<baseRef>/<platformKey>.json`，防跨平台 RMW 覆盖，仅全部必跑阶段通过时推进 `last_green_<platform>_sha`，失败绝不推进），触发器可在发车前对同提交返回 `already_green`，已进入第 6 阶段则必须实跑打包集成；失败时在释放执行槽前完成排抖与归因，防并发列车改写隔离 worktree；列车跑根全量走 `heavy-test(1)` 期间，并行任务卡的 `web:test` 与 `check:task` 继续在 `medium-test(1)` / `light-test(3)` 顺畅执行。
 4. **Monitor AI 2/2 排抖、多源归因、选项 A 自动处置调度与冷却补派（`src/mainline-test-train/mainline-failure-triage-and-attribution.ts`、`src/mainline-test-train/mainline-train-alert-remediation-dispatcher.ts`、`.codex/skills/cline-kanban-mainline-test-monitor/SKILL.md`）**：
    - 隔离复跑失败文件 2 次：`0/2` 判定疑似抖动/跨文件污染（若位于 `runtime-integration-parallel` 给出迁入 `test/runtime-integration-serial-files.ts` 建议，禁止错怪无辜提交）、`1/2` 判定偶发抖动、`2/2` 进入隔离 worktree `git bisect` 二分定位 `firstBadCommitSha`；
    - 责任归因按「跨机 `Kanban-Origin-*` commit trailer → 本机 `task-commit-integration-provenance.json`（先精确 SHA 再 `stablePatchId`）→ 本机本工作区任务写下的部署影响声明（git notes）→ `commit_only`」依次解析；首坏提交带入的全部声明写进归因报告旁的 `<runId>.deploy-impact.json` 与修复任务，认定条件见 `docs/cross-device-git-sync.md`；
@@ -160,6 +160,15 @@ npm run train:trigger -- --dry-run
    - **主线测试列车（`train:run`）**：在既有 5 阶段源码测试完成且证据可信时运行第 6 阶段 `packaged-browser-acceptance`，使用 `KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY` 与 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 在工作树外隔离构建生产包（绝不污染工作树或触发 `root-tests` 的无 `dist/cli.js` 禁令），验收完毕立即清理临时构建目录，通过后才推进平台水位并写入 `receiptPaths["packaged-browser-acceptance"]`。
    - **缺浏览器或沙箱阻断 fail-closed**：返回结构化 `environment_blocked` 与原因码（`sandbox_blocked` / `playwright_package_missing` / `browser_binary_missing` / `browser_launch_unsupported`）并以非零码退出，绝不把跳过记为通过；同键存在更新的 `failed` 回执时阻断复用旧 `passed`。
    - 本机回执池位于 `~/.cline/kanban-test-ephemeral/packaged-browser-acceptance-receipts/<webUiRuntimeAssetsSha256>/<receiptId>.json`（`KANBAN_PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_STORE_DIR` 可覆盖），契约预留 `machineId` 与 `issuerAttestation` 槽位供异机列车（4f4f3）与多机发布（dd5b7）直接复用。
+
+### 6.1 每趟完整列车的打包集成检查
+
+到第 6 阶段后只构建一次。先用同一份生产包执行 [清单](../src/mainline-test-train/packaged-targets.ts) 的 12 文件、25 条目标用例，再验收浏览器。浏览器两层缓存均命中也要实跑打包集成。沿用已有发车条件，不单独安排定时任务，日常 `check:task` 不启用这组开关。
+
+- 源码工作树不放 dist。外置构建目录挂接候选的依赖，测试用白名单环境、临时 HOME 与独立账本。沿用依赖读锁、重型测试槽、进程组托管和 `test:guarded`，取槽和退出都核对源码及外置 CLI。真实 Codex、模型凭据及额外浏览器场景不在清单内。
+- `train:run`、触发结果和 `train:status` 的 `integrationTests` 分列 source 与 packaged。executed 是通过加失败，skipped 包含按名称筛出的 filtered。正常打包组 25 过、0 败，另有可视化文件里 1 条浏览器用例被筛出。缺少历史证据显示 null。源码复用时 sourceRunId 指向实际执行它的列车。
+- 逐项跳过原因和计数保存在列车状态根目录的 `integration-results/<runId>.json`。按运行编号绑定，既有 v1 运行记录、水位及遥测格式不变。原来的第 6 阶段名称继续保留，browserReused 只表示浏览器两层复用。
+- 增删或改名时同步核对用例清单。混合文件必须逐条匹配。目标缺失、跳过、重复、空报告、退出码或产物不符都阻止推进水位。断言失败记入阶段和整趟失败文件，排抖及二分用对应检出的生产包和相同开关复验。缺少可比证据时保留未知，不能把裸跑跳过判为恢复。
 
 ## 7. 红灯恢复优先级、四维健康视图与增量账本精确失活（73fbe Phase 0–2）
 

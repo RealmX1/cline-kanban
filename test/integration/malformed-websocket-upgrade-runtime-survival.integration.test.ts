@@ -32,6 +32,9 @@ describe(
 		it("非法百分号编码只拒绝连接，真实运行时随后仍响应 API", async () => {
 			const fixture = createIsolatedGitTestWorkspaceFixture();
 			const packagedRuntimeCliPath = process.env.KANBAN_MALFORMED_WEBSOCKET_UPGRADE_PACKAGED_RUNTIME_CLI_PATH;
+			if (process.env.KANBAN_TRAIN_PACKAGED_ROOT) {
+				expect(packagedRuntimeCliPath).toBe(resolve(process.env.KANBAN_TRAIN_PACKAGED_ROOT, "dist/cli.js"));
+			}
 			const runtimeEntrypointArguments = packagedRuntimeCliPath
 				? [resolve(packagedRuntimeCliPath)]
 				: ["--import", pathToFileURL(requireFromThisTest.resolve("tsx")).href, resolve("src/cli.ts")];
