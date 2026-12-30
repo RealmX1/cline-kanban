@@ -663,7 +663,7 @@ class PersistentTerminal {
 			}
 		}
 
-		this.documentVisible = typeof document === "undefined" || document.visibilityState === "visible";
+		this.documentVisible = terminalDocumentVisible();
 		this.renderingSuspended = !this.documentVisible;
 		if (typeof document !== "undefined") {
 			document.addEventListener("visibilitychange", this.handleVisibilityChange);
@@ -718,8 +718,13 @@ class PersistentTerminal {
 	}
 
 	private readonly handleVisibilityChange = (): void => {
-		this.setDocumentVisible(document.visibilityState === "visible");
+		this.setDocumentVisible(terminalDocumentVisible());
 	};
+
+	syncBoardVisibility(): void {
+		this.handleVisibilityChange();
+		if (this.documentVisible) this.requestResize();
+	}
 
 	private readonly handleTerminalFocusIn = (): void => {
 		this.recordDiscreteVisibleViewerActivity();
@@ -1489,7 +1494,7 @@ class PersistentTerminal {
 
 	private requestResize(): void {
 		// 隐藏挂载仍有容器；尺寸观察、socket 打开与 restore 回调都不得因此调整活 PTY。
-		if (!this.visibleContainer || !this.isMountedContainerVisible) {
+		if (!boardVisible || !this.visibleContainer || !this.isMountedContainerVisible) {
 			return;
 		}
 		// 手机页签用 display:none 保留挂载；此时百分比样式不能作为可用尺寸，保留最后可见几何。
@@ -2055,6 +2060,7 @@ class PersistentTerminal {
 				}
 				if (
 					options.autoFocus &&
+					this.documentVisible &&
 					isStillMountedOnMountRequestContainer &&
 					shouldHandOffKeyboardFocusToAgentEntryNow()
 				) {
@@ -2329,7 +2335,7 @@ class PersistentTerminal {
 		this.suppressNextStaleSessionAutoResumeTriggeredByViewResync = true;
 		try {
 			this.endAwaitingRestoreSnapshotGate();
-			const documentVisible = typeof document === "undefined" || document.visibilityState === "visible";
+			const documentVisible = terminalDocumentVisible();
 			this.documentVisible = documentVisible;
 			this.renderingSuspended = !documentVisible;
 			this.needsSnapshotResync = false;
@@ -2464,6 +2470,17 @@ class PersistentTerminal {
 }
 
 const terminals = new Map<string, PersistentTerminal>();
+let boardVisible = true;
+function terminalDocumentVisible() {
+	return boardVisible && (typeof document === "undefined" || document.visibilityState === "visible");
+}
+
+// 不重挂终端。沿用标签页在后台时的输出确认和恢复快照机制。
+export function setBoardTerminalsVisible(visible: boolean) {
+	if (boardVisible === visible) return;
+	boardVisible = visible;
+	for (const terminal of terminals.values()) terminal.syncBoardVisibility();
+}
 
 // 同时存活的客户端 xterm 上限：保留全部 mounted（可见挂载中）的 + 最近 MAX_PARKED_TERMINALS 个 parked 的，
 // 其余 dispose 回收（释放 WebGL 上下文 + 两条 socket + scrollback）。曾经的实现只「泊车」不回收，导致一个

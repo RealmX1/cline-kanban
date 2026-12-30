@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { buildProjectPathname } from "@/hooks/app-utils";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { notificationIntelligenceClient } from "@/runtime/notification-intelligence-query";
 import type {
 	RuntimeProjectSummary,
@@ -191,7 +192,8 @@ export function useReviewReadyNotifications({
 		}
 		return segments[segments.length - 1] ?? workspacePath;
 	}, [workspacePath]);
-	const isAppActive = isDocumentVisible && isWindowFocused;
+	const pageActive = usePageActive();
+	const isAppActive = pageActive && isDocumentVisible && isWindowFocused;
 
 	useWindowEvent("focus", () => {
 		setIsWindowFocused(true);
@@ -257,7 +259,7 @@ export function useReviewReadyNotifications({
 			for (const [key, handledAt] of handledReadyForReviewEventKeysRef.current) {
 				if (Date.now() - handledAt > 120_000) handledReadyForReviewEventKeysRef.current.delete(key);
 			}
-			const isVisibleNow = isDocumentCurrentlyVisible(isDocumentVisible);
+			const isVisibleNow = pageActive && isDocumentCurrentlyVisible(isDocumentVisible);
 			const isWindowFocusedNow = typeof document === "undefined" ? isWindowFocused : document.hasFocus();
 			if (latestTaskReadyForReview.archiveIncomplete) toast.error("通知留档不完整，请检查运行时和磁盘状态。");
 			const hasVisiblePeerTabForWorkspace = hasVisibleKanbanTabForWorkspace(
@@ -397,6 +399,7 @@ export function useReviewReadyNotifications({
 	}, [
 		activeWorkspaceId,
 		board,
+		pageActive,
 		isDocumentVisible,
 		isWindowFocused,
 		latestTaskReadyForReview,
@@ -435,5 +438,5 @@ export function useReviewReadyNotifications({
 	const baseTitle = workspaceTitle || "Kanban";
 	const documentTitle =
 		pendingReviewReadyNotificationCount > 0 ? `(${pendingReviewReadyNotificationCount}) ${baseTitle}` : baseTitle;
-	useDocumentTitle(documentTitle);
+	useDocumentTitle(pageActive ? documentTitle : "驾驶舱 · Kanban");
 }

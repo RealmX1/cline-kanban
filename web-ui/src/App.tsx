@@ -112,6 +112,7 @@ import { useNotificationCenter } from "@/hooks/use-notification-center";
 import { useNotificationTaskFocus } from "@/hooks/use-notification-task-focus";
 import { useNotificationTaskFocusRouting } from "@/hooks/use-notification-task-focus-routing";
 import { useOpenWorkspace } from "@/hooks/use-open-workspace";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { usePeerKanbanInstanceManagementPanel } from "@/hooks/use-peer-kanban-instance-management-panel";
 import { usePostDeployVerificationControllerInputsForBoardOrSingleProjectScope } from "@/hooks/use-post-deploy-verification-controller-inputs-for-board-or-single-project-scope";
 import { usePostDeployVerificationEntryNavigation } from "@/hooks/use-post-deploy-verification-entry-navigation";
@@ -366,7 +367,9 @@ export default function App(): ReactElement {
 	const currentProjectBelongsToAnotherKanbanInstance = Boolean(currentProjectSummary?.owningPeerKanbanInstance);
 	const projectRuntimeWorkspaceId = isCurrentProjectBlockingUnavailable ? null : currentProjectId;
 	const activeNotificationWorkspaceId = isCurrentProjectBlockingUnavailable ? null : navigationCurrentProjectId;
-	const isDocumentVisible = useDocumentVisibility();
+	// 实时快照与持久化仍关心整个标签页。
+	const isDocumentVisible = useDocumentVisibility({ includeInactivePage: true });
+	const boardActive = usePageActive();
 	const {
 		config: runtimeProjectConfig,
 		isLoading: isRuntimeProjectConfigLoading,
@@ -715,6 +718,7 @@ export default function App(): ReactElement {
 	);
 	const visitedTaskNavigation = useVisitedTaskNavigationHistoryController({
 		displayedTask:
+			boardActive &&
 			selectedCard &&
 			projectRuntimeWorkspaceId &&
 			projectIdOwningHydratedBoard === projectRuntimeWorkspaceId &&
@@ -882,6 +886,7 @@ export default function App(): ReactElement {
 		latestObservedHandoffAtMsByPeerTaskKey,
 	]);
 	const openedHydratedPeerTaskId =
+		boardActive &&
 		currentProjectId !== null &&
 		projectIdOwningHydratedBoard === currentProjectId &&
 		pendingCrossProjectTaskOpen === null &&
@@ -936,7 +941,7 @@ export default function App(): ReactElement {
 		permanentArchiveEnabled: true,
 		selectedWorkspaceId: currentProjectId,
 		notificationLogByWorkspaceId,
-		selectedTaskId,
+		selectedTaskId: boardActive ? selectedTaskId : null,
 		onMarkTaskVisited: handleMarkTaskNotificationsVisited,
 		onClearWorkspace: handleClearWorkspaceNotifications,
 	});
@@ -1163,14 +1168,14 @@ export default function App(): ReactElement {
 	useEffect(
 		() =>
 			floatingFormWindowHost?.subscribeToRevealedTaskEditors((ownership) => {
-				if (!ownership.workspaceId || !ownership.taskId) return;
+				if (!boardActive || !ownership.workspaceId || !ownership.taskId) return;
 				void recordTaskOpenedByUserOnRuntime(
 					ownership.workspaceId,
 					ownership.taskId,
 					ownership.taskIncarnationCreatedAtEpochMs,
 				).catch(() => undefined);
 			}),
-		[floatingFormWindowHost],
+		[boardActive, floatingFormWindowHost],
 	);
 
 	const [taskCreationDraftSeed, setTaskCreationDraftSeed] = useState<TaskCreationDraftSeed | null>(null);
@@ -2258,7 +2263,7 @@ export default function App(): ReactElement {
 	const mobileFocusViewControls = useMobileFocusViewCollapsibleControls({
 		enabled: selectedCardRenderedInFocusView !== null,
 		focusedTaskIdentity: JSON.stringify([currentProjectId, selectedCardRenderedInFocusView?.card.id ?? null]),
-		isDocumentVisible,
+		isDocumentVisible: boardActive && isDocumentVisible,
 	});
 	const latestSelectedTaskChatMessage = selectLatestTaskChatMessageForTask(
 		selectedCard?.card.id,
@@ -2840,7 +2845,7 @@ export default function App(): ReactElement {
 									onBottomTerminalSendAgentCommand={handleSendAgentCommandToDetailTerminal}
 									isBottomTerminalExpanded={isDetailTerminalExpanded}
 									onBottomTerminalToggleExpand={handleToggleExpandDetailTerminal}
-									isDocumentVisible={isDocumentVisible}
+									isDocumentVisible={boardActive && isDocumentVisible}
 								/>
 							</div>
 						) : null}

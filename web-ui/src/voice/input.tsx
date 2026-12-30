@@ -5,6 +5,7 @@ import { Mic, Square, X } from "lucide-react";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
+import { usePageActive, usePagePortal } from "@/hooks/use-page-activity";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { deviceName, voiceDevice } from "./device";
 import { useVoiceEngine, VoiceEngine } from "./engine";
@@ -73,6 +74,8 @@ function Recorder({
 }: Props) {
 	const selectedEngine = useVoiceEngine();
 	const provider = purpose === "task_message" ? selectedEngine : "openai";
+	const pageActive = usePageActive();
+	const portal = usePagePortal();
 	const [open, setOpen] = useState(false);
 	const [version, refreshHistory] = useState(0);
 	const [archivalWarning, setArchivalWarning] = useState("");
@@ -89,6 +92,9 @@ function Recorder({
 	const [link, setLink] = useState("");
 	const keep = useRef(false);
 	const stop = useRef<() => void>(undefined);
+	useEffect(() => {
+		if (!pageActive) stop.current?.();
+	}, [pageActive]);
 	const mounted = useRef(false);
 	const write = useRef(onChange);
 	write.current = onChange;
@@ -516,7 +522,7 @@ function Recorder({
 		);
 	return (
 		<Popover.Root
-			open={open}
+			open={pageActive && open}
 			onOpenChange={(next) => {
 				if (lockPanel) return;
 				if (!next && clip?.fromHistory && phase === "idle") {
@@ -545,7 +551,7 @@ function Recorder({
 					icon={recording ? <Square size={15} /> : <Mic size={16} />}
 				/>
 			</Popover.Trigger>
-			<Popover.Portal>
+			<Popover.Portal container={portal}>
 				<Popover.Content
 					aria-label="语音输入与历史"
 					side="top"

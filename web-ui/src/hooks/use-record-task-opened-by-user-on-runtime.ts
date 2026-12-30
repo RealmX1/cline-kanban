@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { recordTaskOpenedByUserOnRuntime } from "@/runtime/cross-project-recently-active-task-switcher-query";
 
 /**
@@ -17,9 +18,10 @@ export function useRecordTaskOpenedByUserOnRuntime({
 	openedTaskId: string | null;
 	isCurrentProjectBoardSettled: boolean;
 }): void {
+	const active = usePageActive();
 	const lastRecordedTaskOpenedByUserKeyRef = useRef<string | null>(null);
 	useEffect(() => {
-		if (!workspaceId || !openedTaskId || !isCurrentProjectBoardSettled) {
+		if (!active || !workspaceId || !openedTaskId || !isCurrentProjectBoardSettled) {
 			lastRecordedTaskOpenedByUserKeyRef.current = null;
 			return;
 		}
@@ -43,5 +45,5 @@ export function useRecordTaskOpenedByUserOnRuntime({
 		return () => {
 			document.removeEventListener("visibilitychange", handleVisibilityChange);
 		};
-	}, [isCurrentProjectBoardSettled, openedTaskId, workspaceId]);
+	}, [active, isCurrentProjectBoardSettled, openedTaskId, workspaceId]);
 }

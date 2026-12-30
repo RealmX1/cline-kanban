@@ -205,6 +205,25 @@ async function openRealApp(page: Page, includesFocusedTask = false, suggestAnoth
 			const input = (url.searchParams.get("batch") === "1" ? payload[index] : payload) ?? {};
 			requests.push({ procedure, workspaceId, input });
 			let value: unknown;
+			if (procedure === "cockpit.devices") return { result: { data: { local: "画室", peers: [], revision: 1 } } };
+			if (procedure === "cockpit.getInboxBadgeSummary")
+				return { result: { data: { counts: { pending: 2 }, complete: true } } };
+			if (procedure === "cockpit.listItems")
+				return {
+					result: {
+						data: {
+							section: "pending",
+							counts: { pending: 0 },
+							rows: [],
+							sources: [],
+							projects: [],
+							complete: true,
+							offset: 0,
+							nextOffset: null,
+						},
+					},
+				};
+			if (procedure.startsWith("chief")) return { result: { data: null } };
 			if (procedure === "runtime.getConfig" || procedure === "runtime.saveConfig") {
 				const preferencePatch =
 					input.userInterfacePreferencesSharedAcrossBrowserOrigins?.taskEditorSettingPresentationBySettingKey;
@@ -410,6 +429,7 @@ async function openRealApp(page: Page, includesFocusedTask = false, suggestAnoth
 		errors,
 		requests,
 		terminalConnectionCount: () => terminalConnectionCount,
+		runtimeConnections: () => sockets.length,
 		markBackgroundProjectUnavailable: () => {
 			for (const socket of sockets) {
 				try {
@@ -1006,4 +1026,189 @@ for (const entry of ["list", "expanded-card"] as const) {
 			expect(fixture.errors).toEqual([]);
 		});
 	}
+}
+
+for (const width of [1440, 390]) {
+	test(`${width}px 同页驾驶舱保留终端、选中事项和草稿，隐藏侧不处理快捷键或长等待`, async ({ page }) => {
+		await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+		await page.addInitScript(() => {
+			const request = window.fetch;
+			window.fetch = (...args) => {
+				if (!String(args[0]).includes("cockpit.waitForChange")) return request(...args);
+				const signal = args[1]?.signal;
+				const data = document.documentElement.dataset;
+				data.waits = String(Number(data.waits ?? 0) + 1);
+				return new Promise<Response>((_, reject) =>
+					signal?.addEventListener(
+						"abort",
+						() => {
+							data.waits = String(Number(data.waits) - 1);
+							reject(new DOMException("cancel", "AbortError"));
+						},
+						{ once: true },
+					),
+				);
+			};
+		});
+		const app = await openRealApp(page, true);
+		const terminal = await page.locator(".xterm-screen").elementHandle();
+		const entry = page.locator('[data-verification-anchor="cockpit-entry"]:visible').first();
+		const id = "a".repeat(32);
+		const rows = ["封面", "扉页"].map((name, i) => {
+			const itemId = String(i).repeat(32);
+			return {
+				itemId,
+				occurrenceId: id,
+				revision: id,
+				handlingVersion: id,
+				workspaceId: sourceProjectId,
+				taskId: focusedTask.id,
+				section: "pending",
+				source: "native",
+				headline: `${name}用什么纸？`,
+				questionId: id,
+				capabilities: ["answer"],
+				evidence: [],
+				deliveryOutcome: "not_applicable",
+				href: `/${sourceProjectId}?view=cockpit&item=${itemId}&occ=${id}&rev=${id}`,
+				orderedQuestions: [
+					{
+						decisionQuestionId: "paper",
+						questionMarkdown: "纸张",
+						selectionMode: "single",
+						allowsFreeformAnswer: true,
+						options: [],
+					},
+				],
+				observedAt: 10,
+			};
+		});
+		await expect(page.getByTestId("cockpit-header")).toHaveCount(0);
+		expect(app.requests.some((r) => r.procedure === "cockpit.listItems")).toBe(false);
+		let freeze = false;
+		await page.route("**/api/trpc/**", async (route) => {
+			const url = new URL(route.request().url());
+			const procedures = url.pathname.split("/api/trpc/")[1]!.split(",");
+			if (!procedures.some((name) => ["cockpit.listItems", "cockpit.getItem", "cockpit.saveDraft"].includes(name)))
+				return route.fallback();
+			if (freeze) return;
+			const batch = url.searchParams.has("batch");
+			const payload = route.request().postDataJSON();
+			const responses = procedures.map((name, index) => {
+				const input = batch ? payload[index] : payload;
+				const data =
+					name === "cockpit.listItems"
+						? {
+								section: "pending",
+								rows,
+								counts: { pending: 2 },
+								projects: [sourceProjectId],
+								sources: [],
+								offset: 0,
+								nextOffset: null,
+								complete: true,
+								version: id,
+								generation: "one",
+							}
+						: name === "cockpit.getItem"
+							? rows.find((row) => row.itemId === input.itemId)
+							: name === "cockpit.saveDraft"
+								? true
+								: null;
+				return { result: { data } };
+			});
+			await route.fulfill({ json: batch ? responses : responses[0] });
+		});
+		const title = await page.title();
+		await entry.click();
+		await expect(page).toHaveTitle(/驾驶舱/);
+		await expect(page.getByRole("heading", { name: "封面用什么纸？" })).toBeVisible();
+		await page.getByRole("button", { name: "下一件" }).click();
+		await expect(page.getByRole("heading", { name: "扉页用什么纸？" })).toBeVisible();
+		const draft = page.getByRole("textbox", { name: "第 1 问回答" });
+		await draft.fill("试用暖白纸");
+		const node = await draft.elementHandle();
+		const address = page.url();
+		await expect(page.locator("html")).toHaveAttribute("data-waits", "1");
+		await page.getByRole("heading", { name: "扉页用什么纸？" }).click();
+		await page.evaluate(() => {
+			if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+		});
+		await page.keyboard.press("c");
+		await page.keyboard.press("ControlOrMeta+k");
+		await expect(page.locator("[data-task-spotlight-search-dialog]")).toHaveCount(0);
+		await expect(page.locator("[data-non-modal-floating-form-window]")).toHaveCount(0);
+		await page.getByRole("button", { name: "设备与数据来源" }).click();
+		await expect(page.getByRole("heading", { name: "数据来源" })).toBeVisible();
+		await page.keyboard.press("Escape");
+		await page.goBack();
+		await expect(entry).toBeVisible();
+		await expect(page.locator("html")).toHaveAttribute("data-waits", "0");
+		await expect(page).toHaveTitle(title);
+		await expect(page).toHaveURL(new RegExp(`task=${focusedTask.id}`));
+		expect(await terminal!.evaluate((el) => el.isConnected && el.getBoundingClientRect().width > 0)).toBe(true);
+		await expect(draft).toHaveCount(0);
+		freeze = true;
+		await page.goForward();
+		await expect(page).toHaveURL(address);
+		await expect(draft).toHaveValue("试用暖白纸");
+		await page.goBack();
+		await entry.click();
+		await expect(page).toHaveURL(address);
+		await expect(draft).toHaveValue("试用暖白纸");
+		expect(await node!.evaluate((el) => el.isConnected)).toBe(true);
+		await page.keyboard.press("Escape");
+		await expect(draft).toBeVisible();
+		await page.getByRole("dialog", { name: "驾驶舱", exact: true }).evaluate((el: HTMLDialogElement) => el.close());
+		await expect(entry).toBeVisible();
+		expect(app.runtimeConnections()).toBe(1);
+		expect(app.terminalConnectionCount()).toBe(1);
+		expect(app.errors).toEqual([]);
+	});
+}
+
+test("驾驶舱与填写浮窗互不抢焦点，返回继续填写原节点", async ({ page }) => {
+	const fixture = await openRealApp(page);
+	await page.getByRole("button", { name: "新任务", exact: true }).first().click();
+	const draft = page.getByRole("textbox", { name: "任务正文", exact: true });
+	await draft.fill("未提交的打样任务");
+	const node = await draft.elementHandle();
+	await page.locator('[data-verification-anchor="cockpit-entry"]:visible').first().click();
+	await expect(page.getByTestId("cockpit-header")).toBeVisible();
+	await node!.evaluate((el) => el.focus());
+	expect(await node!.evaluate((el) => document.activeElement === el)).toBe(false);
+	await page.keyboard.press("ControlOrMeta+j");
+	await page.getByRole("link", { name: "返回看板" }).click();
+	await expect(draft).toHaveValue("未提交的打样任务");
+	expect(await node!.evaluate((el) => el.isConnected)).toBe(true);
+	expect(fixture.runtimeConnections()).toBe(1);
+	expect(fixture.errors).toEqual([]);
+});
+
+for (const [name, search] of [
+	["没有选卡", ""],
+	["另一张卡", "?task=editor-navigation-task"],
+] as const) {
+	test(`从驾驶舱一次后退两条，看板跟到${name}`, async ({ page }) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await openRealApp(page, true);
+		await page.evaluate(
+			([base, target, task]) => {
+				history.replaceState(history.state, "", base + target);
+				history.pushState(history.state, "", `${base}?task=${task}`);
+			},
+			[`/${sourceProjectId}`, search, focusedTask.id],
+		);
+		await page.locator('[data-verification-anchor="cockpit-entry"]:visible').first().click();
+		await expect(page.getByTestId("cockpit-header")).toBeVisible();
+		// 必须由浏览器派发 popstate。脚本 dispatchEvent 期间不会跑微任务，测不出这个问题。
+		await page.evaluate(() => history.go(-2));
+		await expect(page.getByTestId("cockpit-header")).toBeHidden();
+		if (search) {
+			await expect(page.locator(".xterm-screen")).toBeHidden();
+		} else {
+			await expect(page.getByRole("button", { name: `打开任务：${task.title}`, exact: true })).toBeVisible();
+		}
+		expect(new URL(page.url()).search).toBe(search);
+	});
 }

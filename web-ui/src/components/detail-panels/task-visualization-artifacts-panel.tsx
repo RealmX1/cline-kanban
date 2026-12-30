@@ -10,6 +10,7 @@ import { ExpandedForegroundViewSurface } from "@/expanded-foreground-view/expand
 import { useExpandedForegroundViewSurface } from "@/expanded-foreground-view/use-expanded-foreground-view-surface";
 import { useRecoverableForegroundRead } from "@/expanded-foreground-view/use-recoverable-foreground-read";
 import { buildProjectTaskDeepLinkUrl } from "@/hooks/app-utils";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { useTaskVisualizationArtifacts } from "@/hooks/use-task-visualization-artifacts";
 import { fetchVisualizationRevisions, prepareTaskVisualizationPreview } from "@/runtime/task-visualization-query";
 
@@ -105,7 +106,8 @@ export function TaskVisualizationArtifactsPanel({
 				? navigation.target
 				: null;
 	const panelExposed = isPanelIntersecting && (!navigation?.target || isExpanded);
-	const isActiveForegroundPanel = panelExposed && isDocumentForeground;
+	const pageActive = usePageActive();
+	const isActiveForegroundPanel = pageActive && panelExposed && isDocumentForeground;
 	useEffect(() => {
 		if (!panelExposed) return;
 		controller.setPanelVisible(true);

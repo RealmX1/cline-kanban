@@ -2,6 +2,7 @@ import { buildCrossProjectTaskSwitcherEntryKey } from "@runtime-cross-project-re
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import { usePageActive } from "@/hooks/use-page-activity";
 import {
 	collectViewingSystemFocusViewAdjacentTaskNavigationCandidates,
 	findViewingSystemFocusedTaskSourceSectionId,
@@ -21,7 +22,9 @@ export function useViewingSystemFocusViewAdjacentTaskKeyboardNavigation({
 	isFocusViewActive: boolean;
 }): void {
 	const viewingSystemModel = host.viewingSystemModel;
-	const enabled = isFocusViewActive && viewingSystemModel !== undefined && host.focusedTaskInProject !== null;
+	const active = usePageActive();
+	const enabled =
+		active && isFocusViewActive && viewingSystemModel !== undefined && host.focusedTaskInProject !== null;
 	const latestHostRef = useRef(host);
 	latestHostRef.current = host;
 	const navigationCursorRef = useRef(host.focusedTaskInProject);

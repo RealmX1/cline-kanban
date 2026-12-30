@@ -1,9 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { RelationTaskCardPreviewTarget } from "@/hooks/relation-task-card-preview-target";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { hasOpenModalDialogOutsideRelatedTaskPreview } from "@/hooks/use-related-task-preview-focus-return-after-modal-dialog";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 
 export function useRelationTaskCardPreview(active = true) {
+	const pageActive = usePageActive();
 	const layoutRef = useRef<HTMLDivElement>(null);
 	const paneRef = useRef<HTMLDivElement>(null);
 	const triggerRef = useRef<HTMLElement | null>(null);
@@ -72,7 +74,7 @@ export function useRelationTaskCardPreview(active = true) {
 		[cancelPendingPreview],
 	);
 	useEffect(() => {
-		if (!active || !selection) return;
+		if (!pageActive || !active || !selection) return;
 		// window 捕获先于 Radix 在 document 上的祖先 Dialog 监听；独立模态框及行内编辑仍优先。
 		const handleEscape = (event: KeyboardEvent) => {
 			const foreground = document.querySelector('[data-expanded-foreground-view="active"]');
@@ -117,7 +119,7 @@ export function useRelationTaskCardPreview(active = true) {
 		};
 		window.addEventListener("keydown", handleEscape, true);
 		return () => window.removeEventListener("keydown", handleEscape, true);
-	}, [active, Boolean(selection), closePreview]);
+	}, [pageActive, active, Boolean(selection), closePreview]);
 	return {
 		layoutRef,
 		paneRef,

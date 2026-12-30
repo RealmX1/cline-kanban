@@ -2,6 +2,7 @@ import { ArrowRight, GitMerge, Pin } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogDescription, DialogFooter, DialogHeader } from "@/components/ui/dialog";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { reacquireKanbanWebUiPageLoadRequestOriginNonceUnlessAlreadyReplacedSince } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { PublicMainConfirmation, RuntimeProjectSummary } from "@/runtime/types";
@@ -48,10 +49,12 @@ function isForeground() {
 
 // 项目推流只通知版本变化。撤权、断线时清空明细。更新中的旧批次仅供已打开的弹窗只读展示。
 function useConfirmationBatches(projects: readonly RuntimeProjectSummary[]) {
+	const pageActive = usePageActive();
 	const [pageId] = useState(createRandomUuidV4WithInsecureContextFallback);
 	const lastInput = useRef<number | null>(null);
 	const reads = useRef(new Map<string, { revision: string; selection: AbortController }>());
 	useEffect(() => {
+		if (!pageActive) return;
 		const pending = reads.current;
 		const record = (event: Event) => {
 			if (event.isTrusted && isForeground()) lastInput.current = performance.now();
@@ -73,7 +76,7 @@ function useConfirmationBatches(projects: readonly RuntimeProjectSummary[]) {
 			window.removeEventListener("blur", withdraw);
 			document.removeEventListener("visibilitychange", onVisibilityChange);
 		};
-	}, []);
+	}, [pageActive]);
 	const sources = useMemo(() => projects.flatMap(confirmationSource), [projects]);
 	const [batches, setBatches] = useState(new Map<string, Batch>());
 	const load = useCallback(
@@ -140,6 +143,7 @@ function useConfirmationBatches(projects: readonly RuntimeProjectSummary[]) {
 	);
 
 	useEffect(() => {
+		if (!pageActive) return;
 		const ids = new Set(sources.map((source) => source.workspaceId));
 		for (const id of reads.current.keys()) {
 			if (ids.has(id)) continue;
@@ -154,7 +158,7 @@ function useConfirmationBatches(projects: readonly RuntimeProjectSummary[]) {
 		for (const source of sources) {
 			if (reads.current.get(source.workspaceId)?.revision !== source.revision) void load(source);
 		}
-	}, [sources, load]);
+	}, [pageActive, sources, load]);
 
 	const requests: Publication[] = [];
 	const refreshing: Publication[] = [];
@@ -192,6 +196,7 @@ function openRequest({ key, workspaceId }: Publication, automatic: boolean): Sel
 }
 
 export function usePublicMainConfirmations(projects: readonly RuntimeProjectSummary[]) {
+	const pageActive = usePageActive();
 	const batches = useConfirmationBatches(projects);
 	const [resolved, setResolved] = useState<ReadonlySet<string>>(new Set());
 	const [selected, setSelected] = useState<Selection | null>(null);
@@ -201,25 +206,27 @@ export function usePublicMainConfirmations(projects: readonly RuntimeProjectSumm
 	const authorized = selected && projects.some((p) => p.id === selected.workspaceId && canReadConfirmations(p));
 	// 自动弹出和用户从铃铛打开都绑定到同一笔请求。刷新、失效或自动收起均不能让其他目标接替确认按钮。
 	useEffect(() => {
+		if (!pageActive) return;
 		const first = requests.find((item) => item.autoOpen && !offered.current.has(item.key));
 		for (const item of requests) if (item.autoOpen !== undefined) offered.current.add(item.key);
 		if (!selected && first && isForeground()) setSelected(openRequest(first, true));
 		if (authorized === false && selected?.status === "open") setSelected(null);
-	}, [requests, authorized, selected]);
+	}, [pageActive, requests, authorized, selected]);
 
 	// 已经显示的自动弹窗随页面进入后台而收起。手动打开和在途决定不受影响。
 	useEffect(() => {
 		const collapse = () => {
-			if (!isForeground())
+			if (!pageActive || !isForeground())
 				setSelected((item) => (item?.status === "open" && item.collapseAt !== null ? null : item));
 		};
+		if (!pageActive) collapse();
 		document.addEventListener("visibilitychange", collapse);
 		window.addEventListener("blur", collapse);
 		return () => {
 			document.removeEventListener("visibilitychange", collapse);
 			window.removeEventListener("blur", collapse);
 		};
-	}, []);
+	}, [pageActive]);
 	const current = requests.find((item) => item.key === selected?.key);
 	const active = current ?? batches.refreshing.find((item) => item.key === selected?.key);
 	// 广播移除请求或连接中断可能先于决定回执。保留在途状态和错误，失权时不再显示任何提交明细。

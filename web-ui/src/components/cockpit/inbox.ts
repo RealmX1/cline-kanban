@@ -1,5 +1,6 @@
 import type { CockpitItem, CockpitList, CockpitRead, CockpitRow, CockpitTarget } from "@runtime-contract";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { devices, PeerError, setDevice } from "./entry";
 import { accessLost, confirmAccess, type OnChange, readCockpit } from "./request";
@@ -249,6 +250,7 @@ export function useInbox(
 	denied: boolean,
 	changed: OnChange,
 ) {
+	const pageActive = usePageActive();
 	const [directory, setDirectory] = useState(empty);
 	const [lookupFailed, setLookupFailed] = useState(false);
 	const [connectionLost, connection] = useState(false);
@@ -291,7 +293,7 @@ export function useInbox(
 		}
 	}
 	useEffect(() => {
-		if (denied) return;
+		if (!pageActive || denied) return;
 		let active = true;
 		const read = () => {
 			const id = ++directoryRead.current;
@@ -323,7 +325,7 @@ export function useInbox(
 			document.removeEventListener("visibilitychange", resume);
 			window.removeEventListener("online", resume);
 		};
-	}, [denied, changed, refresh, wake]);
+	}, [pageActive, denied, changed, refresh, wake]);
 	const key = JSON.stringify([request, target?.owner, target?.itemId, target?.conflictId]);
 	const enabled = useMemo(() => directory.peers.filter((p) => !p.disabled), [directory]);
 	const [loaded, setLoaded] = useState("");
@@ -343,7 +345,7 @@ export function useInbox(
 			setData({});
 			return;
 		}
-		if (document.hidden) return;
+		if (!pageActive || document.hidden) return;
 		const manual = refresh !== refreshed.current.refresh || change !== refreshed.current.change;
 		refreshed.current = { refresh, change };
 		const controller = new AbortController();
@@ -422,7 +424,7 @@ export function useInbox(
 			controller.abort();
 			for (const timer of timers) clearTimeout(timer);
 		};
-	}, [directory, enabled, request, target, refresh, change, denied, changed, wake, key, through]);
+	}, [pageActive, directory, enabled, request, target, refresh, change, denied, changed, wake, key, through]);
 	const slices = useMemo(() => {
 		const source = (id: string) => (data[id]?.key === key ? data[id] : undefined);
 		return [

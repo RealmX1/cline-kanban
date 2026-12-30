@@ -6,6 +6,7 @@ import {
 } from "@runtime-daily-work-progress-work-day";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useDailyWorkProgressTokenUsage } from "@/hooks/use-daily-work-progress-token-usage";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { WORKSPACE_NOTICE_AUTOMATIC_EXPANSION_DURATION_MS } from "@/hooks/workspace-notice-automatic-expansion-duration";
 import {
 	readDailyWorkProgressStatisticsUpdateSnapshot,
@@ -51,6 +52,7 @@ export function useDailyWorkProgressStatistics() {
 	const [calendar, setCalendar] = useState(() => readBrowserCalendarContext(workDayStartMinuteOfDay));
 	const [summary, setSummary] = useState<RuntimeDailyWorkProgressSummary | null>(null);
 	const [error, setError] = useState<string | null>(null);
+	const pageActive = usePageActive();
 	const [expansionMode, setExpansionMode] = useState<"collapsed" | "manual" | "celebration">("collapsed");
 	const [celebrations, setCelebrations] = useState<RuntimeDailyWorkProgressAchievement[]>([]);
 	const [refreshGeneration, setRefreshGeneration] = useState(0);
@@ -119,6 +121,7 @@ export function useDailyWorkProgressStatistics() {
 	}, [expansionMode]);
 	useEffect(() => {
 		const request: RuntimeDailyWorkProgressRequest = { workspaceId, ...calendar };
+		if (!pageActive) return;
 		const context = JSON.stringify([request, updates.quietGeneration, workDayStartMinuteOfDay]);
 		const establishingBaseline = baselineContextRef.current !== context;
 		if (establishingBaseline) {
@@ -159,7 +162,8 @@ export function useDailyWorkProgressStatistics() {
 					next.achievements.map((achievement) => achievement.achievementId),
 				);
 				baselineSuccessfullyReadRef.current = true;
-				if (document.visibilityState !== "visible" || pendingAchievementIdsRef.current.size === 0) return;
+				if (!pageActive || document.visibilityState !== "visible" || pendingAchievementIdsRef.current.size === 0)
+					return;
 				const ids = [...pendingAchievementIdsRef.current].filter(
 					(id) => !claimingAchievementIdsRef.current.has(id),
 				);
@@ -224,6 +228,7 @@ export function useDailyWorkProgressStatistics() {
 		};
 	}, [
 		workspaceId,
+		pageActive,
 		calendar,
 		workDayStartMinuteOfDay,
 		adoptWorkDayStart,

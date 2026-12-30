@@ -8,6 +8,7 @@ import { AgentSessionRestartWithAdditionalStartupArgumentsDialog } from "@/compo
 import { AgentSessionTransportSwitchButton } from "@/components/detail-panels/agent-session-transport-switch-button";
 import { TaskTerminalActionsMenu } from "@/components/detail-panels/task-terminal-actions-menu";
 import { PrimaryActionButtonWithAdditionalActionMenu } from "@/components/primary-action-button-with-additional-action-menu";
+import { usePageActive } from "@/hooks/use-page-activity";
 import "@xterm/xterm/css/xterm.css";
 
 import {
@@ -2352,6 +2353,7 @@ function AgentTerminalPanelLayout({
 }
 
 export function AgentTerminalPanel(props: AgentTerminalPanelProps): ReactElement {
+	const pageActive = usePageActive();
 	const composerCollapseRef = useRef<(() => void) | null>(null);
 	const focusHandle = useRef<AgentInputShortcutInsertionFocusHandle>(null);
 	// 快捷命令「查看输出」与 Prompt 填入共用布局层的焦点交接，先关闭遮挡终端的阅读层。
@@ -2387,6 +2389,7 @@ export function AgentTerminalPanel(props: AgentTerminalPanelProps): ReactElement
 	return (
 		<AgentTerminalPanelLayout
 			{...props}
+			isVisible={pageActive && props.isVisible !== false}
 			shortcutInputFocusHandleRef={focusHandle}
 			sessionControls={sessionControls}
 			composerCollapseRef={composerCollapseRef}

@@ -105,6 +105,7 @@ import {
 	useMobileFocusViewCollapsibleControls,
 } from "@/hooks/use-mobile-focus-view-collapsible-controls";
 import { MobileFocusViewIdleCollapseControllerProvider } from "@/hooks/use-mobile-focus-view-idle-collapse-controller";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { StoredPrompt } from "@/hooks/use-prompt-library";
 import { useQueuedTaskPromptDeliveryQueueController } from "@/hooks/use-queued-task-prompt-delivery-queue-controller";
 import { useQueuedTaskPromptDeliveryRestartReminder } from "@/hooks/use-queued-task-prompt-delivery-restart-reminder";
@@ -1104,16 +1105,18 @@ export function CardDetailView({
 		window.addEventListener(OPEN_TASK_PROGRESS_WORKBENCH_EVENT, handler);
 		return () => window.removeEventListener(OPEN_TASK_PROGRESS_WORKBENCH_EVENT, handler);
 	}, [openTaskProgressWorkbench, currentProjectId, selection.card.id]);
+	const boardActive = usePageActive();
 	const taskVisualizations = useTaskVisualizationArtifacts({
 		peerDisconnected: isPeerInstanceTemporarilyDisconnected,
 		onPeerRecheck: onForceRecheckPeerConnection,
 		peerSupportsRead: owningPeerKanbanInstance?.supportsTaskVisualizationRead,
 		workspaceId: currentProjectId,
 		taskId: selection.card.id,
-		observeBrowser: !taskLookupWorkbenchContent && !isDoneTaskReadOnly,
+		observeBrowser: boardActive && !taskLookupWorkbenchContent && !isDoneTaskReadOnly,
 		isAutomaticPreviewForegroundEligible:
-			!foregroundView?.target ||
-			(foregroundBelongsToThisTask && foregroundView.target.viewKind === "task_visualization"),
+			boardActive &&
+			(!foregroundView?.target ||
+				(foregroundBelongsToThisTask && foregroundView.target.viewKind === "task_visualization")),
 		onAutomaticPreview: showAutomaticVisualizationPreview,
 	});
 	const taskVisualizationPanel = (headerNavigationContent?: ReactNode, headerEndActions?: ReactNode) => (
@@ -2060,7 +2063,7 @@ export function CardDetailView({
 		</div>
 	) : showAgentConversationChatPanel ? (
 		<AgentConversationChatPanel
-			isPanelVisible={isAgentPanelVisible}
+			isPanelVisible={boardActive && isAgentPanelVisible}
 			ref={agentConversationChatPanelRef}
 			taskId={selectedTaskConversationSessionId}
 			messageDraftTarget={messageDraftTarget}
@@ -2195,7 +2198,7 @@ export function CardDetailView({
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.nativeSessionId,
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.transcriptPath,
 				])}
-				isVisible={isAgentPanelVisible}
+				isVisible={boardActive && isAgentPanelVisible}
 				scrollContainerRef={peerTranscriptReaderScrollContainerRef}
 			/>
 			{isMobile && !taskLookupWorkbenchContent && mobileTab === "chat" ? (

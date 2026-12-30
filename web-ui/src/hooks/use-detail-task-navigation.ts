@@ -1,7 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { buildDetailTaskUrl, parseDetailTaskIdFromSearch, parseProjectIdFromPathname } from "@/hooks/app-utils";
+import { isCockpitLocation, useCanWriteBoardLocation } from "@/hooks/use-page-activity";
 import { findCardSelection } from "@/state/board-state";
 import type { BoardData } from "@/types";
 import { useWindowEvent } from "@/utils/react-use";
@@ -33,6 +33,7 @@ export function useDetailTaskNavigation({
 	isCurrentProjectBoardSettled,
 	onDetailClosed,
 }: UseDetailTaskNavigationInput): UseDetailTaskNavigationResult {
+	const canWriteLocation = useCanWriteBoardLocation();
 	const [pendingTaskLink, setPendingTaskLink] = useState(readTaskLinkFromLocation);
 	const [confirmedTaskId, setSelectedTaskIdState] = useState<string | null>(null);
 	const setSelectedTaskId: Dispatch<SetStateAction<string | null>> = useCallback((nextTaskId) => {
@@ -120,7 +121,7 @@ export function useDetailTaskNavigation({
 	]);
 
 	useEffect(() => {
-		if (typeof window === "undefined" || pendingTaskLink) {
+		if (!canWriteLocation() || pendingTaskLink) {
 			return;
 		}
 		const currentUrl = new URL(window.location.href);
@@ -139,10 +140,24 @@ export function useDetailTaskNavigation({
 			return;
 		}
 		window.history.replaceState(window.history.state, "", nextUrl);
-	}, [pendingTaskLink, selectedTaskId]);
+	}, [canWriteLocation, pendingTaskLink, selectedTaskId]);
 
+	const selection = useRef({ currentProjectId, selectedTaskId, pendingTaskLink });
+	useLayoutEffect(() => {
+		selection.current = { currentProjectId, selectedTaskId, pendingTaskLink };
+	}, [currentProjectId, selectedTaskId, pendingTaskLink]);
 	const handleTaskDetailPopState = useCallback(() => {
-		setPendingTaskLink(readTaskLinkFromLocation());
+		if (isCockpitLocation()) return;
+		const target = readTaskLinkFromLocation();
+		// 返回原卡无需重开，跨多条历史跳回其他卡时则以实际地址为准。
+		const { currentProjectId, selectedTaskId, pendingTaskLink } = selection.current;
+		if (
+			!pendingTaskLink &&
+			(target?.taskId ?? null) === selectedTaskId &&
+			(!target || target.projectId === currentProjectId)
+		)
+			return;
+		setPendingTaskLink(target);
 		setSelectedTaskIdState(null);
 		onDetailClosedRef.current?.();
 	}, []);
