@@ -1,34 +1,21 @@
 import { DismissableLayer } from "@radix-ui/react-dismissable-layer";
 import { FocusScope } from "@radix-ui/react-focus-scope";
 import { ArrowLeft, GripHorizontal, Minus, MoveDiagonal, Play } from "lucide-react";
-import {
-	type KeyboardEvent,
-	type PointerEvent,
-	type RefObject,
-	useCallback,
-	useEffect,
-	useLayoutEffect,
-	useRef,
-	useState,
-} from "react";
-import {
-	type NonModalFloatingFormWindowBounds as Bounds,
-	clampNonModalFloatingFormWindowPosition,
-	readFloatingFormVisualViewport,
-} from "@/components/non-modal-floating-form-window";
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
-import { useJsonLocalStorageValue } from "@/utils/react-use";
+import { useIsMobile } from "@/hooks/use-is-mobile";
 import { AgentAvatar, AvatarMenu, useAgentAvatar } from "./avatar";
 import { CockpitConversation } from "./cockpit-conversation";
 import type { ReferenceProps } from "./conversation-panel";
 import type { useTrial } from "./trial";
+import { useAgentWindowLayout } from "./use-agent-window-layout";
 
 type Trial = ReturnType<typeof useTrial>;
 export type AgentWindowProps = ReferenceProps & {
 	wide: boolean;
-	avoidFooter?: boolean;
-	footerHeight?: number;
+	area?: HTMLElement | null;
+	onClearanceChange?: (height: number) => void;
 	host?: { id: string; label: string; browserOrigin?: string; supportsConversation?: boolean };
 	hostProblem?: { label: keyof typeof indicators; message: string };
 	open: boolean;
@@ -69,74 +56,6 @@ function HostLink({
 	);
 }
 
-function useWindowLayout(footerHeight: number) {
-	const [viewport, setViewport] = useState(readFloatingFormVisualViewport);
-	const [saved, save] = useJsonLocalStorageValue<Bounds | null>("chief.window.bounds", null);
-	const drag = useRef<{ id: number; x: number; y: number; bounds: Bounds; resize: boolean }>();
-	useEffect(() => {
-		const update = () => setViewport(readFloatingFormVisualViewport());
-		window.addEventListener("resize", update);
-		window.visualViewport?.addEventListener("resize", update);
-		window.visualViewport?.addEventListener("scroll", update);
-		return () => {
-			window.removeEventListener("resize", update);
-			window.visualViewport?.removeEventListener("resize", update);
-			window.visualViewport?.removeEventListener("scroll", update);
-		};
-	}, []);
-	// 给答题操作栏留出空间，包括窄列中换行的标注框。
-	const area = { ...viewport, height: Math.max(0, viewport.height - footerHeight) };
-	function constrain(bounds: Bounds) {
-		const width = Math.min(area.width - 16, Math.max(340, bounds.width));
-		const height = Math.min(area.height - 16, Math.max(360, bounds.height));
-		return { ...clampNonModalFloatingFormWindowPosition(bounds, width, height, area), width, height };
-	}
-	const bounds = constrain(
-		saved && [saved.top, saved.left, saved.width, saved.height].every(Number.isFinite)
-			? saved
-			: {
-					left: area.left + area.width - 470,
-					top: area.top + area.height - 584,
-					width: 448,
-					height: 560,
-				},
-	);
-	function change(from: Bounds, x: number, y: number, resize: boolean) {
-		save(
-			constrain(
-				resize
-					? { ...from, width: from.width + x, height: from.height + y }
-					: { ...from, left: from.left + x, top: from.top + y },
-			),
-		);
-	}
-	function handle(resize: boolean) {
-		return {
-			onPointerDown(event: PointerEvent<HTMLButtonElement>) {
-				if (event.button !== 0) return;
-				drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, bounds, resize };
-				event.currentTarget.setPointerCapture(event.pointerId);
-			},
-			onPointerMove(event: PointerEvent<HTMLButtonElement>) {
-				const start = drag.current;
-				if (start && start.id === event.pointerId && start.resize === resize)
-					change(start.bounds, event.clientX - start.x, event.clientY - start.y, resize);
-			},
-			onLostPointerCapture() {
-				drag.current = undefined;
-			},
-			onKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-				const x = event.key === "ArrowLeft" ? -16 : event.key === "ArrowRight" ? 16 : 0;
-				const y = event.key === "ArrowUp" ? -16 : event.key === "ArrowDown" ? 16 : 0;
-				if (!x && !y) return;
-				event.preventDefault();
-				change(bounds, x, y, resize);
-			},
-		};
-	}
-	return { bounds, handle };
-}
-
 type Activity = Parameters<NonNullable<ReferenceProps["onActivity"]>>[0];
 const indicators = {
 	空闲: "bg-status-green",
@@ -162,14 +81,15 @@ export function AgentWindow({
 	show,
 	trigger,
 	trial,
-	avoidFooter,
-	footerHeight = 0,
+	area,
+	onClearanceChange,
 	host,
 	hostProblem,
 	...props
 }: AgentWindowProps) {
 	const [design, select] = useAgentAvatar();
-	const { bounds, handle } = useWindowLayout(footerHeight);
+	const desktop = !useIsMobile();
+	const { launcher, bounds, handle, isClick, reset, fits } = useAgentWindowLayout(desktop, area, onClearanceChange);
 	const dismiss = useRef<HTMLButtonElement>(null);
 	const modal = open && !wide;
 	const [activity, setActivity] = useState<Activity>();
@@ -223,30 +143,39 @@ export function AgentWindow({
 			<button
 				type="button"
 				ref={trigger}
-				style={avoidFooter ? { bottom: footerHeight + 12 } : undefined}
+				style={launcher}
 				aria-label="全局 Agent 对话"
 				title={label === "全局 Agent" ? label : `全局 Agent · ${description}`}
-				aria-description={description}
+				aria-description={`${description}。拖动或用方向键移动，Home 恢复默认位置，回车打开对话。`}
 				aria-controls="cockpit-chat"
 				aria-expanded={open}
 				className={cn(
-					"fixed right-4 z-30 size-12 rounded-full border border-border-bright bg-surface-0 p-[5px] shadow-xl hover:border-accent focus-visible:outline-accent",
-					avoidFooter ? "right-2" : "bottom-4",
-					open && "hidden",
+					"group fixed z-30 flex touch-none cursor-grab select-none flex-col items-center rounded-full focus-visible:outline-accent active:cursor-grabbing",
+					(open || !fits) && "hidden",
 				)}
-				onClick={show}
+				{...handle("launcher")}
+				onClick={(event) => {
+					if (isClick(event)) show();
+				}}
 			>
-				<AgentAvatar design={design} />
 				<span
-					className={cn("absolute right-0 bottom-0 size-3 rounded-full ring-2 ring-surface-0", indicators[label])}
-				/>
-				<span
+					style={{ width: Math.max(0, Math.min(launcher.width, launcher.height - 18)) }}
 					className={cn(
-						"absolute right-0 bottom-full mb-1 whitespace-nowrap rounded-md bg-surface-2 px-2 py-0.5 text-[11px] text-text-primary shadow",
-						!wide && label !== "有新回复" && "sr-only",
+						"grid aspect-square shrink-0 place-items-center rounded-full border border-status-blue/40 bg-radial from-status-blue/25 to-surface-0 shadow-lg ring-4 ring-status-blue/5 group-hover:border-status-blue group-hover:ring-status-blue/15 [&>svg]:size-full",
+						design === "owl" && "p-[6%]",
+						design === "orbit" && "p-[3%]",
 					)}
 				>
-					{label}
+					<AgentAvatar design={design} />
+				</span>
+				<span
+					className={cn(
+						"relative -mt-1 flex h-[22px] max-w-full shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-border-bright bg-surface-2 px-2 font-medium leading-none text-text-primary shadow-md",
+						desktop ? "text-[13px]" : "text-xs",
+					)}
+				>
+					{label !== "全局 Agent" && <span className={cn("size-2 shrink-0 rounded-full", indicators[label])} />}
+					<span className="truncate">{label}</span>
 				</span>
 			</button>
 			<FocusScope
@@ -287,14 +216,14 @@ export function AgentWindow({
 					)}
 				>
 					<div className="flex shrink-0 items-center border-b border-border bg-surface-2 px-2">
-						<AvatarMenu design={design} select={select} />
+						<AvatarMenu design={design} select={select} resetPosition={reset} />
 						{wide && (
 							<button
 								type="button"
 								className="flex h-9 flex-1 touch-none cursor-grab items-center gap-2 text-xs text-text-secondary active:cursor-grabbing"
 								aria-label="移动全局 Agent 窗口"
 								title="拖动或使用方向键移动"
-								{...handle(false)}
+								{...handle("move")}
 							>
 								<GripHorizontal size={16} />
 								{label}
@@ -359,7 +288,7 @@ export function AgentWindow({
 							className="absolute bottom-0 right-0 grid size-6 touch-none cursor-nwse-resize place-content-center rounded-tl-md bg-surface-2 text-text-secondary"
 							aria-label="调整全局 Agent 窗口大小"
 							title="拖动或使用方向键调整大小"
-							{...handle(true)}
+							{...handle("resize")}
 						>
 							<MoveDiagonal size={15} />
 						</button>
