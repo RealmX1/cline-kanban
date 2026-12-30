@@ -1853,6 +1853,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	lastMainAgentConversationModelRequestDispatchObservation:
 		runtimeLastMainAgentConversationModelRequestDispatchObservationSchema.nullable().optional(),
 	reviewReason: runtimeTaskSessionReviewReasonSchema,
+	startupBlocker: z.literal("claude_workspace_trust").optional(),
 	exitCode: z.number().nullable(),
 	lastHookAt: z.number().nullable().default(null),
 	latestHookActivity: runtimeTaskHookActivitySchema.nullable().default(null),
@@ -2985,6 +2986,7 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	// 上一轮因错误停下时 harness 报告的错误类型原文（agentTurnFailureReportedByHarness.failureType）。
 	agentTurnFailureType: z.string().optional(),
 	interruption: runtimeTaskInterruptionSchema.optional(),
+	startupBlocker: z.literal("claude_workspace_trust").optional(),
 	// 停止证明和所属执行处置齐备时，投影独立的后台等待分组。
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
 	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),

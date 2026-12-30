@@ -3,6 +3,7 @@ import type { RuntimeCrossProjectTaskSwitcherEntry } from "../../../src/core/api
 import {
 	assignCrossProjectTaskSwitcherSections,
 	type CrossProjectTaskSwitcherEntryInProject,
+	isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser,
 } from "../../../src/core/cross-project-recently-active-task-switcher-section-assignment";
 import {
 	findViewingSystemSection,
@@ -89,6 +90,37 @@ function keysOf(sections: readonly ViewingSystemSection[], sectionId: ViewingSys
 
 const AGENT_RUNNING = { turnOwner: "agent", liveness: "live", userTurnKind: null } as const;
 const USER_REVIEW_LIVE = { turnOwner: "user", liveness: "live", userTurnKind: "review" } as const;
+
+it("旧 Backlog 卡首次启动等待目录信任时仍在默认时间窗内，且不显示缓存倒计时", () => {
+	const pending = makeEntry("first", {
+		...USER_REVIEW_LIVE,
+		userTurnKind: "needs_input",
+		startupBlocker: "claude_workspace_trust",
+	});
+	const entries = selectViewingSystemEntriesWithinScopeAndActivityWindow({
+		entriesInProjects: [inProject("old", pending), inProject("old", makeEntry("review", USER_REVIEW_LIVE))],
+		scopeWorkspaceIds: ["old"],
+		excludedWorkspaceIds: [],
+		activityHorizonStartAt: NOW_MS - 7 * DAY_MS,
+	});
+	expect(keysOf(group("action_grouping", entries), "interrupted")).toEqual(["old:first"]);
+	expect(isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser(pending)).toBe(true);
+});
+
+it("本机与对端首次目录信任只改变 Action 归组，普通待答与 Review 保持原位", () => {
+	const pending = { ...USER_REVIEW_LIVE, userTurnKind: "needs_input", taskDescriptionLastUpdatedAt: NOW_MS } as const;
+	const entries = [
+		...["local", "peer~project"].map((workspace) =>
+			inProject(workspace, makeEntry("blocked", { ...pending, startupBlocker: "claude_workspace_trust" })),
+		),
+		inProject("local", makeEntry("normal", pending)),
+		inProject("local", makeEntry("review", { ...pending, userTurnKind: "review" })),
+	];
+	const sections = group("action_grouping", entries);
+	expect(keysOf(sections, "interrupted")).toEqual(["local:blocked", "peer~project:blocked"]);
+	expect(keysOf(sections, "remaining")).toEqual(["local:normal", "local:review"]);
+	expect(keysOf(group("task_stage_grouping", entries), "review")).toHaveLength(4);
+});
 
 function mixedFixture(): CrossProjectTaskSwitcherEntryInProject[] {
 	return [

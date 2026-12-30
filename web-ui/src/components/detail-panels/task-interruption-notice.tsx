@@ -1,5 +1,6 @@
 import * as Popover from "@radix-ui/react-popover";
 import {
+	isAwaitingWorkspaceTrust,
 	isCrossProjectTaskSwitcherEntryIdleReclaimed,
 	isCrossProjectTaskSwitcherEntryInterruptedMidWork,
 	isCrossProjectTaskSwitcherEntryReclamationFailed,
@@ -40,6 +41,7 @@ export type TaskInterruptionNoticeSource = { workspaceId: string; entry: NoticeE
 
 export function hasTaskInterruptionNotice(entry: NoticeEntry) {
 	return (
+		isAwaitingWorkspaceTrust(entry) ||
 		isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry) ||
 		isCrossProjectTaskSwitcherEntryIdleReclaimed(entry) ||
 		isCrossProjectTaskSwitcherEntryReclamationFailed(entry)
@@ -62,12 +64,21 @@ export function resolveTaskCardInterruptionNotice(
 	)
 		return null;
 	const facets = resolveSessionFacets(summary);
-	const unclaimed = noLiveSummary && facets.turnOwner === "agent";
-	const interruption = unclaimed ? unclaimedAgentTurnInterruption(summary) : resolveTaskInterruption(summary);
-	if (!interruption) return null;
+	const lostTrust = noLiveSummary && summary.startupBlocker === "claude_workspace_trust" && facets.liveness === "live";
+	const unclaimed = noLiveSummary && (facets.turnOwner === "agent" || lostTrust);
+	const displayFacets = unclaimed
+		? ({ turnOwner: "user", liveness: "interrupted", userTurnKind: "interrupted" } as const)
+		: facets;
+	const interruption = lostTrust
+		? resolveTaskInterruption({ ...summary, ...displayFacets })
+		: unclaimed
+			? unclaimedAgentTurnInterruption(summary)
+			: resolveTaskInterruption(summary);
+	if (!interruption && !summary.startupBlocker) return null;
 	const entry: NoticeEntry = {
-		...(unclaimed ? ({ turnOwner: "user", liveness: "interrupted", userTurnKind: "interrupted" } as const) : facets),
+		...displayFacets,
 		taskId: card.id,
+		startupBlocker: summary.startupBlocker,
 		createdAt: card.createdAt,
 		agentId: summary.agentId ?? card.agentId ?? null,
 		columnId,
@@ -81,6 +92,9 @@ export function resolveTaskCardInterruptionNotice(
 }
 
 function describeNotice(entry: NoticeEntry) {
+	if (entry.startupBlocker === "claude_workspace_trust") {
+		return { label: "目录信任未完成，Claude 已退出", shortLabel: "目录信任未完成" };
+	}
 	if (entry.interruption) return { label: entry.interruption.label, shortLabel: entry.interruption.label };
 	// 旧端只提供回合分类，有些还提供 harness 失败类型。没有同一轮的标识就不查原文。
 	if (entry.userTurnKind === "error" && entry.agentTurnFailureType === "rate_limit")
@@ -446,6 +460,13 @@ function InterruptionButton({
 export function TaskInterruptionNotice({ entryInProject }: { entryInProject: TaskInterruptionNoticeSource }) {
 	const { workspaceId, entry } = entryInProject;
 	if (!hasTaskInterruptionNotice(entry)) return null;
+	if (isAwaitingWorkspaceTrust(entry)) {
+		return (
+			<span className="text-status-orange text-xs" title="打开任务终端，确认是否信任该目录">
+				等待目录信任确认
+			</span>
+		);
+	}
 	// 摘要换代时卸载旧浮层、终止读取，避免把前一轮原文贴到新卡上。
 	const identity = JSON.stringify([
 		workspaceId,

@@ -181,6 +181,9 @@ export function resolveTaskInterruption(summary: RuntimeTaskSessionSummary): Run
 	});
 	const report = summary.agentTurnFailureReportedByHarness;
 	const current = currentTaskInterruptionEvidence(summary);
+	if (summary.startupBlocker === "claude_workspace_trust" && facets.userTurnKind === "interrupted") {
+		return { ...make("startup_exit", current?.observedAtMs ?? null), label: "目录信任未完成" };
+	}
 	if (
 		failedRecovery &&
 		(!current || ["system_stopped", "interrupted", "process_exit"].includes(current.kind)) &&
