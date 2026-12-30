@@ -839,7 +839,11 @@ describe.sequential("本人操作的所属实例", () => {
 	);
 });
 
-async function boundQuestion(register: RegisterIsolatedWorkspace, enqueue?: ReplyEnqueue) {
+async function boundQuestion(
+	register: RegisterIsolatedWorkspace,
+	enqueue?: ReplyEnqueue,
+	purpose: "preference" | "authorization" = "preference",
+) {
 	const { workspaceId, path } = await register("gallery");
 	const scope = { workspaceId, workspacePath: path };
 	const taskId = "album",
@@ -908,7 +912,7 @@ async function boundQuestion(register: RegisterIsolatedWorkspace, enqueue?: Repl
 	const file = taskAskFileSchema.parse({
 		requestId: "paper",
 		question: "图录内页选哪种纸？",
-		purpose: "preference",
+		purpose,
 		options: [
 			{ optionId: "a", label: "哑光" },
 			{ optionId: "b", label: "亮光" },
@@ -928,7 +932,7 @@ async function boundQuestion(register: RegisterIsolatedWorkspace, enqueue?: Repl
 	const service = createCockpitService(() => collectItems(() => [live]), undefined, {}, undefined, enqueue);
 	const { client } = browser(service);
 	const item = await client.getItem({ itemId: initial.itemId });
-	if (!item?.questionId) throw new Error("应当有普通题");
+	if (!item?.questionId) throw new Error("应当有已登记的提问");
 	const target = {
 		itemId: item.itemId,
 		occurrenceId: item.occurrenceId,
@@ -947,15 +951,23 @@ async function boundQuestion(register: RegisterIsolatedWorkspace, enqueue?: Repl
 }
 
 describe.sequential("驾驶舱提问与反馈", () => {
-	it("核验同一会话本人聊天原话，撤下仅改变题目，原件失效不泄露，重开后不能被旧请求撤下", async () =>
+	it.each(["preference", "authorization"] as const)("%s 凭聊天原话撤下不构成授权", async (purpose) =>
 		withIsolatedWorkspaceHome(async (register) => {
 			const root = join(homedir(), "intent");
 			vi.stubEnv("KANBAN_USER_INTENT_RECORDS_STORAGE_ROOT", root);
 			const storage = createRecordsStorage(root);
 			const enqueue = vi.fn<ReplyEnqueue>(async () => true);
-			const { file, scope, actor, item, service, client, target, action } = await boundQuestion(register, enqueue);
+			const { file, scope, actor, item, service, client, target, action } = await boundQuestion(
+				register,
+				enqueue,
+				purpose,
+			);
 			try {
 				await ensureRecordsRoot(storage);
+				const protectedQuestion = await taskQuestion(scope, actor, { ask: { ...file, requestId: "draft" } });
+				service.invalidate();
+				const filling = await client.getItem({ itemId: protectedQuestion.itemId });
+				if (!filling?.questionId) throw new Error("缺少填写中的题");
 				const text = "用哑光纸打样";
 				const task = {
 					workspaceId: scope.workspaceId,
@@ -963,6 +975,8 @@ describe.sequential("驾驶舱提问与反馈", () => {
 					taskCreatedAt: 10,
 					conversationSessionId: "album",
 				};
+				// 把原话放在两次提问之后，不依赖文件读写刚好跨过一毫秒。
+				vi.useFakeTimers({ toFake: ["Date"], now: Math.max(item.askedAt ?? 0, filling.askedAt ?? 0) + 1 });
 				const now = new Date().toISOString();
 				function message(edit: Partial<UtteranceRecord>): UtteranceRecord {
 					const key = {
@@ -1009,12 +1023,41 @@ describe.sequential("驾驶舱提问与反馈", () => {
 				await appendUtterances(storage, [...invalid, original]);
 				// 旧版不认识的浏览器证据不参与同会话的聊天原话核验。
 				await writeFile(recordsPaths.browserSubmissions(root), '{"v":999}\n');
-				const withdraw = (utteranceId: string) =>
+				const withdraw = (utteranceId: string, requestId = file.requestId) =>
 					taskQuestion(scope, actor, {
-						withdraw: file.requestId,
+						withdraw: requestId,
 						withdrawal: { reason: "answered_in_chat", utteranceId },
 					});
 				for (const u of invalid) await expect(withdraw(u.utteranceId)).rejects.toThrow("无法核验");
+				expect(filling.capabilities).toContain("protectEdit");
+				const edit = {
+					itemId: filling.itemId,
+					occurrenceId: filling.occurrenceId,
+					revision: filling.revision,
+					questionId: filling.questionId,
+				};
+				expect(
+					await client.saveDraft({
+						...edit,
+						editing: true,
+						answerDraftEditVersion: 0,
+						orderedQuestionAnswers: [],
+					}),
+				).toBe(true);
+				await expect(withdraw(original.utteranceId, "draft")).rejects.toThrow("正在填写");
+				vi.setSystemTime(Date.now() + 61000);
+				const note = { ...edit, returnNote: "请补充尺寸", answerDraftEditVersion: 1, orderedQuestionAnswers: [] };
+				expect(await client.saveDraft(note)).toBe(true);
+				await expect(withdraw(original.utteranceId, "draft")).rejects.toThrow("草稿");
+				expect((await client.getItem(edit))?.draft?.returnNote?.text).toBe(note.returnNote);
+				expect(await client.saveDraft({ ...note, returnNote: "", answerDraftEditVersion: 2 })).toBe(true);
+				const answers = [{ decisionQuestionId: "draft", selectedOptionIds: [], freeformText: "等样张送到" }];
+				expect(
+					await client.saveDraft({ ...edit, answerDraftEditVersion: 1, orderedQuestionAnswers: answers }),
+				).toBe(true);
+				await expect(withdraw(original.utteranceId, "draft")).rejects.toThrow("草稿");
+				expect((await client.getItem(edit))?.draft?.orderedQuestionAnswers).toEqual(answers);
+				if (purpose === "authorization") expect(item.capabilities).not.toContain("noOpinion");
 				const result = await withdraw(original.messageId);
 				expect(result).toMatchObject({
 					outcome: "withdrawn",
@@ -1029,6 +1072,7 @@ describe.sequential("驾驶舱提问与反馈", () => {
 				expect(handled).toMatchObject({
 					section: "handled",
 					sourceStatus: "已在聊天里回答",
+					handling: "提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定或授权。",
 					waitingOn: null,
 					deliveryOutcome: "not_applicable",
 				});
@@ -1071,25 +1115,34 @@ describe.sequential("驾驶舱提问与反馈", () => {
 				expect(restored?.section).toBe("pending");
 				expect(restored?.evidence.some((e) => e.partId === "reopened")).toBe(true);
 				expect((await taskQuestion(scope, actor, { result: file.requestId })).outcome).toBe("pending");
+				await expect(withdraw(original.utteranceId)).rejects.toThrow("重新打开");
 				await expect(
 					taskQuestion(scope, actor, {
 						withdraw: file.requestId,
 						withdrawal: { reason: "obsolete", note: "过期" },
 					}),
 				).rejects.toThrow("重新打开");
-				await client.handleItem({
+				const delegate = client.handleItem({
 					...action,
 					kind: "noOpinion",
 					requestId: randomUUID(),
 					expectedHandlingVersion: receipt.handlingVersion,
 				});
-				expect(enqueue).toHaveBeenCalledOnce();
+				if (purpose === "authorization") {
+					await expect(delegate).rejects.toThrow();
+					expect(enqueue).not.toHaveBeenCalled();
+				} else {
+					await delegate;
+					expect(enqueue).toHaveBeenCalledOnce();
+				}
 			} finally {
+				vi.useRealTimers();
 				service.dispose();
 				vi.unstubAllEnvs();
 			}
-		}));
-	it("撤下只接受有原因的本会话普通题，拒绝授权题、其他会话与填写中的题", async () =>
+		}),
+	);
+	it("失效撤下拒绝许可题、其他会话与填写中的题", async () =>
 		withIsolatedWorkspaceHome(async (register) => {
 			const { scope, actor, service, file, client, target, live } = await boundQuestion(register);
 			const withdrawal = { reason: "obsolete" as const, note: "样书不再需要" };
@@ -1106,7 +1159,9 @@ describe.sequential("驾驶舱提问与反馈", () => {
 					taskQuestion(scope, { ...actor, actorKanbanTaskConversationSessionId: "another" }, input, live),
 				).rejects.toThrow();
 				await taskQuestion(scope, actor, { ask: { ...file, requestId: "gate", purpose: "authorization" } });
-				await expect(taskQuestion(scope, actor, { withdraw: "gate", withdrawal })).rejects.toThrow("本人许可");
+				await expect(taskQuestion(scope, actor, { withdraw: "gate", withdrawal })).rejects.toThrow(
+					"许可题只能凭本人聊天原话撤下",
+				);
 				await expect(taskQuestion(scope, actor, { withdraw: "native", withdrawal })).rejects.toThrow();
 				const read = vi.fn(async () => ({ items: [], sources: [] }));
 				const isolated = createCockpitService(read);

@@ -598,7 +598,7 @@ export function createCockpitService(
 						i.source === "ask" &&
 						i.evidence.some((p) => p.partId === input.partId),
 				);
-				// 登记材料的部件号都是摘要。「chat-answer」只属于普通提问。
+				// 登记材料的部件号都是摘要。「chat-answer」只属于 task ask 登记的提问。
 				return item ? readChatOriginal(item) : ({ kind: "unavailable", reason: "expired" } as const);
 			}
 			return readOriginal(input, providers);

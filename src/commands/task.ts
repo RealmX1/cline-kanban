@@ -3327,11 +3327,13 @@ export function registerTaskCommand(program: Command): void {
 	registerTaskVisualizationCommand(task);
 	task
 		.command("ask")
-		.description("从本卡当前会话向驾驶舱提问、查处理结果或撤下自己的普通问题。")
+		.description(
+			"从本卡当前会话向驾驶舱提问、查处理结果或撤下自己通过 task ask 登记的问题。原生权限弹窗和 Plan 确认不能通过此入口处理。",
+		)
 		.option("--file <path>", "结构化问题 JSON（requestId、question、options，可带 dimensions 与 recommendation）")
 		.option("--result <requestId>", "只查本会话已登记原题的处理结果")
-		.option("--withdraw <requestId>", "撤下本会话的未答题，不代表用户选择或授权")
-		.option("--reason <reason>", "answered_in_chat（须附 --utterance-id）或 obsolete（须附 --note）")
+		.option("--withdraw <requestId>", "撤下本会话的未答题，许可题只能凭本人聊天原话撤下。撤下不代表用户选择或授权")
+		.option("--reason <reason>", "answered_in_chat（须附 --utterance-id）或 obsolete（仅限非许可题，须附 --note）")
 		.option("--utterance-id <id>", "提问后同会话的本人聊天原话编号")
 		.option("--note <text>", "说明为何已无需提问")
 		.action(

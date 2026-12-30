@@ -133,12 +133,7 @@ export function questionItem(body: Body, instanceId: string | null, now: number)
 				recommendation,
 			},
 		],
-		capabilities: [
-			"answer",
-			"returnQuestion",
-			...(q.purpose !== "authorization" ? ["protectEdit"] : []),
-			...(canDelegate(q) ? ["noOpinion"] : []),
-		],
+		capabilities: ["answer", "returnQuestion", "protectEdit", ...(canDelegate(q) ? ["noOpinion"] : [])],
 		evidence: [{ partId: "asked", label: "提问时间", text: new Date(askedAt).toISOString() }],
 	};
 }
@@ -177,7 +172,7 @@ export function readQuestions(workspace: string, instanceId: string | null, now:
 					item.sourceStatus = detail.reason === "answered_in_chat" ? "已在聊天里回答" : "提问方已撤下";
 					item.handling =
 						detail.reason === "answered_in_chat"
-							? "提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定。"
+							? "提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定或授权。"
 							: `提问方说明 · ${detail.note}`;
 					item.evidence.push({ partId: "withdrawal", label: "撤下时间", text: new Date(at).toISOString() });
 					if (detail.reason === "answered_in_chat")
@@ -249,7 +244,7 @@ export async function withPendingQuestionWrite<T>(itemId: string, run: () => Pro
 }
 export function protectQuestionEdit(input: CockpitTarget) {
 	const q = questionRecord(input.itemId);
-	if (!q || q.supersededBy || q.withdrawal || q.reopened || q.file.purpose === "authorization") return false;
+	if (!q || q.supersededBy || q.withdrawal || q.reopened) return false;
 	const item = questionItem(q, null, 0);
 	if (
 		input.occurrenceId !== item.occurrenceId ||
@@ -359,6 +354,14 @@ export async function verifyQuestionOwner(
 	return s;
 }
 
+function checkWithdrawalReason(file: TaskAskFile, detail: Withdrawal["detail"]) {
+	if (file.purpose === "authorization" && detail.reason !== "answered_in_chat")
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: "许可题只能凭本人聊天原话撤下，请使用 answered_in_chat 并附原话编号，不能按 obsolete 撤下。",
+		});
+}
+
 function withdrawQuestion(itemId: string, withdrawal: Withdrawal) {
 	// 与保存草稿、答题、重开共用记录锁。未确认的提交也占位，不能因投递尚未完成而覆盖。
 	if (writing.has(editKey(itemId)) || (editingUntil.get(editKey(itemId)) ?? 0) > Date.now())
@@ -415,9 +418,8 @@ export async function taskQuestion(
 		const q = questionRecord(itemId);
 		if (!q || q.supersededBy || !isDeepStrictEqual(owner, q.owner)) unavailable();
 		if (q.reopened) throw new TRPCError({ code: "CONFLICT", message: "用户已重新打开，不能再次撤下。" });
-		if (q.file.purpose === "authorization")
-			throw new TRPCError({ code: "FORBIDDEN", message: "须本人许可的问题不能由提问方撤下。" });
 		const detail = input.withdrawal;
+		checkWithdrawalReason(q.file, detail);
 		if (!scanOutboundWorkingAgentPromptForQuotaLeakage(JSON.stringify(detail)).allowed)
 			throw new TRPCError({ code: "BAD_REQUEST", message: "撤下原因包含不能提交的内容。" });
 		withdrawal = { version: randomUUID(), at: Date.now(), agent: s.agentId, detail };
@@ -448,8 +450,8 @@ export async function taskQuestion(
 		if (!previous && !file) unavailable();
 		const body = previous ?? bodySchema.parse({ owner, file, askedAt: Date.now() });
 		if (withdrawal) {
-			if (!previous || previous.reopened || previous.supersededBy || previous.file.purpose === "authorization")
-				unavailable();
+			if (!previous || previous.reopened || previous.supersededBy) unavailable();
+			checkWithdrawalReason(previous.file, withdrawal.detail);
 			if (previous.withdrawal) {
 				if (!isDeepStrictEqual(previous.withdrawal.detail, withdrawal.detail)) unavailable();
 			} else withdrawQuestion(itemId, withdrawal);

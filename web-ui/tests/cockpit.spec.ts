@@ -76,7 +76,7 @@ async function isolated(
 						waitingOn: withdrawn ? null : "你",
 						handlingVersion: withdrawn ? "withdrawal" : id,
 						sourceStatus: withdrawn ? "已在聊天里回答" : "等待回答",
-						handling: withdrawn ? "提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定。" : null,
+						handling: withdrawn ? "提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定或授权。" : null,
 						evidence: [
 							{ partId: "asked", label: "提问时间", text: "2026-01-10T08:00:00.000Z" },
 							...(withdrawn
@@ -1317,6 +1317,9 @@ test("聊天答复撤下后只显示原话，用户可以重新打开", async ({
 	await page.reload();
 	await expect(page.getByRole("button", { name: /已处理/ }).first()).toHaveAttribute("aria-expanded", "true");
 	await expect(page.getByText("已在聊天里回答", { exact: true })).toBeVisible();
+	await expect(
+		page.getByText("提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定或授权。", { exact: true }),
+	).toBeVisible();
 	await expect(option).toHaveCount(0);
 	await expect(page.getByRole("button", { name: "提交回答" })).toHaveCount(0);
 	expect(calls).not.toContain("cockpit.getEvidence");
