@@ -9,6 +9,7 @@ import { afterEach, beforeEach, expect, it, type TestContext, vi } from "vitest"
 import {
 	appendRecordLines,
 	isLockHolderProcessReplaced,
+	isRecordsLockActive,
 	readJsonFileIfPresent,
 	readRecordLines,
 	withRecordsFileLock,
@@ -20,12 +21,13 @@ import {
 } from "../../integration/runtime-integration-test-spawned-child-process-lifecycle";
 
 // 只换掉 execFile（存储模块用它起 ps），其余照旧：本文件自己起子进程用的 spawn 不受影响。
-const processStatusCommand = vi.hoisted(() => ({ throwsSynchronously: false }));
+const processStatusCommand = vi.hoisted(() => ({ throwsSynchronously: false, calls: 0 }));
 vi.mock("node:child_process", async (importOriginal) => {
 	const actual = await importOriginal<typeof ChildProcessModule>();
 	return {
 		...actual,
 		execFile: (...argumentsList: unknown[]) => {
+			if (argumentsList[0] === "ps") processStatusCommand.calls++;
 			if (processStatusCommand.throwsSynchronously)
 				throw Object.assign(new Error("spawn EPERM"), { code: "EPERM", syscall: "spawn" });
 			return Reflect.apply(actual.execFile, undefined, argumentsList);
@@ -40,6 +42,7 @@ const ownProcessStartedAt = Math.round(performance.timeOrigin);
 
 let directory = "";
 beforeEach(async () => {
+	processStatusCommand.calls = 0;
 	directory = await mkdtemp(join(tmpdir(), "user-intent-storage-concurrency-"));
 });
 afterEach(async () => {
@@ -213,6 +216,28 @@ for (let round = 0; round < ${roundCount}; round += 1) {
 	await writeFile(startSignalPath, "");
 	for (const script of scripts) await waitForScriptExit(testContext, script);
 	await expectEveryAppendedBatchIntact(target, writerCount, roundCount);
+});
+
+it("快照锁只对精确匹配的本进程身份省去 ps，PID 相同但启动时间不同仍核对", async () => {
+	const snapshot = join(directory, ".snapshot");
+	await withRecordsFileLock(snapshot, async () => {
+		expect(await isRecordsLockActive(snapshot)).toBe(true);
+	});
+	await Promise.all(
+		Array.from({ length: 8 }, (_, writer) => appendRecordLines(join(directory, "writes.jsonl"), [{ writer }])),
+	);
+	expect(processStatusCommand.calls).toBe(0);
+	await writeFile(
+		`${snapshot}.lock`,
+		JSON.stringify({
+			pid: process.pid,
+			processStartedAt: 1,
+			acquiredAt: Date.now(),
+			token: randomUUID(),
+		}),
+	);
+	await isRecordsLockActive(snapshot);
+	expect(processStatusCommand.calls).toBe(1);
 });
 
 it("起不了 ps（沙箱里同步抛 spawn EPERM）：不抛错，按查不到处理，退回按时间判断", async () => {
