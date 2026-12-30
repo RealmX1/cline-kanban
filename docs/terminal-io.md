@@ -150,6 +150,11 @@ Kanban 的 PTY 是一个全新的终端（前端 xterm.js），不是宿主 tmux
 当前光标位置与 dim 占位文本判空；读不全保持未知，不从自动折行的屏幕拼出“无损草稿”，也不借用 Claude 的
 Ctrl+S 暂存语义。连续可信空框读数可以解除删除至空后残留的输入侧争用闩。
 
+Claude 的同一对账不要求人离开终端：最后一次按键已停稳 3 秒、其后终端有过重绘，且连续三拍读到空框（或已确证的淡色
+占位提示）就解除闩。焦点、鼠标移动和滚轮上报也走 `writeInput`，但不算按键。Claude 2.1.358 隔离实测：退格、Ctrl+U、
+双 Esc 删空后都读作空框，正文、换行和单独的空格都不会；在空框按 `?` 打开快捷键面板也会让闩置位。争用超时日志带
+`composer=` 读屏分类（不含正文），用来区分真草稿和闩未复位。
+
 真实隔离回归见 `test/integration/codex-native-prompt-delivery-preserves-composer.integration.test.ts`：本地模拟
 模型、受管 Codex、长草稿、手动 Ctrl+G、Plan 模式、`UserPromptSubmit`、用户提问与权限确认在同一次闭环中验证。
 原生 CLI 实验通过 `KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY` 显式启用。

@@ -735,6 +735,19 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 		expect(controller.releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure).toHaveBeenCalledWith("q1");
 	});
 
+	it("会话没有阻塞但本轮已投递过一条时，说明在等下一轮和着急怎么办", () => {
+		render(
+			createControllerDouble([
+				projection("q1", {
+					dispatchBlockReason: null,
+					waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true,
+				}),
+			]),
+		);
+		expect(container.textContent).toContain("要等 agent 再完成一轮后发送");
+		expect(container.textContent).toContain("直接给 agent 发一条消息");
+	});
+
 	it("终态条目归到 Recent，失败的给 Requeue 并显示失败说明", () => {
 		const controller = createControllerDouble([
 			projection("q1"),

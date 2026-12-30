@@ -205,6 +205,18 @@ export function describeAgentTurnFailureDeliveryHold(
 		: "agent 因登录或账单错误停下，现在发会再次失败。处理好并继续对话后自动发送，最多扣 5.5 小时。";
 }
 
+/** 会话没有阻塞、但本轮已交出过一条时说明为什么还在等、着急怎么办；不适用返回 null。 */
+export function describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt(
+	projection: Pick<
+		RuntimeQueuedTaskPromptDeliveryProjection,
+		"waitsForNextAgentTurnAfterEarlierDeliveryAttempt" | "dispatchBlockReason"
+	>,
+): string | null {
+	return projection.waitsForNextAgentTurnAfterEarlierDeliveryAttempt && projection.dispatchBlockReason === null
+		? "本轮已投递过一条消息（无论是否成功），这条要等 agent 再完成一轮后发送。着急的话，直接给 agent 发一条消息即可。"
+		: null;
+}
+
 /** 已交给 transport 的条目不能再撤回一个已经粘进框里的字节——取消按钮要如实说出来。 */
 export function isQueuedTaskPromptDeliveryInFlight(
 	projection: Pick<RuntimeQueuedTaskPromptDeliveryProjection, "deliveryState" | "isReadOnlyHistoricalDelivery">,

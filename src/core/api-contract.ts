@@ -4158,6 +4158,9 @@ export const runtimeQueuedTaskPromptDeliveryProjectionSchema = z.object({
 	// 不为它新增枚举值：来访的旧版实例按严格枚举解析整个项目的队列推流，多一个值会丢掉整条更新，多一个字段则只是看不到。
 	// 只给错误类型，不给最迟放行的时刻：触限时它就是限额的恢复时刻，不能进共享推流。
 	agentTurnFailureDeliveryHold: z.object({ failureType: z.string() }).nullable().optional(),
+	// true = 会话本身没有阻塞，但本轮已经交出过一条（不论送达还是失败），这条要等 agent 再完成一轮。
+	// 此时 dispatchBlockReason 为 null；同样因旧实例的严格枚举而用字段下发，不新增枚举值。
+	waitsForNextAgentTurnAfterEarlierDeliveryAttempt: z.boolean().optional(),
 	// 前端靠它决定要不要播 5s 高亮、要不要发确认 mutation。
 	awaitsHumanReconfirmationAfterRuntimeRestart: z.boolean(),
 	deliveryAttemptCount: z.number().int().nonnegative(),

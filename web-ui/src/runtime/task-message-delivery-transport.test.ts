@@ -52,6 +52,20 @@ describe("投递状态与撤回结果的判定", () => {
 		});
 	});
 
+	it("本轮已投递过一条时说明要等下一轮，不说「即将发出」", async () => {
+		pushed.projections = [
+			{
+				...projection("queued"),
+				dispatchBlockReason: null,
+				waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true,
+			},
+		];
+		expect(await taskMessageDeliveryTransport.readStatus(request, { trustPushedProgress: true })).toMatchObject({
+			status: "in_progress",
+			description: expect.stringContaining("要等 agent 再完成一轮"),
+		});
+	});
+
 	it.each(["无法区分终端界面提示和未发送的草稿，消息没有写入。", undefined])(
 		"争用优先显示回执详情，旧队列用中文兜底（%s）",
 		async (failureNote) => {

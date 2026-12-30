@@ -246,3 +246,27 @@ describe("queued-task-prompt-delivery-projection — 触限、登录与账单错
 		expect(project({ deliveryState: "settled_delivered" })).not.toHaveProperty("agentTurnFailureDeliveryHold");
 	});
 });
+
+describe("queued-task-prompt-delivery-projection — 本轮已交出过一条时的等待说明", () => {
+	const project = (
+		entry: Partial<QueuedTaskPromptDeliveryEntry>,
+		dispatchBlockReason: "agent_still_generating" | null,
+		alreadyHandedOff: boolean,
+	) =>
+		buildRuntimeQueuedTaskPromptDeliveryProjection(makeEntry(entry), {
+			...baseInput,
+			resolveDispatchBlockReasonForQueuedEntry: () => dispatchBlockReason,
+			hasTaskAlreadyHandedOffDeliveryInCurrentAgentTurn: () => alreadyHandedOff,
+		});
+
+	it("只在没有其他阻塞、且条目仍在等发时给出，不新增枚举值", () => {
+		expect(project({}, null, true)).toMatchObject({
+			dispatchBlockReason: null,
+			waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true,
+		});
+		const key = "waitsForNextAgentTurnAfterEarlierDeliveryAttempt";
+		expect(project({}, null, false)).not.toHaveProperty(key);
+		expect(project({}, "agent_still_generating", true)).not.toHaveProperty(key);
+		expect(project({ deliveryState: "settled_failed" }, null, true)).not.toHaveProperty(key);
+	});
+});

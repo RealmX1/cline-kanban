@@ -525,13 +525,13 @@ describe("terminal-input-box-occupancy · 输入侧闩的自愈", () => {
 		observation: {
 			screenReadingLocatedInputBox?: boolean;
 			screenReadingSaysInputBoxIsEmpty?: boolean;
-			humanIsAbsentFromThisTerminal?: boolean;
+			screenReadingReflectsLatestHumanInput?: boolean;
 		} = {},
 	): boolean {
 		return reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReading(state, {
 			screenReadingLocatedInputBox: observation.screenReadingLocatedInputBox ?? true,
 			screenReadingSaysInputBoxIsEmpty: observation.screenReadingSaysInputBoxIsEmpty ?? true,
-			humanIsAbsentFromThisTerminal: observation.humanIsAbsentFromThisTerminal ?? true,
+			screenReadingReflectsLatestHumanInput: observation.screenReadingReflectsLatestHumanInput ?? true,
 		});
 	}
 
@@ -574,12 +574,12 @@ describe("terminal-input-box-occupancy · 输入侧闩的自愈", () => {
 		expect(state.hasUncommittedInputFromInputSideByteTracking).toBe(true);
 	});
 
-	// 人正坐在终端前时，这一帧读到空框也可能只是他刚删完还没接着打。
-	it("人在场 → 不复位", () => {
+	// 刚按下的键可能还没画出来，这时的空框读数不能作证。
+	it("读数还没反映最后一次按键 → 不复位", () => {
 		const state = createTerminalInputBoxOccupancyTrackerState();
 		feed(state, "半句话");
 		for (let tick = 0; tick < 10; tick += 1) {
-			expect(reconcile(state, { humanIsAbsentFromThisTerminal: false })).toBe(false);
+			expect(reconcile(state, { screenReadingReflectsLatestHumanInput: false })).toBe(false);
 		}
 		expect(state.hasUncommittedInputFromInputSideByteTracking).toBe(true);
 	});
@@ -593,6 +593,35 @@ describe("terminal-input-box-occupancy · 输入侧闩的自愈", () => {
 		expect(reconcile(state)).toBe(false);
 		expect(reconcile(state)).toBe(false);
 		expect(reconcile(state)).toBe(true);
+	});
+
+	it("两拍之间又来了按键 → 之前攒的空框读数作废，重新攒满 3 拍", () => {
+		const state = createTerminalInputBoxOccupancyTrackerState();
+		feed(state, "半句话");
+		expect(reconcile(state)).toBe(false);
+		expect(reconcile(state)).toBe(false);
+		feed(state, BACKSPACE, 5_000);
+		expect(state.lastInputThatMayChangeInputBoxAtEpochMs).toBe(5_000);
+		expect(reconcile(state)).toBe(false);
+		expect(reconcile(state)).toBe(false);
+		expect(reconcile(state)).toBe(true);
+	});
+
+	it.each([
+		["焦点进出", "\u001b[O\u001b[I", true],
+		["鼠标移动", "\u001b[<35;20;10M", true],
+		["滚轮", "\u001b[<64;20;10M\u001b[<65;20;10M", true],
+		["鼠标点击", "\u001b[<0;20;10M", false],
+		["方向键", "\u001b[A", false],
+		["鼠标移动夹着正文", "\u001b[<35;20;10Ma", false],
+	])("%s 是否算作改不了输入框的上报", (_label, bytes, isViewportOnly) => {
+		const state = createTerminalInputBoxOccupancyTrackerState();
+		feed(state, "半句话", 1_000);
+		reconcile(state);
+		reconcile(state);
+		feed(state, bytes, 9_000);
+		expect(state.lastInputThatMayChangeInputBoxAtEpochMs).toBe(isViewportOnly ? 1_000 : 9_000);
+		expect(reconcile(state)).toBe(isViewportOnly);
 	});
 
 	// hasEverObserved 衡量的是「输入侧这只眼睛接没接上人」，与「框里此刻有什么」正交，自愈不该动它。

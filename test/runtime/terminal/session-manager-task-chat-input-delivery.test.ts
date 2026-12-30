@@ -2320,6 +2320,86 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		expect(write).toHaveBeenCalled();
 	});
 
+	// 2026-12-30，5194b：人删空输入框后仍停在终端前（鼠标划过也算在场），旧判据要等 5 分钟才肯对账，
+	// 而一条投递约 75 秒就到期，于是空框被报成「有尚未提交的输入」。按键与重绘都走真实入口。
+	describe("人仍在终端前时的空框对账", () => {
+		const taskId = "task-human-present-after-erasing";
+		function setUp() {
+			const manager = new TerminalSessionManager();
+			const { write, entry } = installFakeClaudeEntry(manager, taskId, {
+				mirrorSnapshot: CLAUDE_READY_PROMPT,
+				state: "awaiting_review",
+				reviewReason: "hook",
+			});
+			const screen = toScreenSnapshot(CLAUDE_READY_PROMPT);
+			entry.terminalStateMirror.getScreenSnapshot = async () => screen;
+			const outcomes: { status: string; reason: string | null; failureNote?: string }[] = [];
+			return {
+				entry,
+				screen,
+				outcomes,
+				type: (text: string) => manager.writeInput(taskId, Buffer.from(text, "utf8")),
+				repaint: () => {
+					entry.summary.lastOutputAt = Date.now();
+				},
+				submit: () =>
+					manager.submitTaskChatInputWhenReady(taskId, "反馈", {
+						deferWhileUserTurn: true,
+						onDeliveryOutcome: (outcome) => outcomes.push(outcome),
+					}),
+				programmaticWrites: () => write.mock.calls.filter(([data]) => String(data).includes("SUBMIT[")).length,
+			};
+		}
+
+		it.each(["empty", "placeholder"])("删空且已重绘（%s）→ 约 10 秒内只投递一次，鼠标划过不影响", async (shown) => {
+			const subject = setUp();
+			subject.type("半句话");
+			subject.type("\u007f\u007f\u007f");
+			await vi.advanceTimersByTimeAsync(100);
+			subject.repaint();
+			if (shown === "placeholder") {
+				subject.screen.lines[1].text = `❯\u00a0建议 ABC${" ".repeat(70)}`;
+				subject.screen.lines[1].dimmedTextColumnRanges = [[2, 10]];
+			}
+			subject.submit();
+			for (let elapsed = 0; elapsed < 10_000; elapsed += 500) {
+				subject.type("\u001b[<35;20;10M");
+				await vi.advanceTimersByTimeAsync(500);
+			}
+			expect(subject.programmaticWrites()).toBe(1);
+			await vi.advanceTimersByTimeAsync(DEADLINE_PLUS_MAX_YIELD_MS);
+			expect(subject.programmaticWrites()).toBe(1);
+			expect(subject.outcomes.map((outcome) => outcome.reason)).not.toContain("human_terminal_contention_timeout");
+		});
+
+		it.each(["真草稿仍在框里", "按键后没有重绘", "人持续按键", "只有空格"])(
+			"%s → 不写入，按未写入失败",
+			async (scenario) => {
+				const subject = setUp();
+				subject.type(scenario === "只有空格" ? "  " : "半句话");
+				await vi.advanceTimersByTimeAsync(100);
+				if (scenario !== "按键后没有重绘") subject.repaint();
+				if (scenario === "真草稿仍在框里") subject.screen.lines[1].text = "❯\u00a0半句话".padEnd(80);
+				subject.submit();
+				for (let elapsed = 0; elapsed < DEADLINE_PLUS_MAX_YIELD_MS + RECHECK_MS * 2; elapsed += 1_000) {
+					if (scenario === "人持续按键") {
+						subject.type("字\u007f");
+						subject.repaint();
+					}
+					await vi.advanceTimersByTimeAsync(1_000);
+				}
+				expect(subject.programmaticWrites()).toBe(0);
+				expect(subject.outcomes).toEqual([
+					expect.objectContaining({
+						status: "delivery_failed",
+						reason: "human_terminal_contention_timeout",
+						failureNote: expect.stringContaining("尚未提交的输入"),
+					}),
+				]);
+			},
+		);
+	});
+
 	// 反面钉子：读屏归一化后 trim 为空 ≠ 框里没内容。用户只敲了几个空格（或只按了几下 Shift+Enter）
 	// 时输入侧闩说的是**对的**——框里确实有他未提交的组合。此时若按 trim 判空复位，程序化投递会把
 	// paste 接在那段空白后面一并提交，等于替他发出了一条他没写完的消息。

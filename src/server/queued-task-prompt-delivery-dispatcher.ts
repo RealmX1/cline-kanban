@@ -658,6 +658,9 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			? "session_report_execution_qualification_pending"
 			: null);
 
+	const hasHandedOffDeliveryInTurn = (workspaceId: string, taskId: string, turnKey: string | null): boolean =>
+		turnKey !== null && handedOffAtTurnKeyByTaskKey.get(buildTaskKey(workspaceId, taskId)) === turnKey;
+
 	const expireWaitingEntries = (workspaceId: string, nowEpochMs: number) =>
 		settleExpiredQueuedTaskPromptDeliveries({
 			custodianId: custody?.thisRuntimeProcessInstanceId,
@@ -669,7 +672,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				if (reason) return reason;
 				const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 				if (!turnKey) return "no_turn_boundary";
-				return handedOffAtTurnKeyByTaskKey.get(buildTaskKey(workspaceId, entry.taskId)) === turnKey
+				return hasHandedOffDeliveryInTurn(workspaceId, entry.taskId, turnKey)
 					? "already_dispatched_this_turn"
 					: null;
 			},
@@ -705,6 +708,12 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				),
 			resolveAgentTurnFailureDeliveryHoldForQueuedEntry: (entry) =>
 				resolveFailureHoldForEntry(workspaceId, entry, deps.getTaskSessionSummary(workspaceId, entry.taskId)),
+			hasTaskAlreadyHandedOffDeliveryInCurrentAgentTurn: (entry) =>
+				hasHandedOffDeliveryInTurn(
+					workspaceId,
+					entry.taskId,
+					buildAgentResponseGenerationStopEdgeDedupeKey(deps.getTaskSessionSummary(workspaceId, entry.taskId)),
+				),
 			currentPromptLibraryEntryTextSha256ByEntryId: promptLibraryShaByEntryId,
 			nowEpochMs: now(),
 		});
@@ -1188,7 +1197,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 		// 一轮至多交出一次（见文件头）。
-		if (handedOffAtTurnKeyByTaskKey.get(taskKey) === turnKey) {
+		if (hasHandedOffDeliveryInTurn(workspaceId, taskId, turnKey)) {
 			return;
 		}
 		// 锁外的廉价预判：绝大多数触发都会在这里被挡下（agent 还在干活），不值得为它抢文件锁。
