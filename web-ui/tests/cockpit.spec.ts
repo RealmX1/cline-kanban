@@ -41,6 +41,7 @@ async function isolated(
 		superseded = false,
 		snapshot = null,
 		customQuestion,
+		chat,
 		trial,
 	}: {
 		actions?: boolean;
@@ -48,6 +49,7 @@ async function isolated(
 		superseded?: boolean;
 		snapshot?: object | null;
 		customQuestion?: typeof longQuestion;
+		chat?: { withdrawn: boolean; answer: string; editing?: boolean };
 		trial?: object;
 	} = {},
 ) {
@@ -65,6 +67,43 @@ async function isolated(
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		const responses = req.calls.map(({ procedure, input }) => {
 			calls.push(procedure);
+			const withdrawn = chat?.withdrawn;
+			const current = chat
+				? {
+						...questionRow,
+						source: "ask",
+						section: withdrawn ? "handled" : "pending",
+						waitingOn: withdrawn ? null : "你",
+						handlingVersion: withdrawn ? "withdrawal" : id,
+						sourceStatus: withdrawn ? "已在聊天里回答" : "等待回答",
+						handling: withdrawn ? "提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定或授权。" : null,
+						evidence: [
+							{ partId: "asked", label: "提问时间", text: "2026-01-10T08:00:00.000Z" },
+							...(withdrawn
+								? [
+										{ partId: "withdrawal", label: "撤下时间", text: "2026-01-10T08:15:00.000Z" },
+										{
+											partId: "chat-answer",
+											label: "聊天原话",
+											text: "codex:studio#proof-01",
+											originalKind: "text",
+										},
+									]
+								: []),
+						],
+					}
+				: questionRow;
+			if (chat && procedure === "cockpit.devices") return { result: { data: { local: "画室", peers: [] } } };
+			if (chat && procedure === "cockpit.getEvidence")
+				return { result: { data: { kind: "text", text: chat.answer } } };
+			if (chat && procedure === "cockpit.saveDraft" && input.editing) chat.editing = true;
+			if (
+				chat &&
+				procedure === "cockpit.handleItem" &&
+				input.kind === "resume" &&
+				input.expectedHandlingVersion === "withdrawal"
+			)
+				chat.withdrawn = false;
 			if (customQuestion && procedure === "runtime.getTaskConversationHistoryPage")
 				return {
 					result: {
@@ -104,10 +143,12 @@ async function isolated(
 				return {
 					result: {
 						data: {
-							...questionRow,
+							...current,
 							source: "ask",
 							questionId: "question",
-							capabilities: ["answer", "hold", "returnQuestion", "noOpinion"],
+							capabilities: withdrawn
+								? ["resume", "comment"]
+								: ["answer", "hold", "returnQuestion", "noOpinion", ...(chat ? ["protectEdit"] : [])],
 							orderedQuestions: [customQuestion],
 							comments: [],
 							draft: null,
@@ -168,16 +209,16 @@ async function isolated(
 						},
 					},
 				};
-			const section = input.section ?? "pending";
-			const rows = [questionRow, notice].filter((r) => r.section === section);
+			const section = chat && input.around === id ? current.section : (input.section ?? "pending");
+			const rows = [current, notice].filter((r) => r.section === section);
 			const data =
 				procedure === "cockpit.listItems"
 					? {
 							counts: {
-								pending: 1,
+								pending: withdrawn ? 0 : 1,
 								held: 0,
 								notice: 1,
-								handled: 0,
+								handled: withdrawn ? 1 : 0,
 								review: 0,
 								decisions: 0,
 								materials: 0,
@@ -1253,3 +1294,41 @@ for (const width of [390, 1440]) {
 		await expect(trigger.locator("svg")).toHaveAttribute("data-avatar", "orbit");
 	});
 }
+
+test("聊天答复撤下后只显示原话，用户可以重新打开", async ({ page }) => {
+	const chat = { withdrawn: false, answer: "选哑粉纸，展柜里反光少。", editing: false };
+	await page.setViewportSize({ width: 1440, height: 900 });
+	const calls = await isolated(page, {
+		customQuestion: { ...sampleQuestion, questionMarkdown: item.headline },
+		chat,
+		actions: true,
+		trial: { mode: "off", deliveries: [], reports: [] },
+	});
+	const screenshot = async (stage: string) => {
+		if (!process.env.COCKPIT_SCREENSHOTS) return;
+		await page.evaluate(() => document.fonts.ready);
+		await page.screenshot({ path: `${process.env.COCKPIT_SCREENSHOTS}/cockpit-${stage}.png` });
+	};
+	await page.goto(item.href);
+	const option = page.getByRole("radio", { name: "哑粉纸" });
+	await expect(option).toBeVisible();
+	await screenshot("before");
+	chat.withdrawn = true;
+	await page.reload();
+	await expect(page.getByRole("button", { name: /已处理/ }).first()).toHaveAttribute("aria-expanded", "true");
+	await expect(page.getByText("已在聊天里回答", { exact: true })).toBeVisible();
+	await expect(
+		page.getByText("提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定或授权。", { exact: true }),
+	).toBeVisible();
+	await expect(option).toHaveCount(0);
+	await expect(page.getByRole("button", { name: "提交回答" })).toHaveCount(0);
+	expect(calls).not.toContain("cockpit.getEvidence");
+	await page.getByRole("button", { name: "查看原话" }).click();
+	await expect(page.getByText(chat.answer)).toBeVisible();
+	await screenshot("after");
+	await page.getByRole("button", { name: "重新打开" }).click();
+	await expect(option).toBeVisible();
+	await option.focus();
+	await expect.poll(() => chat.editing).toBe(true);
+	expect(calls.filter((c) => c === "cockpit.handleItem")).toHaveLength(1);
+});

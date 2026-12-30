@@ -36,18 +36,24 @@ function initialAnswers(item: CockpitItem): Answer[] {
 }
 // 一个修订只保留一份编辑和一次在途保存。切换表单不会重置未保存状态。
 type Edit = { version: number; answers: Answer[]; status: "dirty" | "saved" | "failed" | "conflict" | "remote" };
-type Group = { latest?: Edit; saving?: Edit; listeners: Set<(edit: Edit) => void>; expiry?: number };
+type Group = { latest?: Edit; saving?: Edit; started?: boolean; listeners: Set<(edit: Edit) => void>; expiry?: number };
 const drafts = new Map<string, Group>();
+type ReturnNote = { text: string; version: number; saved?: boolean; failed?: boolean };
+const returnNotes = new Map<string, ReturnNote>();
 
 export function clearAnswerDrafts() {
 	for (const group of drafts.values()) window.clearTimeout(group.expiry);
 	drafts.clear();
+	returnNotes.clear();
 }
 function unsaved(edit: Edit) {
 	return edit.status !== "saved" && edit.status !== "remote";
 }
 export function hasUnsavedAnswers() {
-	return Array.from(drafts.values()).some((group) => group.latest && unsaved(group.latest));
+	return (
+		Array.from(returnNotes.values()).some((n) => !n.saved) ||
+		Array.from(drafts.values()).some((group) => group.latest && unsaved(group.latest))
+	);
 }
 function expireSaved(key: string, group: Group) {
 	if (group.listeners.size || (group.latest && unsaved(group.latest))) return;
@@ -101,6 +107,7 @@ function Answers({
 	writable.current = !disabled && !refreshing && item.capabilities.includes("answer");
 	const answers = edit?.answers ?? initialAnswers(item);
 	const version = edit?.version ?? 0;
+	const protectEdit = item.capabilities.includes("protectEdit");
 	const remote = item.draft?.answerDraftEditVersion ?? 0;
 	const draftNotice =
 		edit &&
@@ -180,7 +187,12 @@ function Answers({
 				expireSaved(draftKey, group);
 			}
 		};
-		const timer = window.setTimeout(() => void save(), 450);
+		// 首笔不等防抖。后续输入沿用原来的合并保存。
+		const group = drafts.get(draftKey);
+		const immediate = protectEdit && !remote && group && !group.started;
+		if (immediate) group.started = true;
+		const timer = immediate ? undefined : window.setTimeout(() => void save(), 450);
+		if (immediate) void save();
 		const flush = () => {
 			window.clearTimeout(timer);
 			void save(true);
@@ -190,7 +202,7 @@ function Answers({
 			window.removeEventListener("pagehide", flush);
 			flush();
 		};
-	}, [version, disabled, refreshing, draftKey, onChange, item.owner]);
+	}, [version, disabled, refreshing, draftKey, onChange, item.owner, protectEdit, remote]);
 
 	function change(id: string, update: (answer: Answer) => Answer) {
 		const group = drafts.get(draftKey);
@@ -414,12 +426,101 @@ export function CockpitActions({
 		typeof answerRequest.notice !== "string" &&
 		["answer", "returnQuestion", "noOpinion"].includes(answerRequest.notice.kind) &&
 		answerRequest.notice.result !== "cancelled";
+	const key = requestKey(item);
+	const [note, setNote] = useState<ReturnNote>(() => returnNotes.get(key) ?? { text: "", version: 0 });
+	const remoteNote = item.draft?.returnNote;
+	const displayedNote = remoteNote && remoteNote.version > note.version && !note.failed ? remoteNote : note;
+	function editNote(text: string) {
+		const next: ReturnNote = { text, version: Math.max(Date.now(), displayedNote.version + 1) };
+		setNote(next);
+		if (!capabilities.includes("protectEdit")) return;
+		returnNotes.set(key, next);
+		// 切换事项不取消最后一笔，答卷和标注分别保存。成功后只短暂保留等待下一次快照。
+		async function save() {
+			if (returnNotes.get(key) !== next) return;
+			try {
+				const client = await cockpitClient(false, item.owner);
+				if (returnNotes.get(key) !== next) return;
+				const saved = await client.saveDraft.mutate({
+					...answerTarget(item),
+					returnNote: text,
+					answerDraftEditVersion: next.version,
+					orderedQuestionAnswers: [],
+				});
+				if (!saved) throw new Error("标注已有更新");
+				if (returnNotes.get(key) !== next) return;
+				const done = { ...next, saved: true };
+				returnNotes.set(key, done);
+				setNote(done);
+				window.setTimeout(() => {
+					if (returnNotes.get(key) === done) returnNotes.delete(key);
+				}, 10000);
+			} catch (error) {
+				if (returnNotes.get(key) !== next) return;
+				const failed = { ...next, failed: true };
+				returnNotes.set(key, failed);
+				setNote(failed);
+				if (accessLost(error)) await confirmAccess(error, onChange);
+			}
+		}
+		if (!displayedNote.text || !text) void save();
+		else window.setTimeout(() => void save(), 450);
+	}
 	useEffect(() => {
-		if (answered || item.section === "handled") drafts.delete(requestKey(item));
-	}, [answered, item]);
+		if (answered || (item.section === "handled" && !item.capabilities.includes("resume"))) {
+			drafts.delete(key);
+			returnNotes.delete(key);
+			setNote({ text: "", version: 0 });
+		}
+	}, [answered, item, key]);
+	// 只在支持的提问端占位。聚焦、输入法组字和退回标注都早于答卷保存，不能用空答卷覆盖已有草稿。
+	const [answerFocused, setAnswerFocused] = useState(false);
+	const protect =
+		!readonly &&
+		capabilities.includes("protectEdit") &&
+		!item.draft?.orderedQuestionAnswers.length &&
+		!remoteNote?.text;
+	const filling = answerFocused || (!!displayedNote.text && !note.saved);
+	const { itemId, occurrenceId, revision, questionId, owner } = item;
+	useEffect(() => {
+		if (!protect || !filling || !questionId) return;
+		let active = true;
+		async function reserve() {
+			try {
+				const client = await cockpitClient(false, owner);
+				if (active)
+					await client.saveDraft.mutate({
+						itemId,
+						occurrenceId,
+						revision,
+						questionId: questionId ?? undefined,
+						editing: true,
+						answerDraftEditVersion: 0,
+						orderedQuestionAnswers: [],
+					});
+			} catch (error) {
+				if (active && accessLost(error)) await confirmAccess(error, onChange);
+			}
+		}
+		void reserve();
+		const timer = window.setInterval(() => void reserve(), 30000);
+		return () => {
+			active = false;
+			window.clearInterval(timer);
+		};
+	}, [protect, filling, itemId, occurrenceId, revision, questionId, owner, onChange]);
+	const editEvents = protect
+		? {
+				onFocusCapture: (e: React.FocusEvent) =>
+					setAnswerFocused(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement),
+				onBlurCapture: () => setAnswerFocused(false),
+			}
+		: {};
 	const annotation = !compact && capabilities.includes("returnQuestion") && item.questionId && (
 		<QuestionNote
 			item={item}
+			value={displayedNote.text}
+			setValue={editNote}
 			disabled={disabled || refreshing}
 			send={(decisionQuestionId, text) =>
 				void submit({
@@ -506,13 +607,18 @@ export function CockpitActions({
 	);
 	if (channel === "conversation")
 		return (
-			<div className="space-y-2">
+			<div className="space-y-2" {...editEvents}>
 				{answer}
 				{feedback(answerRequest)}
 			</div>
 		);
 	return (
-		<section className="space-y-3">
+		<section className="space-y-3" {...editEvents}>
+			{note.failed && annotation && (
+				<p role="alert" className="text-status-orange">
+					退回标注未保存，请保留本页并核对。
+				</p>
+			)}
 			{held && item.revisitAt !== null && (
 				<p className="font-semibold text-status-orange">
 					{new Date(item.revisitAt).toLocaleString()}（{Intl.DateTimeFormat().resolvedOptions().timeZone}）再看
@@ -526,7 +632,7 @@ export function CockpitActions({
 						disabled={disabled}
 						onClick={() => void submit({ ...body, requestId: crypto.randomUUID(), kind: "resume" })}
 					>
-						现在看
+						{item.section === "handled" ? "重新打开" : "现在看"}
 					</Button>
 				)}
 				{!answer && !answered && later}

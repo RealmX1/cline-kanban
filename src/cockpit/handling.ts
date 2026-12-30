@@ -38,7 +38,15 @@ import {
 	validOptionComments,
 } from "../state/agent-raised-pending-user-decision-store";
 import { identity, nativeItem } from "./projection";
-import { enqueueReply, questionOwner, type ReplyEnqueue, reconcileReplies, saveQuestionDraft } from "./questions";
+import {
+	enqueueReply,
+	protectQuestionEdit,
+	questionOwner,
+	type ReplyEnqueue,
+	reconcileReplies,
+	saveQuestionDraft,
+	withPendingQuestionWrite,
+} from "./questions";
 import { assertRegisteredRevision } from "./registry";
 
 export type AnswerNative = (
@@ -120,7 +128,7 @@ export function applyHandling(item: CockpitItem, records: readonly CockpitEviden
 	if (item.section === "pending" && item.revisitAt !== null) {
 		item.section = "held";
 		item.capabilities = item.capabilities.filter(
-			(c) => c !== "answer" && c !== "hold" && c !== "noOpinion" && c !== "returnQuestion",
+			(c) => c !== "answer" && c !== "hold" && c !== "noOpinion" && c !== "returnQuestion" && c !== "protectEdit",
 		);
 		item.capabilities.push("resume", "reschedule");
 	}
@@ -347,7 +355,11 @@ export function createHandling(
 				channel: action.channel,
 				recordedAt,
 				result: "recorded",
-				seenStatus: item.source === "decision" ? item.sourceStatus : undefined,
+				seenStatus:
+					item.source === "decision" ||
+					(action.kind === "resume" && item.source === "ask" && item.section === "handled")
+						? item.sourceStatus
+						: undefined,
 				deliveryOutcome: action.kind === "answer" ? "pending" : "not_applicable",
 			};
 			const evidence: CockpitEvidence = {
@@ -463,14 +475,25 @@ export function createHandling(
 	async function saveDraft(input: CockpitDraft) {
 		if (!scanOutboundWorkingAgentPromptForQuotaLeakage(JSON.stringify(input)).allowed)
 			throw new TRPCError({ code: "BAD_REQUEST", message: "草稿包含不能在这里保存的信息。" });
+		const note = input.returnNote !== undefined;
+		if (input.editing) {
+			if (note || input.orderedQuestionAnswers.length || !protectQuestionEdit(input)) conflict();
+			return true;
+		}
 		const item = await current(input.itemId);
 		if (
-			!item.capabilities.includes("answer") ||
+			!(note
+				? item.capabilities.includes("protectEdit") && item.capabilities.includes("returnQuestion")
+				: item.capabilities.includes("answer")) ||
 			input.revision !== item.revision ||
 			input.occurrenceId !== item.occurrenceId ||
 			input.questionId !== item.questionId
 		)
 			conflict();
+		if (note) {
+			if (item.source !== "ask" || input.orderedQuestionAnswers.length) conflict();
+			return withRecordLock(async () => saveQuestionDraft(input));
+		}
 		if (item.source === "ask") {
 			const q = item.orderedQuestions[0],
 				a = input.orderedQuestionAnswers[0];
@@ -498,8 +521,15 @@ export function createHandling(
 		return saved?.pendingAnswerDraft?.answerDraftEditVersion === input.answerDraftEditVersion;
 	}
 	return {
-		handleItem,
-		saveDraft,
+		handleItem(...args: Parameters<typeof handleItem>) {
+			const [action] = args;
+			return action.kind === "answer" || action.kind === "returnQuestion" || action.kind === "noOpinion"
+				? withPendingQuestionWrite(action.itemId, () => handleItem(...args))
+				: handleItem(...args);
+		},
+		saveDraft(input: CockpitDraft) {
+			return input.editing ? saveDraft(input) : withPendingQuestionWrite(input.itemId, () => saveDraft(input));
+		},
 		async listRecentHandlingRequests() {
 			await recoverHandlingRecords();
 			const rows = recentReceiptEntries();

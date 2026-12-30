@@ -55,7 +55,9 @@ export function Original({
 				icon={<FileText size={14} />}
 				onClick={() => (preview ? setPreview(undefined) : void open())}
 			>
-				{busy ? "读取中…" : preview ? "收起原件" : "查看原件"}
+				{busy
+					? "读取中…"
+					: `${preview ? "收起" : "查看"}${item.source === "ask" && partId === "chat-answer" ? "原话" : "原件"}`}
 			</Button>
 			{preview?.kind === "unavailable" && (
 				<p role="status" className="text-status-orange">

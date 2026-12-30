@@ -305,12 +305,15 @@ export function QuestionNote({
 	item,
 	disabled,
 	send,
+	value,
+	setValue,
 }: {
 	item: CockpitItem;
 	disabled: boolean;
 	send: (decisionQuestionId: string, text: string) => void;
+	value: string;
+	setValue: (value: string) => void;
 }) {
-	const [value, setValue] = useState("");
 	const [target, setTarget] = useState(item.orderedQuestions[0]?.decisionQuestionId);
 	const composing = useRef(false);
 	const text = value.trim();

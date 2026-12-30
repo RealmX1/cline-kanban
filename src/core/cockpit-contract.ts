@@ -265,6 +265,9 @@ export const cockpitDraftSchema = /* @__PURE__ */ (() =>
 	cockpitTargetSchema
 		.extend({
 			orderedQuestionAnswers: z.array(response).max(100),
+			// 只在服务端声明 protectEdit 能力时使用，不能覆盖其他页面的草稿。
+			editing: z.literal(true).optional(),
+			returnNote: z.string().max(4000).optional(),
 			answerDraftEditVersion: z.number().int().nonnegative(),
 		})
 		.strict())();
