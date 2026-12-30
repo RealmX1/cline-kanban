@@ -204,6 +204,13 @@ async function identifyObservedLockHolder(
 	holder: LockFileHolder,
 	judgement: LockStalenessJudgement,
 ): Promise<LockHolderProcessIdentity> {
+	// tryCreateOwnLockFile 写入的本进程身份可以直接核对。否则每轮换手都会让所有等待者各起一次 ps。
+	if (
+		judgement.readProcessStartedAt === readProcessStartedAt &&
+		holder.pid === process.pid &&
+		holder.processStartedAt === Math.round(performance.timeOrigin)
+	)
+		return "same_process";
 	const judged = judgement.identitiesByLockContent.get(observed.raw);
 	if (judged !== undefined) {
 		const expiresAfterMs = judgement.staleAfterMs / LOCK_HOLDER_IDENTITY_JUDGEMENTS_PER_STALE_PERIOD;

@@ -53,12 +53,13 @@ export async function completedTrainChecks(
 	treeOid: string,
 	suite: MainlineTrainStageName = "root-tests",
 	allowReusedReceipt = false,
+	cancelledWait?: { commit: string; endedAt: number },
 ) {
 	const gitCommonDirectory = resolveGitCommonDirectory(repositoryPath);
 	const environment = computeValidationRuntimeEnvironment(repositoryPath, { dependencyScope: "root" });
 	const directory = join(resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory }), "runs");
 	const checks: Array<{ path: string; runId: string; reused: boolean; concludedAt: number }> = [];
-	let blockedThrough = Number.NEGATIVE_INFINITY;
+	let blockedThrough = cancelledWait?.endedAt ?? Number.NEGATIVE_INFINITY;
 	const files = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
 		if (error.code === "ENOENT") return [];
 		throw error;
@@ -77,6 +78,14 @@ export async function completedTrainChecks(
 			continue;
 		}
 		const run = record.value;
+		// 后继列车会推进水位。原提交另有实际红灯时，不再将其视为单纯排队超时。
+		if (
+			cancelledWait &&
+			run.baseRef === "main" &&
+			run.targetCommitSha === cancelledWait.commit &&
+			run.status === "failed"
+		)
+			return () => false;
 		if (
 			run.baseRef !== "main" ||
 			run.platformKey !== environment.platformKey ||
