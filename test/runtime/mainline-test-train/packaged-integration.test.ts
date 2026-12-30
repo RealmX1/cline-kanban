@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -13,6 +13,7 @@ import { checkPackagedReport } from "../../../src/mainline-test-train/packaged-i
 import { packagedTargets } from "../../../src/mainline-test-train/packaged-targets";
 import { writeJsonAtomically } from "../../../src/validation-cache/validation-cache-io";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { checkPackagedIntegrationSources } from "../../packaged-integration-policy";
 
 const file = "test/integration/example.integration.test.ts";
 const targets = [{ file, names: ["普通", "打包"], filtered: "浏览器" }];
@@ -44,6 +45,38 @@ function stats(): PackagedResults {
 }
 
 describe("第六阶段打包集成测试门禁", () => {
+	const sources = new Map(packagedTargets.map(({ file }) => [file, readFileSync(file, "utf8")]));
+	it("只读核对 25 条用例和 1 条筛出用例，包括两种参数化声明", () => {
+		expect(checkPackagedIntegrationSources(sources)).toEqual([]);
+	});
+	it.each([
+		["owned-command-execution-packaged-runtime", "打包 CLI 经真实", "打包 CLI 经真实"],
+		["all-projects-task-group-query-and-monitor", "原子替换", "mtime 的原子替换"],
+		["codex-native-control-host-packaged-runtime-adoption", "planned_handover", "'planned_handover'"],
+		["task-visualization-artifacts-real-browser", "远端页面自动预览", "远端页面自动预览"],
+		["task-visualization-artifacts-real-browser", "可视化发布拒绝的真实运行时接线", "可视化发布拒绝的真实运行时接线"],
+	])("在提交时定位 %s 中改名的标题或参数 %s", (key, oldText, expected) => {
+		const path = `test/integration/${key}.integration.test.ts`;
+		const changed = new Map(sources);
+		const original = readFileSync(path, "utf8");
+		changed.set(path, `${original.replace(oldText, "已改名")}\n// ${oldText}`);
+		const errors = checkPackagedIntegrationSources(changed);
+		expect(errors.length).toBeGreaterThan(0);
+		for (const error of errors) {
+			expect(error).toContain(path);
+			expect(error).toContain(expected);
+			expect(error).toContain("src/mainline-test-train/packaged-targets.ts");
+		}
+	});
+	it("新条件文件须分类，普通文件和已分类专项无需加入打包组", () => {
+		const changed = new Map(sources);
+		const path = "test/integration/new.integration.test.ts";
+		changed.set(path, 'it("普通用例", () => {})');
+		changed.set("test/integration/runtime-state-stream.integration.test.ts", 'it.runIf(enabled)("专项", () => {})');
+		expect(checkPackagedIntegrationSources(changed)).toEqual([]);
+		changed.set(path, 'it.skipIf(!cli)("新测试", () => {})');
+		expect(checkPackagedIntegrationSources(changed)).toEqual([expect.stringContaining(path)]);
+	});
 	it("锁定核准的 12 个文件和 25 条用例，只按名称筛掉一个浏览器场景", () => {
 		expect(new Set(packagedTargets.map((t) => t.file)).size).toBe(12);
 		expect(packagedTargets.flatMap((t) => t.names)).toHaveLength(25);
@@ -177,99 +210,4 @@ describe("第六阶段打包集成测试门禁", () => {
 		writeFileSync(path, "{");
 		expect(await readIntegrationResults(root, "train-id")).toBeNull();
 	});
-});
-
-// 未接入的既有专项按条件登记，防止新的条件文件默默落在两组之外。
-const separateChecks = new Set([
-	// 平台条件
-	"agent-session-pty-host-hook-spool",
-	"agent-session-pty-host-legacy-first-deployment-gate",
-	"agent-session-pty-host-offline-termination-atomicity-and-process-group-cleanup",
-	"agent-session-pty-host-process",
-	"agent-session-pty-host-response-arrived-during-runtime-stall",
-	"agent-session-pty-host-runtime-facade-fallback-to-in-process-pty-when-current-generation-host-cannot-start",
-	"codex-conversation-storage-migration",
-	"codex-native-idle-user-turn-classification-verification-script",
-	"codex-native-session-control-host-lifecycle",
-	"filesystem-kernel-write-lock-process-lifecycle",
-	"isolated-test-owned-pty-host-lifetime",
-	"isolated-tmux-cleanup-preserves-parent-server",
-	"peer-task-codex-conversation-cross-instance-transfer",
-	"runtime-bound-cli-and-current-task-query",
-	"runtime-hot-restart-preserving-hosted-agent-sessions",
-	"task-attributed-process-tree-resource-sampler",
-	"task-conversation-session-cli-agent-selection",
-	// 单包与浏览器
-	"agent-session-pty-host-persistent-preference-packaged-runtime",
-	"backlog-task-start-readiness-real-browser",
-	"codex-draft-stash-real-browser",
-	"codex-user-question-packaged-browser-restart",
-	"global-markdown-drafts-packaged-browser",
-	"independent-task-creation-real-browser",
-	"managed-task-prompt-delivery-real-runtime",
-	"pending-user-decision-answer-confirmation-browser-runtime-restart",
-	"pending-user-decision-answer-draft-browser-runtime-restart",
-	"project-visual-identity-packaged-browser",
-	"prompt-draft-usage-and-commands-real-browser",
-	"task-collaboration-sessions-real-browser",
-	"task-editor-creation-submission-real-browser",
-	"task-editor-file-attachments-real-browser",
-	"task-external-workflow-run-binding-real-browser",
-	"task-main-session-handover-real-browser",
-	"task-message-draft-packaged-browser",
-	"task-reference-relation-options-and-direction-real-browser",
-	"task-sticker-packaged-browser-runtime-restart",
-	"terminal-mode-checkpoint-packaged-runtime-restart-and-browser-wheel",
-	// 单包与外部服务脚本
-	"agent-session-pty-host-persistent-supervisor-tmux-startup",
-	// 单包、真实 Codex 与浏览器
-	"chief-trial-real-browser",
-	"codex-task-reasoning-effort-preview-real-browser",
-	// 原生 Codex，无需本项目包
-	"codex-automatic-failure-continuation-real-native",
-	"codex-conversation-storage-native-cli",
-	"codex-conversation-storage-paginated-history-lineage",
-	"codex-hook-trust-configuration-refresh-native-cli",
-	"codex-manual-compaction-recovery",
-	"codex-native-automatic-compaction-hook-capability",
-	"codex-native-background-terminal-wait",
-	"codex-native-compressed-transcript-resume",
-	"codex-native-conversation-plan-mode-exit",
-	"codex-native-prompt-delivery-preserves-composer",
-	"codex-native-rewind-needs-input-reconciliation",
-	"codex-owned-app-server-permission-configuration-native",
-	"codex-prompt-submission-acceptance-reconciliation",
-	"codex-remote-conversation-real-cli",
-	"codex-task-reasoning-effort-native",
-	// 可选包与浏览器
-	"codex-mobile-background-startup-real-browser",
-	"cross-project-task-open-latency-benchmark",
-	"cross-project-task-switcher-server-card-actions-real-browser",
-	"peer-kanban-instance-access-between-two-isolated-instances",
-	// 单包与真实 Codex
-	"codex-native-session-identity-persistence",
-	"task-main-session-handover-native-codex",
-	// 双包性能对照与浏览器
-	"high-load-runtime-workload-profile",
-	// 源码浏览器或独立页面
-	"permanently-deleted-task-history-real-browser",
-	"task-conversation-transcript-document-reader-real-browser",
-	"task-file-downloads-real-browser",
-	"task-visualization-html-task-attribution-layout-real-browser",
-	// 其他专项
-	"provenance-unchanged-write-count-benchmark",
-	"runtime-state-broadcast-cost-measurement",
-	"software-factory-kanban-agent-execution",
-	// 仅前端产物与浏览器
-	"runtime-state-stream",
-]);
-it("新增条件文件必须登记到打包清单或对应的独立专项", () => {
-	const unknown = readdirSync("test/integration").filter((file) => {
-		if (!file.endsWith(".integration.test.ts") || separateChecks.has(file.replace(".integration.test.ts", "")))
-			return false;
-		const path = `test/integration/${file}`;
-		if (packagedTargets.some((t) => t.file === path)) return false;
-		return /\.(?:skipIf|runIf|skip)\b|KANBAN_\w*PACKAGED\w*CLI_PATH/u.test(readFileSync(path, "utf8"));
-	});
-	expect(unknown).toEqual([]);
 });

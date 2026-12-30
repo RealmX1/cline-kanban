@@ -129,9 +129,8 @@ it.skipIf(!cli)(
 			});
 		const previousHome = process.env.HOME;
 		process.env.HOME = fixture.isolatedHomeDirectoryPath;
-		let _workspaceId: string;
 		try {
-			_workspaceId = (await loadWorkspaceContext(project.repositoryPath)).workspaceId;
+			await loadWorkspaceContext(project.repositoryPath);
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;
