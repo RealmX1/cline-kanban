@@ -1,14 +1,14 @@
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "@runtime-task-agent-permission-mode";
-import { type ComponentProps, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useRef, useState } from "react";
 import { notifyError } from "@/components/app-toaster";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { TaskEditorDialogForm } from "@/components/task-editor-dialog";
 import { useGitRepositoryInfoOfOtherProjectForTaskEditorDialog } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
 import { browserDraftOwnerId } from "@/hooks/use-reference-relation-modeling-editor";
-import { buildTaskBranchOptions, resolveDefaultTaskBranchRef } from "@/hooks/use-task-branch-options";
-import { useTaskEditor } from "@/hooks/use-task-editor";
+import { useTaskBranchOptions } from "@/hooks/use-task-branch-options";
+import { readMostRecentlyUsedTaskCreateBaseRefForProject, useTaskEditor } from "@/hooks/use-task-editor";
 import { fetchRuntimeConfig } from "@/runtime/runtime-config-query";
 import type { RuntimeConfigResponse } from "@/runtime/types";
 import {
@@ -60,31 +60,33 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		};
 	}, [editing, sourceWorkspaceId]);
 	// 从其他项目入口打开独立建卡浮窗时，外层首次渲染可能尚未拉取来源项目的分支信息；
-	// 由于浮窗宿主会冻结开窗瞬间的 props，这里在缺少初始分支选项时按来源本机项目补查一次，避免分支为空永久禁提交。
-	const needsFallbackBranchLoad =
-		!editing &&
-		Boolean(sourceWorkspaceId) &&
-		!looksLikePeerKanbanInstanceQualifiedWorkspaceId(sourceWorkspaceId ?? "") &&
-		props.branchOptions.length === 0;
-	const { gitRepositoryInfoOfOtherProject: fetchedSourceWorkspaceGit } =
-		useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(needsFallbackBranchLoad ? sourceWorkspaceId : null);
-	const resolvedInitialBranchOptions = useMemo(
-		() => (props.branchOptions.length > 0 ? props.branchOptions : buildTaskBranchOptions(fetchedSourceWorkspaceGit)),
-		[props.branchOptions, fetchedSourceWorkspaceGit],
-	);
-	const resolvedInitialDefaultBranchRef = useMemo(
-		() =>
-			props.branchOptions.length > 0
-				? props.branchRef
-				: fetchedSourceWorkspaceGit
-					? resolveDefaultTaskBranchRef(
-							fetchedSourceWorkspaceGit,
-							resolvedInitialBranchOptions,
-							props.branchRef || null,
-						)
-					: props.branchRef,
-		[props.branchOptions.length, props.branchRef, fetchedSourceWorkspaceGit, resolvedInitialBranchOptions],
-	);
+	// 由于浮窗宿主会冻结开窗瞬间的 props，这里在缺少初始分支选项时按来源项目（含对端）补查一次，避免分支为空永久禁提交。
+	// 不可用的对端目标可借本机项目开窗，此时开窗的分支快照属于目标，不能用于来源项目。
+	const hasSourceSnapshot = editing || props.workspaceId === sourceWorkspaceId;
+	const rememberedSourceBranch = hasSourceSnapshot
+		? props.taskCreateBaseRefRememberedForCurrentProject
+		: sourceWorkspaceId && readMostRecentlyUsedTaskCreateBaseRefForProject(sourceWorkspaceId);
+	const sourceBranchRef = hasSourceSnapshot ? props.branchRef : (rememberedSourceBranch ?? "");
+	// 恢复改投本机的请求时，只有实际切回来源项目才需要读取它的分支。
+	const [sourceVisited, setSourceVisited] = useState(hasSourceSnapshot);
+	const needsFallbackBranchLoad = !editing && (!hasSourceSnapshot || props.branchOptions.length === 0);
+	const { gitRepositoryInfoOfOtherProject: fetchedSourceWorkspaceGit, branchLoad: sourceBranchLoad } =
+		useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(
+			needsFallbackBranchLoad && sourceVisited ? sourceWorkspaceId : null,
+		);
+	const fallback = useTaskBranchOptions({
+		workspaceGit: fetchedSourceWorkspaceGit,
+		rememberedTaskCreateBaseRefForCurrentProject: sourceBranchRef || rememberedSourceBranch,
+	});
+	const resolvedInitialBranchOptions = needsFallbackBranchLoad
+		? fallback.createTaskBranchOptions
+		: props.branchOptions;
+	const resolvedInitialDefaultBranchRef = fetchedSourceWorkspaceGit
+		? fallback.defaultCreateTaskBranchRef
+		: sourceBranchRef || (hasSourceSnapshot && props.resolvedDefaultTaskCreateBaseRef) || "";
+	const discardedSourceBranch = needsFallbackBranchLoad
+		? fetchedSourceWorkspaceGit && fallback.rememberedTaskCreateBaseRefDiscardedBecauseBranchNoLongerExists
+		: props.rememberedTaskCreateBaseRefDiscardedBecauseBranchNoLongerExists;
 	const [board, setBoard] = useState<BoardData>(() => ({
 		columns: [
 			{ id: "backlog", title: "Backlog", cards: props.editingTaskSnapshot ? [props.editingTaskSnapshot] : [] },
@@ -147,6 +149,9 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		controller.setEditTaskName(props.editingTaskName ?? "");
 		setReady(true);
 	}, [controller, editing, props, sourceWorkspaceId]);
+	useEffect(() => {
+		if (ready && controller.taskCreationTargetWorkspaceId === sourceWorkspaceId) setSourceVisited(true);
+	}, [ready, controller.taskCreationTargetWorkspaceId, sourceWorkspaceId]);
 	if (!ready) return null;
 	const projectField = props.taskCreationTargetProjectField;
 	const targetWorkspaceId = editing ? controller.editTaskTargetWorkspaceId : controller.taskCreationTargetWorkspaceId;
@@ -173,6 +178,7 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 			}}
 			suspendedTaskEditorTitle={null}
 			workspaceId={targetWorkspaceId}
+			branchLoad={editing ? null : (controller.creationTargetBranchLoad ?? sourceBranchLoad)}
 			creatingTaskName={controller.newTaskName}
 			onCreatingTaskNameChange={controller.setNewTaskName}
 			editingTaskName={controller.editTaskName}
@@ -187,21 +193,25 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 					? props.taskCreateBaseRefRememberedForCurrentProject
 					: controller.taskCreationTargetOtherProjectWorkspaceId
 						? controller.rememberedTaskCreateBaseRefForCreationTargetOtherProject
-						: props.taskCreateBaseRefRememberedForCurrentProject
+						: rememberedSourceBranch
 			}
 			repositoryDefaultBranchRef={
 				editing
 					? props.repositoryDefaultBranchRef
 					: controller.taskCreationTargetOtherProjectWorkspaceId
 						? controller.repositoryDefaultBranchRefOfCreationTargetOtherProject
-						: (props.repositoryDefaultBranchRef ?? fetchedSourceWorkspaceGit?.defaultBranch ?? null)
+						: (fetchedSourceWorkspaceGit?.defaultBranch ??
+							(hasSourceSnapshot ? props.repositoryDefaultBranchRef : null))
 			}
 			resolvedDefaultTaskCreateBaseRef={
 				editing
 					? props.resolvedDefaultTaskCreateBaseRef
 					: controller.taskCreationTargetOtherProjectWorkspaceId
 						? controller.resolvedDefaultCreateTaskBranchRefForCreationTarget
-						: resolvedInitialDefaultBranchRef || props.resolvedDefaultTaskCreateBaseRef
+						: resolvedInitialDefaultBranchRef || null
+			}
+			rememberedTaskCreateBaseRefDiscardedBecauseBranchNoLongerExists={
+				targetWorkspaceId === sourceWorkspaceId ? discardedSourceBranch : null
 			}
 			taskCreationTargetProjectField={
 				projectField?.taskCreationTargetProjectFieldPresentation === "target_project_selectable_in_board_scope"
@@ -299,7 +309,11 @@ function recoverCreationSessionIds(workspaceId: string) {
 
 // 明确放弃的草稿仍要核验已送出的请求，但不再让任何窗口接管它。
 const checkingDiscarded = new Set<string>();
-function recoverableSession(workspaceId: string, id: string, peerTarget: boolean) {
+interface RecoverableCreationSession {
+	id: string;
+	localTarget?: string;
+}
+function recoverableSession(workspaceId: string, id: string, peerTarget: boolean): RecoverableCreationSession | null {
 	const key = taskEditorPendingCreationStorageKey(workspaceId, id);
 	try {
 		const pending = readPendingTaskEditorCreationSubmission(key);
@@ -315,14 +329,22 @@ function recoverableSession(workspaceId: string, id: string, peerTarget: boolean
 					})
 					.finally(() => checkingDiscarded.delete(key));
 			}
-			return false;
+			return null;
 		}
-		// 对端目标不水合本机请求，也不能把原本机表单当作空白对端窗。
-		if (peerTarget) return !pending && !!localStorage.getItem(`${key}:remaining-batch-prompts`);
-		return true;
+		// 从对端开窗后转投本机的请求仍以对端为来源。用原窗口 ID 在本机目标对账，另开空白对端窗。
+		if (
+			peerTarget &&
+			pending &&
+			looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId) &&
+			!looksLikePeerKanbanInstanceQualifiedWorkspaceId(pending.workspaceId)
+		) {
+			return { id, localTarget: pending.workspaceId };
+		}
+		if (peerTarget && (pending || !localStorage.getItem(`${key}:remaining-batch-prompts`))) return null;
+		return { id };
 	} catch {
 		notifyError("无法读取未确认的创建记录，已保留原数据。请核对已有任务后再提交。");
-		return false;
+		return null;
 	}
 }
 
@@ -336,21 +358,32 @@ const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, 
 		const source = props.editorSessionWorkspaceId ?? props.workspaceId;
 		const peerTarget = !!props.workspaceId && looksLikePeerKanbanInstanceQualifiedWorkspaceId(props.workspaceId);
 		const stored = source ? recoverCreationSessionIds(source) : [];
-		const ids = stored.filter(
-			(id) =>
-				source &&
-				!sessions.some((session) => session.id === id && session.workspaceId === source) &&
-				recoverableSession(source, id, peerTarget),
-		);
+		const openings: RecoverableCreationSession[] = [];
+		for (const id of stored) {
+			if (!source || sessions.some((session) => session.id === id && session.workspaceId === source)) continue;
+			const recovered = recoverableSession(source, id, peerTarget);
+			if (recovered) openings.push(recovered);
+		}
 		// 预填与已发送的请求不共用表单，避免旧请求确认后连同新种子一起关闭。
-		if (!ids.length || props.taskCreationDraftSeed)
-			ids.push(sessions.length || stored.length ? createRandomUuidV4WithInsecureContextFallback() : "");
-		return ids.map((id, index) => {
+		if (!openings.some((item) => !item.localTarget) || props.taskCreationDraftSeed)
+			openings.push({ id: sessions.length || stored.length ? createRandomUuidV4WithInsecureContextFallback() : "" });
+		return openings.map(({ id, localTarget }, index) => {
 			const pending = !!source && !!localStorage.getItem(taskEditorPendingCreationStorageKey(source, id));
 			return {
 				...props,
+				...(localTarget
+					? {
+							editorSessionWorkspaceId: source,
+							workspaceId: localTarget,
+							branchRef: "",
+							branchOptions: [],
+							prompt: "",
+							creatingTaskName: "",
+							images: [],
+						}
+					: {}),
 				taskCreationSession: { id, workspaceId: source, isSubmitting: () => pending },
-				taskCreationDraftSeed: index === ids.length - 1 ? props.taskCreationDraftSeed : null,
+				taskCreationDraftSeed: index === openings.length - 1 ? props.taskCreationDraftSeed : null,
 			};
 		});
 	},

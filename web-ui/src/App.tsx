@@ -1115,6 +1115,7 @@ export default function App(): ReactElement {
 		handleOpenCreateTaskInBoardScope,
 		handleSelectTaskCreationTargetProject,
 		createTaskBranchOptionsForCreationTarget,
+		creationTargetBranchLoad,
 		resolvedDefaultCreateTaskBranchRefForCreationTarget,
 		rememberedTaskCreateBaseRefForCreationTargetOtherProject,
 		repositoryDefaultBranchRefOfCreationTargetOtherProject,
@@ -2956,6 +2957,7 @@ export default function App(): ReactElement {
 					// 编辑其他项目的卡（All projects 面板原地编辑）时，@file 搜索、会话起步列表、分支都按那个项目取。
 					workspaceId={editingTaskId ? editTaskWorkspaceId : taskCreationTargetWorkspaceId}
 					branchRef={editingTaskId ? editTaskBranchRef : newTaskBranchRef}
+					branchLoad={editingTaskId ? null : creationTargetBranchLoad}
 					branchOptions={
 						editingTaskId ? editTaskBranchOptionsForEditTarget : createTaskBranchOptionsForCreationTarget
 					}

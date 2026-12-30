@@ -22,7 +22,10 @@ import {
 	buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor,
 	type TaskEditorSubmittedTaskCardFieldValues,
 } from "@/hooks/task-editor-changed-task-card-field-value-patch";
-import { useGitRepositoryInfoOfOtherProjectForTaskEditorDialog } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
+import {
+	type TaskBranchLoad,
+	useGitRepositoryInfoOfOtherProjectForTaskEditorDialog,
+} from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
 import { buildTaskBranchOptions, resolveDefaultTaskBranchRef } from "@/hooks/use-task-branch-options";
 import {
 	ensureRuntimeAllocatedTaskIdPrefetchPoolFilled,
@@ -114,7 +117,7 @@ function takeRuntimeAllocatedTaskIdsForNewTaskCardsOrExplainWhyTaskCreationIsBlo
 
 // 命令式读取（不在 React 渲染里），所以直接问外部 store 拿生效值：服务端优先、回落本地镜像。
 
-function readMostRecentlyUsedTaskCreateBaseRefForProject(projectId: string): string | null {
+export function readMostRecentlyUsedTaskCreateBaseRefForProject(projectId: string): string | null {
 	return (
 		readEffectiveUserInterfacePreferenceValue("mostRecentlyUsedTaskCreateBaseRefByProjectId")?.[projectId] ?? null
 	);
@@ -327,6 +330,7 @@ export interface UseTaskEditorResult {
 	handleOpenCreateTaskInBoardScope: (defaultTargetWorkspaceId: string) => void;
 	handleSelectTaskCreationTargetProject: (targetWorkspaceId: string) => void;
 	createTaskBranchOptionsForCreationTarget: Array<{ value: string; label: string }>;
+	creationTargetBranchLoad: TaskBranchLoad | null;
 	resolvedDefaultCreateTaskBranchRefForCreationTarget: string;
 	rememberedTaskCreateBaseRefForCreationTargetOtherProject: string | null;
 	repositoryDefaultBranchRefOfCreationTargetOtherProject: string | null;
@@ -527,8 +531,10 @@ export function useTaskEditor({
 		[],
 	);
 
-	const { gitRepositoryInfoOfOtherProject: gitRepositoryInfoOfTaskCreationTargetOtherProject } =
-		useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(taskCreationTargetOtherProjectWorkspaceId);
+	const {
+		gitRepositoryInfoOfOtherProject: gitRepositoryInfoOfTaskCreationTargetOtherProject,
+		branchLoad: creationTargetBranchLoad,
+	} = useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(taskCreationTargetOtherProjectWorkspaceId);
 	const createTaskBranchOptionsForCreationTarget = useMemo(
 		() =>
 			taskCreationTargetOtherProjectWorkspaceId
@@ -2480,6 +2486,7 @@ export function useTaskEditor({
 		taskCreationTargetOtherProjectWorkspaceId,
 		handleOpenCreateTaskInBoardScope,
 		handleSelectTaskCreationTargetProject: pinTaskCreationTargetProject,
+		creationTargetBranchLoad,
 		createTaskBranchOptionsForCreationTarget,
 		resolvedDefaultCreateTaskBranchRefForCreationTarget,
 		rememberedTaskCreateBaseRefForCreationTargetOtherProject,

@@ -2177,7 +2177,7 @@ describe("useTaskEditor", () => {
 
 		expect(requireSnapshot(latestSnapshot).editTaskWorkspaceId).toBe("project-b");
 		expect(requireSnapshot(latestSnapshot).editTaskPrompt).toBe("Other project prompt");
-		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b");
+		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b", expect.any(AbortSignal));
 		// 分支列表按那个项目取；卡上的 base ref 不被当前项目的默认分支覆盖。
 		expect(requireSnapshot(latestSnapshot).editTaskBranchOptionsForEditTarget.map((option) => option.value)).toEqual([
 			"main",
@@ -2293,7 +2293,7 @@ describe("useTaskEditor", () => {
 		expect(requireSnapshot(latestSnapshot).taskCreationTargetOtherProjectWorkspaceId).toBe("project-b");
 		expect(runtimeAllocatedTaskIdPrefetchPoolStandIn.ensuredWorkspaceIds).toContain("project-b");
 		// 分支选项按目标项目取。
-		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b");
+		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b", expect.any(AbortSignal));
 		expect(
 			requireSnapshot(latestSnapshot).createTaskBranchOptionsForCreationTarget.map((option) => option.value),
 		).toEqual(["main", "release"]);
