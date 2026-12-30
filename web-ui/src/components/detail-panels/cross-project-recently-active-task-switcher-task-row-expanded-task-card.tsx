@@ -7,6 +7,7 @@ import {
 	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
 	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import { isTaskCardMainSessionNeverSuccessfullyLaunched } from "@runtime-session-activity";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { type ReactElement, type ReactNode, useCallback, useRef } from "react";
 
@@ -237,15 +238,6 @@ function ExpandedTaskCardUnavailableFallback({
 	);
 }
 
-// 「已迁出」条目按任务号读到的是同号的另一代次（来源上删掉墓碑卡后号被重用）：不把那张新卡当成这一条展开，
-// 走兜底，兜底里保留条目自己的「已迁到 X」与跳转。
-function isAnotherIncarnationOfMovedOutEntry(
-	entry: CrossProjectTaskSwitcherEntryInProject["entry"],
-	taskCard: { createdAt: number },
-): boolean {
-	return isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) && taskCard.createdAt !== entry.createdAt;
-}
-
 function CurrentProjectExpandedTaskCard({
 	entryInProject,
 	currentProjectTaskCards,
@@ -259,7 +251,7 @@ function CurrentProjectExpandedTaskCard({
 }): ReactElement {
 	const { workspaceId, entry } = entryInProject;
 	const selection = findCardSelection(currentProjectTaskCards.currentProjectDisplayedBoard, entry.taskId);
-	if (!selection || isAnotherIncarnationOfMovedOutEntry(entry, selection.card)) {
+	if (!selection || entry.createdAt !== selection.card.createdAt) {
 		return (
 			<ExpandedTaskCardUnavailableFallback
 				entryInProject={entryInProject}
@@ -294,6 +286,10 @@ function CurrentProjectExpandedTaskCard({
 	);
 }
 
+function transferPhase(transfer: CrossProjectTaskSwitcherEntryInProject["entry"]["taskPeerInstanceOwnershipTransfer"]) {
+	return transfer && "phase" in transfer ? transfer.phase : undefined;
+}
+
 function OtherProjectExpandedTaskCard({
 	entryInProject,
 	currentProjectId,
@@ -310,12 +306,13 @@ function OtherProjectExpandedTaskCard({
 	rowContext: CrossProjectTaskSwitcherFullTaskCardRowContext;
 }): ReactElement {
 	const { workspaceId, entry } = entryInProject;
+	const entryRefreshKey = JSON.stringify(entry);
 	const loadState = useTaskCardSnapshotOfOtherProjectForCrossProjectTaskSwitcherRowExpansion({
 		workspaceId,
 		taskId: entry.taskId,
-		isRowExpanded: true,
-		// 条目任何字段变了（列、标题、会话进展、置顶）都说明卡或会话变了，去抖后重读。
-		entryRefreshKey: JSON.stringify(entry),
+		createdAt: entry.createdAt,
+		// 变化只触发补读，不打断同一代任务的在途请求。
+		entryRefreshKey,
 	});
 	const taskCardActionCommandKindInFlight = useTaskCardActionCommandKindInFlight(workspaceId, entry.taskId);
 	switch (loadState.otherProjectTaskCardSnapshotLoadStatus) {
@@ -352,17 +349,7 @@ function OtherProjectExpandedTaskCard({
 			);
 		case "loaded": {
 			const { taskCardSnapshot } = loadState;
-			if (isAnotherIncarnationOfMovedOutEntry(entryInProject.entry, taskCardSnapshot.taskCard)) {
-				return (
-					<ExpandedTaskCardUnavailableFallback
-						entryInProject={entryInProject}
-						currentProjectId={currentProjectId}
-						rowContext={rowContext}
-					>
-						This task is no longer on its board.
-					</ExpandedTaskCardUnavailableFallback>
-				);
-			}
+			const isCurrentForEntryRefreshKey = loadState.loadedForEntryRefreshKey === entryRefreshKey;
 			const taskCard = presentTaskCardWithPeerTaskReleaseKnownFromCrossProjectEntry(
 				taskCardSnapshot.taskCard,
 				entryInProject.entry,
@@ -371,10 +358,40 @@ function OtherProjectExpandedTaskCard({
 			const liveSummary = taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory;
 			const snapshotMainSessionSummary =
 				liveSummary ?? taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile ?? undefined;
+			// 进行中的活动更新不妨碍显示卡片，但过期快照不能恢复已失效的操作。
+			if (
+				!isCurrentForEntryRefreshKey &&
+				(taskCardSnapshot.boardColumnIdContainingTaskCard !== entry.columnId ||
+					Boolean(taskCardSnapshot.taskCard.taskShelvingState?.isShelved) !==
+						Boolean(entry.taskShelvingState?.isShelved) ||
+					taskCard.taskPeerInstanceOwnershipTransfer?.role !== entry.taskPeerInstanceOwnershipTransfer?.role ||
+					transferPhase(taskCard.taskPeerInstanceOwnershipTransfer) !==
+						transferPhase(entry.taskPeerInstanceOwnershipTransfer) ||
+					(entry.columnId === "backlog" &&
+						entry.backlogTaskHasLaunchHistory === true &&
+						isTaskCardMainSessionNeverSuccessfullyLaunched(taskCard, snapshotMainSessionSummary)))
+			) {
+				return (
+					<ExpandedTaskCardUnavailableFallback
+						entryInProject={entryInProject}
+						currentProjectId={currentProjectId}
+						rowContext={rowContext}
+					>
+						{loadState.refreshFailure ? (
+							`Could not load the task: ${loadState.refreshFailure}`
+						) : (
+							<>
+								<Spinner size={12} />
+								Loading task…
+							</>
+						)}
+					</ExpandedTaskCardUnavailableFallback>
+				);
+			}
 			const resolvedSessionActivityObservations = selectPreferredTaskConversationSessionActivityObservations(
 				taskCardSnapshot.taskConversationSessionActivityObservations,
 				entryInProject.entry.taskConversationSessionActivityObservations,
-				{ preferSnapshotOnTie: loadState.isCurrentForEntryRefreshKey },
+				{ preferSnapshotOnTie: isCurrentForEntryRefreshKey },
 			);
 			const usesSnapshotObservations =
 				taskCardSnapshot.taskConversationSessionActivityObservations !== undefined &&
@@ -390,7 +407,7 @@ function OtherProjectExpandedTaskCard({
 						entry: {
 							...entryInProject.entry,
 							taskConversationSessionActivityObservations: resolvedSessionActivityObservations,
-							...(liveSummary && loadState.isCurrentForEntryRefreshKey
+							...(liveSummary && isCurrentForEntryRefreshKey
 								? {
 										contextUsage: liveSummary.contextUsage,
 										lastAgentConversationPromptCacheReferenceObservation:
