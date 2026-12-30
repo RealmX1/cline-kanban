@@ -329,6 +329,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		supportsDeviceActivity: true,
 		supportsDeviceAccountUsage: true,
 		supportsCockpit: true,
+		supportsProjectCreation: true,
 		grantedPermissionLevel: bound.grant.permissionLevel,
 		acceptsNewTasksFromPeerInstances: local.settings.acceptsNewTasksFromPeerInstances,
 		releasesTasksToPeerInstances: local.settings.releasesTasksToPeerInstances,
@@ -350,11 +351,12 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 
 export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 	endpoint: PeerKanbanInstanceIngressEndpoint,
-	options: { requestTimeoutMs?: number; signal?: AbortSignal } = {},
+	options: { requestTimeoutMs?: number; signal?: AbortSignal; cockpitBrowserSession?: string } = {},
 ): Promise<PeerKanbanInstanceIngressHandshakeResponse> {
 	const local = await describeLocalKanbanInstanceForPeerAccess();
 	const rawResponse = await createPeerKanbanInstanceIngressTrpcClient(endpoint, {
 		requestTimeoutMs: options.requestTimeoutMs ?? PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS,
+		cockpitBrowserSession: options.cockpitBrowserSession,
 	}).peerInstanceAccess.handshakeWithOwningInstance.mutate(
 		{
 			accessorPersistentKanbanInstanceId: local.identity.persistentKanbanInstanceId,
@@ -365,7 +367,10 @@ export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 		options.signal ? { signal: options.signal } : undefined,
 	);
 	// 入口边界统一按向前兼容 schema 归一化（未知 Agent ID 降级为 null / 过滤，不流入本机运行时摘要）。
-	return peerKanbanInstanceIngressHandshakeResponseSchema.parse(rawResponse);
+	const response = peerKanbanInstanceIngressHandshakeResponseSchema.parse(rawResponse);
+	// 即使对端意外附带地址，常规配对和诊断也不保留它。
+	if (!options.cockpitBrowserSession) delete response.cockpitHost;
+	return response;
 }
 
 export type PeerKanbanInstanceCompatibility = "compatible" | "protocol_version_mismatch";

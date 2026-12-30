@@ -8,8 +8,9 @@ import {
 	taskCommandExecutionOwnedProcessesExitConfirmationSchema,
 	taskCommandExecutionSpecificationSchema,
 } from "../core/task-command-execution-contract";
-import { readDeployFollowState } from "../cross-device-sync/deploy-follow-state";
+import { followAuthorizationSource, readDeployFollowState } from "../cross-device-sync/deploy-follow-state";
 import { digest as followDigest, publicDestination, publicMainRef } from "../cross-device-sync/public-first";
+import { observedTrainConflict } from "../cross-device-sync/train-lease";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import {
 	readTaskCommandExecutions,
@@ -37,6 +38,10 @@ import {
 	isRecordedProcessGroupDefinitelyExited,
 	isSourceValidationPreparationOwnerDefinitelyExited,
 } from "./local-redeployment-failure-recovery-evidence";
+import {
+	MAINLINE_TRAIN_VALIDATION_RECORD_FILENAME,
+	readMainlineTrainValidationRecord,
+} from "./local-redeployment-mainline-train-validation";
 import {
 	createLocalRedeploymentOwnedCommandSpecification,
 	excludeCancelledAuthorizationSources,
@@ -89,7 +94,12 @@ async function absent(path: string) {
 }
 
 // 按原命令最后一次业务派发查证，不能使用当前命令环境中的退出凭证，也不需要旧卡仍在运行。
-async function confirmedExit(directory: string, frozen: FrozenLocalRedeploymentRequest, finishedAt: number) {
+async function confirmedExit(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	finishedAt: number,
+	requireCommandCancellation = false,
+) {
 	const { workspaceId, executionId, taskId } = frozen.request;
 	const spec = createLocalRedeploymentOwnedCommandSpecification(directory, frozen);
 	const stored = taskCommandExecutionSpecificationSchema.parse(
@@ -107,6 +117,21 @@ async function confirmedExit(directory: string, frozen: FrozenLocalRedeploymentR
 		(record) => record.idempotencyKey === `local-redeployment:${executionId}`,
 	);
 	const record = registered[0];
+	if (requireCommandCancellation) {
+		if (
+			!record?.revokedAtEpochMs ||
+			record.revokedAtEpochMs < finishedAt ||
+			record.businessDisposition !== "cancelled" ||
+			record.revokedLaunchAttemptCount !== record.launchAttemptCount
+		)
+			return false;
+		z.object({
+			executionId: z.literal(record.executionId),
+			source: z.literal("explicit_command_execution_cancel"),
+			scope: z.literal("command_execution"),
+			revokedAtEpochMs: z.literal(record.revokedAtEpochMs),
+		}).parse(await original(record.revocationFile));
+	}
 	if (
 		registered.length > 1 ||
 		(record &&
@@ -381,11 +406,64 @@ async function readFailedCheck(
 	return { suite: suiteForCheck[check.name], treeOid: report.treeOid, finishedAtEpochMs };
 }
 
+const waitReason = "列车正被其他运行占用，等待同一提交的完整验证结论";
+const waitError = `Error: 上线前全量验证受阻：${waitReason}`;
+
+/** 前验排队超时归入未分类。仅识别从未取得执行权的自动跟进。 */
+export async function readAutomaticTrainWait(directory: string, frozen: FrozenLocalRedeploymentRequest) {
+	if (
+		frozen.request.authorization.sourceReference !== followAuthorizationSource ||
+		frozen.request.sourceValidationProfile !== "full_before_publication"
+	)
+		return null;
+	await assertOriginal(join(directory, MAINLINE_TRAIN_VALIDATION_RECORD_FILENAME));
+	const record = await readMainlineTrainValidationRecord(directory, frozen);
+	if (
+		!record ||
+		record.candidateSourceCommit !== frozen.request.candidateSourceCommit ||
+		record.reason !== waitReason ||
+		record.status !== "environment_blocked" ||
+		record.trainRunId !== null ||
+		record.trainOutcome !== null ||
+		record.remediation !== null
+	)
+		return null;
+	const root = join(directory, "mainline-train-validation");
+	const attempts = (await readdir(root)).sort();
+	if (!attempts.length) return null;
+	for (const name of attempts) {
+		if (!/^train-[0-9]+-[0-9a-f]{8}$/u.test(name)) return null;
+		const output = await original(join(root, name, "stdout.txt"));
+		if (!z.object({ outcome: z.literal("already_running") }).safeParse(output).success) return null;
+	}
+	const treeOid = (
+		await executeLocalRedeploymentFile(
+			"git",
+			[
+				"--no-optional-locks",
+				"--no-replace-objects",
+				"-C",
+				frozen.request.sourceCheckoutPath,
+				"rev-parse",
+				`${record.candidateSourceCommit}^{tree}`,
+			],
+			{ env: createCleanGitEnv() },
+		)
+	).stdout.trim();
+	return {
+		suite: "root-tests" as const,
+		treeOid,
+		finishedAtEpochMs: record.updatedAtEpochMs,
+		digest: localRedeploymentSha256(JSON.stringify({ record, attempts })),
+	};
+}
+
 /** 这里只核验来源和时序。发布范围仍由发起方按用户原话核实。 */
 export function matchesRecoveryRequest(
 	frozen: FrozenLocalRedeploymentRequest,
 	message: UtteranceRecord,
 	after: number,
+	cause: "quality" | "cancelled_train_wait" = "quality",
 ) {
 	const { owner, request } = frozen;
 	const at = Date.parse(message.utteredAt ?? "");
@@ -395,7 +473,9 @@ export function matchesRecoveryRequest(
 		message.kind === "typed" &&
 		!message.supersededBy &&
 		!message.spans.length &&
-		(message.channel === "kanban_task_creation" || message.channel === "kanban_page_message") &&
+		(message.channel === "kanban_task_creation" ||
+			message.channel === "kanban_page_message" ||
+			(cause === "cancelled_train_wait" && message.channel === "terminal")) &&
 		message.kanbanTask?.taskId === request.taskId &&
 		message.kanbanTask.workspaceId === request.workspaceId &&
 		message.kanbanTask.taskCreatedAt === owner.taskIncarnationCreatedAtEpochMs &&
@@ -457,6 +537,7 @@ async function observe(
 	const revocation = !(await absent(revocationPath))
 		? localRedeploymentRevocationSchema.parse(await original(revocationPath))
 		: null;
+	const waited = originalFailure.error === waitError;
 	if (commandDir) {
 		if (
 			dirname(commandDir) !== join(old, "standard-command-originals") ||
@@ -465,7 +546,9 @@ async function observe(
 		)
 			return null;
 	} else if (
-		!/^LocalRedeploymentQualityFailure: 同一候选的完整列车 \S+ 失败，禁止发布$/u.test(originalFailure.error) ||
+		(waited
+			? !revocation
+			: !/^LocalRedeploymentQualityFailure: 同一候选的完整列车 \S+ 失败，禁止发布$/u.test(originalFailure.error)) ||
 		request.sourceValidationProfile !== "full_before_publication" ||
 		(revocation &&
 			(revocation.executionId !== prior.executionId || revocation.source !== "explicit_redeployment_cancel")) ||
@@ -523,7 +606,7 @@ async function observe(
 	)
 		return null;
 	z.object({
-		disposition: z.literal("agent_review_ready"),
+		disposition: z.literal(waited ? "machine_evidence_pending" : "agent_review_ready"),
 		deploymentExecutionId: z.literal(previous.executionId),
 		requestSha256: z.literal(failed.requestSha256),
 		error: z.literal(originalFailure.error),
@@ -551,19 +634,26 @@ async function observe(
 	} else {
 		if (!failed.owner || request.taskId === previous.taskId || (await absent(previous.sourceCheckoutPath)))
 			return null;
-		const train = await readFailedAutomaticTrain(old, failed, failure.originalErrorReference);
+		if (waited && (await observedTrainConflict(request.sourceCheckoutPath, "main", previous.candidateSourceCommit)))
+			return null;
+		const train = waited
+			? await readAutomaticTrainWait(old, failed)
+			: await readFailedAutomaticTrain(old, failed, failure.originalErrorReference);
 		if (
 			!train ||
 			train.finishedAtEpochMs < prior.reservedAtEpochMs ||
 			(revocation && revocation.revokedAtEpochMs < train.finishedAtEpochMs) ||
-			!(await confirmedExit(old, failed, train.finishedAtEpochMs))
+			!(await confirmedExit(old, failed, train.finishedAtEpochMs, waited))
 		)
 			return null;
 		const follow = (await readDeployFollowState(request.sourceCheckoutPath))?.lastRequest;
 		const marker = await readPublicationMarkerForTarget(request.runtimeIdentity.runtimeHomeDirectoryPath);
 		if (
 			!marker ||
-			follow?.outcome !== "execution_failed" ||
+			!follow ||
+			(waited
+				? follow.outcome !== "paused" && follow.outcome !== "started"
+				: follow.outcome !== "execution_failed") ||
 			!follow.startedAt ||
 			follow.taskId !== previous.taskId ||
 			follow.workspaceId !== previous.workspaceId ||
@@ -575,7 +665,14 @@ async function observe(
 		const index = await loadUtteranceIndex(createRecordsStorage(resolveUserIntentRecordsRootDirectory()));
 		if (
 			index.unreadableLineCount ||
-			!index.utterances.some((message) => matchesRecoveryRequest(frozen, message, train.finishedAtEpochMs))
+			!index.utterances.some((message) =>
+				matchesRecoveryRequest(
+					frozen,
+					message,
+					train.finishedAtEpochMs,
+					waited ? "cancelled_train_wait" : "quality",
+				),
+			)
 		)
 			return null;
 		trainDigest = train.digest;
@@ -618,7 +715,15 @@ async function observe(
 	};
 	if (!evaluateSharedValidationReceiptSafetyGate(options).allowed) return null;
 	// 只跳过已核验但不属于完整列车的绿灯。跨作用域的更新红灯、同刻红灯和损坏记录仍阻断。
-	const acceptedByTrain = await completedTrainChecks(checkout, commit, snapshot.treeOid, check.suite, true);
+	// 占用等待没有任何质量结论。允许后继列车在等待期间已经启动，但整趟必须在阻塞后通过。
+	const acceptedByTrain = await completedTrainChecks(
+		checkout,
+		commit,
+		snapshot.treeOid,
+		check.suite,
+		true,
+		waited ? { commit: previous.candidateSourceCommit, endedAt: check.finishedAtEpochMs } : undefined,
+	);
 	const scopes: ValidationSubtreeScope[] =
 		check.suite === "web:test" ? ["web-ui-subtree", "full-tree"] : ["full-tree"];
 	let receipt: SharedValidationReceipt | undefined;
@@ -632,7 +737,7 @@ async function observe(
 				// 失败后重新验证，列车签发或明确复用。合入时可能重写 SHA，按对应检查的内容指纹核验。
 				return (
 					acceptedByTrain(match) &&
-					Date.parse(receipt.startedAtIso) > check.finishedAtEpochMs &&
+					(waited || Date.parse(receipt.startedAtIso) > check.finishedAtEpochMs) &&
 					Date.parse(receipt.startedAtIso) <= Date.parse(receipt.concludedAtIso) &&
 					receipt.commitSha !== previous.candidateSourceCommit &&
 					receipt.treeOid !== check.treeOid &&

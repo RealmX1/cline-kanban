@@ -47,6 +47,7 @@ export const KNOWN_MODEL_PROVIDER_DEFAULTS: Readonly<Record<string, { baseUrl: s
 };
 
 export interface ModelProviderCredential {
+	systemCredential?: boolean;
 	modelProviderId: string;
 	adapterId?: AuxiliaryAiAdapter;
 	reasoning?: AuxiliaryAiBinding["reasoning"];

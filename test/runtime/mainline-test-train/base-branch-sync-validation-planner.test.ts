@@ -782,6 +782,20 @@ describe("base-branch-sync-validation-planner", () => {
 			}),
 		};
 		const result = planBaseBranchSyncValidation(base);
+		const linux = planBaseBranchSyncValidation({
+			...base,
+			affectedPlan: {
+				...base.affectedPlan,
+				changedFiles: ["src/deployment/verification-execution-linux-kernel-containment.ts"],
+			},
+		});
+		expect(linux.conditionalValidationPreview?.preLandMainlineHealthGate.requiredAffectedTests).toEqual(
+			expect.arrayContaining([
+				"test/runtime/extra.test.ts",
+				"test/versioned-contracts/versioned-contract-shapes.test.ts",
+			]),
+		);
+		expect(linux.redPeriodShadowAssessment?.disqualifyingReasons).not.toContain("dim5_platform_gap");
 		expect(
 			planBaseBranchSyncValidation({
 				...base,
@@ -869,7 +883,7 @@ describe("base-branch-sync-validation-planner", () => {
 		])
 			expect(planBaseBranchSyncValidation({ ...base, ...change }).conditionalValidationPreview).toBeUndefined();
 	});
-	it("维度 5 与 CLI 严格参数校验：跨平台路径回落，未知参数/缺值抛错，--help 正常解析", () => {
+	it("维度 5 与 CLI 严格参数校验：Linux 路径仅提示缺口，未知参数/缺值抛错，--help 正常解析", () => {
 		const platformGap = planBaseBranchSyncValidation({
 			policy: REAL_POLICY,
 			policySha256: REAL_POLICY_SHA,
@@ -887,7 +901,10 @@ describe("base-branch-sync-validation-planner", () => {
 			trainReadiness: makeReadiness(),
 			npmExecutablePath: "/opt/node22/bin/npm",
 		});
-		expect(platformGap.route).toBe("inline_full_before_handback");
+		expect(platformGap.route).toBe("defer_heavy_to_train");
+		expect(platformGap.validationPlan.commands.map((item) => item.name)).toEqual(["tier1-affected-check"]);
+		expect(platformGap.warnings.filter((warning) => warning.includes("Linux"))).toHaveLength(1);
+		expect(platformGap.warnings.join(" ")).not.toContain("Windows");
 		expect(platformGap.dimensions.dimension5PlatformCoverage.covered).toBe(false);
 
 		expect(parsePlannerCliArgs(["--help"]).help).toBe(true);
@@ -1180,7 +1197,31 @@ describe("任务验证资格与首次范围", () => {
 			["/node/npm", "test", "--", two],
 		]);
 	});
-	it("新平台路径不能沿用已验过的旧平台范围，单纯推进不重开", () => {
+	it("宿主不受支持仍要求全量，路径提示不影响显式全量", () => {
+		const affectedPlan = makeAffectedPlan({ changedFiles: ["packages/desktop/src/main.ts"] });
+		for (const change of [{ trainReadiness: makeReadiness({ osPlatform: "linux" }) }, { requireFull: true }]) {
+			const result = planBaseBranchSyncValidation({ ...input, affectedPlan, ...change });
+			expect(result.route).toBe("inline_full_before_handback");
+		}
+	});
+	it("交回仅在根清单差异已证明无关时排除它，不掩盖同时修改的 Web 文件", () => {
+		for (const unchanged of [true, false]) {
+			const affectedPlan = makeAffectedPlan({
+				changedFiles: ["package.json"],
+				rootPackageWebInputsUnchanged: unchanged,
+				runWebTypecheck: true,
+			});
+			const decision = planBaseBranchSyncValidation({ ...input, affectedPlan });
+			expect(decision.webRuntimeAffected).toBe(!unchanged);
+			expect(decision.warnings.filter((message) => message.includes("高扇出"))).toHaveLength(1);
+			const combined = planBaseBranchSyncValidation({
+				...input,
+				affectedPlan: { ...affectedPlan, changedFiles: ["package.json", "web-ui/src/app.ts"] },
+			});
+			expect(combined.webRuntimeAffected).toBe(true);
+		}
+	});
+	it("新平台路径仍按增量复核，单纯推进不重开", () => {
 		const path = "src/mac-only.ts";
 		const next = {
 			...input,
@@ -1196,7 +1237,7 @@ describe("任务验证资格与首次范围", () => {
 			work: { ...work, relationship: "changed" as const, scope: "targeted" as const, incrementalPaths: [path] },
 		};
 		expect(planBaseBranchSyncValidation({ ...next, taskValidation: updated }).validationPlan).toMatchObject({
-			validationScope: "full",
+			validationScope: "targeted",
 		});
 	});
 	it("已完成根验证的局部 Web 新改动补齐当前静态和实际 Web 覆盖", () => {
@@ -1346,6 +1387,12 @@ describe("任务验证资格与首次范围", () => {
 			planBaseBranchSyncValidation({ ...reused, trainReadiness: makeReadiness({ trainOutage: "stalled" }) })
 				.validationPlan,
 		).toMatchObject({ validationScope: "affected", postHandback: "train_on_recovery" });
+		const desktop = planBaseBranchSyncValidation({
+			...reused,
+			affectedPlan: makeAffectedPlan({ changedFiles: ["packages/desktop/foo.ts"] }),
+		});
+		expect(desktop.validationPlan).toMatchObject({ validationScope: "affected", postHandback: "mainline_train" });
+		expect(desktop.warnings.filter((message) => message.includes("桌面壳"))).toHaveLength(1);
 		for (const delta of [
 			{ requireFull: true },
 			{ highSemanticConflict: true },
@@ -1366,7 +1413,6 @@ describe("任务验证资格与首次范围", () => {
 			{ trainReadiness: makeReadiness({ latestRun: makeFailedRun() }) },
 			{ trainReadiness: makeReadiness({ stateIntegrityCorruptedReason: "invalid" }) },
 			{ trainReadiness: makeReadiness({ launchdAgentLoaded: false }) },
-			{ affectedPlan: makeAffectedPlan({ changedFiles: ["packages/desktop/foo.ts"] }) },
 			{
 				trainReadiness: makeReadiness({ trainOutage: "stalled" }),
 				taskValidation: { ...reused.taskValidation, priorCoverage: ["root-full-tests"] },

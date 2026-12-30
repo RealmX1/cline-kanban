@@ -15,6 +15,7 @@ import {
 	PEER_TERMINAL_WS_CLOSE_CODE_TLS_MISMATCH,
 	PEER_TERMINAL_WS_CLOSE_CODE_UNAUTHORIZED,
 } from "../core/peer-kanban-instance-terminal-websocket-close-codes";
+import { markNetworkUpgrade, recordNetworkMessage } from "../diagnostics/network-usage";
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
@@ -418,6 +419,7 @@ export async function forwardTerminalWebSocketUpgradeToOwningPeerKanbanInstance(
 			};
 
 			const onUpstreamFrameData = (chunk: Buffer) => {
+				recordNetworkMessage("peer.terminal.frames", chunk, true, target.persistentKanbanInstanceId);
 				if (stopped || socket.destroyed) return;
 				pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
 				drainCompleteFrames();
@@ -477,8 +479,12 @@ export async function forwardTerminalWebSocketUpgradeToOwningPeerKanbanInstance(
 				const headerBytes = combined.subarray(0, headerEndIndex + 4);
 				const trailingFrameBytes = combined.subarray(headerEndIndex + 4);
 				if (!socket.destroyed) {
+					markNetworkUpgrade(socket, "terminal", "ui", target.persistentKanbanInstanceId);
 					socket.write(headerBytes);
 					startFrameBoundarySafeUpstreamRelay(trailingFrameBytes);
+					socket.on("data", (chunk: Buffer) =>
+						recordNetworkMessage("peer.terminal.frames", chunk, false, target.persistentKanbanInstanceId),
+					);
 					socket.pipe(upstream);
 				} else {
 					upstream.destroy();

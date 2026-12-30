@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getRuntimeFetch } from "../../../src/core/runtime-endpoint";
@@ -80,6 +80,22 @@ it("旧撤销回执和阶段记录损坏时仍撤销独立监督者并保留原�
 		executionId: reference.executionId,
 	});
 	expect(cancelOwnedCommandProcesses).toHaveBeenCalledWith(expect.objectContaining(reference));
+	await unlink(marker);
+	await unlink(join(sandbox.path, "local-deployment-execution.json"));
+	const original = {
+		executionId: reference.executionId,
+		source: "explicit_command_execution_cancel",
+		scope: "command_execution",
+		revokedAtEpochMs: 1000,
+	};
+	await writeFile(reference.revocationFile, JSON.stringify(original));
+	await expect(cancelPreparedLocalRedeployment(sandbox.path)).resolves.toBeUndefined();
+	expect(JSON.parse(await readFile(reference.revocationFile, "utf8"))).toEqual(original);
+	for (const invalid of ["null", JSON.stringify({ ...original, executionId })]) {
+		await writeFile(reference.revocationFile, invalid);
+		await expect(cancelPreparedLocalRedeployment(sandbox.path)).rejects.toThrow("原撤销材料保留待核对");
+		expect(await readFile(reference.revocationFile, "utf8")).toBe(invalid);
+	}
 });
 
 describe("在线登记结果未知时避免重复离线派发", () => {

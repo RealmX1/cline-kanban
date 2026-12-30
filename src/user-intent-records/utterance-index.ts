@@ -161,8 +161,14 @@ function yearMonthOf(isoTime: string | null, fallback: Date): string {
  * 重放索引文件：同一条原话有多条记录时以收录时间最晚的为准（重新分类时追加）；撤销晚于最后一次收录的不返回。
  * 记录按原话的月份分文件，撤销写在撤销当月的文件里，所以先后只能按记录里的时间比，不能按读到的顺序。
  */
-export async function loadUtteranceIndex(storage: RecordsStorage): Promise<UtteranceIndexSnapshot> {
-	const browser = await readBrowserUtterances(storage);
+export async function loadUtteranceIndex(
+	storage: RecordsStorage,
+	options?: { includeBrowser?: boolean },
+): Promise<UtteranceIndexSnapshot> {
+	const browser =
+		options?.includeBrowser === false
+			? { utterances: [], unreadableLineCount: 0 }
+			: await readBrowserUtterances(storage);
 	const codexLineSources = new Map<string, string>();
 	const originalTimes = new Map<string, string>();
 	const directory = recordsPaths.utteranceDirectory(storage.rootDirectory);
@@ -231,7 +237,11 @@ export async function appendUtterances(storage: RecordsStorage, utterances: read
 		byMonth.set(yearMonth, bucket);
 	}
 	for (const [yearMonth, bucket] of byMonth)
-		await appendRecordLines(recordsPaths.utteranceMonthFile(storage.rootDirectory, yearMonth), bucket);
+		await appendRecordLines(
+			recordsPaths.utteranceMonthFile(storage.rootDirectory, yearMonth),
+			bucket,
+			storage.rootDirectory,
+		);
 }
 
 /** 发现某条不是用户亲手输入时，追加一条撤销，原记录不改不删。 */
@@ -243,9 +253,11 @@ export async function retractUtterance(storage: RecordsStorage, utteranceId: str
 		reason,
 		retractedAt: storage.now().toISOString(),
 	};
-	await appendRecordLines(recordsPaths.utteranceMonthFile(storage.rootDirectory, yearMonthOf(null, storage.now())), [
-		record,
-	]);
+	await appendRecordLines(
+		recordsPaths.utteranceMonthFile(storage.rootDirectory, yearMonthOf(null, storage.now())),
+		[record],
+		storage.rootDirectory,
+	);
 }
 
 export interface UtteranceSearchQuery {
@@ -358,11 +370,11 @@ export type QuoteVerification =
 	  }
 	| { verified: false; failure: QuoteVerificationFailure; utterance: UtteranceRecord | null };
 
-function removeSpans(text: string, spans: readonly UtteranceSpan[], kind: UtteranceSpanKind): string {
+function removeSpans(text: string, spans: readonly UtteranceSpan[], kind?: UtteranceSpanKind): string {
 	let kept = "";
 	let cursor = 0;
 	for (const span of [...spans].sort((left, right) => left.start - right.start)) {
-		if (span.kind !== kind) continue;
+		if (kind && span.kind !== kind) continue;
 		kept += text.slice(cursor, Math.max(cursor, span.start));
 		cursor = Math.max(cursor, span.end);
 	}
@@ -379,6 +391,11 @@ function overlapsSpan(spans: readonly UtteranceSpan[], kind: UtteranceSpanKind, 
  */
 export function userWrittenWholeText(utterance: Pick<UtteranceRecord, "text" | "spans">): string {
 	return removeSpans(utterance.text, utterance.spans, "program_delivered").trim();
+}
+
+/** 引用中可以夹有粘贴块，但至少要有本人输入的非空文字。 */
+export function hasTypedContent(utterance: Pick<UtteranceRecord, "text" | "spans">) {
+	return removeSpans(utterance.text, utterance.spans).trim().length > 0;
 }
 
 /**

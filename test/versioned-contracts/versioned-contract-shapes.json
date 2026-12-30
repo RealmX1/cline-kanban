@@ -39,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "362a57daa5468e60f628ee70dc3be91c16273585c0fe9b20206127c02355920f",
-		"compatibleChangeReason": "仅增加可选的 delegationCapabilities 与本机接收开关。旧版 z.object 忽略新增字段，新端缺失能力时拒绝专用 WS，原握手及其他读写不变。"
+		"shapeSha256": "64eab507c3dd1e44d993b549768975a3375e9c027667fd00f496b13dd374f7b2",
+		"compatibleChangeReason": "握手新增可选的 supportsProjectCreation、cockpitHost、delegationCapabilities 及可选的本机委派接收开关。旧端忽略新增字段，新端只在驾驶舱会话保留主机信息，缺少相应能力时不发起项目创建或委派连接。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

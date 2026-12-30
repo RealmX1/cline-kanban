@@ -188,7 +188,7 @@ export async function recognize(input: z.infer<typeof recordingSchema>, cards: P
 	const hints = [...new Set([...personal, ...keywords])].slice(0, 100);
 	const result = local
 		? await transcribeLocal(recording.audio, [...new Set([...personal, ...localKeywords])], model)
-		: await transcribeOpenAi(recording.audio, hints);
+		: await transcribeOpenAi(recording.audio, hints, recording.seconds);
 	const { seconds } = recording;
 	const row = event.parse({
 		deviceName,

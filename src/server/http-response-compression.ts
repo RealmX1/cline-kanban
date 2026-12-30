@@ -1,6 +1,7 @@
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
 import { constants } from "node:zlib";
 import compression from "compression";
+import { observeOriginalHttpBody } from "../diagnostics/network-usage";
 
 const compressHttpResponse = compression({
 	threshold: 1024,
@@ -18,6 +19,7 @@ export function withCompressedHttpResponses(
 			request as Parameters<typeof compressHttpResponse>[0],
 			response as Parameters<typeof compressHttpResponse>[1],
 			() => {
+				observeOriginalHttpBody(response);
 				void Promise.resolve(handler(request, response)).catch(() => response.destroy());
 			},
 		);

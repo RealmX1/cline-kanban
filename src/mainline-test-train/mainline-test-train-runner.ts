@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { reserveDependencies } from "../../scripts/dependency-gate.mjs";
 import {
 	compatibleTrainController,
 	controllerSource,
@@ -18,8 +19,6 @@ import {
 	CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR,
 	CANARY_OUTCOME_FILE_ENV_VAR,
 	formatCleanTreeBaselineFingerprint,
-} from "../../test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary";
-import {
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
 	HOST_TEST_LOW_PRIORITY_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
@@ -82,6 +81,16 @@ import {
 } from "../validation-cache/shared-validation-receipt-store";
 import { runGit, tryRunGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
 import { linkValidationDependencies, resolveValidationDependencySource } from "../validation-cache/validation-worktree";
+import {
+	countSourceIntegrationSegment,
+	emptyIntegrationCounts,
+	type IntegrationCounts,
+	type IntegrationResults,
+	integrationResultsPath,
+	integrationResultsSchema,
+	type PackagedResults,
+	readIntegrationResults,
+} from "./integration-results";
 import { computeReverifySnapshotKey } from "./mainline-test-train-health-and-reverify";
 import {
 	inspectLaunchdRuntimeMetadata,
@@ -111,6 +120,8 @@ import {
 	writePlatformMainlineTrainWatermark,
 } from "./mainline-test-train-watermark-store";
 import { probeExternalNodeExecutableAbi } from "./native-runtime-abi-guard";
+import { runPackagedIntegration } from "./packaged-integration";
+import { packagedTargets } from "./packaged-targets";
 import { observeTrainSelection } from "./selection-shadow";
 import { measureStage, type StageMetrics } from "./stage-performance";
 import { createTrainProgress } from "./train-progress";
@@ -139,6 +150,7 @@ export interface MainlineTrainStageExecutionInput {
 }
 
 export interface MainlineTrainStageExecutionOutput {
+	sourceIntegration?: IntegrationCounts;
 	completedRootProjects?: readonly string[];
 	exitCode: number;
 	stdout: string;
@@ -160,6 +172,7 @@ export type MainlineTrainStageExecutor = (
 ) => Promise<MainlineTrainStageExecutionOutput>;
 
 export interface MainlineTrainPackagedBrowserAcceptanceInput {
+	onPackagedTests: (results: PackagedResults, startedAtIso: string) => void;
 	validatedWebTypes?: boolean;
 	worktreePath: string;
 	runId: string;
@@ -200,6 +213,7 @@ export type RunMainlineTestTrainResult =
 			superseded?: boolean;
 			interrupted?: boolean;
 			runRecord: MainlineTrainRunRecord;
+			integrationTests?: IntegrationResults;
 			runRecordPath: string;
 			watermarksPath: string;
 			watermarks: MainlineTrainWatermarksFile;
@@ -293,7 +307,7 @@ export function prepareIsolatedTrainWorktree(options: {
 }
 
 type StrictVitestJsonParseResult =
-	| { ok: true; failingTestFiles: string[]; reportIndicatesFailure: boolean }
+	| { ok: true; failingTestFiles: string[]; reportIndicatesFailure: boolean; testResults: unknown[] }
 	| { ok: false; reason: string };
 
 function parseVitestJsonReportStrict(jsonReportPath: string, worktreePath: string): StrictVitestJsonParseResult {
@@ -328,6 +342,7 @@ function parseVitestJsonReportStrict(jsonReportPath: string, worktreePath: strin
 		});
 		return {
 			ok: true,
+			testResults: rawParsed.testResults,
 			failingTestFiles,
 			reportIndicatesFailure:
 				failingTestFiles.length > 0 || topLevelReportedFailure || hasMalformedOrUnnamedFailureEntry,
@@ -457,12 +472,13 @@ export function supportsTrainBuild(root: string) {
 	const scripts = candidateScripts(root);
 	const web = candidateScripts(join(root, "web-ui"));
 	return (
-		scripts.prebuild === "node scripts/verify-notification-archive-native-runtime.mjs" &&
-		scripts.build === "npm run web:build && node scripts/build.mjs" &&
+		scripts.prebuild ===
+			"node scripts/use-dependencies.mjs read node scripts/verify-notification-archive-native-runtime.mjs" &&
+		scripts.build === "node scripts/use-dependencies.mjs read npm run web:build --then node scripts/build.mjs" &&
 		scripts["web:build"] === "npm --prefix web-ui run build" &&
 		scripts["web:typecheck"] === "node --import tsx scripts/run-resource-gated-command.ts web:typecheck --" &&
-		web["build:assets"] === "vite build" &&
-		web.build === "tsc --noEmit && vite build" &&
+		web["build:assets"] === "node ../scripts/use-dependencies.mjs read vite build" &&
+		web.build === "node ../scripts/use-dependencies.mjs read tsc --noEmit --then vite build" &&
 		web.typecheck === "tsc --noEmit" &&
 		!scripts.postbuild &&
 		!scripts["prebuild:train"] &&
@@ -473,7 +489,8 @@ export function supportsTrainBuild(root: string) {
 		!web.postbuild &&
 		!scripts["preweb:build"] &&
 		!scripts["postweb:build"] &&
-		scripts["build:train"] === "npm run prebuild && npm --prefix web-ui run build:assets && node scripts/build.mjs"
+		scripts["build:train"] ===
+			"node scripts/use-dependencies.mjs read npm run prebuild --then npm --prefix web-ui run build:assets --then node scripts/build.mjs"
 	);
 }
 
@@ -498,9 +515,10 @@ export function rootProjectCommand(
 	// 第一段已通过候选的策略检查，后续仅在同一份干净快照和标准入口下直连带闸门的 canary。
 	if (
 		scripts["test:full"] !== "node --import tsx scripts/run-resource-gated-command.ts test:full --" ||
-		scripts["test:guarded"] !== `npm run test:policy && node --import tsx ${canary} -- vitest run` ||
+		scripts["test:guarded"] !==
+			`npm run test:policy && node --import ./scripts/hold-dependencies.mjs --import tsx ${canary} -- vitest run` ||
 		scripts["test:policy"] !==
-			"node --import tsx test/git-repository-mutation-safety/verify-test-git-repository-mutation-safety-policy.ts" ||
+			"node --import ./scripts/hold-dependencies.mjs --import tsx test/git-repository-mutation-safety/verify-test-git-repository-mutation-safety-policy.ts" ||
 		[
 			"pretest:full",
 			"posttest:full",
@@ -594,6 +612,8 @@ async function executeStagedRootTestsStage(
 		let incompleteReport = false;
 		let integrityDriftReason: string | null = null;
 		let completedSegments = 0;
+		const sourceIntegration = emptyIntegrationCounts();
+		let countedSegments = 0;
 
 		for (const projectName of STAGED_FULL_ROOT_TEST_PROJECTS) {
 			const beforeDrift = verifyIntegrity(`${projectName}:before`);
@@ -634,6 +654,7 @@ async function executeStagedRootTestsStage(
 				`--outputFile=${segmentJsonReportPath}`,
 			];
 			await input.onSegment?.(projectName, "running");
+			const segmentStarted = Date.now();
 			const segmentResult = await spawnStageChildProcess({
 				stage: input.stage,
 				worktreePath: input.worktreePath,
@@ -651,6 +672,18 @@ async function executeStagedRootTestsStage(
 
 			const structuredOutcome = readCanaryStructuredOutcome(segmentOutcomePath);
 			const parsedReport = parseVitestJsonReportStrict(segmentJsonReportPath, input.worktreePath);
+			if (
+				projectName.startsWith("runtime-integration-") &&
+				parsedReport.ok &&
+				countSourceIntegrationSegment(
+					sourceIntegration,
+					parsedReport.testResults,
+					input.worktreePath,
+					Date.now() - segmentStarted,
+				)
+			) {
+				countedSegments++;
+			}
 			const segmentAbortedBySignalOrInfra =
 				isAbortingSegmentExitCode(segmentResult.exitCode) ||
 				structuredOutcome?.spawnError === true ||
@@ -808,6 +841,7 @@ async function executeStagedRootTestsStage(
 
 		return {
 			exitCode: finalExitCode,
+			...(countedSegments === 2 ? { sourceIntegration } : {}),
 			completedRootProjects: STAGED_FULL_ROOT_TEST_PROJECTS.slice(0, completedSegments),
 			stdout: combinedStdout,
 			stderr: combinedStderr,
@@ -968,7 +1002,7 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 		trainHostRepositoryRoot(import.meta.url),
 	);
 
-	// 构建前先按干净源码树 + 目标平台 ABI + 同用例指纹检查是否已有全绿实测回执（含跨来源失败拦截），命中则 0 秒跳过打包与验收。
+	// 浏览器回执只覆盖浏览器验收。即使命中，两组打包集成用例也要用本趟构建实跑。
 	const expectedSpecFingerprintSha256 = await computePackagedBrowserSpecFingerprintSha256(harnessRepoRoot);
 	const preBuildReuse = input.disableReuse
 		? null
@@ -979,16 +1013,6 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 				storeDirectory: input.receiptStoreDirectory,
 				env: input.env,
 			});
-	if (preBuildReuse) {
-		return {
-			receipt: preBuildReuse.receipt,
-			storeReceiptPath: preBuildReuse.receiptPath,
-			explicitOutputPath: null,
-			reusedLayerA: true,
-			reusedLayerB: true,
-		};
-	}
-
 	const webUiDistDir = join(input.ephemeralBuildRootDirectory, "web-ui-dist");
 	const distDir = join(input.ephemeralBuildRootDirectory, "dist");
 	const receiptOutPath = join(input.ephemeralBuildRootDirectory, "train-browser-acceptance-receipt.json");
@@ -1013,6 +1037,32 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 		throw new Failure(
 			`主线列车隔离构建生产包失败 (exitCode=${buildResult.exitCode}): ${(buildResult.stderr || buildResult.stdout).trim().slice(-800)}`,
 		);
+	}
+
+	const startedAtIso = new Date().toISOString();
+	const tests = await runPackagedIntegration({
+		root: input.ephemeralBuildRootDirectory,
+		worktreePath: input.worktreePath,
+		env: { ...input.env, KANBAN_OBSERVED_TRAIN_ID: input.runId },
+		execute: (command) =>
+			spawnStageChildProcess({
+				...command,
+				stage: "packaged-browser-acceptance",
+				worktreePath: input.worktreePath,
+				metrics: input.metrics,
+				onStageProcessStarted: input.onStageProcessStarted,
+				onStageProcessExited: input.onStageProcessExited,
+			}),
+	});
+	input.onPackagedTests(tests, startedAtIso);
+	if (preBuildReuse) {
+		return {
+			receipt: preBuildReuse.receipt,
+			storeReceiptPath: preBuildReuse.receiptPath,
+			explicitOutputPath: null,
+			reusedLayerA: true,
+			reusedLayerB: true,
+		};
 	}
 
 	// 通过单一 detached 进程组 leader（spawnStageChildProcess）拉起生产包浏览器验收 CLI，
@@ -1044,6 +1094,7 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 		...(input.receiptStoreDirectory ? ["--receipt-store-dir", input.receiptStoreDirectory] : []),
 		...(input.disableReuse ? ["--no-reuse"] : []),
 	];
+	const release = await reserveDependencies("read");
 	const cliResult = await spawnStageChildProcess({
 		stage: "packaged-browser-acceptance",
 		worktreePath: harnessRepoRoot,
@@ -1055,7 +1106,7 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 		metrics: input.metrics,
 		onStageProcessStarted: input.onStageProcessStarted,
 		onStageProcessExited: input.onStageProcessExited,
-	});
+	}).finally(release);
 	if (!existsSync(receiptOutPath)) {
 		throw new Error(
 			`主线列车生产包浏览器验收未产出回执 (exitCode=${cliResult.exitCode}): ${(cliResult.stderr || cliResult.stdout).trim().slice(-800)}`,
@@ -1452,6 +1503,20 @@ export async function runMainlineTestTrain(options: {
 			(!requiresPackagedBrowserStage || shouldRunPackagedBrowserStage);
 
 		const stageOutcomes: MainlineTrainStageOutcome[] = [];
+		const previousGreen = existingPlatformWatermark
+			? await readIntegrationResults(repoStateDir, existingPlatformWatermark.trainRunId)
+			: null;
+		const integrationTests: IntegrationResults = {
+			version: 1,
+			runId,
+			targetCommitSha,
+			source: null,
+			sourceRunId: null,
+			browserReused: null,
+			packaged: null,
+			packagedStartedAtIso: null,
+			previousPackagedSuccessAtIso: previousGreen?.packaged ? previousGreen.packagedStartedAtIso : null,
+		};
 		const receiptPaths: Record<string, string> = {};
 		const failingTestFiles = new Set<string>();
 		let allReused = true;
@@ -1511,6 +1576,16 @@ export async function runMainlineTestTrain(options: {
 					: null;
 			const reusedMatch = reusedAcrossScopes?.match ?? null;
 			if (reusedMatch?.receipt.environment.environmentKeySha256 === baselineEnv.environmentKeySha256) {
+				if (def.suiteScope === "root-tests" && reusedMatch.receipt.producerKind === "mainline-test-train") {
+					const producer = reusedMatch.receipt.producerRunId;
+					if (producer) {
+						const previous = await readIntegrationResults(repoStateDir, producer);
+						if (previous?.targetCommitSha === reusedMatch.receipt.commitSha) {
+							integrationTests.source = previous.source;
+							integrationTests.sourceRunId = previous.sourceRunId;
+						}
+					}
+				}
 				receiptPaths[def.suiteScope] = reusedMatch.receiptPath;
 				stageOutcomes.push({
 					stage: def.suiteScope,
@@ -1582,6 +1657,10 @@ export async function runMainlineTestTrain(options: {
 				attempt = await runStageOnce();
 			}
 			const { beforeEnv, afterEnv, stageStartedAtIso, stageConcludedAtIso, execOutput } = attempt;
+			if (def.suiteScope === "root-tests" && execOutput.sourceIntegration) {
+				integrationTests.source = execOutput.sourceIntegration;
+				integrationTests.sourceRunId = runId;
+			}
 			const transportFailure =
 				execOutput.abortedNonConclusive ||
 				execOutput.exitCode >= 126 ||
@@ -1734,6 +1813,14 @@ export async function runMainlineTestTrain(options: {
 			const browserExecutor = options.packagedBrowserAcceptanceExecutor ?? defaultPackagedBrowserAcceptanceExecutor;
 			try {
 				const browserResult = await browserExecutor({
+					onPackagedTests: (tests, start) => {
+						integrationTests.packaged = tests;
+						integrationTests.packagedStartedAtIso = start;
+						const problem = tests.problems[0] ?? tests.missing[0];
+						if (problem) throw new Error(`打包集成测试覆盖或证据不完整：${problem}`);
+						if (tests.failingTestFiles.length)
+							throw new Error(`打包集成测试失败：${tests.failingTestFiles.join(", ")}`);
+					},
 					worktreePath: isolatedWorktreePath,
 					runId,
 					sourceIdentity: {
@@ -1768,13 +1855,28 @@ export async function runMainlineTestTrain(options: {
 				}
 				const browserPassed = browserResult.receipt.overallStatus === "passed";
 				browserReuse = { layerA: browserResult.reusedLayerA, layerB: browserResult.reusedLayerB };
-				const browserReused = browserResult.reusedLayerA && browserResult.reusedLayerB;
+				const tests = integrationTests.packaged;
+				if (
+					browserPassed &&
+					(!tests ||
+						tests.files !== packagedTargets.length ||
+						tests.expected !== packagedTargets.reduce((sum, t) => sum + t.names.length, 0) ||
+						!tests.executed ||
+						tests.executed !== tests.expected ||
+						tests.passed !== tests.expected ||
+						tests.problems.length ||
+						tests.missing.length ||
+						tests.failed ||
+						tests.failingTestFiles.length)
+				)
+					throw new Error("缺少本趟完整的打包集成测试结果");
+				integrationTests.browserReused = browserResult.reusedLayerA && browserResult.reusedLayerB;
 				const stageDurationMs = Date.now() - browserStageStartedAt;
-				if (!browserReused) allReused = false;
+				allReused = false;
 				receiptPaths["packaged-browser-acceptance"] = browserResult.storeReceiptPath;
 				stageOutcomes.push({
 					stage: "packaged-browser-acceptance",
-					status: !browserPassed ? "failed" : browserReused ? "reused" : "passed",
+					status: browserPassed ? "passed" : "failed",
 					durationMs: stageDurationMs,
 					exitCode: browserPassed ? 0 : browserResult.receipt.overallStatus === "environment_blocked" ? 2 : 1,
 					receiptPath: browserResult.storeReceiptPath,
@@ -1790,16 +1892,21 @@ export async function runMainlineTestTrain(options: {
 				}
 			} catch (error) {
 				allReused = false;
-				if (error instanceof TrainBuildFailure) verifiedFailure = true;
-				else interrupted = true;
+				const tests = integrationTests.packaged;
+				const failedFiles = tests?.failingTestFiles ?? [];
+				for (const file of failedFiles) failingTestFiles.add(file);
+				const missingEvidence = Boolean(tests?.problems.length || tests?.missing.length);
+				const confirmed = error instanceof TrainBuildFailure || failedFiles.length > 0;
+				verifiedFailure ||= confirmed;
+				interrupted ||= missingEvidence || !confirmed;
 				anyFailed = true;
 				stageOutcomes.push({
 					stage: "packaged-browser-acceptance",
 					status: "failed",
 					durationMs: Date.now() - browserStageStartedAt,
-					exitCode: 1,
+					exitCode: missingEvidence ? 2 : 1,
 					receiptPath: null,
-					failingTestFiles: [],
+					failingTestFiles: failedFiles,
 					errorSummary: error instanceof Error ? error.message : String(error),
 				});
 			} finally {
@@ -1938,6 +2045,10 @@ export async function runMainlineTestTrain(options: {
 			receiptPaths,
 			triageReportPath: null,
 		};
+		await writeJsonAtomically(
+			integrationResultsPath(repoStateDir, runId),
+			integrationResultsSchema.parse(integrationTests),
+		);
 		let runRecordPath = await writeMainlineTrainRunRecord({
 			gitCommonDirectory,
 			record: runRecord,
@@ -2227,6 +2338,7 @@ export async function runMainlineTestTrain(options: {
 				!interrupted &&
 				stageOutcomes.length === requiredStages.length + Number(shouldRunPackagedBrowserStage),
 			webEnvironmentKeySha256: baselineEnvByScope.web.environmentKeySha256,
+			integrationTests,
 			runRecord,
 			runRecordPath,
 			watermarksPath,

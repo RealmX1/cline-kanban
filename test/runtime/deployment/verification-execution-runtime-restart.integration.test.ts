@@ -128,6 +128,7 @@ function spawnIsolatedRuntimeHost(source: string) {
 			cwd: process.cwd(),
 			env: {
 				PATH: process.env.PATH,
+				NODE_OPTIONS: process.env.NODE_OPTIONS,
 				HOME: sandbox.path,
 				USERPROFILE: sandbox.path,
 				CODEX_HOME: sandbox.path,

@@ -1,8 +1,9 @@
+import { useEffect, useSyncExternalStore } from "react";
 import ReactDOM from "react-dom/client";
 import { Toaster } from "sonner";
-
 import App from "@/App";
 import { AppErrorBoundary } from "@/components/app-error-boundary";
+import { isCockpit, trackCockpitWindow } from "@/components/cockpit/navigation";
 import { CockpitPage } from "@/components/cockpit/page";
 import { PasscodeGateProvider } from "@/components/passcode-gate";
 import { TaskVisualizationPreviewPage } from "@/components/task-visualization-preview-page";
@@ -36,6 +37,22 @@ try {
 	// Ignore storage access failures and keep the default theme.
 }
 
+function subscribeToNavigation(update: () => void) {
+	window.addEventListener("open-cockpit", update);
+	window.addEventListener("popstate", update);
+	return () => {
+		window.removeEventListener("open-cockpit", update);
+		window.removeEventListener("popstate", update);
+	};
+}
+
+function BoardOrCockpit() {
+	// 切换时释放看板的全局快捷键、终端和订阅，保留当前标签页的滚动记忆。
+	useEffect(trackCockpitWindow, []);
+	const cockpit = useSyncExternalStore(subscribeToNavigation, isCockpit);
+	return cockpit ? <CockpitPage /> : <App />;
+}
+
 const root = document.getElementById("root");
 if (!root) {
 	throw new Error("Root element was not found.");
@@ -49,10 +66,8 @@ ReactDOM.createRoot(root).render(
 					<ExpandedForegroundViewProvider>
 						{window.location.pathname === "/task-visualization-preview" ? (
 							<TaskVisualizationPreviewPage />
-						) : new URLSearchParams(window.location.search).get("view") === "cockpit" ? (
-							<CockpitPage />
 						) : (
-							<App />
+							<BoardOrCockpit />
 						)}
 					</ExpandedForegroundViewProvider>
 					<UserInterfacePreferenceMigrationConflictNotice />

@@ -95,6 +95,7 @@ import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/tas
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import { refreshConfiguration } from "../cross-device-sync/configuration-delivery";
+import { maintainDeployedRepository } from "../cross-device-sync/dependency-maintenance";
 import { createKanbanCliDeployFollowTaskDispatcher } from "../cross-device-sync/deploy-follow-cli-dispatch";
 import { createCrossDevicePeriodicRefreshService } from "../cross-device-sync/periodic-refresh";
 import { createDailyWorkProgressStatisticsCollector } from "../daily-work-progress-statistics/daily-work-progress-statistics-collector";
@@ -112,6 +113,8 @@ import { startVerificationExecutionRecoveryLifecycle } from "../deployment/verif
 import { startEventLoopDelayMonitor } from "../diagnostics/event-loop-delay-monitor";
 import { startExternallyAppendedDiagnosticLogRotation } from "../diagnostics/externally-appended-diagnostic-log-rotation";
 import { startKanbanRuntimeProcessSelfResourceSampleMonitor } from "../diagnostics/kanban-runtime-process-self-resource-sample-monitor";
+import { createNetworkProcessSampler } from "../diagnostics/network-process-sampler";
+import { observeNetworkServer } from "../diagnostics/network-usage";
 import { readPosixProcessResourceTable } from "../diagnostics/posix-process-table-with-resource-columns-reader";
 import { startProcessFileDescriptorWatermarkMonitor } from "../diagnostics/process-file-descriptor-watermark-monitor";
 import { createTaskAgentConversationModelTokenUsageJournalMonitor } from "../diagnostics/task-agent-conversation-model-token-usage-journal-monitor";
@@ -159,6 +162,7 @@ import { startOutboundMessageChecks } from "../peer-kanban-instance-access/outbo
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
+	listPairedPeerKanbanInstances,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import { onPeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access/peer-kanban-instance-access-token-rejection-observation";
@@ -166,6 +170,7 @@ import { getPeerKanbanInstanceConfigurationGeneration } from "../peer-kanban-ins
 import { createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout } from "../peer-kanban-instance-access/peer-kanban-instance-cross-project-worktree-git-metadata-fanout";
 import { createPeerKanbanInstanceDailyWorkProgressTokenUsageFanout } from "../peer-kanban-instance-access/peer-kanban-instance-daily-work-progress-token-usage-fanout";
 import {
+	getActivePeerKanbanInstanceIngressListener,
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
@@ -177,6 +182,7 @@ import { createPeerKanbanInstanceTaskEstimatedCostFanout } from "../peer-kanban-
 import { createPeerTaskClaimService } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import { createPeerTaskReleaseService } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { providerSync } from "../provider-sync/service";
 import {
 	checkRateLimit,
 	clearRateLimit,
@@ -297,6 +303,7 @@ import {
 	readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
 } from "../trpc/work-unit-relation-read-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
+import { createBackupScheduler } from "../user-intent-backup/service";
 import { createCockpitBackfill } from "../user-intent-records/cockpit-backfill";
 import {
 	type ActiveRuntimeSessionShutdownResult,
@@ -645,6 +652,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const crossDevicePeriodicRefreshService = createCrossDevicePeriodicRefreshService({
 		listRepositories: () => listWorkspaceIndexEntries(),
 		readDeployedOid: readCurrentDeployedSourceCommitOfWorkspace,
+		checkDependencies: maintainDeployedRepository,
 		checkConfiguration: async (repo, workspaceId, groupIds) => {
 			const state = await refreshConfiguration(repo, workspaceId, groupIds);
 			return state
@@ -865,6 +873,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	let trial: Trial | undefined;
 	let trialClose: Promise<void> | undefined;
 	const cockpitBackfill = createCockpitBackfill(deps.warn);
+	const backupScheduler = createBackupScheduler(deps.warn);
 	const managedQuestion = async (workspaceId: string, taskId: string) =>
 		(await authenticateChair?.isManaged(workspaceId, taskId)) ?? false;
 	// 只解析已登记的项目。未打开的项目先恢复本机摘要，真正唤醒仍由原队列负责。
@@ -1543,7 +1552,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			listAcpSessionSources: listAcpTaskResourceUsageAttributionSessionSources,
 		});
 	// harness 根进程、MCP、agent 命令、残留孤儿、用户 shell / dev server 的内存与 CPU，按 task 归因后写 journal。
+	const networkSampler = createNetworkProcessSampler({
+		ui: getKanbanRuntimePort,
+		ingress: () => getActivePeerKanbanInstanceIngressListener()?.port,
+		peers: listPairedPeerKanbanInstances,
+	});
 	const taskAttributedProcessTreeResourceSampler = createTaskAttributedProcessTreeResourceSampler({
+		onNetworkOwners: networkSampler.observe,
 		enumerateAttributionRoots: enumerateCurrentTaskResourceUsageAttributionRoots,
 		// 卡片上的实时内存 / CPU 药丸：独立推流消息，不进 session summary。
 		onLiveTaskResourceUsageSnapshotsUpdated: (snapshots) => {
@@ -3868,6 +3883,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const server = tlsConfig
 		? createHttpsServer({ key: tlsConfig.key, cert: tlsConfig.cert }, requestHandler)
 		: createServer(requestHandler);
+	observeNetworkServer(server, Boolean(tlsConfig), false, runtimeAppRouter._def.procedures);
 	server.on("upgrade", (request, socket, head) => {
 		if (handleSocketUpgrade(request, socket).end) {
 			return;
@@ -4045,6 +4061,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			crossDevicePeriodicRefreshService.close(),
 			dispatchedWorkMonitoringService.stop(),
 			cockpitBackfill.stop(),
+			backupScheduler.stop(),
+			providerSync.stop(),
 			deps.chiefConversation?.close(),
 			trialClose ?? trial?.close(),
 			recoveredCockpitAnswers,
@@ -4068,6 +4086,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		await beginRuntimeOwnedBackgroundServicesShutdown();
 		// 先于会话拆除停止：把此刻仍存活进程的生命周期冲刷成 episode，而不是记成「进程退出」。
 		taskAttributedProcessTreeResourceSampler.stop();
+		networkSampler.stop();
 		stopSystemLoadAndRuntimeStatusSampler?.();
 		await subscriptionQuotaForecastService.stop();
 		taskAgentConversationModelTokenUsageJournalMonitor.stop();
@@ -4167,6 +4186,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			deps.warn("全局 Agent 试用状态暂不可用，已停止试用写入。普通看板继续运行。");
 		}
 		await new Promise<void>((resolveListen, rejectListen) => {
+			networkSampler.start();
 			server.once("error", rejectListen);
 			server.listen(getKanbanRuntimePort(), getKanbanRuntimeHost(), () => {
 				server.off("error", rejectListen);
@@ -4217,6 +4237,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
 		: getKanbanRuntimeOrigin();
 
+	backupScheduler.start();
+	providerSync.start();
 	recoveredCockpitAnswers = recoverHandlingRecords()
 		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
 		.finally(cockpitBackfill.request);

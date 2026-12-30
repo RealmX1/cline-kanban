@@ -215,8 +215,13 @@ export function isRuntimeAgentLaunchSupported(agentId: RuntimeAgentId): boolean 
 
 export const CLINE_AGENT_RETIRED_EXECUTION_ERROR = "Cline agent 已退役，历史数据保留；请选择其他已安装的 Agent。";
 
+export function getRuntimeAgentRetirementError(agentId: RuntimeAgentId | null | undefined): string | null {
+	return agentId === "cline" ? CLINE_AGENT_RETIRED_EXECUTION_ERROR : null;
+}
+
 export function assertRuntimeAgentIsNotRetired(agentId: RuntimeAgentId | null | undefined): void {
-	if (agentId === "cline") throw new Error(CLINE_AGENT_RETIRED_EXECUTION_ERROR);
+	const error = getRuntimeAgentRetirementError(agentId);
+	if (error) throw new Error(error);
 }
 
 export function getRuntimeLaunchSupportedAgentCatalog(): RuntimeAgentCatalogEntry[] {

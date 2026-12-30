@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { peerKanbanInstanceIngressHandshakeResponseSchema } from "../../../src/core/peer-kanban-instance-access-contract";
+import {
+	isCockpitBrowserOrigin,
+	peerKanbanInstanceIngressHandshakeResponseSchema,
+} from "../../../src/core/peer-kanban-instance-access-contract";
 import { emptyLibrary, store } from "../../../src/task-topics/library";
 import { visit } from "../../../src/task-topics/peers";
 
@@ -63,4 +66,45 @@ describe("话题能力和旧设备", () => {
 			snapshot.mockRestore();
 		}
 	});
+});
+
+it("驾驶舱只展示登记的 HTTPS 源，旧端缺字段和无效地址均不阻断握手", () => {
+	const parse = (origin?: string) =>
+		peerKanbanInstanceIngressHandshakeResponseSchema.parse({
+			owningPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+			owningDisplayName: "studio",
+			owningPeerProtocolVersion: 1,
+			owningKanbanRuntimeCodeVersion: "1",
+			grantId: "paired",
+			grantedPermissionLevel: "act_as_user",
+			acceptsNewTasksFromPeerInstances: false,
+			...(origin ? { cockpitHost: { configured: true, browserOrigin: origin } } : {}),
+		}).cockpitHost;
+	expect(parse()).toBeUndefined();
+	const first = [
+		"http://board.example",
+		"https://127.1",
+		"https://console.example:9443",
+		"https://other.example",
+	].find(isCockpitBrowserOrigin);
+	expect(parse(first)).toEqual({ configured: true, browserOrigin: "https://console.example:9443" });
+	const credentialed = new URL("https://host.example");
+	credentialed.username = "reader";
+	for (const origin of [
+		"http://board.example",
+		"https://localhost.",
+		"https://a.localhost",
+		"https://127.1",
+		"https://[::1]",
+		"https://[::ffff:0:0]",
+		"https://[::ffff:127.0.0.1]",
+		credentialed.href,
+		"https://host.example/a/..",
+		"https://host.example/?x",
+		"https://host.example/#x",
+		"invalid",
+	]) {
+		expect(parse(origin)?.browserOrigin).toBeUndefined();
+		expect(parse(origin)?.configured).toBe(true);
+	}
 });

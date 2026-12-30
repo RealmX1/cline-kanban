@@ -74,6 +74,7 @@ export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv):
 	if (isTaskFileExchangeTransferInvocation(argv)) fallback = 615_000;
 	// 会话搜索允许冷建索引。覆盖 120 秒独立请求，并留出项目解析与输出时间。
 	const [group, action] = readSyncTaskOperands(argv);
+	if (group === "user-intent" && action === "backup") fallback = 15 * 60_000;
 	if (
 		(group === "delegate" && !["get", "result", "devices", "cancel"].includes(action ?? "")) ||
 		(action === "conversation-session" &&

@@ -16,7 +16,11 @@ import {
 } from "../backlog-task-start-readiness/backlog-task-start-readiness-operation-store";
 import { resolveRecordedCodexConversationHome } from "../codex-conversation-storage/codex-conversation-storage-home";
 import { operateCodexConversationStorage } from "../codex-conversation-storage/codex-conversation-storage-runtime-operation";
-import { assertRuntimeAgentIsNotRetired, CLINE_AGENT_RETIRED_EXECUTION_ERROR } from "../core/agent-catalog";
+import {
+	assertRuntimeAgentIsNotRetired,
+	CLINE_AGENT_RETIRED_EXECUTION_ERROR,
+	getRuntimeAgentRetirementError,
+} from "../core/agent-catalog";
 import {
 	advanceAgentWorkProgress,
 	findCurrentAgentWorkProgress,
@@ -32,6 +36,7 @@ import {
 } from "../core/api-contract";
 import { isIncompatibleGitAction, LEGACY_GIT_ACTION_MESSAGE } from "../core/retired-auto-review";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
+import { runtimeAgentIdSchema } from "../core/runtime-agent-id-schema";
 import { buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch } from "../core/task-card-field-patch-resolution";
 import {
 	isExtractedTaskConversationSessionContext,
@@ -389,6 +394,11 @@ async function restoreConsumedDeferredRestorationNotifications(
 			} reason=${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
+}
+
+function observedChatAgent(summary: RuntimeTaskSessionSummary | undefined) {
+	const source = summary?.agentNativeConversationSessionIdentity?.sourceAgentId;
+	return summary?.agentId ?? (source ? runtimeAgentIdSchema.safeParse(source).data : undefined);
 }
 
 // 老看板卡片没有 taskAgentPermissionMode。缺失时按「当时的全局 agentAutonomousModeEnabled」
@@ -5343,15 +5353,41 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 			};
 			let programmaticMessageSessionWakeHandled = false;
 			try {
+				const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
+				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
+				const readCurrentSummary = () =>
+					resolvePreferredTaskSessionSummary(
+						acpService.getSummary(input.taskId),
+						terminalManager.getSummary?.(input.taskId),
+					);
+				const previousSummary = readCurrentSummary();
+				// 先核实际目标会话。冷启动时内存可能只有占位摘要，不能用卡上新选择唤醒旧身份。
+				const mainCard =
+					addressedCard && resolveMainTaskConversationSessionId(addressedCard) === input.taskId
+						? addressedCard
+						: findWorkspaceBoardCard(board, input.taskId);
+				const retirementError = getRuntimeAgentRetirementError(
+					observedChatAgent(previousSummary) ??
+						observedChatAgent(
+							(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[input.taskId],
+						) ??
+						mainCard?.mostRecentlyLaunchedAgentSessionAgentId ??
+						mainCard?.agentId,
+				);
+				if (retirementError) {
+					taskChatSendResponse = {
+						ok: false,
+						summary: null,
+						error: retirementError,
+						terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+					};
+					return taskChatSendResponse;
+				}
 				if (
 					input.source == null ||
 					(addressedCard?.mainTaskConversationSessionId &&
 						!isTaskMainSessionHandoverSuspendingAutomaticActions(addressedCard))
 				) {
-					const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-					const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
-					const previousSummary =
-						acpService.getSummary(input.taskId) ?? terminalManager.getSummary?.(input.taskId);
 					const metadata = previousSummary?.taskConversationSessionMetadata;
 					const settings = metadata?.taskConversationSessionLaunchSettings;
 					if (
@@ -5406,24 +5442,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				// 即时程序化消息发往被看板空闲回收的会话（典型是普通主会话）：先唤醒再投递，而不是因为
 				// 没有活会话直接失败。资格判定与队列唤醒同一入口。
 				if (input.source != null && !programmaticMessageSessionWakeHandled) {
-					const [acpService, terminalManager] = await Promise.all([
-						deps.getScopedAcpTaskSessionService(workspaceScope),
-						deps.getScopedTerminalManager(workspaceScope),
-					]);
-					const currentSummary =
-						acpService.getSummary(input.taskId) ?? terminalManager.getSummary?.(input.taskId) ?? null;
+					const currentSummary = readCurrentSummary();
 					if (currentSummary && resolveSessionFacets(currentSummary).liveness !== "live")
 						await wakeTaskSessionForProgrammaticMessage("clean_inactivity_reclamation");
 				}
 				// 真人消息先唤醒普通主会话。唤醒失败时仍须检查同一标识是否已送达。
 				let humanMessageSessionWakeFailure: string | null = null;
 				if (input.source == null) {
-					const [acpService, terminalManager] = await Promise.all([
-						deps.getScopedAcpTaskSessionService(workspaceScope),
-						deps.getScopedTerminalManager(workspaceScope),
-					]);
-					const currentSummary =
-						acpService.getSummary(input.taskId) ?? terminalManager.getSummary?.(input.taskId) ?? null;
+					const currentSummary = readCurrentSummary();
 					const hostTaskId = currentSummary?.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId;
 					if (
 						(!currentSummary || resolveSessionFacets(currentSummary).liveness !== "live") &&

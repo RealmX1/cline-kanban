@@ -10,6 +10,8 @@ import {
 	readNotificationIntelligenceSettings,
 	resolveKanbanProviderAccess,
 } from "../model-provider-access/kanban-model-provider-settings";
+import { shareable } from "../provider-sync/preferences";
+import { startRequest } from "../provider-sync/usage";
 import { getNotificationArchiveDirectory, getNotificationLifecycleArchive } from "./notification-lifecycle-archive";
 import { composeNotificationSpeechAnnouncementScript } from "./notification-speech-announcement-script";
 import { joinPcmWavSegmentsWithSilenceGap } from "./notification-speech-pcm-wav-segment-join";
@@ -226,7 +228,8 @@ export async function synthesizeNotificationSpeech(
 		const announcementScript =
 			candidate.notificationSpeechAnnouncementScript ?? composeNotificationSpeechAnnouncementScript(candidate);
 		// 先导与正文分两次请求、并行合成，再在服务端拼成一个带停顿的音频；留档、重放、重新合成链路都不用改。
-		const requests = [announcementScript.leadInText, announcementScript.bodyText].map((text) =>
+		const segmentsText = [announcementScript.leadInText, announcementScript.bodyText];
+		const requests = segmentsText.map((text) =>
 			buildNotificationSpeechProviderRequest(settings, access.profile, text),
 		);
 		await archive.update(input.candidateId, {}, "speech_synthesis_requested", {
@@ -238,9 +241,29 @@ export async function synthesizeNotificationSpeech(
 		});
 		// 任一段失败即整体失败：沿用「不自动重试、回退提示音」的计费边界。
 		const segments = await Promise.all(
-			requests.map((request) =>
-				requestSynthesizedAudioSegmentFromProvider(settings, request, access.apiKey, fetchImplementation),
-			),
+			requests.map(async (request, index) => {
+				const finish = shareable(access.profile)
+					? startRequest(
+							access.profile.modelProviderId,
+							access.apiKey,
+							"speech",
+							Array.from(segmentsText[index] ?? "").length,
+						)
+					: undefined;
+				try {
+					const segment = await requestSynthesizedAudioSegmentFromProvider(
+						settings,
+						request,
+						access.apiKey,
+						fetchImplementation,
+					);
+					finish?.(true);
+					return segment;
+				} catch (error) {
+					finish?.(false);
+					throw error;
+				}
+			}),
 		);
 		const bytes = joinPcmWavSegmentsWithSilenceGap(
 			segments.map((segment) => segment.bytes),

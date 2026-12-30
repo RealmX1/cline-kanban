@@ -175,7 +175,18 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
   - 新建任务工作树前（确认工作树还不存在后、在 setup 锁外）先拉一次，并在后台取回协调 ref（网络超时 8 秒，失败不阻塞）。
   - 跳过、分叉、需要补装依赖、协调同步失败、派发失败等状况写进 runtime 告警日志；同一状况连续出现只告警一次。
   - 测试进程默认用 `KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED=1` 关闭自动拉取。
-- **依赖清单**：快进区间里的依赖清单变化会写进结果（`changedDependencyManifestPaths`），提示在该仓库补装依赖。
+- **依赖清单**：快进区间里的依赖清单变化会写进结果（`changedDependencyManifestPaths`），供排查快进历史。实际补装按本机安装状态决定。
+
+### 主仓依赖核对
+
+启用自动跟进的看板主仓每轮都核对根目录与 `web-ui`，即使远端没有新提交或拉取失败也会检查。仅处理本机部署登记与加载入口均匹配的仓库。隔离 HOME、隔离工作监控目录、开发、测试和 dogfood 实例不执行。其他项目和 `packages/desktop` 仍由合入方维护。
+
+默认开启补装。要只保留检查和提醒，可在主仓执行 `git config --local kanban.crossDeviceSync.autoInstallDependencies false`。设置为 true 恢复。关闭跨设备自动跟进也会停止这项检查。
+
+- 各目录独立比对锁文件、隐藏安装记录及包目录，沿用列车预检的可选包判据。只有检出 main、清单和锁文件与 HEAD 相同且目录安全，才执行增量 `npm install --ignore-scripts --no-save --no-audit --no-fund --no-global --include=dev`。核对范围包括作用域、嵌套模块和入口，正常指向本项目模块内部的 npm 入口软链可以保留。
+- 维护期间持有主线协作锁、部署发布锁、列车双槽及宿主依赖写票。测试和构建持读票，安装持写票，先登记再检查冲突。忙时留到下一轮。外部直接调用 npm 无法参加互斥，进程检查只能识别已启动的安装。手工操作请先检查授权、分支、软链和占用，再用 `node scripts/use-dependencies.mjs write npm install` 或 `node scripts/use-dependencies.mjs write npm --prefix web-ui install`。
+- 构建 external 中的原生包、Git 来源、安装脚本、来源不明或软链有风险时交工作监控。Git 同版本换提交且隐藏记录已更新时，预检无法识别包内容落后。人工处理先将旧包与对应 `.bin` 入口移到工作树外备份，增量安装后核对锁文件字节、包内容、执行权限并复测，失败还原。
+- 装后逐字节核对锁文件、复跑差异检查，并比较运行时原生包文件快照。失败可能留下部分已写文件，不自动回滚或循环重装。Git 公共目录下 `kanban-dependency-install-*.json` 记录失败指纹和残留包名。核对工作区和已装内容后手工修复，安装状态恢复后自动消警。
 
 ## 协调 ref 的写入
 

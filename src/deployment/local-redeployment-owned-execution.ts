@@ -511,10 +511,30 @@ export async function cancelPreparedLocalRedeployment(directory: string): Promis
 		previousLaunchNonces?: string[];
 	} | null;
 	if (reference) {
-		await writeLocalRedeploymentJson(reference.revocationFile, {
-			executionId: reference.executionId,
-			revokedAtEpochMs: Date.now(),
-		});
+		// 在线命令可能已经写入包含撤销来源和范围的原件。独立监督器沿用首份撤销，不覆盖它。
+		await lockedFileSystem
+			.withLock({ path: reference.revocationFile }, async () => {
+				const existing = await readFile(reference.revocationFile, "utf8").catch((error: NodeJS.ErrnoException) => {
+					if (error.code === "ENOENT") return null;
+					throw error;
+				});
+				if (existing !== null) {
+					z.object({
+						executionId: z.literal(reference.executionId),
+						revokedAtEpochMs: z.number().int().nonnegative(),
+					}).parse(JSON.parse(existing));
+					return;
+				}
+				await lockedFileSystem.writeJsonFileAtomic(
+					reference.revocationFile,
+					{
+						executionId: reference.executionId,
+						revokedAtEpochMs: Date.now(),
+					},
+					{ lock: null, durable: true, fileMode: 0o600 },
+				);
+			})
+			.catch(retainArtifactFailure);
 		await cancelOwnedCommandProcesses({
 			...reference,
 			previousLaunchNonces: reference.previousLaunchNonces ?? [],

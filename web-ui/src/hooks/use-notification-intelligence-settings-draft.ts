@@ -52,6 +52,7 @@ export type ProviderRunState =
 	| { status: "test_failed"; message: string; result?: NotificationProviderConnectionTestResult }
 	| { status: "stale" };
 type ProviderDraft = {
+	localOnly?: boolean;
 	/** 稳定的草稿标识：异步回包按它找回档案，而不是按可能变化的下标或 ID。 */
 	draftKey: string;
 	profile: NotificationProviderProfile;
@@ -128,6 +129,7 @@ function overwriteTargetFor(draft: ProviderDraft): ProviderCredentialOverwriteTa
 	};
 }
 const providerSaveRequest = (draft: ProviderDraft) => ({
+	...(draft.localOnly && { localOnly: true }),
 	profile: {
 		...draft.profile,
 		baseUrl: draft.profile.baseUrl || undefined,
@@ -170,6 +172,9 @@ function mergeSharedRouteDraft(
 }
 
 export function useNotificationIntelligenceSettingsDraft(open: boolean) {
+	const revision = useRef<string | undefined>(undefined);
+	const [hasSyncDevice, setHasSyncDevice] = useState(false);
+	const [generation, refresh] = useState(0);
 	const [settings, setSettings] = useState<NotificationIntelligenceSettings | null>(null);
 	const [auxiliaryAi, setAuxiliaryAi] = useState<AuxiliaryAiSettings | null>(null);
 	const [savedAuxiliaryAi, setSavedAuxiliaryAi] = useState<AuxiliaryAiSettings | null>(null);
@@ -230,6 +235,8 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			.getSettings.query()
 			.then((result) => {
 				if (cancelled) return;
+				revision.current = result.revision;
+				setHasSyncDevice(result.hasSyncDevice ?? false);
 				setSettings(result.settings);
 				setSavedSettings(result.settings);
 				setAuxiliaryAi(result.auxiliaryAi ?? null);
@@ -245,9 +252,10 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		return () => {
 			cancelled = true;
 		};
-	}, [open]);
+	}, [open, generation]);
 	function resolveConnectionTestModel(profile: NotificationProviderProfile): ConnectionTestModel | null {
 		return resolveProviderConnectionTestModel({
+			requestedModelId: profile.localModelId,
 			modelProviderId: profile.modelProviderId,
 			defaultModelId: profile.defaultModelId,
 			auxiliaryAi: savedAuxiliaryAi,
@@ -442,7 +450,11 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		patchProviderDraft(draftKey, (current) => ({ ...current, requestSeq, runState: { status: "saving" } }));
 		let savedProvider: NotificationProviderProfile;
 		try {
-			const result = await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(requestDraft));
+			const result = await notificationIntelligenceClient().saveProvider.mutate({
+				...providerSaveRequest(requestDraft),
+				...(revision.current && { revision: revision.current }),
+			});
+			revision.current = result.revision;
 			savedProvider = result.provider;
 			// 路由变更只随触发补选的回包送达，独立于单档草稿的改名与保存序号。
 			if (result.sharedRoute && findProviderDraft(draftKey)) {
@@ -566,7 +578,11 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		for (const draft of changedProviders) {
 			let provider: NotificationProviderProfile;
 			try {
-				const result = await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(draft));
+				const result = await notificationIntelligenceClient().saveProvider.mutate({
+					...providerSaveRequest(draft),
+					...(revision.current && { revision: revision.current }),
+				});
+				revision.current = result.revision;
 				provider = result.provider;
 				if (result.sharedRoute) {
 					mergeSavedRoute(result.sharedRoute, baseline);
@@ -593,6 +609,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				? Object.fromEntries(Object.entries(nextAi.systemPrompts).filter(([, prompt]) => prompt.trim()))
 				: {};
 			await notificationIntelligenceClient().saveSettings.mutate({
+				...(revision.current && { revision: revision.current }),
 				...settings,
 				auxiliaryAi: nextAi ? { ...nextAi, systemPrompts } : undefined,
 			});
@@ -607,6 +624,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				return saved ? providerDraft(saved, true, draft.draftKey) : draft;
 			}),
 		);
+		revision.current = refreshed.revision;
 		setSavedSettings(refreshed.settings);
 		setSettings(refreshed.settings);
 		setAuxiliaryAi(refreshed.auxiliaryAi ?? null);
@@ -616,6 +634,10 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		return "saved";
 	}
 	return {
+		hasSyncDevice,
+		setHasSyncDevice,
+		revision: revision.current,
+		refresh: () => refresh((g) => g + 1),
 		settings,
 		setSettings,
 		auxiliaryAi,
@@ -653,6 +675,13 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				/** 除本档案外已被占用的 id（其他档案与所有用途引用），一键规范化建议需避开。 */
 				occupiedProviderIds: listOccupiedProviderIds(selectedProviderDraft.draftKey),
 				changed: selectedProviderDraft.changed,
+				localOnly: selectedProviderDraft.localOnly ?? false,
+				setLocalOnly: (localOnly: boolean) =>
+					patchProviderDraft(selectedProviderDraft.draftKey, (current) => ({
+						...current,
+						localOnly,
+						changed: true,
+					})),
 				isReplacingKey: selectedProviderDraft.isReplacingKey,
 				runState: selectedProviderDraft.runState,
 				startReplacingKey: () =>

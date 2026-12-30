@@ -182,7 +182,7 @@ if(args.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');el
 						const address = reservation.address();
 						assert(address && typeof address !== "string");
 						await new Promise<void>((resolve) => reservation.close(() => resolve()));
-						const environment: NodeJS.ProcessEnv = {};
+						const environment: NodeJS.ProcessEnv = { NODE_OPTIONS: fixtureEnvironment.NODE_OPTIONS };
 						for (const [name, value] of Object.entries(fixtureEnvironment))
 							if (/^(GIT_|LANG$|LC_|TMPDIR$|TMP$|TEMP$|XDG_CONFIG_HOME$)/u.test(name)) environment[name] = value;
 						Object.assign(environment, {

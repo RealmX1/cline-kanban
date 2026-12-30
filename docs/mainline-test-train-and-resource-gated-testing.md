@@ -44,7 +44,8 @@
   - 双轨解析前端依赖图：`web-ui/tsconfig.json` 完整依赖图驱动 `web:typecheck`，而 `web-ui/vitest.config.ts` 的 TypeScript AST 运行时别名 + `web-ui/src`/`vitest.setup.ts` 非类型相对导入图驱动 `web:test related`，彻底消除纯后端文件经纯类型 `@runtime-trpc` 误触 `web:test`；
   - 根项目先以 TypeScript AST 运行时反向依赖图（过滤 `import type`/`export type`，并识别 `vitest.config.ts` 全局 `setupFiles` 触发项与已删测试路径）估算 `precommit-safe` 扇出：未超预算（默认 60 文件，支持 `test/mainline-test-train-policy.json` `tier1MaxAffectedPrecommitFiles`、`KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES` 或 `--max-precommit-files`，`0` 表示不设上限）时走 `vitest related --project precommit-safe`；命中高扇出或全局 `setupFiles` 超预算时，按「直接改动实存测试（永不截断）→ 非枢纽聚焦依赖（阻断未改动高扇出枢纽穿透）→ 枢纽直接单测 → 其余传递依赖」收敛至预算上限并在汇总中明示溢出数；领域映射的集成测试在计划阶段按「并行（`runtime-integration-parallel`，走 `light-test`/`medium-test`）与可执行串行（`runtime-integration-serial`）」分开执行，并以严格 fail-closed AST 跳过当前环境/平台下全部用例必跳的 env-gated / 异平台串行测试（不排挤 20 文件上限、不入 `heavy-test`）；`web:test related` 保持精确关联执行；
   - 全局 `test/vitest-setup-diagnostic-event-journal-isolation.ts` 保持零 `src/**` 静态导入与零动态 `import()`，由两个默认 SQLite 档案库在同步实例化时主动登记进程级 closer，大幅消除 800+ 文件的 `setup` 开销。
-  - 比对 `test/mainline-test-train-policy.json` 输出 `highBlastRadiusMatches` 与 `platformSpecificMatches`。
+  - 根 `package.json` 以本次 merge-base 与工作树内容比较。仅修改脚本或描述等无关字段时，保留网页类型检查，由其他改动决定网页测试范围。依赖、引擎、模块解析或 Vite 和 Vitest 读取的根版本号变化，以及基准缺失、读取或解析失败，仍触发网页全量。交回规划器复用这项判断，列车和部署收据的输入保持原样。
+  - 结构化计划保留 `highBlastRadiusMatches`、`platformSpecificMatches` 和完整溢出清单。交回规划器提示高扇出和平台缺口，Tier 1 汇总报告超预算项。双方共同影响的补跑结果仍由交回规划器报告。
 - 配套慢测试分析工具：`npm run test:profile:slow`（`scripts/profile-vitest-slow-files.ts`）。
 
 ### 2.4 RVF 瘦身、席位不可用缓存与审核席硬拦截
@@ -86,7 +87,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 3. **基线集中测试列车与分平台水位（`src/mainline-test-train/`、`scripts/run-mainline-test-train.ts`）**：
    - 入口：`npm run train:run` / `npm run train:status` / `npm run train:triage`（独立 producer，可直接运行或交由通用 `task command-execution` 托管，不在 Kanban 运行时内置调度器）；
    - 执行槽锁隔离新旧目标；在独立 detached worktree（`~/.cline/kanban-test-ephemeral/mainline-test-train/<repoKey>/worktrees/<platformKey>[-overlap]`）合批验证 `main`，不污染主工作区及任何任务 worktree；
-   - 按 `platformKey` 独立落盘水位槽位文件（`watermarks-<baseRef>/<platformKey>.json`，防跨平台 RMW 覆盖，仅全部必跑阶段通过时推进 `last_green_<platform>_sha`，失败绝不推进），同提交再次运行 0 秒返回 `already_green`；失败时在释放执行槽前完成排抖与归因，防并发列车改写隔离 worktree；列车跑根全量走 `heavy-test(1)` 期间，并行任务卡的 `web:test` 与 `check:task` 继续在 `medium-test(1)` / `light-test(3)` 顺畅执行。
+   - 按 `platformKey` 独立落盘水位槽位文件（`watermarks-<baseRef>/<platformKey>.json`，防跨平台 RMW 覆盖，仅全部必跑阶段通过时推进 `last_green_<platform>_sha`，失败绝不推进），触发器可在发车前对同提交返回 `already_green`，已进入第 6 阶段则必须实跑打包集成；失败时在释放执行槽前完成排抖与归因，防并发列车改写隔离 worktree；列车跑根全量走 `heavy-test(1)` 期间，并行任务卡的 `web:test` 与 `check:task` 继续在 `medium-test(1)` / `light-test(3)` 顺畅执行。
 4. **Monitor AI 2/2 排抖、多源归因、选项 A 自动处置调度与冷却补派（`src/mainline-test-train/mainline-failure-triage-and-attribution.ts`、`src/mainline-test-train/mainline-train-alert-remediation-dispatcher.ts`、`.codex/skills/cline-kanban-mainline-test-monitor/SKILL.md`）**：
    - 隔离复跑失败文件 2 次：`0/2` 判定疑似抖动/跨文件污染（若位于 `runtime-integration-parallel` 给出迁入 `test/runtime-integration-serial-files.ts` 建议，禁止错怪无辜提交）、`1/2` 判定偶发抖动、`2/2` 进入隔离 worktree `git bisect` 二分定位 `firstBadCommitSha`；
    - 责任归因按「跨机 `Kanban-Origin-*` commit trailer → 本机 `task-commit-integration-provenance.json`（先精确 SHA 再 `stablePatchId`）→ 本机本工作区任务写下的部署影响声明（git notes）→ `commit_only`」依次解析；首坏提交带入的全部声明写进归因报告旁的 `<runId>.deploy-impact.json` 与修复任务，认定条件见 `docs/cross-device-git-sync.md`；
@@ -94,7 +95,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
      - `dispatch_back_to_active_task`：本机活跃非 `Stop` 原卡的深层业务回归，先经只读资格预检实时核验权威 `Stop`/跨机围栏/列状态/搁置态，再经 `kanban task message --source cli --deliver-when-agent-idle --max-wait-for-agent-idle-ms 3600000 --idempotency-key <key>` 幂等回派；严格区分已确认送达（`delivered_*`）、排队待确认（`accepted_pending_submit_confirmation`，按冷却期幂等对账直至终态收敛）与拒绝/失败（`delivery_failed` 或缺失状态 fail-closed）；
      - `auto_fix_in_isolated_worktree`：浅层确定性故障或原卡已 `Done`/迁出/无活跃卡，先经只读 `kanban task list --include-moved-out` 按失败快照指纹去重（含已迁出对端实例的未结案卡，命中直接返回 `reused_existing` 绝不重复建卡；若上次建卡/启动半途失败滞留在 `backlog`/`in_progress` 且从未成功启动则仅补调 `task start`），未命中时按 `task create --preview` 取 `resolvedSettingsFingerprint` → `task create --expect-resolved-settings-fingerprint` 幂等创建 1 张 Monitor 修复卡，并按策略 `autoStartMonitorFixTask` 决定是否随即调用 `task start` 唤醒；
      - `escalate_to_user`：显式 `Stop` 卡、搁置/非活跃列卡、跨机远端深层回归、跨文件污染/抖动或状态不可读时，不自动建卡或派修，落盘清晰 `escalated` 升级回执防静默丢失与风暴。
-5. **多机 / 多 Kanban 实例边界**：每台物理机各自运行本地并发闸门与本机列车；跨机合入通过 `Kanban-Origin-*` trailer 保留来源 `instanceId / workspaceId / taskId`，异构 OS 平台路径由 `platformSpecificPathGlobs` 路由到对应平台验证或 CI 兜底。
+5. **多机 / 多 Kanban 实例边界**。每台物理机各自运行本地并发闸门与本机列车。跨机合入通过 `Kanban-Origin-*` trailer 保留来源 `instanceId / workspaceId / taskId`。命中 `platformSpecificPathGlobs` 时记录本机未覆盖的平台，照常选取受影响测试。例如在 macOS 上修改 Linux 专用代码，仍需 Linux 环境才能验证对应行为。路径本身不要求交回前全量，宿主未获列车支持、显式全量等原有条件仍生效。
 
 ## 4. Phase 2.1：契约快门分层、确定性验证规划器与防抖 Producer 闭环
 
@@ -159,6 +160,15 @@ npm run train:trigger -- --dry-run
    - **主线测试列车（`train:run`）**：在既有 5 阶段源码测试完成且证据可信时运行第 6 阶段 `packaged-browser-acceptance`，使用 `KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY` 与 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 在工作树外隔离构建生产包（绝不污染工作树或触发 `root-tests` 的无 `dist/cli.js` 禁令），验收完毕立即清理临时构建目录，通过后才推进平台水位并写入 `receiptPaths["packaged-browser-acceptance"]`。
    - **缺浏览器或沙箱阻断 fail-closed**：返回结构化 `environment_blocked` 与原因码（`sandbox_blocked` / `playwright_package_missing` / `browser_binary_missing` / `browser_launch_unsupported`）并以非零码退出，绝不把跳过记为通过；同键存在更新的 `failed` 回执时阻断复用旧 `passed`。
    - 本机回执池位于 `~/.cline/kanban-test-ephemeral/packaged-browser-acceptance-receipts/<webUiRuntimeAssetsSha256>/<receiptId>.json`（`KANBAN_PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_STORE_DIR` 可覆盖），契约预留 `machineId` 与 `issuerAttestation` 槽位供异机列车（4f4f3）与多机发布（dd5b7）直接复用。
+
+### 6.1 每趟完整列车的打包集成检查
+
+到第 6 阶段后只构建一次。先用同一份生产包执行 [清单](../src/mainline-test-train/packaged-targets.ts) 的 12 文件、25 条目标用例，再验收浏览器。浏览器两层缓存均命中也要实跑打包集成。沿用已有发车条件，不单独安排定时任务，日常 `check:task` 不启用这组开关。
+
+- 源码工作树不放 dist。外置构建目录挂接候选的依赖，测试用白名单环境、临时 HOME 与独立账本。沿用依赖读锁、重型测试槽、进程组托管和 `test:guarded`，取槽和退出都核对源码及外置 CLI。真实 Codex、模型凭据及额外浏览器场景不在清单内。
+- `train:run`、触发结果和 `train:status` 的 `integrationTests` 分列 source 与 packaged。executed 是通过加失败，skipped 包含按名称筛出的 filtered。正常打包组 25 过、0 败，另有可视化文件里 1 条浏览器用例被筛出。缺少历史证据显示 null。源码复用时 sourceRunId 指向实际执行它的列车。
+- 逐项跳过原因和计数保存在列车状态根目录的 `integration-results/<runId>.json`。按运行编号绑定，既有 v1 运行记录、水位及遥测格式不变。原来的第 6 阶段名称继续保留，browserReused 只表示浏览器两层复用。
+- 增删或改名时同步核对用例清单。混合文件必须逐条匹配。目标缺失、跳过、重复、空报告、退出码或产物不符都阻止推进水位。断言失败记入阶段和整趟失败文件，排抖及二分用对应检出的生产包和相同开关复验。缺少可比证据时保留未知，不能把裸跑跳过判为恢复。
 
 ## 7. 红灯恢复优先级、四维健康视图与增量账本精确失活（73fbe Phase 0–2）
 

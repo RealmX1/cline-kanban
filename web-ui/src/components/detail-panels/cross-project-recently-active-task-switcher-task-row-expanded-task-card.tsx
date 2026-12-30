@@ -10,6 +10,7 @@ import {
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { type ReactElement, type ReactNode, useCallback, useRef } from "react";
 
+import { BacklogTaskCreationTime } from "@/components/backlog-task-creation-time";
 import {
 	type CrossProjectTaskSwitcherFullTaskCardInListExpansionState,
 	CrossProjectTaskSwitcherFullTaskCardInListExpansionToggleButton,
@@ -216,6 +217,9 @@ function ExpandedTaskCardUnavailableFallback({
 					/>
 				) : null}
 			</div>
+			{entryInProject.entry.columnId === "backlog" ? (
+				<BacklogTaskCreationTime createdAt={entryInProject.entry.createdAt} />
+			) : null}
 			<div className="mt-1 flex items-center gap-1.5 text-xs text-text-tertiary">{children}</div>
 			<TaskCardActionToolbar
 				sourceCardAnchorElementRef={fallbackElementRef}

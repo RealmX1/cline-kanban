@@ -121,6 +121,32 @@ describe("卡片创建时间药丸", () => {
 	const createdAt = NOW - THREE_DAYS_MS;
 	const creationTimeTooltip = `创建于 · ${new Date(createdAt).toLocaleString()}`;
 
+	it("手机详情卡体不重复展示外层已有的任务创建时间", () => {
+		act(() =>
+			root.render(
+				<TaskCardBody
+					renderRole="focused_task_card_copy_in_mobile_detail_header"
+					card={createCard()}
+					columnId="backlog"
+				/>,
+			),
+		);
+		expect(container.textContent).not.toContain("任务创建于");
+	});
+
+	it("展开 Backlog 卡时忽略超出日期范围的创建时间", () => {
+		act(() =>
+			root.render(
+				<TaskCardBody
+					renderRole="expanded_card_copy_in_cross_project_task_switcher_row"
+					card={createCard({ createdAt: 1e16 })}
+					columnId="backlog"
+				/>,
+			),
+		);
+		expect(container.textContent).not.toContain("任务创建于");
+	});
+
 	function renderCreationTimeCard(columnId: BoardColumnId, sessionSummary?: RuntimeTaskSessionSummary) {
 		act(() =>
 			root.render(

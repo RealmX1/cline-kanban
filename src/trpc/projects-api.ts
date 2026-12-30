@@ -31,6 +31,7 @@ import { CROSS_PROJECT_TASK_SWITCHER_EXTENDED_REMAINING_SECTION_ACTIVITY_HORIZON
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { assertProjectHasNoPendingPeerTaskOwnershipTransfer } from "../peer-kanban-instance-access/peer-task-ownership-transfer-project-guard";
+import { createProject } from "../projects/create-project";
 import {
 	authorizeExplicitProjectRegistration,
 	previewExplicitProjectRegistration,
@@ -148,6 +149,48 @@ async function withInitiativeErrorMapping<T>(operation: () => Promise<T>): Promi
 }
 
 export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeTrpcContext["projectsApi"] {
+	async function register(
+		projectPath: string,
+		authorizationAudit: Awaited<ReturnType<typeof authorizeExplicitProjectRegistration>> = null,
+	) {
+		const context = await loadWorkspaceContext(projectPath);
+		if (authorizationAudit)
+			await lockedFileSystem.writeJsonFileAtomic(
+				authorizationAudit.auditPath,
+				{
+					...authorizationAudit.audit,
+					status: "registered",
+					workspaceId: context.workspaceId,
+					registeredAt: Date.now(),
+				},
+				{ durable: true, fileMode: 0o600 },
+			);
+		deps.rememberWorkspace(context.workspaceId, context.repoPath);
+		const projectsAfterAdd = await listWorkspaceIndexEntries();
+		const activeWorkspaceId = deps.getActiveWorkspaceId();
+		const hasActiveWorkspace = activeWorkspaceId
+			? projectsAfterAdd.some((project) => project.workspaceId === activeWorkspaceId)
+			: false;
+		if (!hasActiveWorkspace) {
+			await deps.setActiveWorkspace(context.workspaceId, context.repoPath);
+		}
+		const taskCounts = await deps.summarizeProjectTaskCounts(context.workspaceId, context.repoPath);
+		await deps.broadcastRuntimeProjectsUpdated(context.workspaceId);
+		return {
+			ok: true,
+			project: {
+				...deps.createProjectSummary({
+					workspaceId: context.workspaceId,
+					repoPath: context.repoPath,
+					taskCounts,
+				}),
+				visualIdentity: await projectVisualIdentityStore.read(
+					context.workspaceId,
+					deriveProjectDisplayNameFromRepoPath(context.repoPath),
+				),
+			},
+		} satisfies RuntimeProjectAddResponse;
+	}
 	const filesystemRoot = resolve(deps.serverCwd, "/");
 	const consolidation = deps.duplicateProjectConsolidationService;
 	const confirmedProjectPermanentDeletionService = createConfirmedProjectPermanentDeletionService({
@@ -218,6 +261,8 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 				projects: payload.projects,
 			};
 		},
+		createProject: (request, grant, authorize) =>
+			createProject(request, grant, async (path) => (await register(path)).project.id, authorize),
 		previewProjectAdd: async (input) =>
 			previewExplicitProjectRegistration(deps.resolveProjectInputPath(input.path, deps.serverCwd)),
 		addProject: async (preferredWorkspaceId, input, evidence) => {
@@ -278,43 +323,7 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 						} satisfies RuntimeProjectAddResponse;
 					}
 				}
-				const context = await loadWorkspaceContext(projectPath);
-				if (authorizationAudit)
-					await lockedFileSystem.writeJsonFileAtomic(
-						authorizationAudit.auditPath,
-						{
-							...authorizationAudit.audit,
-							status: "registered",
-							workspaceId: context.workspaceId,
-							registeredAt: Date.now(),
-						},
-						{ durable: true, fileMode: 0o600 },
-					);
-				deps.rememberWorkspace(context.workspaceId, context.repoPath);
-				const projectsAfterAdd = await listWorkspaceIndexEntries();
-				const activeWorkspaceId = deps.getActiveWorkspaceId();
-				const hasActiveWorkspace = activeWorkspaceId
-					? projectsAfterAdd.some((project) => project.workspaceId === activeWorkspaceId)
-					: false;
-				if (!hasActiveWorkspace) {
-					await deps.setActiveWorkspace(context.workspaceId, context.repoPath);
-				}
-				const taskCounts = await deps.summarizeProjectTaskCounts(context.workspaceId, context.repoPath);
-				await deps.broadcastRuntimeProjectsUpdated(context.workspaceId);
-				return {
-					ok: true,
-					project: {
-						...deps.createProjectSummary({
-							workspaceId: context.workspaceId,
-							repoPath: context.repoPath,
-							taskCounts,
-						}),
-						visualIdentity: await projectVisualIdentityStore.read(
-							context.workspaceId,
-							deriveProjectDisplayNameFromRepoPath(context.repoPath),
-						),
-					},
-				} satisfies RuntimeProjectAddResponse;
+				return await register(projectPath, authorizationAudit);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				return {

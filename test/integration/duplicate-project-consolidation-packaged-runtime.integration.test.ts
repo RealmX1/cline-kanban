@@ -11,9 +11,11 @@ import {
 	duplicateProjectConsolidationDirectory,
 	duplicateProjectConsolidationReceiptPath,
 } from "../../src/state/duplicate-project-consolidation-status";
+import { getRuntimeHomePath } from "../../src/state/runtime-home-path";
 import {
 	getWorkspaceDirectoryLockRequest,
 	loadWorkspaceContext,
+	readRegisteredWorkspaceBoardAndSessionsReadOnly,
 	saveWorkspaceState,
 } from "../../src/state/workspace-state";
 import { createTaskConversationSessionOperationStore } from "../../src/task-conversation-sessions/task-conversation-session-operation-store";
@@ -153,6 +155,16 @@ it.skipIf(!existsSync(packagedCliPath))(
 		let targetLockPromise: Promise<void> | undefined;
 		try {
 			let runtime = await runtimeFixture.startRuntime(target.repoPath);
+			// 启动补移会改变来源看板指纹。先等两张交棒卡落到 Review，避免合并时预览已过期。
+			await waitUntil("预览前两张交棒卡均已进入 Review", async () => {
+				const { board, kind } = await readRegisteredWorkspaceBoardAndSessionsReadOnly(
+					getRuntimeHomePath(),
+					source.workspaceId,
+				);
+				if (kind !== "projection" || !board) return false;
+				const moved = board.columns.find((column) => column.id === "review")?.cards;
+				return cards.every((card) => moved?.some((entry) => entry.id === card.id));
+			});
 			const preview = await client().projects.previewDuplicateConsolidation.query({
 				sourceWorkspaceId: source.workspaceId,
 				targetWorkspaceId: target.workspaceId,
@@ -171,14 +183,22 @@ it.skipIf(!existsSync(packagedCliPath))(
 				},
 			);
 			await targetLocked;
+			let requestError: Error | undefined;
 			const acceptedRequest = client()
 				.projects.consolidateDuplicate.mutate(preview)
 				.then(
-					() => true,
-					() => false,
+					() => {
+						requestError = new Error("合并未等待目标锁即提前完成");
+						return true;
+					},
+					(error: unknown) => {
+						requestError = error instanceof Error ? error : new Error(String(error));
+						return false;
+					},
 				);
 			const receiptPath = duplicateProjectConsolidationReceiptPath(source.workspaceId);
 			await waitUntil("合并已捕获来源并等待目标锁", async () => {
+				if (requestError) throw requestError;
 				try {
 					return JSON.parse(await readFile(receiptPath, "utf8")).status === "captured";
 				} catch (error) {
@@ -200,7 +220,7 @@ it.skipIf(!existsSync(packagedCliPath))(
 				"新runtime从捕获回执自动完成合并",
 				async () => JSON.parse(await readFile(receiptPath, "utf8")).status === "completed",
 			);
-			// 合并回执可能先于运行时补移。两张卡均已交棒，进入 Review 时会置顶并刷新更新时间。
+			// 两张卡均已交棒，进入 Review 时会置顶并刷新更新时间。恢复后须保持该状态。
 			const targetClient = client(target.workspaceId);
 			await waitUntil("合并后的两张交棒卡均已进入 Review", async () => {
 				const { board } = await targetClient.workspace.getState.query();

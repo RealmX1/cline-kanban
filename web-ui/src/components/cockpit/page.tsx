@@ -1,6 +1,7 @@
 import * as Popover from "@radix-ui/react-popover";
 import type { CockpitList, CockpitRead, CockpitReceipt, CockpitRow } from "@runtime-contract";
 import {
+	AppWindow,
 	ArrowLeft,
 	ChevronLeft,
 	ChevronRight,
@@ -10,25 +11,30 @@ import {
 	Inbox,
 	List,
 	MessageCircle,
+	MonitorOff,
+	MonitorSmartphone,
 	Orbit,
 	RefreshCw,
 	Send,
 	TriangleAlert,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { TrialBar } from "@/chief-of-staff/trial";
+import { TrialControls, useTrial } from "@/chief-of-staff/trial";
+
+import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-is-mobile";
-import { useMedia } from "@/utils/react-use";
-import { CockpitActions, clearAnswerDrafts } from "./actions";
+import { useDocumentTitle, useMedia } from "@/utils/react-use";
+import { CockpitActions, clearAnswerDrafts, hasUnsavedAnswers } from "./actions";
 import { Annotations } from "./annotations";
 import { ConversationDock, delivery } from "./conversation";
-import { cockpitClient } from "./entry";
+import { cockpitClient, plainClick } from "./entry";
 import { Context, localHref, type Mark, Original } from "./evidence";
 import { type DetailItem, type Located, peerProblem, type Target, useInbox } from "./inbox";
-import { QuestionOptions } from "./question";
+import { closeDetached, isDetached, popOutCockpit } from "./navigation";
+import { QuestionOptions, QuestionText, splitHeadline } from "./question";
 import {
 	accessLost,
 	confirmPendingPeerRequest,
@@ -38,6 +44,7 @@ import {
 	readCockpit,
 	usePendingPeerCount,
 } from "./request";
+import { TranscriptPane, useTranscriptPane } from "./transcript";
 
 const sections = {
 	pending: "等你决定",
@@ -115,6 +122,7 @@ function Delivery({ row }: { row: CockpitRow }) {
 	) : null;
 }
 function Detail({
+	onFooterResize,
 	paging,
 	onPartChange,
 	device,
@@ -123,6 +131,7 @@ function Detail({
 	readonly,
 	move,
 }: {
+	onFooterResize: (height: number) => void;
 	paging: ReactNode;
 	move: (href: string) => void;
 	onPartChange: (part: string) => void;
@@ -132,6 +141,17 @@ function Detail({
 	readonly: boolean;
 }) {
 	const [footer, setFooter] = useState<HTMLDivElement | null>(null);
+	useEffect(() => {
+		if (!footer) return;
+		const resize = () => onFooterResize(footer.offsetHeight);
+		const observer = new ResizeObserver(resize);
+		observer.observe(footer);
+		resize();
+		return () => {
+			observer.disconnect();
+			onFooterResize(0);
+		};
+	}, [footer, onFooterResize]);
 	const [mark, setMark] = useState<Mark | null>(null);
 	const part = new URLSearchParams(location.search).get("part");
 	useEffect(() => {
@@ -150,9 +170,26 @@ function Detail({
 		/>
 	);
 	const hasAnswers = item.capabilities.includes("answer");
+	const isQuestion = item.source === "ask" || item.source === "native";
+	const { title, body } = isQuestion ? splitHeadline(item.headline) : { title: item.headline, body: "" };
+	const extra = item.question && item.question !== item.headline ? item.question : "";
+	const background = [body, extra].filter(Boolean).join("\n\n");
+	// 长背景全文放在选项后。表前保留短首段，并摘出后续明示限制和代价的原段落，不改写选择条件。
+	const [lead = "", ...rest] = background.split(/\n\s*\n/u);
+	const defer = item.orderedQuestions.some((q) => q.options.length) && background.length > 160;
+	const brief = !defer ? background : lead.length <= 150 ? lead : "";
+	const tail = !defer ? "" : brief ? rest.join("\n\n") : background;
+	const constraints = tail
+		.split(/\n\s*\n/u)
+		.filter((line) =>
+			/限制|代价|风险|前提|仅限|不得|不允许|不能|不可|必须|上限|至少|最多|不超过|\b(?:must|cost|risk|only)\b/iu.test(
+				line,
+			),
+		)
+		.join("\n\n");
 	return (
 		<article className="flex min-h-0 min-w-0 flex-1 flex-col text-sm [overflow-wrap:anywhere]">
-			<div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 md:p-6">
+			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3 md:px-4">
 				<div className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
 					<span className="rounded bg-status-blue/10 px-2 py-1 font-medium text-status-blue">
 						{item.waitingOn && item.section === "pending" ? `在等${item.waitingOn}` : sections[item.section]}
@@ -168,9 +205,30 @@ function Detail({
 							.join(" · ")}
 					</span>
 					<Delivery row={item} />
-					<div className="ml-auto min-[1200px]:hidden">{paging}</div>
+					<div className="ml-auto min-[1280px]:hidden">{paging}</div>
 				</div>
-				<h1 className="whitespace-pre-wrap text-lg font-semibold leading-snug md:text-2xl">{item.headline}</h1>
+				<h1 className="whitespace-pre-wrap text-lg font-semibold leading-snug">
+					{isQuestion ? <QuestionText text={title} /> : title}
+				</h1>
+				{(brief || constraints) && (
+					<div className={cn("space-y-1", defer && "max-h-[21dvh] overflow-y-auto")}>
+						{brief && <AgentConversationMarkdownContent content={brief} promptPreview />}
+						{constraints && (
+							<div className="border-l-2 border-status-orange pl-2">
+								<AgentConversationMarkdownContent content={constraints} promptPreview />
+							</div>
+						)}
+					</div>
+				)}
+				{tail && (
+					<button
+						type="button"
+						onClick={() => document.getElementById("question-background")?.focus()}
+						className="text-xs text-status-blue underline"
+					>
+						查看选项后的完整背景与限制 ↓
+					</button>
+				)}
 				{item.historical && (
 					<div className="flex items-center gap-2 text-xs text-text-secondary">
 						<span>
@@ -193,7 +251,7 @@ function Detail({
 						)}
 					</div>
 				)}
-				{item.question && item.question !== item.headline && <p className="whitespace-pre-wrap">{item.question}</p>}
+
 				{!hasAnswers &&
 					item.orderedQuestions.map((q, index) => (
 						<QuestionOptions key={q.decisionQuestionId} headline={item.headline} question={q} index={index} />
@@ -206,6 +264,12 @@ function Detail({
 				)}
 				{item.recommendation && <p className="whitespace-pre-wrap leading-relaxed">建议　{item.recommendation}</p>}
 				{hasAnswers && actions}
+				{tail && (
+					<section id="question-background" tabIndex={-1} className="space-y-2 border-t border-border-bright pt-3">
+						<h2 className="font-semibold">背景与限制</h2>
+						<AgentConversationMarkdownContent content={tail} promptPreview />
+					</section>
+				)}
 				<section className="rounded-lg border border-border-bright">
 					<h2 className="flex items-center gap-2 border-b border-border bg-surface-2 px-3 py-2 font-semibold">
 						<ClipboardCheck size={16} />
@@ -305,7 +369,7 @@ function Detail({
 			</div>
 			<div
 				data-testid="decision-actions"
-				className="@container shrink-0 border-t border-border bg-surface-1 px-2 pt-2 pb-[max(.5rem,env(safe-area-inset-bottom))] empty:hidden md:px-4"
+				className="@container shrink-0 border-t border-border bg-surface-1 px-2 pt-1 pb-[max(.25rem,env(safe-area-inset-bottom))] empty:hidden md:px-4"
 				ref={setFooter}
 			/>
 		</article>
@@ -435,7 +499,7 @@ function RecentReceipts({ onChange, owner }: { onChange: OnChange; owner?: strin
 	const names = {
 		answer: "回答",
 		hold: "稍后再定",
-		noOpinion: "没意见",
+		noOpinion: "保留中立",
 		returnQuestion: "标注退回",
 		resume: "恢复",
 		reschedule: "改期",
@@ -456,7 +520,8 @@ function RecentReceipts({ onChange, owner }: { onChange: OnChange; owner?: strin
 						owner,
 					)}
 				>
-					{new Date(r.recordedAt).toLocaleString()} · {names[r.kind]} ·{" "}
+					{new Date(r.recordedAt).toLocaleString()} ·{" "}
+					{r.kind === "resume" && r.seenStatus ? "重新打开" : names[r.kind]} ·{" "}
 					{r.result === "cancelled"
 						? "未受理"
 						: r.result === "superseded"
@@ -492,7 +557,9 @@ function sectionCount(page: CockpitList, section: CockpitList["section"], worksp
 	return count;
 }
 export function CockpitPage() {
+	useDocumentTitle("驾驶舱 · Kanban");
 	const mobile = useIsMobile();
+	const trial = useTrial();
 	const [trialOpen, setTrialOpen] = useState(false);
 	const [menu, setMenu] = useState(false);
 	const [sourcesOpen, setSourcesOpen] = useState(false);
@@ -500,6 +567,8 @@ export function CockpitPage() {
 		"(min-width: 1100px)",
 		typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1100px)").matches,
 	);
+	const transcript = useTranscriptPane(wide);
+	const [footerHeight, setFooterHeight] = useState(0);
 	const [chatOpen, setChatOpen] = useState(false);
 	const chatTrigger = useRef<HTMLButtonElement>(null);
 	const [originMessage, setOriginMessage] = useState<string | null>(null);
@@ -507,9 +576,7 @@ export function CockpitPage() {
 	const [part, setPart] = useState(() => new URLSearchParams(location.search).get("part"));
 	const detailPane = useRef<HTMLDivElement>(null);
 	const focusOnArrival = useRef(false);
-	useEffect(() => {
-		if (wide) setChatOpen(false);
-	}, [wide]);
+
 	function closeChat() {
 		setChatOpen(false);
 		setRestoreInputId(null);
@@ -518,7 +585,7 @@ export function CockpitPage() {
 	function backToMessage() {
 		setRestoreInputId(originMessage);
 		setOriginMessage(null);
-		if (!wide) setChatOpen(true);
+		setChatOpen(true);
 	}
 
 	const [request, setRequest] = useState<CockpitRead>({});
@@ -554,16 +621,19 @@ export function CockpitPage() {
 		setChatOpen(false);
 		setBusy(false);
 	}, []);
-	useEffect(() => clearAnswerDrafts, []);
+	useEffect(() => {
+		function protectDraft(event: BeforeUnloadEvent) {
+			if (hasUnsavedAnswers()) event.preventDefault();
+		}
+		window.addEventListener("beforeunload", protectDraft);
+		return () => {
+			window.removeEventListener("beforeunload", protectDraft);
+			clearAnswerDrafts();
+		};
+	}, []);
 
-	const { page, slices, offline, waiting, lookupFailed, directoryReady, toggleDevice, saving, deviceError } = useInbox(
-		request,
-		anchor,
-		refresh,
-		change,
-		denied,
-		changed,
-	);
+	const { page, slices, host, offline, waiting, lookupFailed, directoryReady, toggleDevice, saving, deviceError } =
+		useInbox(request, anchor, refresh, change, denied, changed);
 	const paired = slices.length > 1;
 	// 其他浏览器也可能停用当前设备，清掉旧链接与带设备限定的项目筛选。
 	useEffect(() => {
@@ -866,6 +936,9 @@ export function CockpitPage() {
 			</div>
 		);
 	const modal = chatOpen && !wide;
+
+	const deviceProblem = !!deviceError || lookupFailed || offline || slices.some((s) => s.error);
+	const deviceLabel = deviceProblem ? "设备连接异常，查看详情" : "设备与数据来源";
 	const [filterCount, handbackCount] = (["delivery", "handback"] as const).map((kind) => {
 		const count = page?.filterCounts?.[kind];
 		if (count === undefined) return "—";
@@ -910,7 +983,7 @@ export function CockpitPage() {
 				onClick={() => choose(v.key)}
 				className={cn(
 					"flex h-11 min-w-11 shrink-0 items-center justify-center gap-1 whitespace-nowrap px-1 text-sm font-medium text-text-secondary hover:bg-surface-2 sm:gap-2 sm:px-3",
-					inMenu ? "w-full justify-start px-3" : small && "max-[380px]:hidden",
+					inMenu ? "w-full justify-start px-3" : small && "max-[460px]:hidden",
 					selected && "text-status-blue",
 					selected && !inMenu && "border-b-2 border-accent",
 					v.key === "conflicts" && !!page?.unacknowledgedConflicts && "text-status-orange",
@@ -952,6 +1025,12 @@ export function CockpitPage() {
 			/>
 		</div>
 	);
+	function canLeave() {
+		return (
+			!hasUnsavedAnswers() ||
+			window.confirm("有答复草稿尚未保存，可能包括之前查看的事项。继续切换可能丢失草稿，仍要继续吗？")
+		);
+	}
 	const back = (label = false) => (
 		<a
 			href={location.pathname}
@@ -961,18 +1040,39 @@ export function CockpitPage() {
 			)}
 			aria-label="返回看板"
 			onClick={(event) => {
-				if (document.referrer && new URL(document.referrer).origin === location.origin) {
+				if (!plainClick(event)) return;
+				if (!canLeave()) {
 					event.preventDefault();
-					if (history.length === 1) {
-						window.close();
-						window.setTimeout(() => location.replace(location.pathname), 100);
-					} else history.back();
+					return;
+				}
+				if (closeDetached()) {
+					event.preventDefault();
+					return;
+				}
+				if (history.state?.fromBoard) {
+					event.preventDefault();
+					history.back();
 				}
 			}}
 		>
 			<ArrowLeft size={18} />
 			{label && "返回看板"}
 		</a>
+	);
+	const popOutButton = !isDetached() && (
+		<Button
+			variant="ghost"
+			className="min-h-11 min-w-11"
+			title="弹出独立窗口"
+			aria-label="弹出独立窗口"
+			icon={<AppWindow size={18} />}
+			onClick={() => {
+				setMenu(false);
+				if (canLeave()) popOutCockpit();
+			}}
+		>
+			<span className="min-[1000px]:hidden">弹出独立窗口</span>
+		</Button>
 	);
 	const trialButton = (
 		<Button
@@ -1028,23 +1128,20 @@ export function CockpitPage() {
 				)}
 				{views.map((v) => top(v))}
 				<span className="hidden flex-1 md:block" />
-				<div className="hidden min-[1200px]:flex">{paging}</div>
-				<div className="hidden items-center min-[920px]:flex">
+				<div className="hidden min-[1280px]:flex">{paging}</div>
+				<div className="hidden items-center min-[1180px]:flex">
 					{trialButton}
 					{refreshButton}
 				</div>
+				<div className="hidden min-[1000px]:flex">{popOutButton}</div>
+				{transcript.button}
 				<Button
 					variant="ghost"
-					className="min-h-11 min-w-11 min-[1100px]:hidden"
-					aria-label="全局 Agent 对话"
-					aria-controls="cockpit-chat"
-					aria-expanded={chatOpen}
-					ref={chatTrigger}
-					onClick={() => {
-						setRestoreInputId(null);
-						setChatOpen(true);
-					}}
-					icon={<MessageCircle size={18} />}
+					aria-label={deviceLabel}
+					title={deviceLabel}
+					className={cn("min-h-11 min-w-11", deviceProblem && "text-status-orange!")}
+					onClick={() => setSourcesOpen(true)}
+					icon={deviceProblem ? <MonitorOff size={18} /> : <MonitorSmartphone size={18} />}
 				/>
 				<Popover.Root open={menu} onOpenChange={setMenu}>
 					<Popover.Trigger asChild>
@@ -1063,11 +1160,12 @@ export function CockpitPage() {
 							className="z-50 flex max-h-[80dvh] w-60 flex-col overflow-y-auto rounded-xl border border-border-bright bg-surface-1 p-2 text-sm shadow-xl"
 						>
 							{back(true)}
-							<div className="hidden max-[380px]:block">
+							<div className="min-[1000px]:hidden">{popOutButton}</div>
+							<div className="hidden max-[460px]:block">
 								{top(views[1], true)}
 								{top(views[2], true)}
 							</div>
-							<div className="flex items-center justify-between min-[920px]:hidden">
+							<div className="flex items-center justify-between min-[1180px]:hidden">
 								{trialButton}
 								{refreshButton}
 							</div>
@@ -1085,21 +1183,16 @@ export function CockpitPage() {
 					</Popover.Portal>
 				</Popover.Root>
 			</header>
-			<TrialBar expanded={trialOpen} />
+			<TrialControls trial={trial} expanded={trialOpen} />
+			{offline && (
+				<p role="alert" className="bg-surface-1 px-3 py-1 text-sm text-status-orange">
+					本机连接中断，待重新核对
+				</p>
+			)}
 			<div className="mx-auto flex min-h-0 w-full max-w-[1680px] flex-1 flex-col">
 				{feedback && (
 					<p role="status" className="px-3 py-1 text-sm text-status-orange">
 						{feedback}
-					</p>
-				)}
-				{deviceError && !sourcesOpen && (
-					<p role="alert" className="px-3 py-1 text-xs text-status-orange">
-						{deviceError}
-					</p>
-				)}
-				{lookupFailed && (
-					<p role="alert" className="px-3 py-1 text-sm text-status-orange">
-						配对设备清单暂不可读
 					</p>
 				)}
 				<div className="max-h-16 shrink-0 overflow-auto text-xs text-status-orange">
@@ -1115,38 +1208,7 @@ export function CockpitPage() {
 								onChange={changed}
 							/>
 						))}
-					{slices
-						.filter((s) => s.id && s.error)
-						.map((s) => {
-							let time = 0;
-							try {
-								time = Number(localStorage.getItem(`cockpit.lastRead.${s.id}`));
-							} catch {
-								/* 未能保留时间。 */
-							}
-							return (
-								<p role="alert" key={s.id} className="flex items-center gap-2 px-3 py-1">
-									<span className="min-w-0 [overflow-wrap:anywhere]">
-										{s.label} · {s.error} ·{" "}
-										{time ? `上次读取 ${new Date(time).toLocaleString()}` : "尚无成功读取时间"}
-									</span>
-									<button
-										type="button"
-										className="ml-auto min-h-7 shrink-0 px-1 font-medium underline underline-offset-2 disabled:opacity-50"
-										disabled={!!saving}
-										onClick={() => void toggleDevice(s.id, true)}
-									>
-										先不看这台
-									</button>
-								</p>
-							);
-						})}
 				</div>
-				{offline && (
-					<p role="alert" className="p-2 text-sm text-status-orange">
-						连接中断，待重新核对
-					</p>
-				)}
 				<main
 					data-testid="inbox-main"
 					className="flex min-h-0 flex-1 divide-x divide-border-bright overflow-hidden bg-surface-1"
@@ -1155,7 +1217,7 @@ export function CockpitPage() {
 						<nav
 							aria-hidden={modal || undefined}
 							aria-label="收件箱"
-							className="w-full shrink-0 space-y-1 overflow-auto bg-surface-0 p-2 min-[769px]:w-[25%] min-[769px]:max-w-[300px]"
+							className="w-full shrink-0 space-y-1 overflow-auto bg-surface-0 p-2 min-[769px]:w-[21%] min-[769px]:max-w-[272px]"
 						>
 							<div className="flex items-center justify-between gap-2 px-3 py-2">
 								<strong>收件箱</strong>
@@ -1225,7 +1287,13 @@ export function CockpitPage() {
 															: "border-transparent hover:bg-surface-2",
 													)}
 												>
-													<span className="line-clamp-2">{r.headline}</span>
+													<span className="line-clamp-2">
+														{r.source === "ask" || r.source === "native" ? (
+															<QuestionText text={splitHeadline(r.headline).title} />
+														) : (
+															r.headline
+														)}
+													</span>
 													<span
 														className={cn("text-xs text-text-secondary", paired && "max-w-full truncate")}
 														title={label(r.owner)}
@@ -1305,6 +1373,7 @@ export function CockpitPage() {
 							) : item ? (
 								<>
 									<Detail
+										onFooterResize={setFooterHeight}
 										key={JSON.stringify([item.owner, item.itemId, item.occurrenceId, item.revision])}
 										device={label(item.owner)}
 										paging={paging}
@@ -1342,28 +1411,79 @@ export function CockpitPage() {
 							)}
 						</div>
 					)}
-					<ConversationDock
-						part={part}
-						wide={wide}
-						open={chatOpen}
-						close={closeChat}
-						restoreInputId={restoreInputId}
-						selected={item?.owner || error || (showList && mobile) ? null : item}
-						generation={page ? JSON.stringify([page.generation, refresh]) : ""}
-						online={!!page && !offline}
-						openDetail={openDetail}
-						changed={changed}
-					/>
+					{transcript.expanded && (
+						<TranscriptPane
+							item={item}
+							wide={wide}
+							close={transcript.toggle}
+							problem={
+								selectedFailure || error || (offline && !item?.owner ? "本机连接中断，请等待重新连接。" : "")
+							}
+						/>
+					)}
 				</main>
+				<ConversationDock
+					trial={trial}
+					footerHeight={footerHeight}
+					avoidFooter={!transcript.expanded || !wide}
+					host={host}
+					trigger={chatTrigger}
+					show={() => {
+						setRestoreInputId(null);
+						setChatOpen(true);
+					}}
+					part={part}
+					wide={wide}
+					open={chatOpen}
+					close={closeChat}
+					restoreInputId={restoreInputId}
+					selected={item?.owner || error || (showList && mobile) ? null : item}
+					generation={page ? JSON.stringify([page.generation, refresh]) : ""}
+					online={!!page && !offline}
+					openDetail={openDetail}
+					changed={changed}
+				/>
 			</div>
 			<Dialog open={sourcesOpen} onOpenChange={setSourcesOpen} contentAriaDescribedBy={undefined}>
 				<DialogHeader title="数据来源" />
 				<DialogBody>
 					{deviceError && (
-						<p role="alert" className="text-sm text-status-orange">
+						<p role="alert" className="px-3 py-1 text-xs text-status-orange">
 							{deviceError}
 						</p>
 					)}
+					{lookupFailed && (
+						<p role="alert" className="px-3 py-1 text-sm text-status-orange">
+							配对设备清单暂不可读
+						</p>
+					)}
+					{slices
+						.filter((s) => s.id && s.error)
+						.map((s) => {
+							let time = 0;
+							try {
+								time = Number(localStorage.getItem(`cockpit.lastRead.${s.id}`));
+							} catch {
+								/* 未能保留时间。 */
+							}
+							return (
+								<p role="alert" key={s.id} className="flex items-center gap-2 py-1 text-xs text-status-orange">
+									<span className="min-w-0 [overflow-wrap:anywhere]">
+										{s.label} · {s.error} ·{" "}
+										{time ? `上次读取 ${new Date(time).toLocaleString()}` : "尚无成功读取时间"}
+									</span>
+									<button
+										type="button"
+										className="ml-auto min-h-7 shrink-0 px-1 font-medium underline underline-offset-2 disabled:opacity-50"
+										disabled={!!saving}
+										onClick={() => void toggleDevice(s.id, true)}
+									>
+										先不看这台
+									</button>
+								</p>
+							);
+						})}
+
 					{[...slices]
 						.sort((a, b) => Number(b.disabled) - Number(a.disabled))
 						.map((source) => (
@@ -1374,7 +1494,7 @@ export function CockpitPage() {
 											{source.label}
 										</h3>
 										{source.disabled && <span className="text-xs text-text-secondary">已停用</span>}
-										{source.id && (
+										{source.id && !source.error && (
 											<Button
 												size="sm"
 												variant="ghost"

@@ -15,7 +15,16 @@ import {
 	USER_INTENT_RECORDS_FORMAT_VERSION,
 } from "./records-storage";
 import { notificationRecordSchema, projectRevisionNotifications } from "./revision-notifications";
-import { loadUtteranceIndex } from "./utterance-index";
+import {
+	buildUtteranceId,
+	findUtteranceByReference,
+	hasTypedContent,
+	isUtteranceWithheldFromOutput,
+	loadUtteranceIndex,
+	sha256Hex,
+	userWrittenWholeText,
+	verifyQuoteAgainstUtterance,
+} from "./utterance-index";
 
 function incomplete(): never {
 	throw new Error("原话与决定的来源记录不完整");
@@ -40,8 +49,11 @@ export async function decisionFiles(root = resolveUserIntentRecordsRootDirectory
 	}
 	return paths;
 }
-async function fingerprint(root: string) {
-	const files = await decisionFiles(root);
+async function fingerprint(root: string, chatOnly = false) {
+	const files = (await decisionFiles(root)).filter(
+		(file) =>
+			!chatOnly || (file !== recordsPaths.decisionChanges(root) && file !== recordsPaths.browserSubmissions(root)),
+	);
 	return JSON.stringify(
 		await Promise.all(
 			files.map(async (file) => {
@@ -55,6 +67,53 @@ async function fingerprint(root: string) {
 			}),
 		),
 	);
+}
+// 撤题和打开原件都重新核对同一条原话。只读当前索引，不从决定摘录、历史副本或转录补证。
+export async function readChatAnswer(
+	reference: string,
+	owner: {
+		workspaceId: string;
+		taskId: string;
+		taskCreatedAt: number;
+		sessionId: string;
+		nativeSessionId: string | null;
+	},
+	agent: string,
+	askedAt: number,
+) {
+	const root = resolveUserIntentRecordsRootDirectory();
+	if (!(await available(root, recordsPaths.utteranceDirectory(root)))) return null;
+	const version = await fingerprint(root, true);
+	const index = await loadUtteranceIndex(createRecordsStorage(root), { includeBrowser: false });
+	if (index.unreadableLineCount || version !== (await fingerprint(root, true))) incomplete();
+	const u = findUtteranceByReference(index.utterances, reference);
+	if (
+		!u ||
+		u.utteranceId !== buildUtteranceId(u) ||
+		u.agent !== agent ||
+		u.nativeSessionId !== owner.nativeSessionId ||
+		u.kanbanTask?.workspaceId !== owner.workspaceId ||
+		u.kanbanTask.taskId !== owner.taskId ||
+		u.kanbanTask.taskCreatedAt !== owner.taskCreatedAt ||
+		u.kanbanTask.conversationSessionId !== owner.sessionId ||
+		!u.utteredAt ||
+		!(Date.parse(u.utteredAt) > askedAt) ||
+		Date.parse(u.utteredAt) > Date.now() ||
+		u.kind !== "typed" ||
+		(!hasTypedContent(u) && !(u.channel === "kanban_page_message" && u.inputMethod === "voice")) ||
+		u.selection ||
+		u.question ||
+		u.supersededBy ||
+		!["terminal", "terminal_mid_turn", "kanban_page_message"].includes(u.channel) ||
+		isUtteranceWithheldFromOutput(u) ||
+		u.textSha256 !== sha256Hex(u.text)
+	)
+		return null;
+	const text = userWrittenWholeText(u);
+	const quote = verifyQuoteAgainstUtterance(u, text);
+	return quote.verified && (quote.grade === "typed" || quote.grade === "pasted_or_composed")
+		? { utteranceId: u.utteranceId, text, digest: sha256Hex(text) }
+		: null;
 }
 let cache: { version: string; decisions: DecisionView[] } | undefined;
 export async function readCockpitDecisions() {

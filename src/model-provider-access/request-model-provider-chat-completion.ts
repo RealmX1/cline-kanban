@@ -1,3 +1,4 @@
+import { startRequest } from "../provider-sync/usage";
 // 向某一家已配置的模型 provider 发一次单轮 chat completion。**所有** Kanban 自己发起的模型调用都该
 // 经这里，而不是各自手写一遍 fetch + 超时 + 降级 + 用量记录。
 //
@@ -344,6 +345,36 @@ function buildChatCompletionRequestBody(
  * 业务调用与设置页探活共用这一个分流点，探活结论才能代表真实业务路径。
  */
 export async function attemptModelProviderChatCompletion(
+	credential: ModelProviderCredential,
+	request: ModelProviderChatCompletionRequest,
+	responseFormat: { type: "json_object" } | undefined,
+	fetchImplementation: typeof globalThis.fetch,
+): Promise<ChatCompletionAttemptOutcome> {
+	let finish: ReturnType<typeof startRequest>;
+	try {
+		const attempt = await requestCompletion(credential, request, responseFormat, async (input, init) => {
+			if (credential.systemCredential) {
+				finish?.(false);
+				finish = startRequest(
+					credential.modelProviderId,
+					credential.apiKey,
+					request.modelUsagePurpose === "provider_connectivity_test" ? "test" : "text",
+				);
+			}
+			return fetchImplementation(input, init);
+		});
+		finish?.(
+			attempt.result.status === "completed" || !!attempt.connectivityProvenByOutputTokenLimitFinish,
+			attempt.promptTokenCount,
+			attempt.completionTokenCount,
+		);
+		return attempt;
+	} catch (error) {
+		finish?.(false);
+		throw error;
+	}
+}
+async function requestCompletion(
 	credential: ModelProviderCredential,
 	request: ModelProviderChatCompletionRequest,
 	responseFormat: { type: "json_object" } | undefined,

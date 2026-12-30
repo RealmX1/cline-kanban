@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { TRPCError } from "@trpc/server";
+import type Database from "better-sqlite3";
 import { z } from "zod";
 import {
 	type CockpitAnnotations,
@@ -9,15 +10,19 @@ import {
 	type CockpitDraft,
 	type CockpitEvidence,
 	type CockpitItem,
+	type CockpitOriginal,
+	type CockpitTarget,
 	cockpitEvidenceSchema,
+	cockpitItemSchema,
 	type QuestionOwner,
 	questionOwnerSchema,
+	questionWithdrawalSchema,
 	type RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest,
 	type RuntimeTaskSessionSummary,
-	runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema,
 	type TaskAskFile,
 	taskAskFileSchema,
 	type taskAskRequestSchema,
+	type taskAskResultSchema,
 } from "../core/api-contract";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
 import { resolveInactivityReclaimedAgentSessionWakeEligibility, resolveSessionFacets } from "../core/session-activity";
@@ -35,6 +40,7 @@ import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { getWorkspaceDirectoryPath, readRegisteredWorkspaceBoardAndSessionsReadOnly } from "../state/workspace-state";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
 import { assertTaskAllowsExecution } from "../task-conversation-sessions/task-conversation-session-service";
+import { readChatAnswer } from "../user-intent-records/cockpit-projection";
 import { base } from "./projection";
 import { identity, readCockpitEvidenceByRecordId, useDatabase, withRecordLock } from "./records";
 
@@ -47,7 +53,30 @@ const bodySchema = z
 	})
 	.strict();
 type Body = z.infer<typeof bodySchema>;
-type Stored = { body: string; draft: string | null };
+
+const withdrawalSchema = z.object({
+	version: z.string().uuid(),
+	at: z.number(),
+	agent: z.string(),
+	detail: questionWithdrawalSchema,
+	digest: z.string().optional(),
+});
+type Withdrawal = z.infer<typeof withdrawalSchema>;
+type Stored = { body: string; draft: string | null; withdrawal: string | null; reopened: number | null };
+function questionRows(db: Database.Database) {
+	// 旧库读取不迁移，也不向旧版严格校验的题面或本人回执写入新字段。
+	return db.prepare("SELECT 1 FROM sqlite_master WHERE name='question_withdrawals'").get()
+		? "SELECT body,draft,withdrawal,reopened FROM questions LEFT JOIN question_withdrawals USING(item_id) WHERE 1"
+		: "SELECT body,draft,NULL AS withdrawal,NULL AS reopened FROM questions WHERE 1";
+}
+function parseQuestion(row: Stored) {
+	return {
+		...bodySchema.parse(JSON.parse(row.body)),
+		reopened: !!row.reopened,
+		withdrawal: !row.reopened && row.withdrawal ? withdrawalSchema.parse(JSON.parse(row.withdrawal)) : undefined,
+	};
+}
+
 function unavailable(): never {
 	throw new TRPCError({ code: "CONFLICT", message: "提问不存在、已处理或版本已变化。" });
 }
@@ -104,30 +133,56 @@ export function questionItem(body: Body, instanceId: string | null, now: number)
 				recommendation,
 			},
 		],
-		capabilities: ["answer", "returnQuestion", ...(canDelegate(q) ? ["noOpinion"] : [])],
+		capabilities: ["answer", "returnQuestion", "protectEdit", ...(canDelegate(q) ? ["noOpinion"] : [])],
 		evidence: [{ partId: "asked", label: "提问时间", text: new Date(askedAt).toISOString() }],
 	};
 }
 function questionRecord(itemId: string) {
-	return useDatabase<Body | null>(false, null, (db) => {
+	return useDatabase<ReturnType<typeof parseQuestion> | null>(false, null, (db) => {
 		if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='questions'").get()) return null;
-		const r = db.prepare<[string], Stored>("SELECT body FROM questions WHERE item_id=?").get(itemId);
-		return r ? bodySchema.parse(JSON.parse(r.body)) : null;
+		const r = db.prepare<[string], Stored>(`${questionRows(db)} AND item_id=?`).get(itemId);
+		return r ? parseQuestion(r) : null;
 	});
 }
 export function readQuestions(workspace: string, instanceId: string | null, now: number) {
 	return useDatabase<{ item: CockpitItem; owner: QuestionOwner; supersededBy?: string }[]>(false, [], (db) => {
 		if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='questions'").get()) return [];
 		return db
-			.prepare<[string], Stored>("SELECT body,draft FROM questions WHERE workspace=?")
+			.prepare<[string], Stored>(`${questionRows(db)} AND workspace=?`)
 			.all(workspace)
 			.map((row) => {
-				const body = bodySchema.parse(JSON.parse(row.body));
+				const body = parseQuestion(row);
 				if (body.owner.workspaceId !== workspace) unavailable();
 				const item = questionItem(body, instanceId, now);
-				if (row.draft)
-					item.draft = runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema.parse(JSON.parse(row.draft));
-				if (body.supersededBy) {
+				if (row.draft) item.draft = cockpitItemSchema.shape.draft.parse(JSON.parse(row.draft));
+				if (body.reopened) {
+					item.capabilities = item.capabilities.filter((c) => c !== "protectEdit");
+					item.evidence.push({
+						partId: "reopened",
+						label: "处理记录",
+						text: "提问方撤下后，你重新打开了这道题。",
+					});
+				}
+				if (body.withdrawal) {
+					const { detail, version, at } = body.withdrawal;
+					item.section = "handled";
+					item.waitingOn = null;
+					item.handlingVersion = version;
+					item.capabilities = ["resume"];
+					item.sourceStatus = detail.reason === "answered_in_chat" ? "已在聊天里回答" : "提问方已撤下";
+					item.handling =
+						detail.reason === "answered_in_chat"
+							? "提问方已撤下。这次撤下不代表你在驾驶舱做了选择，也不会生成决定或授权。"
+							: `提问方说明 · ${detail.note}`;
+					item.evidence.push({ partId: "withdrawal", label: "撤下时间", text: new Date(at).toISOString() });
+					if (detail.reason === "answered_in_chat")
+						item.evidence.push({
+							partId: "chat-answer",
+							label: "聊天原话",
+							text: detail.utteranceId,
+							originalKind: "text",
+						});
+				} else if (body.supersededBy) {
 					item.section = "handled";
 					item.sourceStatus = "已被改问取代";
 					item.waitingOn = null;
@@ -142,22 +197,101 @@ export function readQuestions(workspace: string, instanceId: string | null, now:
 }
 export function questionOwner(item: CockpitItem) {
 	const q = questionRecord(item.itemId);
-	if (!q || q.supersededBy || questionItem(q, null, 0).revision !== item.revision) unavailable();
+	if (
+		!q ||
+		q.supersededBy ||
+		questionItem(q, null, 0).revision !== item.revision ||
+		(q.withdrawal
+			? item.section !== "handled" || item.handlingVersion !== q.withdrawal.version
+			: item.section === "handled")
+	)
+		unavailable();
 	return q.owner;
+}
+export async function readChatOriginal(item: CockpitItem): Promise<CockpitOriginal> {
+	const expired = { kind: "unavailable", reason: "expired" } as const;
+	try {
+		const q = questionRecord(item.itemId);
+		const w = q?.withdrawal;
+		if (!q || !w || w.version !== item.handlingVersion || w.detail.reason !== "answered_in_chat") return expired;
+		const answer = await readChatAnswer(w.detail.utteranceId, q.owner, w.agent, q.askedAt);
+		if (!answer || answer.digest !== w.digest || questionRecord(item.itemId)?.withdrawal?.version !== w.version)
+			return expired;
+		if (!scanOutboundWorkingAgentPromptForQuotaLeakage(answer.text).allowed)
+			return { kind: "unavailable", reason: "forbidden" };
+		return { kind: "text", text: answer.text };
+	} catch {
+		return { kind: "unavailable", reason: "unavailable" };
+	}
+}
+// 同一运行时受理所有本机与对端浏览器请求。短暂占位不写处理库，避免文件监听引发整站刷新。
+// 真正的草稿和提交仍在记录锁内落盘。到达的提交先占位，覆盖重新读取清单的时间窗。
+const editingUntil = new Map<string, number>();
+const writing = new Map<string, number>();
+function editKey(itemId: string) {
+	return identity(getRuntimeHomePath(), itemId);
+}
+export async function withPendingQuestionWrite<T>(itemId: string, run: () => Promise<T>) {
+	const key = editKey(itemId);
+	writing.set(key, (writing.get(key) ?? 0) + 1);
+	try {
+		return await run();
+	} finally {
+		const left = (writing.get(key) ?? 1) - 1;
+		if (left) writing.set(key, left);
+		else writing.delete(key);
+	}
+}
+export function protectQuestionEdit(input: CockpitTarget) {
+	const q = questionRecord(input.itemId);
+	if (!q || q.supersededBy || q.withdrawal || q.reopened) return false;
+	const item = questionItem(q, null, 0);
+	if (
+		input.occurrenceId !== item.occurrenceId ||
+		input.revision !== item.revision ||
+		input.questionId !== item.questionId
+	)
+		return false;
+	const now = Date.now();
+	const latest = useDatabase(false, undefined, (db) =>
+		db
+			.prepare<
+				[string],
+				{ kind: string; revisitAt: number | null }
+			>(`SELECT kind,json_extract(evidence,'$.action.revisitAt') AS revisitAt
+		FROM records WHERE item_id=? AND kind NOT IN ('comment','cancelUnreceived') ORDER BY rowid DESC LIMIT 1`)
+			.get(input.itemId),
+	);
+	if (latest && (["answer", "returnQuestion", "noOpinion"].includes(latest.kind) || (latest.revisitAt ?? 0) > now))
+		return false;
+	for (const [key, until] of editingUntil) if (until <= now) editingUntil.delete(key);
+	editingUntil.set(editKey(input.itemId), now + 60000);
+	return true;
 }
 export function saveQuestionDraft(input: CockpitDraft) {
 	return useDatabase(true, false, (db) => {
-		const next = {
-			answerDraftEditVersion: input.answerDraftEditVersion,
-			orderedQuestionAnswers: input.orderedQuestionAnswers,
-			savedAt: Date.now(),
-		};
+		// 退回标注与答卷独立递增，切换题目、失焦或迟到的保存都不能清掉另一部分。
+		const note = input.returnNote !== undefined;
+		const next = note
+			? { returnNote: { text: input.returnNote, version: input.answerDraftEditVersion }, savedAt: Date.now() }
+			: {
+					answerDraftEditVersion: input.answerDraftEditVersion,
+					orderedQuestionAnswers: input.orderedQuestionAnswers,
+					savedAt: Date.now(),
+				};
 		const result = db
-			.prepare(`UPDATE questions SET draft=? WHERE item_id=?
+			.prepare(`UPDATE questions SET draft=json_patch(COALESCE(draft,'{"orderedQuestionAnswers":[]}'),?) WHERE item_id=?
  AND json_extract(body,'$.supersededBy') IS NULL
- AND COALESCE(json_extract(draft,'$.answerDraftEditVersion'),-1) < ?
+ AND NOT EXISTS (SELECT 1 FROM question_withdrawals a WHERE a.item_id=questions.item_id AND withdrawal IS NOT NULL AND reopened=0)
+ AND COALESCE(json_extract(draft,?),-1) < ?
  AND NOT EXISTS (SELECT 1 FROM records WHERE item_id=? AND kind IN ('answer','returnQuestion','noOpinion'))`)
-			.run(JSON.stringify(next), input.itemId, input.answerDraftEditVersion, input.itemId);
+			.run(
+				JSON.stringify(next),
+				input.itemId,
+				note ? "$.returnNote.version" : "$.answerDraftEditVersion",
+				input.answerDraftEditVersion,
+				input.itemId,
+			);
 		return result.changes === 1;
 	});
 }
@@ -220,12 +354,38 @@ export async function verifyQuestionOwner(
 	return s;
 }
 
+function checkWithdrawalReason(file: TaskAskFile, detail: Withdrawal["detail"]) {
+	if (file.purpose === "authorization" && detail.reason !== "answered_in_chat")
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: "许可题只能凭本人聊天原话撤下，请使用 answered_in_chat 并附原话编号，不能按 obsolete 撤下。",
+		});
+}
+
+function withdrawQuestion(itemId: string, withdrawal: Withdrawal) {
+	// 与保存草稿、答题、重开共用记录锁。未确认的提交也占位，不能因投递尚未完成而覆盖。
+	if (writing.has(editKey(itemId)) || (editingUntil.get(editKey(itemId)) ?? 0) > Date.now())
+		throw new TRPCError({ code: "CONFLICT", message: "用户正在填写、已有草稿或已处理，不能撤下。" });
+	useDatabase(true, undefined, (db) => {
+		const result = db
+			.prepare(`INSERT INTO question_withdrawals(item_id, withdrawal)
+			SELECT item_id, ? FROM questions WHERE item_id=? AND (draft IS NULL OR
+				(json_array_length(draft,'$.orderedQuestionAnswers')=0 AND json_extract(draft,'$.returnNote.text')=''))
+			AND json_extract(body,'$.supersededBy') IS NULL
+			AND NOT EXISTS (SELECT 1 FROM records WHERE item_id=? AND kind IN ('answer','returnQuestion','noOpinion'))
+			ON CONFLICT(item_id) DO NOTHING`)
+			.run(JSON.stringify(withdrawal), itemId, itemId);
+		if (!result.changes)
+			throw new TRPCError({ code: "CONFLICT", message: "用户正在填写、已有草稿或已处理，不能撤下。" });
+	});
+}
+
 export async function taskQuestion(
 	scope: { workspaceId: string; workspacePath: string },
 	resolved: ResolvedKanbanActorWithEventEnvelopeContext,
 	input: z.infer<typeof taskAskRequestSchema>,
 	live?: RuntimeTaskSessionSummary | null,
-) {
+): Promise<z.infer<typeof taskAskResultSchema>> {
 	if (live === null) denied();
 	const actor = resolved.resolvedKanbanActor;
 	const native = resolved.actorNativeConversationSessionIdentity;
@@ -249,27 +409,65 @@ export async function taskQuestion(
 	const s = await verifyQuestionOwner(owner, scope.workspacePath, live);
 	if (s.agentId !== native.conversationSessionHostKanbanAgentId) denied();
 	const file = "ask" in input ? input.ask : null;
-	const requestId = "result" in input ? input.result : input.ask.requestId;
+	const requestId = "result" in input ? input.result : "withdraw" in input ? input.withdraw : input.ask.requestId;
 	const itemId = identity("ask", key(owner, requestId));
 	if (file && !scanOutboundWorkingAgentPromptForQuotaLeakage(JSON.stringify(file)).allowed)
 		throw new TRPCError({ code: "BAD_REQUEST", message: "题面包含不能提交的内容。" });
+	let withdrawal: Withdrawal | undefined;
+	if ("withdraw" in input) {
+		const q = questionRecord(itemId);
+		if (!q || q.supersededBy || !isDeepStrictEqual(owner, q.owner)) unavailable();
+		if (q.reopened) throw new TRPCError({ code: "CONFLICT", message: "用户已重新打开，不能再次撤下。" });
+		const detail = input.withdrawal;
+		checkWithdrawalReason(q.file, detail);
+		if (!scanOutboundWorkingAgentPromptForQuotaLeakage(JSON.stringify(detail)).allowed)
+			throw new TRPCError({ code: "BAD_REQUEST", message: "撤下原因包含不能提交的内容。" });
+		withdrawal = { version: randomUUID(), at: Date.now(), agent: s.agentId, detail };
+		if (
+			q.withdrawal &&
+			(isDeepStrictEqual(q.withdrawal.detail, detail) ||
+				(detail.reason === "answered_in_chat" &&
+					q.withdrawal.detail.reason === "answered_in_chat" &&
+					q.withdrawal.detail.utteranceId === `${s.agentId}:${owner.nativeSessionId}#${detail.utteranceId}`))
+		)
+			withdrawal = q.withdrawal;
+		else if (detail.reason === "answered_in_chat") {
+			// 避免全量索引读取阻塞正在提交或保存的本人操作。提交前持锁复查原题。
+			const answer = await readChatAnswer(detail.utteranceId, owner, s.agentId, q.askedAt).catch(() => null);
+			if (!answer || !scanOutboundWorkingAgentPromptForQuotaLeakage(answer.text).allowed)
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message: "无法核验提问后同一会话的本人聊天原话。仅支持可显示、有本人输入依据的聊天消息。",
+				});
+			withdrawal.detail = { ...detail, utteranceId: answer.utteranceId };
+			withdrawal.digest = answer.digest;
+		}
+	}
 	return withRecordLock(async () => {
 		const previous = questionRecord(itemId);
 		if (previous && (!isDeepStrictEqual(owner, previous.owner) || (file && !isDeepStrictEqual(file, previous.file))))
 			unavailable();
 		if (!previous && !file) unavailable();
 		const body = previous ?? bodySchema.parse({ owner, file, askedAt: Date.now() });
+		if (withdrawal) {
+			if (!previous || previous.reopened || previous.supersededBy) unavailable();
+			checkWithdrawalReason(previous.file, withdrawal.detail);
+			if (previous.withdrawal) {
+				if (!isDeepStrictEqual(previous.withdrawal.detail, withdrawal.detail)) unavailable();
+			} else withdrawQuestion(itemId, withdrawal);
+		}
 		if (!previous) {
 			const replacedId = file?.supersedes ? identity("ask", key(owner, file.supersedes)) : null;
 			const old = replacedId && questionRecord(replacedId);
-			if (replacedId && (!old || !isDeepStrictEqual(old.owner, owner) || old.supersededBy)) unavailable();
+			if (replacedId && (!old || !isDeepStrictEqual(old.owner, owner) || old.supersededBy || old.withdrawal))
+				unavailable();
 			const prior = replacedId ? savedResponse(replacedId) : null;
 			if (prior && prior.action.kind !== "returnQuestion") unavailable();
 			useDatabase(true, undefined, (db) => {
 				db.transaction(() => {
 					if (replacedId && old)
 						db.prepare("UPDATE questions SET body=? WHERE item_id=?").run(
-							JSON.stringify({ ...old, supersededBy: itemId }),
+							JSON.stringify({ owner: old.owner, file: old.file, askedAt: old.askedAt, supersededBy: itemId }),
 							replacedId,
 						);
 					db.prepare("INSERT INTO questions(item_id,workspace,body) VALUES(?,?,?)").run(
@@ -283,16 +481,21 @@ export async function taskQuestion(
 		const item = questionItem(body, null, 0);
 		const evidence = savedResponse(itemId);
 		const kind = evidence?.action.kind;
+		const detail = (previous?.withdrawal ?? withdrawal)?.detail;
 		return {
 			requestId,
 			itemId,
 			revision: item.revision,
 			href: item.href,
-			outcome: (kind === "answer" || kind === "returnQuestion" || kind === "noOpinion"
-				? kind
-				: body.supersededBy
-					? "superseded"
-					: "pending") as "answer" | "returnQuestion" | "superseded" | "noOpinion" | "pending",
+			...(detail ? { withdrawal: detail } : {}),
+			outcome:
+				kind === "answer" || kind === "returnQuestion" || kind === "noOpinion"
+					? kind
+					: body.supersededBy
+						? "superseded"
+						: detail
+							? "withdrawn"
+							: "pending",
 			response: evidence ? replyText(evidence, item) : null,
 		};
 	});

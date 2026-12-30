@@ -55,6 +55,7 @@ import {
 	useBacklogTaskCardBatchStartSelectionStateOfCard,
 	useToggleBacklogTaskCardBatchStartSelection,
 } from "@/components/backlog-task-card-batch-start-selection";
+import { BacklogTaskCreationTime } from "@/components/backlog-task-creation-time";
 import { BacklogTaskDescriptionLastUpdatedPill } from "@/components/backlog-task-description-last-updated-pill";
 import { BacklogTaskStartReadinessReviewNotice } from "@/components/backlog-task-start-readiness-review";
 import {
@@ -1704,6 +1705,9 @@ export const TaskCardBody = memo(function TaskCardBody(
 					/>
 				</div>
 				<div data-task-card-expandable-details="" className="contents">
+					{isCrossProjectTaskSwitcherRowCopy && columnId === "backlog" ? (
+						<BacklogTaskCreationTime createdAt={card.createdAt} />
+					) : null}
 					{historicalSnapshot ? (
 						<div
 							className="mt-1 flex flex-col gap-1 text-xs text-text-secondary"

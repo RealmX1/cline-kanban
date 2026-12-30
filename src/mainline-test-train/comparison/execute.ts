@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { preflightPackagedBrowserEnvironment } from "../../deployment/packaged-browser-acceptance-runner";
 import { computeValidationRuntimeEnvironment } from "../../validation-cache/shared-validation-receipt-store";
 import { writeJsonAtomically } from "../../validation-cache/validation-cache-io";
-import { triageFailingTestFilesTwoOfTwo } from "../mainline-failure-triage-and-attribution";
+import { isolatedRunnerForTrain, triageFailingTestFilesTwoOfTwo } from "../mainline-failure-triage-and-attribution";
 import { defaultStageExecutor, runMainlineTestTrain } from "../mainline-test-train-runner";
 import { terminateOwnDescendantProcessesSync } from "../terminate-own-descendant-processes";
 import { materialize, verifySnapshot } from "./candidate";
@@ -62,6 +62,10 @@ async function toolchain(repo: string) {
 			Buffer.concat(
 				[
 					"../mainline-test-train-runner.ts",
+					"../packaged-targets.ts",
+					"../packaged-integration.ts",
+					"../integration-results.ts",
+					"../../../test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary.ts",
 					"../../../test/utilities/host-test-resource-concurrency-gate.ts",
 					"../../validation-cache/core-commit-validation-suite-catalog.ts",
 					"../../deployment/packaged-browser-acceptance-runner.ts",
@@ -165,6 +169,7 @@ export async function execute(input: Assignment, seed: string, root: string): Pr
 			const results = await triageFailingTestFilesTwoOfTwo({
 				worktreePath: isolatedWorktreePath,
 				failingTestFiles: runRecord.failingTestFiles,
+				isolatedRunner: isolatedRunnerForTrain(runRecord),
 			});
 			reruns = results.map(({ testFile, isolatedFailureCount, hadInfraOrSignalFailure }) => ({
 				testFile,

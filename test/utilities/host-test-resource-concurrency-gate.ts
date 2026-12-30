@@ -11,8 +11,12 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { setPriority, tmpdir } from "node:os";
+import { setPriority } from "node:os";
 import { basename, join } from "node:path";
+
+import { reserveDependencies, resolveHostTestResourceGateRootDirectory } from "../../scripts/dependency-gate.mjs";
+import type { CleanCandidateTreeSnapshot } from "../../src/validation-cache/shared-validation-receipt-store";
+export { resolveHostTestResourceGateRootDirectory };
 
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
 
@@ -192,6 +196,16 @@ const ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES = [
 ] as const;
 
 export type InvokingRepositoryMutationCategory = (typeof ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES)[number];
+
+// 只读契约与可执行入口分离。打包 CLI 也读取列车状态，不能在其依赖图中加载 canary 的命令入口。
+export const CANARY_OUTCOME_FILE_ENV_VAR = "KANBAN_TEST_CANARY_OUTCOME_FILE";
+export const CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT";
+export const CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_ENVIRONMENT_KEY";
+export const CANARY_PACKAGED_TEST_ENV_VAR = "KANBAN_TEST_CANARY_PACKAGED_TEST";
+
+export function formatCleanTreeBaselineFingerprint(snapshot: CleanCandidateTreeSnapshot): string {
+	return `${snapshot.commitSha}:${snapshot.treeOid}:${snapshot.contentManifestSha256}`;
+}
 
 export interface CanaryStructuredOutcome {
 	toolUnavailable?: true;
@@ -415,15 +429,6 @@ function parsePositiveIntegerEnv(value: string | undefined, fallback: number): n
 	if (!value) return fallback;
 	const parsed = Number.parseInt(value.trim(), 10);
 	return Number.isFinite(parsed) && parsed >= 1 ? parsed : fallback;
-}
-
-export function resolveHostTestResourceGateRootDirectory(env: NodeJS.ProcessEnv = process.env): string {
-	const explicitDir = env[HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]?.trim();
-	if (explicitDir) return explicitDir;
-	const uid = typeof process.getuid === "function" ? String(process.getuid()) : "default";
-	// 在 POSIX 上固定落到 /tmp，确保同一物理机上不同 $HOME / $TMPDIR 的多 Kanban 实例与全部 worktree 共享同一闸门。
-	const baseTempDirectory = process.platform === "win32" ? tmpdir() : "/tmp";
-	return join(baseTempDirectory, `cline-kanban-host-test-gate-${uid}`);
 }
 
 export function resolveHostTestResourcePoolLimit(
@@ -1453,6 +1458,7 @@ export async function acquireHostTestResourceSlot(
 	writeJsonAtomically(ticketFilePath, ticketRecord);
 
 	let released = false;
+	let releaseDependencies: (() => void) | undefined;
 	let acquiredSlotDirectoryPath: string | null = null;
 	let acquiredSlotIndex: number | null = null;
 	let acquiredAtMs: number | null = null;
@@ -1538,6 +1544,7 @@ export async function acquireHostTestResourceSlot(
 			}
 		}
 		recordWaitEventOnce(outcome);
+		releaseDependencies?.();
 	};
 
 	const release = () => {
@@ -1550,6 +1557,7 @@ export async function acquireHostTestResourceSlot(
 	process.on("exit", exitCleanupHandler);
 
 	try {
+		releaseDependencies = await reserveDependencies("read", gateRootDirectoryPath, options.signal);
 		while (true) {
 			if (options.signal?.aborted) {
 				throw new Error("Aborted while waiting for host test resource slot");
