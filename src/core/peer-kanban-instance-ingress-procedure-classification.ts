@@ -54,6 +54,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	// ── 实例级只读：握手与目录扇出 ──────────────────────────────────────────────
 	[PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH]: read("instance"),
 	"projects.list": read("instance"),
+	"projects.serveCreation": peerRuntimeDirect("act_as_user"),
 	"projects.getAllProjectsTaskGroupQuerySnapshot": read("instance"),
 	"projects.getAllProjectsTaskSearchIndex": read("instance"),
 	"projects.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon": read("instance"),

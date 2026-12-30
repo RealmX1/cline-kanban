@@ -326,6 +326,7 @@ export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	supportsTaskTopics: z.boolean().optional(),
 	supportsDeviceActivity: z.boolean().optional(),
 	supportsCockpit: z.boolean().optional(),
+	supportsProjectCreation: z.boolean().optional(),
 	// 仅已配对驾驶舱清单请求。旧端忽略此字段，非法链接不妨碍其余能力协商。
 	cockpitHost: z
 		.object({

@@ -28,7 +28,7 @@ import type {
 // 2. 所有高危写操作发送前先确保当前页面已拿到 runtime 签发的页面加载 Nonce，并显式传 requireVerifiedWebUiPageLoadNonce: true；
 // 3. 读取或修改本机身份后同步刷新 local-kanban-instance-identity-query 缓存（B6），设备徽标即时更新无需整页刷新。
 
-async function ensureVerifiedWebUiPageLoadNonceReady(): Promise<void> {
+export async function ensureVerifiedWebUiPageLoadNonceReady(): Promise<void> {
 	if (!readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests()) {
 		await reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime();
 	}
