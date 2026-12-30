@@ -615,8 +615,9 @@ describe(
 					await chat.getByText("正在回答…", { exact: true }).waitFor();
 					await chat.getByText("正在回答", { exact: true }).waitFor();
 					await phone.getByRole("button", { name: "返回驾驶舱" }).tap();
-					await icon.getByText("打开对话", { exact: true }).waitFor({ state: "attached" });
-					expect(await icon.getAttribute("aria-description")).toBe("画室 · 打开对话");
+					await icon.getByText("全局 Agent", { exact: true }).waitFor({ state: "attached" });
+					expect(await icon.getAttribute("title")).toBe("全局 Agent");
+					expect(await icon.getAttribute("aria-description")).toBe("全局 Agent");
 					await icon.tap();
 					await chat.getByText("正在回答", { exact: true }).waitFor();
 					await chat.getByRole("button", { name: "停止", exact: true }).click();

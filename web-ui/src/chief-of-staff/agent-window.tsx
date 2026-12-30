@@ -151,7 +151,7 @@ const indicators = {
 	请核对: "bg-status-orange",
 	已停用: "bg-text-secondary",
 	连接中: "bg-surface-3",
-	打开对话: "bg-surface-3",
+	"全局 Agent": "bg-surface-3",
 	连接异常: "bg-status-red",
 };
 
@@ -197,9 +197,9 @@ export function AgentWindow({
 	const start = view && ["off", "ended", "readOnly"].includes(view.mode) && !view.retryFreeze;
 	const needsUpdate = !!host && (!host.supportsConversation || activity?.issue === "需要更新");
 	function statusLabel(): keyof typeof indicators {
-		if (status === "ready" && !view && needsUpdate) return "需要更新";
 		// 收起后取消长等待，不能把最后一次回合状态当成实时结果。
-		if (props.peer && !open) return "打开对话";
+		if (!open && (props.peer || remote)) return "全局 Agent";
+		if (status === "ready" && !view && needsUpdate) return "需要更新";
 		if (props.peer && activity?.issue) return activity.issue;
 		if (remote) return hostProblem?.label ?? "未连接";
 		if (start) return "未启动";
@@ -211,11 +211,11 @@ export function AgentWindow({
 	}
 	const label = statusLabel();
 	const description =
-		host && !view && status === "ready"
+		open && host && !view && status === "ready"
 			? label === "连不上"
 				? `连不上 ${host.label}，请检查网络和对方看板`
 				: `${host.label} · ${label}`
-			: remote && hostProblem
+			: open && remote && hostProblem
 				? hostProblem.message
 				: label;
 	return (
@@ -225,7 +225,7 @@ export function AgentWindow({
 				ref={trigger}
 				style={avoidFooter ? { bottom: footerHeight + 12 } : undefined}
 				aria-label="全局 Agent 对话"
-				title={`全局 Agent · ${description}`}
+				title={label === "全局 Agent" ? label : `全局 Agent · ${description}`}
 				aria-description={description}
 				aria-controls="cockpit-chat"
 				aria-expanded={open}
