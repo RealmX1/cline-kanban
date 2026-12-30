@@ -14,7 +14,7 @@ vi.mock("node:child_process", async () => {
 		...actual,
 		spawn(file: string, args: string[], options: ChildProcess.SpawnOptions) {
 			if (file !== "/usr/bin/sftp" || !args.includes("-oStrictHostKeyChecking=yes")) throw new Error("缺少主机校验");
-			const child = actual.spawn(file, ["-D", "/usr/libexec/sftp-server", "-q", "-b", "-"], options);
+			const child = actual.spawn(file, ["-D", "/usr/libexec/sftp-server -P hardlink", "-q", "-b", "-"], options);
 			if (!child.stdin) throw new Error();
 			const original = child.stdin.end.bind(child.stdin);
 			vi.spyOn(child.stdin, "end").mockImplementation((batch: unknown) =>
@@ -26,14 +26,16 @@ vi.mock("node:child_process", async () => {
 });
 afterEach(() => directory?.cleanup());
 it.skipIf(!existsSync("/usr/libexec/sftp-server"))(
-	"本地 SFTP 首发排他、后续改名更新、回读并清除临时密文",
+	"禁用硬链接时并发首发只有一台成功，后续可覆盖更新并清除临时密文",
 	async () => {
 		directory = createTempDir("provider-sftp");
 		const relay = sftp("kanban-config", AbortSignal.timeout(10000));
 		const name = `${randomBytes(32).toString("hex")}-b.bin`;
-		const data = randomBytes(256);
 		expect(await relay.get(name)).toBeNull();
-		await relay.put(name, data, true);
+		const attempts = Array.from({ length: 6 }, () => randomBytes(256));
+		const results = await Promise.allSettled(attempts.map((bytes) => relay.put(name, bytes, true)));
+		expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+		const data = attempts[results.findIndex((result) => result.status === "fulfilled")];
 		expect((await stat(`${directory.path}/${name}`)).mode & 0o777).toBe(0o644);
 		await expect(relay.put(name, randomBytes(256), true)).rejects.toThrow();
 		expect((await relay.get(name))?.equals(data)).toBe(true);

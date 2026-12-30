@@ -292,6 +292,30 @@ it("并发加入者抢占失败不保存对端数据，也不覆盖本机旧配�
 	expect(result.paired).toBe(false);
 	expect((await loadDevice()) === null).toBe(true);
 });
+it("首发只返回 Failure 时回读占位者身份，拒绝第三台并保留胜者文件", async () => {
+	const code = await pair();
+	const name = relayName(code, "b");
+	const winner = files.get(name);
+	let failed = false;
+	let readBack = false;
+	const third = machine(2, {
+		async get(path) {
+			if (path !== name) return relay.get(path);
+			if (!failed) return null;
+			readBack = true;
+			return relay.get(path);
+		},
+		async put(path, _data, first) {
+			failed = path === name && first;
+			throw new Error("Failure");
+		},
+	});
+	const result = await third.act({ action: "join", ...options, code });
+	expect(readBack).toBe(true);
+	expect(result.error).toContain("第三台");
+	expect(result.paired).toBe(false);
+	expect(files.get(name) === winner).toBe(true);
+});
 it("第二台抢占完成后无法回读，重新输入原配对码仍能续接", async () => {
 	const a = await machine(0).act({ action: "create", ...options });
 	let offline = false;

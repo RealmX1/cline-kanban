@@ -88,13 +88,13 @@ export function sftp(alias: string, signal: AbortSignal): Relay {
 		try {
 			if (data) {
 				await writeFile(file, data, { mode: 0o600, flag: "wx" });
-				// 首发必须以排他方式占位，不能使用会覆盖已有文件的 POSIX rename。
+				// 首发用旧式改名排他占位。仅已确认归属的文件可以用默认的覆盖式改名。
 				try {
 					await batch([
 						`put transfer.bin ${temporary}`,
 						// 仅远端密文可供另一受限账号读取，本地文件仍为 0600。
 						`chmod 0644 ${temporary}`,
-						...(first ? [`ln ${temporary} ${target}`, `-rm ${temporary}`] : [`rename ${temporary} ${target}`]),
+						`rename ${first ? "-l " : ""}${temporary} ${target}`,
 					]);
 				} catch (error) {
 					if (!signal.aborted || signal.reason?.name === "TimeoutError")
