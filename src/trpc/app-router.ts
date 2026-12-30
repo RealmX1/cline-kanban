@@ -1,3 +1,4 @@
+import { externalSessionAction, externalSessionQuery, externalSessionResponse } from "../core/api-contract";
 import {
 	type DeviceActivity,
 	type DeviceActivityQuery,
@@ -25,6 +26,7 @@ import {
 } from "../core/task-evidence-search-contract";
 import { queryDeviceActivity } from "../peer-kanban-instance-access/device-activity";
 import { providerSync, actionSchema as providerSyncActionSchema } from "../provider-sync/service";
+import { externalSessions } from "../task-conversation-sessions/external-sessions";
 import { historySchema, revisionSchema, selectionSchema, targetSchema, withLibrary } from "../voice/library";
 import { localVoiceModel } from "../voice/openvoice";
 import { readVoiceUsage, recognize, recordingSchema, renameDevice, renameSchema } from "../voice/service";
@@ -2465,6 +2467,7 @@ function assertOutboundWorkingAgentPromptQuotaBlind(
 
 const trialBlockedMessage = "这张卡由全局 Agent 管理。要直接给执行卡发消息，请先结束试用。";
 const managedSessionWrites = new Set([
+	"runtime.updateExternalDelegation",
 	"runtime.createTaskConversationSession",
 	"runtime.resumeTaskConversationSession",
 	"runtime.reportTaskConversationSession",
@@ -3787,6 +3790,22 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				.nullable(),
 		)
 		.query(({ ctx, input }) => ctx.runtimeApi.lookupTaskConversationSessionCreation(ctx.workspaceScope, input)),
+	externalDelegation: workspaceProcedure
+		.input(externalSessionQuery)
+		.output(externalSessionResponse)
+		.query(({ ctx, input }) =>
+			externalSessions(ctx, input, isVerifiedHumanBrowserSession(ctx), (text) =>
+				assertOutboundWorkingAgentPromptQuotaBlind(ctx, text),
+			),
+		),
+	updateExternalDelegation: workspaceProcedure
+		.input(externalSessionAction)
+		.output(externalSessionResponse)
+		.mutation(({ ctx, input }) =>
+			externalSessions(ctx, input, isVerifiedHumanBrowserSession(ctx), (text) =>
+				assertOutboundWorkingAgentPromptQuotaBlind(ctx, text),
+			),
+		),
 	previewTaskConversationSession: workspaceProcedure
 		.input(runtimeTaskConversationSessionCreateRequestSchema)
 		.output(runtimeTaskConversationSessionPreviewResponseSchema)

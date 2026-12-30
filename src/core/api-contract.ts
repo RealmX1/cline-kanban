@@ -6565,6 +6565,96 @@ export type RuntimeTaskConversationHistoryCacheClearSessionResponse = z.infer<
 >;
 
 // EXPERIMENT_NODE: 本轮侧会话不接收独立探索模式；未来按用户需求和底层会话能力重新评估开放边界。
+const externalSessionIdentifier = z.string().trim().min(1).max(200);
+export const externalSessionOwner = z.object({ taskId: externalSessionIdentifier, incarnation: z.number().optional() });
+const externalSessionSelected = externalSessionOwner.extend({
+	id: externalSessionIdentifier,
+	nativeId: externalSessionIdentifier.optional(),
+});
+export const externalSessionLaunch = externalSessionOwner.extend({
+	key: externalSessionIdentifier,
+	name: z.string().trim().min(1).max(80).optional(),
+	expectedCwd: z.string().min(1).optional(),
+	executionInstance: externalSessionIdentifier,
+	agent: z.enum(["claude", "codex", "agy", "kimi"]),
+	model: externalSessionIdentifier.optional(),
+	prompt: z.string().trim().min(1).max(1_000_000),
+	materials: z.array(z.string().max(4096)).max(100).optional(),
+	role: z.enum(["task_collaborator", "by_the_way", "read", "isolated-write"]),
+	plan: z.boolean(),
+	permission: runtimeTaskAgentPermissionModeSchema.optional(),
+	context: z.enum(["fresh", "extracted_from_main", "extracted_from_creator"]).default("fresh"),
+	source: externalSessionIdentifier.optional(),
+	creator: externalSessionIdentifier.optional(),
+});
+export const externalSessionQuery = z.discriminatedUnion("action", [
+	externalSessionOwner.extend({ action: z.literal("targets") }),
+	externalSessionOwner.extend({ action: z.literal("hosts"), executionInstance: externalSessionIdentifier }),
+	externalSessionOwner.extend({ action: z.literal("list") }),
+	externalSessionLaunch.extend({ action: z.literal("preview") }),
+	externalSessionLaunch.extend({ action: z.literal("lookup") }),
+]);
+export const externalSessionAction = z.discriminatedUnion("action", [
+	externalSessionLaunch.extend({ action: z.literal("create") }),
+	externalSessionSelected.extend({ action: z.literal("continue"), prompt: z.string().trim().min(1).max(1_000_000) }),
+	externalSessionSelected.extend({ action: z.literal("cancel"), turn: z.number().int().positive().optional() }),
+	externalSessionSelected.extend({ action: z.literal("release") }),
+	externalSessionSelected.extend({
+		action: z.literal("approve"),
+		callId: externalSessionIdentifier,
+		allow: z.boolean(),
+	}),
+	externalSessionSelected.extend({ action: z.literal("report") }),
+]);
+
+const externalSessionRecord = z.object({
+	released: z.boolean().optional(),
+	id: z.string(),
+	status: z.enum(["running", "completed", "failed", "cancelled"]),
+	agent: z.enum(["claude", "codex", "agy", "kimi"]),
+	executionInstance: z.string().optional(),
+	prompt: z.string(),
+	access: z.enum(["read", "isolated-write", "discussion", "peer"]).optional(),
+	history: z.array(z.object({ prompt: z.string(), report: z.string().optional(), error: z.string().optional() })),
+	nativeId: z.string().optional(),
+	report: z.string().optional(),
+	error: z.string().optional(),
+	approval: z.object({ callId: z.string(), command: z.string() }).optional(),
+	model: z.string().optional(),
+	name: z.string().optional(),
+	createdAt: z.number().optional(),
+	patchFile: z.string().optional(),
+});
+export const externalSessionResponse = z.discriminatedUnion("action", [
+	z.object({
+		action: z.literal("targets"),
+		targets: z.array(z.object({ id: z.string(), name: z.string() })),
+		defaultTarget: z.string().optional(),
+	}),
+	z.object({
+		action: z.literal("hosts"),
+		hosts: z.array(
+			z.object({
+				agent: z.enum(["claude", "codex", "agy", "kimi"]),
+				available: z.boolean(),
+				models: z.array(z.string()),
+				reason: z.string().optional(),
+			}),
+		),
+	}),
+	z.object({ action: z.literal("list"), records: z.array(externalSessionRecord), cwd: z.string() }),
+	z.object({ action: z.literal("lookup"), record: externalSessionRecord.optional() }),
+	z.object({
+		action: z.enum(["create", "preview"]),
+		id: z.string(),
+		access: externalSessionRecord.shape.access,
+		executionInstance: z.string().optional(),
+	}),
+	z.object({ action: z.literal("cancel"), record: externalSessionRecord }),
+	z.object({ action: z.literal("release"), record: externalSessionRecord }),
+	z.object({ action: z.enum(["continue", "approve", "report"]), id: z.string() }),
+]);
+
 export const runtimeTaskConversationSessionCreateRequestSchema = runtimeCreationStartupSettingsRequestSchema.extend({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().optional(),

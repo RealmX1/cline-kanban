@@ -28,6 +28,8 @@ import {
 	parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId,
 } from "../core/user-shell-terminal-session-task-id";
 import { observeNetworkServer } from "../diagnostics/network-usage";
+import { DELEGATION_PATH } from "../external-delegation/remote-protocol";
+import { acceptDelegationUpgrade } from "../external-delegation/remote-server";
 import {
 	PEER_FILE_EXCHANGE_ENTRY_FILE_PATH,
 	PEER_FILE_EXCHANGE_FORMAT_HEADER,
@@ -136,7 +138,10 @@ function normalizeTlsSettingsKey(listener: PeerKanbanInstanceIngressListenerSett
 function buildLocalPeerAccessPolicySignature(
 	localSettings: Pick<
 		PeerKanbanInstanceAccessLocalSettings,
-		"acceptsNewTasksFromPeerInstances" | "releasesTasksToPeerInstances" | "acceptsPeerFileTransfers"
+		| "acceptsNewTasksFromPeerInstances"
+		| "releasesTasksToPeerInstances"
+		| "acceptsPeerFileTransfers"
+		| "acceptsDelegations"
 	>,
 	advertisedAgents: { defaultAgentId: RuntimeAgentId | null; installedAgentIds: RuntimeAgentId[] | undefined },
 ): string {
@@ -144,6 +149,7 @@ function buildLocalPeerAccessPolicySignature(
 		localSettings.acceptsNewTasksFromPeerInstances,
 		localSettings.releasesTasksToPeerInstances,
 		localSettings.acceptsPeerFileTransfers,
+		localSettings.acceptsDelegations === true,
 		advertisedAgents.defaultAgentId,
 		advertisedAgents.installedAgentIds ?? null,
 	]);
@@ -324,7 +330,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 	type LiveTransfer = {
 		abort: () => void;
 		minimumPermission: "operate" | "read";
-		kind: "material" | "visualization" | "inbound" | "download";
+		kind: "material" | "visualization" | "inbound" | "download" | "delegation";
 	};
 	const liveMaterialStreamsByGrantId = new Map<string, Set<LiveTransfer>>();
 	let liveConnectionGrantRecheckTimer: NodeJS.Timeout | null = null;
@@ -1552,7 +1558,8 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 						isGrantActive &&
 						grant &&
 						doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, handle.minimumPermission) &&
-						(handle.kind !== "inbound" || (await readLocalSettingsOnce())?.acceptsPeerFileTransfers)
+						(handle.kind !== "inbound" || (await readLocalSettingsOnce())?.acceptsPeerFileTransfers) &&
+						(handle.kind !== "delegation" || (await readLocalSettingsOnce())?.acceptsDelegations)
 					)
 						continue;
 					handle.abort();
@@ -1735,7 +1742,9 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		let materialStreamCount = 0;
 		for (const [grantId, streams] of liveMaterialStreamsByGrantId) {
 			if (streams.size === 0) continue;
-			const materials = [...streams].filter((stream) => stream.kind !== "visualization").length;
+			const materials = [...streams].filter(
+				(stream) => stream.kind !== "visualization" && stream.kind !== "delegation",
+			).length;
 			if (!materials) continue;
 			materialStreamCount += materials;
 			ensureGrantEntry(grantId).materialStreamCount = materials;
@@ -1848,9 +1857,10 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		if (wantedTlsMaterial) {
 			server.on("secureConnection", trackConnectedSocket);
 		}
-		// 入口接受两类 WebSocket 升级：
+		// 入口接受三类 WebSocket 升级：
 		// 1. 对端只读状态流（/api/peer-state/ws）：read 及以上档位即可，只推送脱敏后的本机目录与已订阅看板增量；
 		// 2. 任务终端（/api/terminal/io & /api/terminal/control）：要求 grant 达到 act_as_user（视同本人），且禁止非任务 shell。
+		// 3. 专用 Claude 委派通道：要求已绑定的 operate grant 和本机独立开关。
 		server.on("upgrade", (request, socket, head) => {
 			socket.on("error", () => {
 				if (!socket.destroyed) socket.destroy();
@@ -1867,6 +1877,47 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				}
 				const { principal } = authentication;
 				const upgradeUrl = new URL(request.url ?? "/", "http://localhost");
+				if (upgradeUrl.pathname === DELEGATION_PATH) {
+					const audit = (operation: string, success: boolean) =>
+						recordPeerKanbanInstanceIngressAccess({
+							grantId: principal.grantId,
+							accessorPersistentKanbanInstanceId: principal.accessorPersistentKanbanInstanceId,
+							accessorDisplayName: principal.accessorDisplayName,
+							grantedPermissionLevel: principal.permissionLevel,
+							event: "procedure_call",
+							procedurePath: `peerDelegation.${operation}`,
+							workspaceId: null,
+							taskId: null,
+							forwardedActorAsDeclaredByAccessor: null,
+							outcome: success ? "succeeded" : "failed",
+							failureCode: success ? null : "DELEGATION_FAILED",
+							terminalChannel: null,
+							terminalInboundByteCount: null,
+						});
+					const rejectDelegation = (status: string) => {
+						audit("connect", false);
+						return rejectUpgrade(status);
+					};
+					if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, []))
+						return rejectDelegation("426 Upgrade Required");
+					if (
+						!principal.accessorPersistentKanbanInstanceId ||
+						!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "operate") ||
+						!(await readPeerKanbanInstanceAccessLocalSettings()).acceptsDelegations
+					)
+						return rejectDelegation("403 Forbidden");
+					if (socket.destroyed) return;
+					const untrack = trackLiveMaterialStream(principal.grantId, {
+						kind: "delegation",
+						minimumPermission: "operate",
+						abort: () => {
+							socket.destroy();
+						},
+					});
+					socket.once("close", untrack);
+					acceptDelegationUpgrade(request, socket as Socket, head, principal.grantId, audit);
+					return;
+				}
 				if (upgradeUrl.pathname === PEER_KANBAN_INSTANCE_STATE_STREAM_PATH) {
 					if (!deps.acceptAuthenticatedPeerStateStreamWebSocketUpgrade) {
 						return rejectUpgrade("404 Not Found");
