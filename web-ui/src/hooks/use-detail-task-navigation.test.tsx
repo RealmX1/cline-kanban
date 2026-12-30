@@ -273,4 +273,28 @@ describe("useDetailTaskNavigation", () => {
 		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
 		expect(location.search).toBe("?source=restored");
 	});
+
+	it("加载中的选卡链接会被后退取消，不在加载完后重新打开", () => {
+		history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		const render = (settled: boolean) =>
+			act(() =>
+				root.render(
+					<HookHarness
+						board={createBoard()}
+						currentProjectId="project-1"
+						isCurrentProjectBoardSettled={settled}
+						onSnapshot={onSnapshot}
+					/>,
+				),
+			);
+		render(false);
+		history.replaceState({}, "", "/project-1");
+		act(() => {
+			window.dispatchEvent(new PopStateEvent("popstate"));
+		});
+		render(true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
+		expect(location.search).toBe("");
+	});
 });

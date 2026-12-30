@@ -115,16 +115,21 @@ export function useDetailTaskNavigation({
 		window.history.replaceState(window.history.state, "", nextUrl);
 	}, [canWriteLocation, pendingTaskLink, selectedTaskId]);
 
-	const selection = useRef({ currentProjectId, selectedTaskId });
+	const selection = useRef({ currentProjectId, selectedTaskId, pendingTaskLink });
 	useLayoutEffect(() => {
-		selection.current = { currentProjectId, selectedTaskId };
-	}, [currentProjectId, selectedTaskId]);
+		selection.current = { currentProjectId, selectedTaskId, pendingTaskLink };
+	}, [currentProjectId, selectedTaskId, pendingTaskLink]);
 	const handleTaskDetailPopState = useCallback(() => {
 		if (isCockpitLocation()) return;
 		const target = readTaskLinkFromLocation();
 		// 返回原卡无需重开，跨多条历史跳回其他卡时则以实际地址为准。
-		const { currentProjectId, selectedTaskId } = selection.current;
-		if ((target?.taskId ?? null) === selectedTaskId && (!target || target.projectId === currentProjectId)) return;
+		const { currentProjectId, selectedTaskId, pendingTaskLink } = selection.current;
+		if (
+			!pendingTaskLink &&
+			(target?.taskId ?? null) === selectedTaskId &&
+			(!target || target.projectId === currentProjectId)
+		)
+			return;
 		setPendingTaskLink(target);
 		setSelectedTaskIdState(null);
 		onDetailClosedRef.current?.();
