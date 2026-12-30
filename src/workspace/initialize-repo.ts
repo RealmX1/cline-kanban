@@ -17,13 +17,16 @@ export async function initializeGitRepository(projectPath: string): Promise<Init
 	return ensureInitialCommit(projectPath);
 }
 
-export async function ensureInitialCommit(projectPath: string): Promise<InitializeRepoResult> {
+export async function ensureInitialCommit(
+	projectPath: string,
+	options: { timeoutMs?: number } = {},
+): Promise<InitializeRepoResult> {
 	const headCheck = await runGit(projectPath, ["rev-parse", "--verify", "HEAD"]);
 	if (headCheck.ok) {
 		return { ok: true, error: null };
 	}
 
-	const addResult = await runGit(projectPath, ["add", "-A"]);
+	const addResult = await runGit(projectPath, ["add", "-A"], options);
 	if (!addResult.ok) {
 		return {
 			ok: false,
@@ -31,12 +34,11 @@ export async function ensureInitialCommit(projectPath: string): Promise<Initiali
 		};
 	}
 
-	const commitResult = await runGit(projectPath, [
-		"commit",
-		"--allow-empty",
-		"-m",
-		"Initial commit through Cline Kanban",
-	]);
+	const commitResult = await runGit(
+		projectPath,
+		["commit", "--allow-empty", "-m", "Initial commit through Cline Kanban"],
+		options,
+	);
 
 	if (!commitResult.ok) {
 		return {

@@ -1,6 +1,6 @@
 # 项目显式登记与重复项目保全合并
 
-任务命令只解析已登记的项目。省略 `--project-path` 时先取会话绑定的 `KANBAN_PROJECT_PATH`，并核对当前目录与绑定路径的 Git common-dir；没有绑定时只接受唯一的已登记同仓库项目。普通启动和打开已有运行实例不会登记 cwd。新仓库须先通过界面或显式 `project add` 登记。
+任务命令只解析已登记的项目。省略 `--project-path` 时先取会话绑定的 `KANBAN_PROJECT_PATH`，并核对当前目录与绑定路径的 Git common-dir；没有绑定时只接受唯一的已登记同仓库项目。普通启动和打开已有运行实例不会登记 cwd。新仓库须先通过[添加项目浮窗](peer-kanban-instance-access-and-unified-board.md#添加项目)或显式 `project add` 登记。
 
 ## 已查明的误登记链路
 
