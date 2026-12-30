@@ -146,8 +146,10 @@ export type Conversation = z.infer<typeof conversationSchema>;
 export type Exchange = z.infer<typeof entry>;
 
 // 收录为本人输入与允许据此执行是两回事。所有写入口共用这条边界。
-export function questionsOnly(message: Exchange) {
-	return !!(message.voice || message.openedFromInstanceId);
+export function questionOnlyReason(message: Exchange) {
+	if (message.voice) return "voice";
+	if (message.openedFromInstanceId) return "remote";
+	return null;
 }
 export const submission = z
 	.object({
@@ -232,7 +234,7 @@ export class ConversationService {
 	) {}
 	async recover() {
 		if (this.board.readOnly) return;
-		await this.board.recoverInputs?.(this.state.messages.filter((m) => !m.program && !questionsOnly(m)));
+		await this.board.recoverInputs?.(this.state.messages.filter((m) => !m.program && !questionOnlyReason(m)));
 		for (const m of this.state.messages) {
 			if (m.inputStatus === "received" || m.inputStatus === "running" || m.inputStatus === "not_recorded") {
 				if (m.program) {
@@ -347,7 +349,7 @@ export class ConversationService {
 			this.board.readOnly ||
 			!message ||
 			message.program ||
-			questionsOnly(message) ||
+			questionOnlyReason(message) ||
 			message.outsideTrial?.revision !== revision ||
 			message.outsideTrial.result
 		)
@@ -372,7 +374,7 @@ export class ConversationService {
 			if (
 				!message ||
 				message.program ||
-				questionsOnly(message) ||
+				questionOnlyReason(message) ||
 				!choice ||
 				choice.result ||
 				choice.revision !== revision ||
@@ -387,7 +389,7 @@ export class ConversationService {
 		await this.checkTrial(async () => {
 			for (const message of this.state.messages) {
 				const choice = message.pendingChange;
-				if (!choice || choice.result || message.program || questionsOnly(message)) continue;
+				if (!choice || choice.result || message.program || questionOnlyReason(message)) continue;
 				const result = results.get(message.inputId);
 				await this.update({ ...message, pendingChange: { ...choice, revision, result } });
 			}

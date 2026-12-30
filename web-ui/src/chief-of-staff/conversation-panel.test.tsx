@@ -1309,7 +1309,7 @@ it("来访端按主持设备隔离语音草稿与待核号，收起取消长等�
 			root.render(<ConversationPanel peer={peer} embedded={embedded} panelVisible={panelVisible} foreignItem />),
 		);
 	await render(true);
-	expect(container.textContent).toContain("在这台只能问答，派活和改口请到 画室");
+	expect(container.textContent).toContain("现在这里只能问答，派活和改口请到 画室");
 	expect(container.textContent).toContain("当前事项不在 画室，无法引用");
 	expect(container.querySelector("textarea")?.value).toBe("待发送");
 	expect(snapshot).toHaveBeenCalledWith("retained", expect.any(AbortSignal));
@@ -1394,4 +1394,20 @@ it("远端启动期间保留进度，不能让轮询把窗口切到故障链接"
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+it("设备清单故障无需等待本机空快照，窗口直接给出恢复办法", async () => {
+	const embedded = { snapshot: vi.fn(() => new Promise<null>(() => {})), wait: vi.fn(), send: vi.fn(), stop: vi.fn() };
+	await act(async () =>
+		root.render(
+			<ConversationPanel
+				embedded={embedded}
+				unavailableLabel="连接异常"
+				unavailableContent="检查本机看板连接后刷新"
+			/>,
+		),
+	);
+	expect(container.querySelector("header")?.textContent).toContain("连接异常");
+	expect(container.textContent).toContain("检查本机看板连接后刷新");
+	expect(embedded.send).not.toHaveBeenCalled();
 });

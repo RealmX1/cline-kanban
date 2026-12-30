@@ -149,9 +149,9 @@ it("远端启动失败不泄漏模型目录，可重新核验资格", async () =
 	select();
 	const { trial, launch } = await setup();
 	launch.mockRejectedValueOnce(new Error("private"));
-	await expect(trial.startConversation(trial.conversationStartRevision() ?? "")).rejects.toThrow(
-		"启动失败，请在主持设备核对试用状态。",
-	);
+	await expect(trial.startConversation(trial.conversationStartRevision() ?? "")).rejects.toMatchObject({
+		message: "启动失败，请在主持设备核对试用状态。",
+	});
 	expect(trial.conversationStartRevision()).toBeTruthy();
 });
 it("仅查看启动不签发、不收录，停止后单例锁已释放", async () => {

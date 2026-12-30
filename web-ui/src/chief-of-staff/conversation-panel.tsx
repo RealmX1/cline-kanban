@@ -47,9 +47,10 @@ export type ReferenceProps = {
 		busy: boolean;
 		latest?: string;
 		available: boolean;
-		issue?: "未启动" | "连接异常" | "正在启动" | "未连接" | "不在这台";
+		issue?: "未启动" | "连接异常" | "正在启动" | "连接中" | "请核对" | "需要更新" | "连不上" | "权限不足";
 	}) => void;
 	unavailableContent?: ReactNode;
+	unavailableLabel?: string;
 	subject?: Subject | null;
 	renderReference?: (reference: ConversationReference) => ReactNode;
 	restoreInputId?: string | null;
@@ -743,6 +744,7 @@ export function ConversationPanel({
 	trialMode,
 	onActivity,
 	unavailableContent,
+	unavailableLabel,
 	embedded,
 	renderReference,
 	subject,
@@ -768,6 +770,7 @@ export function ConversationPanel({
 	const { draftKey, legacyKey, replyKey, movingDraftKey, pendingKey } = keys;
 	const [problem, setProblem] = useState<RemoteUnavailable>();
 	const [starting, setStarting] = useState(false);
+	const [startFailed, setStartFailed] = useState(false);
 	const [linked, setLinked] = useState(() => (embedded ? selectedSubject(referenceKey) : null));
 	const attach = useCallback(
 		(next: Subject | null) => {
@@ -950,6 +953,7 @@ export function ConversationPanel({
 					}
 					setState(data);
 					setExpired(false);
+					setStartFailed(false);
 					setProblem((prior) => (prior?.reason === "busy" ? prior : undefined));
 					setUnavailable(false);
 					setOnline(true);
@@ -970,10 +974,18 @@ export function ConversationPanel({
 		},
 		[confirmDraft, embedded, pendingKey, movingDraftKey, owner, remoteFailure],
 	);
-	const watching = !owner || (panelVisible && !starting);
+	const collapsed = !!owner && !panelVisible;
 	useEffect(() => {
 		if (embedded) {
-			if (!watching) return;
+			if (collapsed) {
+				setState(undefined);
+				setOnline(false);
+				setProblem(undefined);
+				setUnavailable(false);
+				setStartFailed(false);
+				return;
+			}
+			if (starting) return;
 			if (owner) setProblem((previous) => (previous?.reason === "busy" ? undefined : previous));
 			let timer: number | undefined;
 			let retry = 600;
@@ -1074,31 +1086,38 @@ export function ConversationPanel({
 			if (events.readyState === EventSource.CLOSED) setExpired(true);
 		};
 		return () => events.close();
-	}, [refresh, embedded, trialMode, watching, owner, remoteFailure]);
+	}, [refresh, embedded, trialMode, collapsed, starting, owner, remoteFailure]);
 	const current = state?.messages.at(-1);
 	const busy = !current?.program && (current?.inputStatus === "received" || current?.inputStatus === "running");
 	const latest = Array.from(answers.keys()).at(-1);
 	const available = !!state;
+	const fallback = !state && !!unavailableLabel;
 	const issue = starting
 		? "正在启动"
 		: problem?.reason === "old"
-			? "不在这台"
-			: problem?.reason === "off"
-				? problem.revision
-					? "未启动"
-					: "未连接"
-				: expired || (problem && problem.reason !== "busy")
-					? "连接异常"
-					: undefined;
+			? "需要更新"
+			: problem?.reason === "offline"
+				? "连不上"
+				: problem?.reason === "denied"
+					? "权限不足"
+					: problem?.reason === "off"
+						? problem.revision
+							? "未启动"
+							: "请核对"
+						: expired
+							? "连接异常"
+							: owner && !online
+								? "连接中"
+								: undefined;
 	useEffect(() => {
-		if (available || unavailable || problem || expired)
+		if (owner || available || unavailable || problem || expired)
 			onActivity?.({
 				busy,
 				latest,
 				available,
 				issue,
 			});
-	}, [available, unavailable, busy, latest, onActivity, problem, expired, issue]);
+	}, [available, unavailable, busy, latest, onActivity, problem, expired, issue, owner]);
 	const restored = useRef<string | null>(null);
 	const list = useRef<HTMLDivElement>(null);
 	const content = useRef<HTMLDivElement>(null);
@@ -1322,7 +1341,16 @@ export function ConversationPanel({
 						<span
 							className={online ? "size-1.5 rounded-full bg-emerald-300" : "size-1.5 rounded-full bg-orange-300"}
 						/>
-						{(owner && issue) || (unavailable ? "未连接" : online ? "已连接" : "重连中")}
+						{(owner && issue) ||
+							(unavailable || fallback
+								? (unavailableLabel ?? "未连接")
+								: online
+									? owner
+										? busy
+											? "正在回答"
+											: "空闲"
+										: "已连接"
+									: "重连中")}
 					</span>
 					{!embedded && (
 						<button
@@ -1337,14 +1365,14 @@ export function ConversationPanel({
 				</header>
 				{peer && problem?.reason !== "old" && (
 					<div className="px-3 py-1 text-xs text-text-secondary [overflow-wrap:anywhere]">
-						在这台只能问答，派活和改口请到 {peer.label}
+						现在这里只能问答，派活和改口请到 {peer.label}
 						{foreignItem && <p>当前事项不在 {peer.label}，无法引用。</p>}
 						{problem && (
 							<div role="status" className="text-orange-200">
 								{problem.reason === "offline"
-									? `${peer.label} 连不上，正在重连`
+									? `连不上 ${peer.label}，正在重连。请检查网络和对方看板。`
 									: problem.reason === "denied"
-										? "设备已停用或权限不足，请核对配对。"
+										? `无法访问 ${peer.label}，请核对设备是否启用和配对权限。`
 										: problem.reason === "busy"
 											? "等待连接较多，已改为定期刷新"
 											: problem.revision
@@ -1352,6 +1380,11 @@ export function ConversationPanel({
 													? ""
 													: "全局 Agent 未启动"
 												: `请到 ${peer.label} 核对试用状态`}
+								{startFailed && <p>启动未确认，请核对状态。</p>}
+								{(problem.reason === "offline" ||
+									problem.reason === "denied" ||
+									(startFailed && problem.revision)) &&
+									unavailableContent}
 								{problem.revision && embedded?.start && (
 									<button
 										type="button"
@@ -1360,11 +1393,12 @@ export function ConversationPanel({
 										onClick={async () => {
 											if (!problem.revision || !embedded.start) return;
 											setStarting(true);
+											setStartFailed(false);
 											setError("");
 											try {
 												await embedded.start(problem.revision);
 											} catch {
-												setError("启动未确认，请核对状态。");
+												setStartFailed(true);
 											} finally {
 												setStarting(false);
 											}
@@ -1419,21 +1453,24 @@ export function ConversationPanel({
 					className={cn("min-h-0 flex-1 overflow-y-auto", embedded ? "px-3" : "px-5")}
 				>
 					<div ref={content} className="mx-auto flex min-h-full max-w-2xl flex-col py-8">
-						{embedded && unavailable && unavailableContent}
-						{embedded && !problem && !state?.messages.length && !(unavailable && unavailableContent) && (
-							<div className="my-auto space-y-2 px-1 text-sm leading-6 text-text-secondary">
-								<h3 className="text-base font-medium text-text-primary">
-									{unavailable ? "对话尚未接入" : online ? "从这里开始对话" : "正在连接全局 Agent…"}
-								</h3>
-								<p>
-									{unavailable
-										? "仍可在驾驶舱查看和处理事项。"
-										: subject
-											? "可以引用当前详情。作答请使用问题下方的选项。"
-											: "写下要讨论的事，或从驾驶舱选择一件事项。"}
-								</p>
-							</div>
-						)}
+						{embedded && (unavailable || fallback) && unavailableContent}
+						{embedded &&
+							!problem &&
+							!state?.messages.length &&
+							!((unavailable || fallback) && unavailableContent) && (
+								<div className="my-auto space-y-2 px-1 text-sm leading-6 text-text-secondary">
+									<h3 className="text-base font-medium text-text-primary">
+										{unavailable ? "对话尚未接入" : online ? "从这里开始对话" : "正在连接全局 Agent…"}
+									</h3>
+									<p>
+										{unavailable
+											? "仍可在驾驶舱查看和处理事项。"
+											: subject
+												? "可以引用当前详情。作答请使用问题下方的选项。"
+												: "写下要讨论的事，或从驾驶舱选择一件事项。"}
+									</p>
+								</div>
+							)}
 						{!embedded && !state?.messages.length && (
 							<div className="my-auto space-y-5 py-6">
 								<div className="flex items-center gap-2 text-sm font-medium text-orange-300">

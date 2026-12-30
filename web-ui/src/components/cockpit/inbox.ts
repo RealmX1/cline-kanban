@@ -446,7 +446,7 @@ export function useInbox(
 	);
 	return {
 		page,
-		...conversationHost(directory.peers, data),
+		...conversationHost(directory.peers, data, directoryReady, lookupFailed),
 		slices,
 		directoryReady,
 		toggleDevice,
@@ -459,21 +459,42 @@ export function useInbox(
 }
 
 // 切换分区保留上次握手信息。只有唯一主持端可以成为对话目标，能力仍由转发端逐次核实。
-export function conversationHost(peers: Directory["peers"], data: Record<string, Source>) {
+export function conversationHost(
+	peers: Directory["peers"],
+	data: Record<string, Source>,
+	ready = true,
+	lookupFailed = false,
+) {
 	const hosts = peers.filter((p) => !p.disabled && data[p.id]?.host?.configured);
-	if (hosts.length > 1) return { hostProblem: "多台设备配置了全局 Agent，请到对应设备打开。" };
+	const problem = (
+		label: "连接中" | "请核对" | "连不上" | "权限不足" | "需要更新" | "已停用" | "连接异常",
+		message: string,
+	) => ({ host: undefined, hostProblem: { label, message } });
+	if (hosts.length > 1) return problem("请核对", "多台设备配置了全局 Agent，请到对应设备打开。");
 	const host = hosts[0];
-	if (host) return { host: { ...data[host.id]?.host, id: host.id, label: host.label } };
-	const problems = peers.flatMap((p) => {
-		if (p.disabled) return [`${p.label} 已停用`];
+	if (host)
+		return {
+			hostProblem: undefined,
+			host: { ...data[host.id]?.host, id: host.id, label: host.label },
+		};
+	if (lookupFailed) return problem("连接异常", "无法读取设备清单，请检查本机看板连接后刷新。");
+	if (!ready || peers.some((p) => !p.disabled && !data[p.id]))
+		return problem("连接中", "正在核对全局 Agent 所在设备…");
+	const failures = peers.flatMap((p) => {
+		if (p.disabled) return [problem("已停用", `${p.label} 已停用，请在数据来源中恢复。`)];
 		const error = data[p.id]?.error;
-		return error ? [`${p.label} ${error === "连接中断" ? "连不上" : error}`] : [];
+		if (!error) return [];
+		if (error === "连接中断") return [problem("连不上", `连不上 ${p.label}，请检查网络和对方看板。`)];
+		if (error === reasons.denied) return [problem("权限不足", `${p.label} ${error}，请核对配对权限。`)];
+		if (error === reasons.incompatible) return [problem("请核对", `与 ${p.label} 的协议版本不同，请核对两端版本。`)];
+		if (error === reasons.old) return [problem("需要更新", `${p.label} 需要更新，请核对两端版本。`)];
+		return [problem("连接异常", `${p.label} ${error}。请核对数据来源。`)];
 	});
-	return {
-		hostProblem: problems.length
-			? `${problems.join("，")}。请核对数据来源。`
-			: peers.some((p) => !data[p.id])
-				? "正在核对全局 Agent 所在设备…"
-				: undefined,
-	};
+	if (failures.length)
+		return problem(
+			failures.length === 1 ? (failures[0]?.hostProblem.label ?? "请核对") : "请核对",
+			failures.map((p) => p.hostProblem.message).join(" "),
+		);
+
+	return { host: undefined, hostProblem: undefined };
 }

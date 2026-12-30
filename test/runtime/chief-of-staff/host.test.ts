@@ -933,6 +933,16 @@ it("来访端键入收录为本人原话，但不能成为派活依据或写入�
 	expect((await read()).decisions).toMatchObject([{ currentVersion: 1 }]);
 	const remote = (await loadUtteranceIndex(storage)).utterances.filter((u) => u.openedFromInstanceId === visitor);
 	expect(remote).toHaveLength(5);
+	const spoken = await send(
+		host,
+		"把纸换成白色。",
+		{ replyTo: topic, voiceInput: { original: "把纸换成白色。", composed: false } },
+		visitor,
+	);
+	expect((await host.connection.snapshot()).messages.find((m) => m.inputId === spoken)?.reply).toContain(
+		"语音消息只用于问答",
+	);
+	expect(reserve).not.toHaveBeenCalled();
 	expect(remote.find((u) => u.text === message)).toMatchObject({ device: instanceId, agent: "browser", spans: [] });
 	await host.close();
 	const reloaded = await launch();
@@ -1042,6 +1052,10 @@ it("只问答状态下的语音派活请求与键入得到同一句答复", asyn
 	const answer = messages.find((m) => m.inputId === first)?.reply;
 	expect(answer).toContain("现在只能问答");
 	expect(messages.find((m) => m.inputId === second)?.reply).toBe(answer);
+	for (const remoteText of [text, "转告：请重新检查。"]) {
+		const id = await send(host, remoteText, { inputEvidence: "typed" }, "bbbbbbbbbbbb");
+		expect((await host.connection.snapshot()).messages.find((m) => m.inputId === id)?.reply).toBe(answer);
+	}
 });
 
 it("查证、无关、澄清三种判读下，语音只对明确工作指令附未执行说明", async () => {

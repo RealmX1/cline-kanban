@@ -11,12 +11,7 @@ import {
 	trialStorage,
 } from "./board-port";
 import { ConversationConnection } from "./connection";
-import {
-	type ConversationDriver,
-	ConversationService,
-	type Exchange,
-	questionsOnly as isQuestionOnly,
-} from "./conversation";
+import { type ConversationDriver, ConversationService, type Exchange, questionOnlyReason } from "./conversation";
 import type { LookupTask } from "./lookup";
 import { launchModel } from "./model-process";
 import {
@@ -228,7 +223,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				: undefined;
 		// 只依据分类后的结果。归入查证的整句保留上下文，不能按模型猜出的片段改写。
 		// 附问只说明句子有两部分，不能据此认定前半句是工作指令。
-		const restrictedWork = isQuestionOnly(message) && workNotice(message.text, reading, parts?.statement);
+		const restrictedWork = !!questionOnlyReason(message) && workNotice(message.text, reading, parts?.statement);
 		const declineWork = questionsOnly && (workRequest(reading.kind) || restrictedWork);
 		return {
 			reading,
@@ -409,7 +404,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			if (options.accepting?.() === false) throw new Error("正在核对试用，请稍后再发");
 			reservation = undefined;
 			basisInput = undefined;
-			if (isQuestionOnly(message)) return;
+			if (questionOnlyReason(message)) return;
 			const owner = current();
 			if (!owner) return;
 			const expected = await owner.control.activeReference(owner.delegationId).catch(() => null);
@@ -421,10 +416,13 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			const pending = reservation;
 			const request = forward(message);
 			if (!model) return;
-			if (message.openedFromInstanceId && request) return remoteWorkReply;
+			// 能否执行只取决于统一判定，设备来源仅用于选择回复文案。
+			const restricted = questionOnlyReason(message);
+			const remote = restricted === "remote";
 			if (!pending || pending.id !== message.inputId || !pending.expected) {
 				if (request) {
 					if (!pending && (await selectedCard()).questionsOnly) return questionsOnlyReply;
+					if (remote) return remoteWorkReply;
 					return remember("这条消息没有转告。请在试用开启后，回到原来的讨论再发。");
 				}
 				const determined = await readMeaning(message, discussion, null, signal).catch(() => null);
@@ -435,15 +433,15 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				}
 				const { reading, card } = determined;
 				const refusal =
-					message.openedFromInstanceId && (determined.declineWork || determined.restrictedWork)
-						? remoteWorkReply
-						: !pending && determined.declineWork
-							? questionsOnlyReply
-							: determined.restrictedWork
-								? "语音消息只用于问答，未转告、派发或更改要求。"
-								: null;
+					!pending && determined.declineWork
+						? questionsOnlyReply
+						: determined.restrictedWork
+							? remote
+								? remoteWorkReply
+								: "语音消息只用于问答，未转告、派发或更改要求。"
+							: null;
 				if (refusal && !determined.question && reading.kind !== "lookup") return refusal;
-				const owner = isQuestionOnly(message) && (reading.kind === "lookup" || refusal) ? current() : null;
+				const owner = restricted && (reading.kind === "lookup" || refusal) ? current() : null;
 				const queryReference = owner
 					? await owner.control.activeReference(owner.delegationId).catch(() => null)
 					: pending?.expected;
@@ -483,7 +481,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				if (
 					!options.configuredReference &&
 					reading.kind === "issue" &&
-					!isQuestionOnly(message) &&
+					!questionOnlyReason(message) &&
 					!message.composed &&
 					(card || !options.card)
 				)
@@ -725,7 +723,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 					(!inputId || m.inputId === inputId) &&
 					(!discussionId || (owners.get(m.inputId) ?? "main") === discussionId),
 			);
-		if (!latest || isQuestionOnly(latest) || latest.inputStatus !== "completed" || !latest.turnId) return null;
+		if (!latest || questionOnlyReason(latest) || latest.inputStatus !== "completed" || !latest.turnId) return null;
 		if (
 			!reference &&
 			(basisInput?.inputId !== latest.inputId ||
@@ -837,7 +835,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 		async recover(control, delegationId, revision) {
 			if (closed || readOnly) return;
 			await control.reconcileInputs(
-				new Set(state.messages.filter((m) => !m.program && !isQuestionOnly(m)).map((m) => m.inputId)),
+				new Set(state.messages.filter((m) => !m.program && !questionOnlyReason(m)).map((m) => m.inputId)),
 			);
 			if (delegationId && revision && state.messages.some((m) => m.pendingChange && !m.pendingChange.result)) {
 				const results = await choiceResults(control, delegationId, state.messages);

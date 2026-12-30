@@ -129,9 +129,21 @@ it("多个主持端不按清单顺序选取，无法确认时分设备提示", (
 		{ id: "b", label: "画室", disabled: false },
 	];
 	const source = { host: { configured: true, supportsConversation: true } };
-	expect(conversationHost(peers, { a: source, b: source })).toEqual({ hostProblem: expect.stringContaining("多台") });
+	expect(conversationHost(peers, { a: source, b: source })).toMatchObject({
+		hostProblem: { label: "请核对", message: expect.stringContaining("多台") },
+	});
 	expect(conversationHost(peers, { b: source }).host).toMatchObject({ id: "b", label: "画室" });
-	expect(conversationHost(peers, { a: { error: "权限不足" }, b: { error: "连接中断" } }).hostProblem).toContain(
-		"展厅 权限不足，画室 连不上",
-	);
+	expect(
+		conversationHost(peers, { a: { error: "权限不足或配对已失效" }, b: { error: "连接中断" } }).hostProblem?.message,
+	).toMatch(/展厅 权限不足.*连不上 画室/);
+	expect(conversationHost([], {}, false).hostProblem?.label).toBe("连接中");
+	expect(conversationHost([], {}, true, true).hostProblem?.label).toBe("连接异常");
+	expect(conversationHost(peers, { b: { ...source, error: "连接中断" } }).host?.id).toBe("b");
+	expect(conversationHost(peers, { a: { error: "连接中断" } }).hostProblem?.label).toBe("连接中");
+	expect(
+		conversationHost(
+			peers.map((p) => ({ ...p, disabled: true })),
+			{},
+		).hostProblem?.label,
+	).toBe("请核对");
 });

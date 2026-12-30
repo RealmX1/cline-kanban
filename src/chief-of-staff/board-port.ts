@@ -71,7 +71,7 @@ import {
 	deviceScopeForUtterances,
 } from "../user-intent-records/utterance-scope";
 import type { CardPort, Exchange, Opening } from "./conversation";
-import { type Conversation, conversationSchema, questionsOnly } from "./conversation";
+import { type Conversation, conversationSchema, questionOnlyReason } from "./conversation";
 import type { Hosting } from "./hosting";
 import {
 	type Card,
@@ -165,7 +165,7 @@ export async function trialStorage(
 		},
 		async typed(message: Exchange) {
 			if (
-				questionsOnly(message) ||
+				questionOnlyReason(message) ||
 				message.composed ||
 				!message.draftHistory ||
 				!message.browserSessionId ||

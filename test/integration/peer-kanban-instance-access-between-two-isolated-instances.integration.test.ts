@@ -33,7 +33,7 @@ import {
 	type PersistedAgentRaisedPendingUserDecision,
 } from "../../src/state/agent-raised-pending-user-decision-store";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
-import type { BrowserType } from "../../web-ui/node_modules/playwright-core";
+import type { BrowserContextOptions, BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import {
 	judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline,
@@ -287,7 +287,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	const calls: string[] = [];
 	const interrupt = new Set<string>();
 	const conversationCalls: string[] = [];
-	const faults = { legacy: false, offline: false, holdNextWait: false, oldConversation: false };
+	const faults = { legacy: false, offline: false, holdNextWait: false, oldConversation: false, browserOrigin: "" };
 	const server = createHttpServer((request, response) => {
 		const chunks: Buffer[] = [];
 		request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -320,15 +320,18 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 				});
 				let body = Buffer.from(await upstream.arrayBuffer());
 				if (
-					(faults.legacy || faults.oldConversation) &&
+					upstream.ok &&
+					(faults.legacy || faults.oldConversation || faults.browserOrigin) &&
 					procedurePath === "peerInstanceAccess.handshakeWithOwningInstance"
 				) {
 					const envelope = JSON.parse(body.toString());
 					if (faults.legacy) {
 						delete envelope.result.data.supportsCockpit;
 						delete envelope.result.data.cockpitHost;
-					} else if (envelope.result.data.cockpitHost)
-						delete envelope.result.data.cockpitHost.supportsConversation;
+					} else if (envelope.result.data.cockpitHost) {
+						if (faults.oldConversation) delete envelope.result.data.cockpitHost.supportsConversation;
+						if (faults.browserOrigin) envelope.result.data.cockpitHost.browserOrigin = faults.browserOrigin;
+					}
 					body = Buffer.from(JSON.stringify(envelope));
 				}
 				if (dropCockpit) {
@@ -513,31 +516,65 @@ describe(
 					dropReceipts: true,
 				});
 				assert(proxy);
-				const browser = await (
-					createRequire(resolve("web-ui/package.json"))("playwright-core") as { chromium: BrowserType }
-				).chromium.launch({
+				proxy.faults.browserOrigin = "https://studio.example";
+				const { chromium, devices } = createRequire(resolve("web-ui/package.json"))("playwright-core") as {
+					chromium: BrowserType;
+					devices: Record<string, BrowserContextOptions>;
+				};
+				const browser = await chromium.launch({
 					headless: true,
 					args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
 				});
 				try {
-					const open = async (i: IsolatedInstance, width: number) => {
-						const page = await browser.newPage({ viewport: { width, height: 740 } });
+					const directRequests: string[] = [];
+					const open = async (i: IsolatedInstance, mobile = false) => {
+						const page = await browser.newPage({
+							...(mobile ? devices["Pixel 5"] : {}),
+							viewport: { width: mobile ? 360 : 1400, height: 740 },
+						});
 						await page.addInitScript(() => localStorage.setItem("kanban.onboarding.dialog.shown", "true"));
-						await page.goto(`${origin(i)}/?view=cockpit`);
-						await page.getByRole("button", { name: "全局 Agent 对话", exact: true }).click();
+						const trigger = page.getByRole("button", { name: "全局 Agent 对话", exact: true });
+						if (mobile) {
+							page.on("request", (r) => {
+								if (new URL(r.url()).origin === origin(host)) directRequests.push(r.url());
+							});
+							await page.goto(origin(i));
+							expect(
+								await page.evaluate('navigator.userAgent.includes("Android") && navigator.maxTouchPoints > 0'),
+							).toBe(true);
+							await page
+								.getByRole("link", { name: /驾驶舱/ })
+								.first()
+								.tap();
+							await trigger.tap();
+						} else {
+							await page.goto(`${origin(i)}/?view=cockpit`);
+							await trigger.click();
+						}
 						return page;
 					};
-					const phone = await open(visitor, 360);
+					const phone = await open(visitor, true);
+					expect(new URL(phone.url()).origin).toBe(origin(visitor));
 					const chat = phone.getByTestId("embedded-conversation");
 					const box = chat.getByLabel("消息", { exact: true });
 					const send = chat.getByRole("button", { name: "发送", exact: true });
 					await chat.getByRole("button", { name: "在 画室 启动", exact: true }).click();
-					await chat.getByText("已连接", { exact: true }).waitFor();
-					const desktop = await open(host, 1400);
+					await chat.getByText("空闲", { exact: true }).waitFor();
+					const desktop = await open(host);
+					const link = chat.getByRole("link", { name: /打开 画室 驾驶舱/ });
+					const icon = phone.locator('button[aria-controls="cockpit-chat"]');
+					await chat.getByText(/现在这里只能问答，派活和改口请到 画室/).waitFor();
+					expect(await icon.getAttribute("aria-description")).toContain("空闲");
 					const question = "说个笑话。";
 					proxy.dropNextResponseOf("cockpit.serve.conversationSend");
 					await box.pressSequentially(question);
-					await send.click();
+					const forwarding = phone.waitForRequest(
+						(r) =>
+							new URL(r.url()).pathname.endsWith("/cockpit.forward") &&
+							!!r.postData()?.includes("conversationSend"),
+					);
+					await send.tap();
+					expect(new URL((await forwarding).url()).origin).toBe(origin(visitor));
 					await chat.getByText("收到", { exact: true }).waitFor();
 					const id = await chat.locator("article").first().getAttribute("data-input");
 					expect(id).toBeTruthy();
@@ -566,7 +603,9 @@ describe(
 					expect(await rows(visitor)).toHaveLength(0);
 					await box.fill("等待停止。");
 					await host.stopRuntimeTerminatingHostedSessions();
-					await chat.getByText(/画室 连不上/).waitFor();
+					await chat.getByText(/连不上 画室/).waitFor();
+					expect(await link.getAttribute("href")).toBe("https://studio.example/?view=cockpit");
+					expect(await icon.getAttribute("title")).toContain("连不上 画室");
 					expect(await box.inputValue()).toBe("等待停止。");
 					await host.restartRuntime();
 					await chat.getByRole("button", { name: "在 画室 启动", exact: true }).click();
@@ -574,6 +613,12 @@ describe(
 					expect(proxy.conversationCalls.filter((s) => s === "conversationSend")).toHaveLength(1);
 					await send.click();
 					await chat.getByText("正在回答…", { exact: true }).waitFor();
+					await chat.getByText("正在回答", { exact: true }).waitFor();
+					await phone.getByRole("button", { name: "返回驾驶舱" }).tap();
+					await icon.getByText("打开对话", { exact: true }).waitFor({ state: "attached" });
+					expect(await icon.getAttribute("aria-description")).toBe("画室 · 打开对话");
+					await icon.tap();
+					await chat.getByText("正在回答", { exact: true }).waitFor();
 					await chat.getByRole("button", { name: "停止", exact: true }).click();
 					await chat.getByText("已停止这一轮").waitFor();
 					expect(await rows(host)).toHaveLength(2);
@@ -610,25 +655,32 @@ describe(
 					expect(await chat.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 					proxy.faults.oldConversation = true;
 					await phone.evaluate('window.dispatchEvent(new Event("online"))');
-					await chat.getByText(/全局 Agent 目前住在 画室/).waitFor();
+					await chat.getByText(/画室 需要更新/).waitFor();
 					expect(await chat.locator("article").count()).toBe(0);
 					await phone.reload();
 					await phone.getByRole("button", { name: "全局 Agent 对话", exact: true }).click();
-					await chat.getByText(/全局 Agent 目前住在 画室/).waitFor();
+					await chat.getByText(/画室 需要更新/).waitFor();
+					await chat.locator("header").getByText("需要更新", { exact: true }).waitFor();
+					expect(await icon.getAttribute("aria-description")).toContain("需要更新");
+					expect(await link.getAttribute("href")).toBe("https://studio.example/?view=cockpit");
 					const count = proxy.conversationCalls.length;
 					await phone.getByRole("button", { name: "返回驾驶舱" }).click();
 					await phone.getByRole("button", { name: "全局 Agent 对话", exact: true }).click();
-					await chat.getByText(/全局 Agent 目前住在 画室/).waitFor();
+					await chat.getByText(/画室 需要更新/).waitFor();
 					expect(proxy.conversationCalls).toHaveLength(count);
 					proxy.faults.oldConversation = false;
 					await phone.reload();
 					await phone.getByRole("button", { name: "全局 Agent 对话", exact: true }).click();
-					await chat.getByText("已连接", { exact: true }).waitFor();
+					await chat.getByText("空闲", { exact: true }).waitFor();
 					expect((await host.cli("instance", "grant", "revoke", "--grant-id", grantId)).exitCode).toBe(0);
 					await phone.evaluate('window.dispatchEvent(new Event("online"))');
-					await chat.getByText(/权限不足/).waitFor();
+					await chat
+						.locator("header")
+						.getByText(/权限不足/)
+						.waitFor();
 					expect(await chat.locator("article").count()).toBe(0);
 					expect(await rows(host)).toHaveLength(3);
+					expect(directRequests).toEqual([]);
 				} finally {
 					await browser.close();
 				}
