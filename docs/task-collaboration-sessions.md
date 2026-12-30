@@ -2,6 +2,8 @@
 
 Sessions 的 Create session 提供「协作会话」与 By the way。协作会话使用与「创建任务」相同的可启动 agent 目录和安装状态；可以选不同于主会话的 agent，也可以再开一条相同 agent 的会话。
 
+跨设备执行 Claude、按次审查和写入授权见[外部委派与远程协作](external-agent-delegation.md)。
+
 ## 工作分流的定位
 
 Subagent 用于当前会话内部的执行分工，由当前会话调度并整合结果。Peer Session 是同一 Task 内与主线紧密相关且互补的独立协作线，适合需要用户单独查看、持续讨论和调整方向，并能受益于共享当前 workspace/worktree 的工作。只读旁支讨论可使用 By the way，需要参与实现则使用可写 `task_collaborator`。

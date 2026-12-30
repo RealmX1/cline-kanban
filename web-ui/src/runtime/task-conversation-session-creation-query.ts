@@ -30,3 +30,12 @@ export async function renameTaskConversationSession(
 ) {
 	return getRuntimeTrpcClient(workspaceId).runtime.renameTaskConversationSession.mutate(request);
 }
+
+export async function getDefaultClaudeExecutionDevice(workspaceId: string, taskId: string) {
+	const result = await getRuntimeTrpcClient(workspaceId).runtime.externalDelegation.query({
+		action: "targets",
+		taskId,
+	});
+	if (result.action !== "targets") throw new Error("无法确认 Claude 执行设备。");
+	return result.defaultTarget;
+}
