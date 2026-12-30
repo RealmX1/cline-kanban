@@ -49,6 +49,7 @@ import {
 import {
 	attributeProcessTableSampleToTasks,
 	type TaskAttributedProcessAttribution,
+	type TaskAttributedProcessObservation,
 	type TaskAttributedProcessTreeSampleAttributionInput,
 } from "./task-attributed-process-tree-sample-attribution";
 
@@ -62,6 +63,11 @@ const PHYSICAL_FOOTPRINT_EXTRA_LARGEST_PROCESS_COUNT = 5;
 
 export interface TaskAttributedProcessTreeResourceSamplerDependencies {
 	enumerateAttributionRoots: () => TaskResourceUsageAttributionRootEnumeration;
+	onNetworkOwners?: (
+		rows: PosixProcessResourceTableRow[],
+		observations: TaskAttributedProcessObservation[],
+		gitPids: ReadonlySet<number>,
+	) => void;
 	onLiveTaskResourceUsageSnapshotsUpdated?: (snapshots: LiveTaskResourceUsageSnapshot[]) => void;
 	kanbanRuntimeProcessId?: number;
 	now?: () => number;
@@ -277,6 +283,14 @@ export function createTaskAttributedProcessTreeResourceSampler(
 			}
 		}
 		const { observations } = attributeProcessTableSampleToTasks(buildAttributionInput());
+		if (deps.onNetworkOwners) {
+			const gitPids = new Set<number>();
+			for (const observation of observations) {
+				const cmd = commandLineByProcessLifetimeIdentityKey.get(observation.processLifetimeIdentityKey);
+				if (cmd && /^(?:[^\s]*\/)?git(?:\s|$)/.test(cmd)) gitPids.add(observation.processTableRow.processId);
+			}
+			deps.onNetworkOwners(processTableRows, observations, gitPids);
+		}
 
 		// 「是否回显 harness 参数尾」的比对基准：会话树的 harness 根，以及 Kanban 重启后经 env 找回、本身认得出是
 		// harness 的孤儿头（它在后续 tick 走「沿用记忆」锚点时归因不变，照样按自身身份键登记）。

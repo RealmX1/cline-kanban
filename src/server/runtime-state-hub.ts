@@ -14,6 +14,7 @@ import {
 	applyRuntimeStateEntityUpdate,
 	buildRuntimeStateEntityUpdate,
 } from "../core/runtime-state-stream-entity-synchronization";
+import { markNetworkUpgrade, recordNetworkMessage, stateMessageFeature } from "../diagnostics/network-usage";
 import {
 	createNotificationAssessmentService,
 	isNotificationSpeechSuppressedBecauseAgentEventWasDeliveredLate,
@@ -955,6 +956,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const PEER_STATE_STREAM_PING_INTERVAL_MS = 15_000;
 	const PEER_STATE_STREAM_MAX_MISSED_PONGS = 2;
 	interface PeerStateStreamClientState {
+		peer: string;
 		ws: WebSocket;
 		subscribedWorkspaceIds: Set<string>;
 		workspaceBaselineByWorkspaceId: Map<
@@ -1023,6 +1025,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			const serialized = JSON.stringify(message);
 			const byteLength = Buffer.byteLength(serialized, "utf8");
 			clientState.ws.send(serialized, { compress: byteLength >= 1024 });
+			recordNetworkMessage("peer." + message.type, byteLength, false, clientState.peer);
 			return true;
 		} catch {
 			return false;
@@ -1491,6 +1494,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			const submittedApplicationPayloadBytes = Buffer.byteLength(serializedPayload, "utf8");
 			sendAttempted = true;
 			client.send(serializedPayload, { compress: submittedApplicationPayloadBytes >= 1024 });
+			recordNetworkMessage(stateMessageFeature(serializedPayload), submittedApplicationPayloadBytes);
 			return { outcome: "accepted", submittedApplicationPayloadBytes };
 		} catch {
 			// 转换失败未触及 socket；关闭回调仍负责断连清理。
@@ -2864,6 +2868,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		});
 		// 浏览器 → 服务端只有一种消息：改 git 元数据探测范围。解析不了的一律忽略（不断连）。
 		client.on("message", (rawMessage, isBinary) => {
+			recordNetworkMessage("state.request", rawMessage, true);
 			if (isBinary) {
 				return;
 			}
@@ -3800,6 +3805,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				runtimeStateUpgradeSetCookieHeaderByRequest.set(request, context.setCookieHeader);
 			}
 			runtimeStateWebSocketServer.handleUpgrade(request, socket, head, (ws) => {
+				markNetworkUpgrade(request.socket, "state", "ui");
 				if (new URL(request.url ?? "/", "http://localhost").searchParams.get("stateProtocolVersion") === "2")
 					versionedStateByClient.set(ws, {
 						snapshot: null,
@@ -3811,7 +3817,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		},
 		handlePeerInstanceStateStreamUpgrade: (request, socket, head, context) => {
 			peerStateStreamWebSocketServer.handleUpgrade(request, socket, head, (ws) => {
+				const peer = context.principal.accessorPersistentKanbanInstanceId ?? "";
+				markNetworkUpgrade(request.socket, "state", "peer-ingress", peer);
 				const clientState: PeerStateStreamClientState = {
+					peer,
 					ws,
 					subscribedWorkspaceIds: new Set<string>(),
 					workspaceBaselineByWorkspaceId: new Map(),
@@ -3851,6 +3860,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				clientState.pingTimer.unref();
 
 				ws.on("message", (rawMessage, isBinary) => {
+					recordNetworkMessage("peer.request", rawMessage, true, peer);
 					if (isBinary) return;
 					clientState.missedPongCount = 0;
 					let parsedJson: unknown;

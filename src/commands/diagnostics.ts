@@ -1,9 +1,11 @@
+import { Option } from "commander";
 import { queryAgentSessionPtyHostDiagnosticsWithoutRuntime } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
 import {
 	type AgentSessionPtyHostDiagnostics,
 	macOSLoginSessionWarnings,
 } from "../core/agent-session-pty-host-diagnostics-contract";
 import { getKanbanRuntimePort } from "../core/runtime-endpoint";
+import { networkGroups, networkReport, renderNetworkReport } from "../diagnostics/network-usage-report";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { createRuntimeTrpcClient } from "./task";
 // `kanban diagnostics …`：只读地汇总本机诊断 journal。直接读 ~/.cline/kanban/diagnostic-event-journals，
@@ -87,6 +89,33 @@ export function registerDiagnosticsCommand(program: Command): void {
 		.command("diagnostics")
 		.description("Read Kanban's local diagnostic journals (read-only; works without the runtime running).");
 
+	diagnostics
+		.command("network-usage")
+		.description("查看本机网络消耗、分层来源和覆盖缺口。")
+		.option("--since <duration>", "统计时长，如 30m、24h、7d", "24h")
+		.option("--compare", "对比上一时段及昨日同期")
+		.addOption(new Option("--group-by <group>", "归因维度").choices([...networkGroups]).default("feature"))
+		.option("--json", "输出 JSON")
+		.action((o: { since: string; groupBy: (typeof networkGroups)[number]; compare?: boolean; json?: boolean }) => {
+			const span = parseReportWindowDurationTextToMs(o.since);
+			if (!span || !Number.isSafeInteger(span) || span > Number.MAX_SAFE_INTEGER / 2) {
+				process.stderr.write("请指定有效的正时长，例如 30m、24h、7d。\n");
+				process.exitCode = 1;
+				return;
+			}
+			const now = Date.now();
+			const report = networkReport(
+				readDiagnosticEventJournalRecords(
+					"network-usage-window",
+					now - Math.max(3600000, o.compare ? Math.max(2 * span, 86400000 + span) : span),
+				),
+				now,
+				span,
+				o.groupBy,
+				Boolean(o.compare),
+			);
+			process.stdout.write(o.json ? JSON.stringify(report, null, 2) + "\n" : renderNetworkReport(report));
+		});
 	diagnostics
 		.command("retention")
 		.description("只读汇报诊断 journal、运行时 stderr 镜像、外部日志与任务告警档案实际保住的窗口、体积与日均增速。")
