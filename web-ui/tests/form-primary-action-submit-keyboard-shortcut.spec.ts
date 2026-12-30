@@ -6,9 +6,32 @@ async function installIsolatedRuntimeResponses(page: Page) {
 	// 拦住全部 API；关系事件只写进本用例的请求记录，不连接真实 HOME 的只追加账本。
 	await page.route("**/api/**", async (route) => {
 		const procedures = new URL(route.request().url()).pathname.split("/api/trpc/")[1]?.split(",") ?? [];
-		const responses = procedures.map((procedure) => {
+		const responses = procedures.map((procedure, index) => {
 			let data: unknown = {};
-			if (procedure === "projects.listDirectoryContents")
+			if (procedure === "runtime.issueKanbanWebUiPageLoadRequestOriginNonce")
+				data = { kanbanWebUiPageLoadIssuedRequestOriginNonce: "test" };
+			else if (procedure === "peerInstanceAccess.listPairedPeersWithLiveStatus") data = { peers: [] };
+			else if (procedure === "projects.provision") {
+				const request = route.request().postDataJSON()[index].request;
+				const prefill = new URL(page.url()).searchParams.has("prefill");
+				if (request.action === "environment")
+					data = {
+						kind: "environment",
+						login: "alice",
+						parent: prefill ? "/isolated/projects" : "/isolated",
+						roots: ["/isolated"],
+					};
+				if (request.action === "directories")
+					data = {
+						kind: "directories",
+						paths: prefill
+							? Array.from({ length: 12 }, (_, i) => `/isolated/projects/project-${i}`)
+							: ["/isolated/project-a"],
+					};
+				if (request.action === "preview")
+					data = { kind: "preview", id: "test", path: request.draft.path, initialize: false, slug: null };
+				if (request.action === "submit") data = { kind: "registered", projectId: "isolated-added-project" };
+			} else if (procedure === "projects.listDirectoryContents")
 				data = {
 					ok: true,
 					rootPath: "/isolated",
@@ -71,7 +94,10 @@ async function installIsolatedRuntimeResponses(page: Page) {
 				};
 			return { result: { data } };
 		});
-		await route.fulfill({ contentType: "application/json", body: JSON.stringify(responses) });
+		await route.fulfill({
+			contentType: "application/json",
+			body: JSON.stringify(new URL(route.request().url()).searchParams.has("batch") ? responses : responses[0]),
+		});
 	});
 }
 
@@ -148,19 +174,23 @@ test("Portal 选择器不提交宿主，关闭表单后 Diff 快捷键继续可�
 
 test("目录补全的 Enter 选择候选，组合键提交添加项目", async ({ page }) => {
 	await page.goto(`${harnessPath}?view=projects`);
+	await page.getByRole("button", { name: "已有目录" }).click();
 	const input = page.getByRole("combobox", { name: "Server path input" });
-	await input.fill("project");
-	await expect(page.getByRole("option")).toBeVisible();
+	await expect(input).toHaveValue("isolated/");
+	await input.fill("isolated/project");
+	await expect(page.getByRole("listbox").getByRole("option")).toBeVisible();
 	await input.press("ArrowDown");
 	await input.press("Enter");
-	await expect(input).toHaveValue("project-a/");
+	await expect(input).toHaveValue("isolated/project-a/");
 	await expect(page.getByLabel("宿主提交次数")).toHaveText("0");
-	await input.fill("proj");
-	await expect(page.getByRole("option")).toBeVisible();
+	await input.fill("isolated/proj");
+	await expect(page.getByRole("listbox").getByRole("option")).toBeVisible();
 	await input.press("ArrowDown");
-	const request = page.waitForRequest((entry) => entry.url().includes("projects.add"));
+	const request = page.waitForRequest(
+		(entry) => entry.url().includes("projects.provision") && entry.postDataJSON()["0"].request.action === "preview",
+	);
 	await input.press("Meta+Enter");
-	expect((await request).postDataJSON()["0"].path).toBe("/isolated/proj");
+	expect((await request).postDataJSON()["0"].request.draft.path).toBe("/isolated/proj");
 	await expect(page.getByLabel("宿主提交次数")).toHaveText("1");
 });
 
@@ -168,17 +198,18 @@ for (const width of [1440, 320]) {
 	test(`${width}px 项目目录预填与建议不受表单裁切`, async ({ page }) => {
 		await page.setViewportSize({ width, height: 900 });
 		await page.goto(`${harnessPath}?view=projects&prefill`);
+		await page.getByRole("button", { name: "已有目录" }).click();
 		for (const cloneTab of [false, true]) {
 			if (cloneTab) {
 				await page.getByRole("button", { name: "Git Clone", exact: true }).click();
 				await expect(page.getByRole("textbox", { name: "Git URL input" })).toBeFocused();
 			}
 			const input = page.getByRole("combobox", { name: cloneTab ? "Clone destination path" : "Server path input" });
-			await expect(input).toHaveValue("projects/");
+			await expect(input).toHaveValue("isolated/projects/");
 			await expect(page.getByRole("listbox")).toHaveCount(0);
-			await input.fill("projects/project-");
+			await input.fill("isolated/projects/project-");
 			const listbox = page.getByRole("listbox");
-			await expect(page.getByRole("option")).toHaveCount(12);
+			await expect(page.getByRole("listbox").getByRole("option")).toHaveCount(12);
 			await expect(listbox).toBeVisible();
 			const suggestionsBounds = (await listbox.boundingBox())!;
 			const formBounds = (await page.getByRole("dialog", { name: "Add Project", exact: true }).boundingBox())!;
@@ -192,8 +223,8 @@ for (const width of [1440, 320]) {
 			await listbox.hover();
 			await page.mouse.wheel(0, 600);
 			await expect.poll(() => listbox.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
-			await page.getByRole("option").last().click();
-			await expect(input).toHaveValue("projects/project-11/");
+			await page.getByRole("listbox").getByRole("option").last().click();
+			await expect(input).toHaveValue("isolated/projects/project-11/");
 			await expect(input).toBeFocused();
 		}
 	});
@@ -209,19 +240,18 @@ test("项目目录预填不覆盖迟到响应之前已经编辑或清空的内�
 		await route.fallback();
 	});
 	await page.goto(`${harnessPath}?view=projects&prefill`);
+	await page.getByRole("button", { name: "已有目录" }).click();
 	const pathInput = page.getByRole("combobox", { name: "Server path input" });
 	await pathInput.fill("custom/");
 	await pathInput.fill("");
 	await page.getByRole("button", { name: "Git Clone", exact: true }).click();
 	await page.getByRole("combobox", { name: "Clone destination path" }).fill("custom-clone/");
-	const directoryResponse = page.waitForResponse((response) =>
-		response.url().includes("projects.listDirectoryContents"),
-	);
+	const directoryResponse = page.waitForResponse((response) => response.url().includes("projects.provision"));
 	releaseDirectoryResponses();
 	await directoryResponse;
 	await page.evaluate(() => new Promise(requestAnimationFrame));
 	await expect(page.getByRole("combobox", { name: "Clone destination path" })).toHaveValue("custom-clone/");
-	await page.getByRole("button", { name: "Server Path", exact: true }).click();
+	await page.getByRole("button", { name: "已有目录", exact: true }).click();
 	await expect(pathInput).toHaveValue("");
 });
 

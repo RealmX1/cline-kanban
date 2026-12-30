@@ -39,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "304a99ef3a4fc1d044af184549e96578fb976b983ac40e040d7a9aa57280ffed",
-		"compatibleChangeReason": "新增可选 cockpitHost，仅用于已配对驾驶舱握手。旧端忽略未知字段，新端接受缺省，非 HTTPS、回环地址和无效地址不提供链接。原请求、权限和清单格式不变。"
+		"shapeSha256": "5b8e594f175153687c4d7946142c848328824efbf1bb4f86827689b52d9db3c7",
+		"compatibleChangeReason": "仅新增可选的握手能力 supportsProjectCreation。旧端忽略新字段，新端未收到该能力时不发送项目创建请求，既有登记接口和其他跨设备调用不变。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

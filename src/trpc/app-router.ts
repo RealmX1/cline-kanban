@@ -5,6 +5,13 @@ import {
 	deviceActivityResultSchema,
 	deviceActivitySchema,
 } from "../core/device-activity-contract";
+import {
+	type CreationRequest,
+	type CreationResult,
+	projectCreationInput,
+	projectCreationRequest,
+	projectCreationResult,
+} from "../core/project-creation";
 import { getKanbanAdditionalTrustedBrowserOrigins } from "../core/runtime-endpoint";
 import {
 	type EvidenceQuery,
@@ -1076,6 +1083,7 @@ import {
 } from "../notifications/notification-speech-synthesis";
 import { extendHistoryWithPeerEntries } from "../peer-kanban-instance-access/extended-activity-horizon";
 import {
+	findIssuedPeerKanbanInstanceAccessGrantById,
 	listIssuedPeerKanbanInstanceAccessGrants,
 	revokeIssuedPeerKanbanInstanceAccessGrant,
 	setIssuedPeerKanbanInstanceAccessGrantPermissionLevel,
@@ -1159,6 +1167,7 @@ import {
 	setPersistentKanbanInstanceDisplayName,
 	updatePeerKanbanInstanceAccessLocalSettings,
 } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { forwardProjectCreation } from "../projects/peer-project-creation";
 import {
 	readSystemPromptEditor,
 	SystemPromptEditorTargetUnavailableError,
@@ -1883,6 +1892,11 @@ export interface RuntimeTrpcContext {
 			input: z.infer<typeof duplicateProjectConsolidationRequestSchema>,
 			evidence: KanbanRequestOriginActorEvidence,
 		) => Promise<z.infer<typeof duplicateProjectConsolidationResultSchema>>;
+		createProject?: (
+			request: CreationRequest,
+			grant: string | null,
+			authorize?: () => Promise<void>,
+		) => Promise<CreationResult>;
 		previewProjectAdd: (input: RuntimeProjectAddPreviewRequest) => Promise<RuntimeProjectAddPreviewResponse>;
 		addProject: (
 			preferredWorkspaceId: string | null,
@@ -2208,6 +2222,10 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 				path === "deviceUsagePeer.checkClaudeActivity" ||
 				path === "runtime.searchWorkspaceEvidence" ||
 				(path === "cockpit.serve" && isCockpitRead(rawInput)) ||
+				(path === "projects.serveCreation" &&
+					["environment", "directories"].includes(
+						projectCreationRequest.safeParse(rawInput).data?.action ?? "",
+					)) ||
 				path === "workspace.listPublicMainConfirmations"
 			)
 				return;
@@ -2264,10 +2282,14 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 			});
 		}
 		const result = await next({ getRawInput });
+		const failedCreation =
+			path === "projects.serveCreation" &&
+			result.ok &&
+			projectCreationResult.safeParse(result.data).data?.kind === "failure";
 		recordWriteAttempt(
 			rawInput,
-			result.ok ? "succeeded" : "failed",
-			result.ok ? null : result.error.code,
+			result.ok && !failedCreation ? "succeeded" : "failed",
+			result.ok ? (failedCreation ? "PROJECT_CREATION_FAILED" : null) : result.error.code,
 			result.ok ? result.data : null,
 		);
 		return result.ok ? { ...result, data: sanitizeResponseDataForPeerKanbanInstance(result.data) } : result;
@@ -5127,6 +5149,43 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 });
 
 const runtimeApplicationProjectsProcedureRouter = t.router({
+	provision: localInstanceAdministrationProcedure
+		.input(projectCreationInput)
+		.output(projectCreationResult)
+		.mutation(({ ctx, input }) => {
+			if (
+				!isVerifiedHumanBrowserSession(ctx) ||
+				!ctx.cockpitSessionId ||
+				ctx.requestedWorkspaceId ||
+				ctx.browserViewingPeerKanbanInstanceProjectId ||
+				ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			if (input.owner) return forwardProjectCreation(input.owner, input.request, ctx.cockpitSessionId);
+			if (!ctx.projectsApi.createProject) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
+			return ctx.projectsApi.createProject(input.request, null);
+		}),
+	serveCreation: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(projectCreationRequest)
+		.output(projectCreationResult)
+		.mutation(async ({ ctx, input }) => {
+			const browser = peerCockpitBrowser(ctx);
+			if (!browser || !ctx.projectsApi.createProject) throw new TRPCError({ code: "FORBIDDEN" });
+			const verify = async () => {
+				const grant = await findIssuedPeerKanbanInstanceAccessGrantById(browser.peer.grantId);
+				if (
+					!grant ||
+					grant.revokedAtEpochMs !== null ||
+					grant.permissionLevel !== "act_as_user" ||
+					grant.boundAccessorPersistentKanbanInstanceId !== browser.peer.accessorPersistentKanbanInstanceId
+				)
+					throw new TRPCError({ code: "FORBIDDEN", message: "目标设备授权已变化。" });
+			};
+			const result = await ctx.projectsApi.createProject(input, browser.peer.grantId, verify);
+			await verify();
+			return result;
+		}),
+
 	listInitiatives: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.output(runtimeInitiativeListResponseSchema)
 		.query(({ ctx }) => ctx.projectsApi.listInitiatives()),

@@ -9604,3 +9604,5 @@ export type {
 	TrainEvent,
 	TrainNode,
 } from "./device-activity-contract";
+
+export type { CreationRequest, CreationResult, ProjectDraft } from "./project-creation";
