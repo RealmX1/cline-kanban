@@ -306,7 +306,6 @@ export default function App(): ReactElement {
 		isAddProjectDialogOpen,
 		addProjectOpeningRequestSequence,
 		setIsAddProjectDialogOpen,
-		pendingNativeGitInitPath,
 		resetProjectNavigationState,
 	} = useProjectNavigation({
 		onProjectSwitchStart: handleProjectSwitchStart,
@@ -3025,13 +3024,11 @@ export default function App(): ReactElement {
 				/>
 
 				<AddProjectDialog
-					registeredProjectPaths={projects.map((project) => project.path)}
 					openingRequestSequence={addProjectOpeningRequestSequence}
 					open={isAddProjectDialogOpen}
 					onOpenChange={setIsAddProjectDialogOpen}
 					onProjectAdded={handleAddProjectSuccess}
 					currentProjectId={currentProjectId}
-					initialGitInitPath={pendingNativeGitInitPath}
 				/>
 
 				<UpdateNotificationController />

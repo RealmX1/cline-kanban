@@ -18,6 +18,7 @@ export interface DirectoryAutocompleteProps {
 	ariaLabel?: string;
 	workspaceId: string | null;
 	inputRef?: React.RefObject<HTMLInputElement>;
+	listDirectories?: (path: string, prefix: string) => Promise<RuntimeDirectoryListResponse>;
 }
 
 export function DirectoryAutocomplete({
@@ -28,6 +29,7 @@ export function DirectoryAutocomplete({
 	id,
 	ariaLabel,
 	workspaceId,
+	listDirectories,
 	inputRef: externalInputRef,
 }: DirectoryAutocompleteProps): ReactElement {
 	const [suggestions, setSuggestions] = useState<RuntimeDirectoryListEntry[]>([]);
@@ -89,10 +91,11 @@ export function DirectoryAutocomplete({
 
 		const fetchSuggestions = async () => {
 			try {
-				const trpcClient = getRuntimeTrpcClient(workspaceId);
-				const response: RuntimeDirectoryListResponse = await trpcClient.projects.listDirectoryContents.query(
-					parentDir ? { path: parentDir } : {},
-				);
+				const response: RuntimeDirectoryListResponse = listDirectories
+					? await listDirectories(`/${parentDir}`, namePrefix)
+					: await getRuntimeTrpcClient(workspaceId).projects.listDirectoryContents.query(
+							parentDir ? { path: parentDir } : {},
+						);
 				if (fetchId !== fetchIdRef.current) {
 					return;
 				}
@@ -129,7 +132,7 @@ export function DirectoryAutocomplete({
 		};
 
 		void fetchSuggestions();
-	}, [debouncedValue, disabled, workspaceId, inputRefToUse]);
+	}, [debouncedValue, disabled, workspaceId, inputRefToUse, listDirectories]);
 
 	const selectSuggestion = useCallback(
 		(entry: RuntimeDirectoryListEntry) => {

@@ -1,6 +1,7 @@
+import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { notifyError, showAppToast } from "@/components/app-toaster";
+import { notifyError } from "@/components/app-toaster";
 import { buildProjectPathname, parseProjectIdFromPathname } from "@/hooks/app-utils";
 import {
 	type ProjectNumericSlotGroupAssignments,
@@ -19,25 +20,6 @@ import type {
 } from "@/runtime/types";
 import { type StreamedTaskSessionSummariesApplier, useRuntimeStateStream } from "@/runtime/use-runtime-state-stream";
 import { useWindowEvent } from "@/utils/react-use";
-import { isBrowserOnTheSameMachineAsAgentRuntimeHost } from "@/utils/resolve-project-filesystem-access-route-for-browser";
-
-const DIRECTORY_PICKER_UNAVAILABLE_MARKERS = [
-	"could not open directory picker",
-	'install "zenity" or "kdialog"',
-	'install powershell ("powershell" or "pwsh")',
-	'command "osascript" is not available',
-] as const;
-
-function isDirectoryPickerUnavailableError(message: string | null | undefined): boolean {
-	if (!message) {
-		return false;
-	}
-	const normalized = message.trim().toLowerCase();
-	if (!normalized) {
-		return false;
-	}
-	return DIRECTORY_PICKER_UNAVAILABLE_MARKERS.some((marker) => normalized.includes(marker));
-}
 
 interface UseProjectNavigationInput {
 	onProjectSwitchStart: () => void;
@@ -52,7 +34,6 @@ export interface UseProjectNavigationResult {
 	isAddProjectDialogOpen: boolean;
 	addProjectOpeningRequestSequence: number;
 	setIsAddProjectDialogOpen: (open: boolean) => void;
-	pendingNativeGitInitPath: string | null;
 	currentProjectId: string | null;
 	projects: ReturnType<typeof useRuntimeStateStream>["projects"];
 	initiatives: ReturnType<typeof useRuntimeStateStream>["initiatives"];
@@ -113,7 +94,6 @@ export function useProjectNavigation({
 		setAddProjectOpeningRequestSequence((sequence) => sequence + 1);
 		setIsAddProjectDialogOpen(true);
 	}, []);
-	const [pendingGitInitPath, setPendingGitInitPath] = useState<string | null>(null);
 
 	const {
 		currentProjectId,
@@ -278,9 +258,17 @@ export function useProjectNavigation({
 						waitersMap.delete(projectId);
 					}
 				}
-				const trpcClient = getRuntimeTrpcClient(latestProjectNavigationStateRef.current.currentProjectId);
-				void trpcClient.projects.list
-					.query()
+				const trpcClient = getRuntimeTrpcClient(null);
+				const peer = parsePeerKanbanInstanceQualifiedWorkspaceId(projectId);
+				const availability = peer
+					? trpcClient.peerInstanceAccess.recheckPairedPeer
+							.mutate({ instance: peer.persistentKanbanInstanceId })
+							.then(({ check }) => {
+								if (!check.reachable) throw new Error(check.message);
+								return { projects: latestProjectNavigationStateRef.current.projects };
+							})
+					: trpcClient.projects.list.query();
+				void availability
 					.then((response) => {
 						if (response.projects.some((project) => project.id === projectId)) {
 							recheckProjectAvailabilityRef.current();
@@ -311,53 +299,7 @@ export function useProjectNavigation({
 		});
 	}, []);
 
-	const handleAddProject = useCallback(async () => {
-		if (!isBrowserOnTheSameMachineAsAgentRuntimeHost()) {
-			openAddProjectDialog();
-			return;
-		}
-
-		// On localhost, try the native OS file picker first for a more
-		// familiar UX.  Fall back to the remote file browser dialog if the
-		// native picker is unavailable (e.g. headless / Docker).
-		try {
-			const trpcClient = getRuntimeTrpcClient(currentProjectId);
-			const picked = await trpcClient.projects.pickDirectory.mutate();
-
-			if (picked.ok && picked.path) {
-				const added = await trpcClient.projects.add.mutate({ path: picked.path });
-				if (!added.ok || !added.project) {
-					if (added.requiresGitInitialization) {
-						// Needs git init — open the dialog with the path
-						// pre-filled so the user can confirm initialization.
-						setPendingGitInitPath(picked.path);
-						openAddProjectDialog();
-						return;
-					}
-					throw new Error(added.error ?? "Could not add project.");
-				}
-				await handleAddProjectSuccess(added.project.id);
-				return;
-			}
-			if (!picked.ok && picked.error === "No directory was selected.") {
-				// User cancelled — do nothing
-				return;
-			}
-			if (!picked.ok && isDirectoryPickerUnavailableError(picked.error)) {
-				// Native picker not available — fall back to dialog
-				openAddProjectDialog();
-				return;
-			}
-			throw new Error(picked.error ?? "Could not pick project directory.");
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (isDirectoryPickerUnavailableError(message)) {
-				openAddProjectDialog();
-			} else {
-				showAppToast({ intent: "danger", icon: "warning-sign", message, timeout: 7000 });
-			}
-		}
-	}, [currentProjectId, handleAddProjectSuccess, openAddProjectDialog]);
+	const handleAddProject = openAddProjectDialog;
 
 	const handleGetPermanentDeletionPreview = useCallback(
 		async (projectId: string): Promise<RuntimeProjectPermanentDeletionPreview | null> => {
@@ -481,7 +423,6 @@ export function useProjectNavigation({
 	const resetProjectNavigationState = useCallback(() => {
 		setPermanentlyDeletingProjectId(null);
 		setIsAddProjectDialogOpen(false);
-		setPendingGitInitPath(null);
 	}, []);
 
 	return {
@@ -491,7 +432,6 @@ export function useProjectNavigation({
 		isAddProjectDialogOpen,
 		addProjectOpeningRequestSequence,
 		setIsAddProjectDialogOpen,
-		pendingNativeGitInitPath: pendingGitInitPath,
 		currentProjectId,
 		projects,
 		initiatives,
