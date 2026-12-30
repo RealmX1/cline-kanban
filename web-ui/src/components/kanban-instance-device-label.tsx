@@ -39,7 +39,7 @@ export function useOwningKanbanInstanceDeviceForTaskLabel(
 }
 
 // 卡面在整张卡上区分设备（9256f 第二轮，用户选定）：本机的卡保持常态；其他设备的卡改用虚线外框、底色略暗，
-// 表示「不在这台机器上执行」。没配对过其他设备时标注映射为空，所有卡都是常态。
+// 表示任务在其他设备上执行。没配对过其他设备时标注映射为空，所有卡都是常态。
 // 类名与常态的底色、描边互斥使用（cn 不做 tailwind-merge，同一属性的两个类谁生效取决于样式表顺序）。
 export const TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE = {
 	// 完整卡：保留 1px 边框宽度（不改测量尺寸），只换线型、颜色与底色。

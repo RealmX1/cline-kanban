@@ -29,7 +29,8 @@ export type AgentWindowProps = ReferenceProps & {
 	wide: boolean;
 	avoidFooter?: boolean;
 	footerHeight?: number;
-	host?: { label: string; browserOrigin?: string };
+	host?: { id: string; label: string; browserOrigin?: string; supportsConversation?: boolean };
+	hostProblem?: { label: keyof typeof indicators; message: string };
 	open: boolean;
 	show: () => void;
 	close: () => void;
@@ -37,10 +38,16 @@ export type AgentWindowProps = ReferenceProps & {
 	trial: Trial;
 };
 
-function HostLink({ host }: Pick<AgentWindowProps, "host">) {
+function HostLink({
+	host,
+	hostProblem,
+	needsUpdate,
+}: Pick<AgentWindowProps, "host" | "hostProblem"> & { needsUpdate: boolean }) {
 	if (!host)
 		return (
-			<p className="my-auto text-sm text-text-secondary">本机未配置全局 Agent。请在已配置的设备上打开驾驶舱。</p>
+			<p className="my-auto text-sm text-text-secondary">
+				{hostProblem?.message ?? "本机未配置全局 Agent。请在已配置的设备上打开驾驶舱。"}
+			</p>
 		);
 	const label = host.label;
 	const origin = host.browserOrigin;
@@ -49,15 +56,14 @@ function HostLink({ host }: Pick<AgentWindowProps, "host">) {
 			? new URL("/?view=cockpit", origin).href
 			: null;
 	return (
-		<div className="my-auto space-y-2 text-sm">
-			<h3 className="font-semibold">
-				全局 Agent 目前住在 {label}
-				{!link && "，请在那台的看板打开"}
-			</h3>
-			{link && (
+		<div className="my-auto text-sm [overflow-wrap:anywhere]">
+			{needsUpdate && <p>{label} 需要更新。更新后即可在这里对话。</p>}
+			{link ? (
 				<a className="inline-block py-2 text-status-blue underline" rel="noreferrer" href={link}>
 					打开 {label} 驾驶舱 ↗
 				</a>
+			) : (
+				<p>请在 {label} 上打开驾驶舱。</p>
 			)}
 		</div>
 	);
@@ -137,8 +143,15 @@ const indicators = {
 	正在回答: "bg-status-orange",
 	有新回复: "bg-status-blue ring-2 ring-white",
 	未启动: "bg-text-secondary",
-	不在这台: "border-2 border-text-secondary bg-surface-0",
+	正在启动: "bg-status-orange",
+	未连接: "bg-text-secondary",
+	需要更新: "bg-status-orange",
+	连不上: "bg-status-red",
+	权限不足: "bg-status-red",
+	请核对: "bg-status-orange",
+	已停用: "bg-text-secondary",
 	连接中: "bg-surface-3",
+	"全局 Agent": "bg-surface-3",
 	连接异常: "bg-status-red",
 };
 
@@ -152,6 +165,7 @@ export function AgentWindow({
 	avoidFooter,
 	footerHeight = 0,
 	host,
+	hostProblem,
 	...props
 }: AgentWindowProps) {
 	const [design, select] = useAgentAvatar();
@@ -179,23 +193,31 @@ export function AgentWindow({
 			dismiss.current?.focus({ preventScroll: true });
 	}, [open, wide, props.restoreInputId]);
 	const { view, status } = trial;
-	const remote = status === "ready" && !view && activity?.available === false;
+	const remote = !props.peer && status === "ready" && !view && !activity?.available;
 	const start = view && ["off", "ended", "readOnly"].includes(view.mode) && !view.retryFreeze;
-	const label = remote
-		? "不在这台"
-		: start
-			? "未启动"
-			: activity?.busy
-				? "正在回答"
-				: unread
-					? "有新回复"
-					: activity?.available
-						? "空闲"
-						: status === "error"
-							? "连接异常"
-							: view
-								? "未启动"
-								: "连接中";
+	const needsUpdate = !!host && (!host.supportsConversation || activity?.issue === "需要更新");
+	function statusLabel(): keyof typeof indicators {
+		// 收起后取消长等待，不能把最后一次回合状态当成实时结果。
+		if (!open && (props.peer || remote)) return "全局 Agent";
+		if (status === "ready" && !view && needsUpdate) return "需要更新";
+		if (props.peer && activity?.issue) return activity.issue;
+		if (remote) return hostProblem?.label ?? "未连接";
+		if (start) return "未启动";
+		if (activity?.busy) return "正在回答";
+		if (unread) return "有新回复";
+		if (activity?.available) return "空闲";
+		if (status === "error") return "连接异常";
+		return view ? "未启动" : "连接中";
+	}
+	const label = statusLabel();
+	const description =
+		open && host && !view && status === "ready"
+			? label === "连不上"
+				? `连不上 ${host.label}，请检查网络和对方看板`
+				: `${host.label} · ${label}`
+			: open && remote && hostProblem
+				? hostProblem.message
+				: label;
 	return (
 		<>
 			<button
@@ -203,8 +225,8 @@ export function AgentWindow({
 				ref={trigger}
 				style={avoidFooter ? { bottom: footerHeight + 12 } : undefined}
 				aria-label="全局 Agent 对话"
-				title={`全局 Agent · ${label}`}
-				aria-description={label}
+				title={label === "全局 Agent" ? label : `全局 Agent · ${description}`}
+				aria-description={description}
 				aria-controls="cockpit-chat"
 				aria-expanded={open}
 				className={cn(
@@ -309,10 +331,11 @@ export function AgentWindow({
 							panelVisible={open}
 							trialMode={view?.mode}
 							onActivity={update}
+							unavailableLabel={remote || status === "error" ? label : undefined}
 							unavailableContent={
-								remote ? (
+								remote || props.peer ? (
 									open ? (
-										<HostLink host={host} />
+										<HostLink host={host} hostProblem={hostProblem} needsUpdate={needsUpdate} />
 									) : (
 										<span />
 									)

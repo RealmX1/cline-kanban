@@ -1,10 +1,11 @@
 import { TRPCClientError } from "@trpc/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { cockpitConversationTransport as transport } from "./cockpit-conversation";
+import { conversationAt, cockpitConversationTransport as transport } from "./cockpit-conversation";
 import { BrowserAccessLost, RejectedInput, StaleReference } from "./conversation-panel";
 
 const api = vi.hoisted(() => ({
 	snapshot: vi.fn(),
+	forward: vi.fn(),
 	wait: vi.fn(),
 	send: vi.fn(),
 	act: vi.fn(),
@@ -13,6 +14,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({
+		cockpit: { forward: { mutate: api.forward } },
 		chiefTrial: { act: { mutate: api.act } },
 		chiefConversation: {
 			snapshot: { mutate: api.snapshot },
@@ -32,6 +34,31 @@ afterEach(() => {
 function failure(status: number) {
 	return new TRPCClientError("status", { meta: { response: new Response(null, { status }) } });
 }
+it("来访浮窗仅转交文字、引用和语音来源，结果未知时只按原号读取", async () => {
+	const remote = conversationAt("book");
+	const input = {
+		inputId: "question",
+		inputEvidence: "typed" as const,
+		text: "校对",
+		voiceInput: { original: "校", composed: false },
+		itemRef: { itemId: "cover", occurrenceId: "one", revision: "v" },
+	};
+	api.forward
+		.mockResolvedValueOnce({ status: "unknown" })
+		.mockResolvedValueOnce({ status: "ok", data: { startRevision: "v" } })
+		.mockResolvedValueOnce({ status: "old" });
+	await expect(remote.send(input)).rejects.toThrow("未确认");
+	await expect(remote.snapshot(input.inputId)).rejects.toMatchObject({ reason: "off", revision: "v" });
+	await expect(remote.start?.("v")).rejects.toMatchObject({ reason: "old" });
+	expect(api.forward.mock.calls.map(([arg]) => arg)).toEqual([
+		{ owner: "book", request: { name: "conversationSend", input } },
+		{ owner: "book", request: { name: "conversationSnapshot", input: { inputId: "question" } } },
+		{ owner: "book", request: { name: "conversationStart", input: { revision: "v" } } },
+	]);
+	expect(remote.decideChange).toBeUndefined();
+	expect(remote.reconsider).toBeUndefined();
+	expect(api.act).not.toHaveBeenCalled();
+});
 it("运行时重启先恢复本机页面会话，再取 nonce，只补查原输入号", async () => {
 	const restore = vi.fn(async () => Response.json({ required: false, authenticated: true }));
 	vi.stubGlobal("fetch", restore);
@@ -106,4 +133,24 @@ it.each(["confirmChange", "keepChange"] as const)("选择 %s 只回传原消息�
 	expect(api.act.mock.calls[0]?.[1].context).toEqual({ sendAsIndependentHttpRequest: true });
 	expect(api.send).not.toHaveBeenCalled();
 	expect(api.issue).not.toHaveBeenCalled();
+});
+
+it("来访发送前已拒绝可继续编辑，本机登录失效与配对拒绝分别提示", async () => {
+	const remote = conversationAt("book");
+	const input = { inputId: "test", text: "校对", inputEvidence: "typed" as const };
+	for (const status of ["disabled", "denied", "old", "offline", "incompatible"]) {
+		api.forward.mockResolvedValueOnce({ status });
+		await expect(remote.send(input)).rejects.toBeInstanceOf(RejectedInput);
+	}
+	api.forward.mockResolvedValueOnce({ status: "bad_input", reason: "请清空语音草稿后手动输入。" });
+	await expect(remote.send(input)).rejects.toThrow("语音草稿");
+	api.forward.mockRejectedValueOnce(failure(403)).mockRejectedValueOnce(failure(401));
+	vi.stubGlobal(
+		"fetch",
+		vi.fn(async () => Response.json({ authenticated: false })),
+	);
+	await expect(remote.send(input)).rejects.toBeInstanceOf(BrowserAccessLost);
+	await expect(remote.snapshot()).rejects.toBeInstanceOf(BrowserAccessLost);
+	api.forward.mockResolvedValueOnce({ status: "denied" });
+	await expect(remote.snapshot()).rejects.toMatchObject({ reason: "denied" });
 });

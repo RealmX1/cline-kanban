@@ -10,9 +10,16 @@ if (
 )
 	throw new Error("子进程继承了看板环境");
 const attempts = new Map<string, number>();
+let waitingForStop: string | undefined;
 process.on("message", (raw) => {
 	const item = modelRequest.parse(raw);
-	if ("cancel" in item) return;
+	if ("cancel" in item) {
+		if (waitingForStop === item.cancel) {
+			waitingForStop = undefined;
+			process.send?.({ id: item.cancel, value: null });
+		}
+		return;
+	}
 	const { id, request } = item;
 	if ("text" in request && request.text === "断开") {
 		process.disconnect?.();
@@ -115,6 +122,7 @@ process.on("message", (raw) => {
 					["撤回封底的加印。", "withdraw"],
 					["这一处改一下。", "clarify"],
 					["说个笑话。", "unrelated"],
+					["等待停止。", "unrelated"],
 				]);
 				const kind = changes.get(request.text);
 				if (kind) {
@@ -173,7 +181,8 @@ process.on("message", (raw) => {
 				}
 			}
 			process.send?.({ id, threadId, turnId });
-			process.send?.({ id, value: "收到" });
+			if (request.text === "等待停止。") waitingForStop = id;
+			else process.send?.({ id, value: "收到" });
 		}
 	}
 });

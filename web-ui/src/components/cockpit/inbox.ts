@@ -9,8 +9,10 @@ export type Located<T> = T & { owner?: string };
 export type Target = Located<CockpitTarget> & { conflictId?: string };
 export type DetailItem = Located<CockpitItem>;
 type Directory = Awaited<ReturnType<typeof devices>>;
-type SourcePage = CockpitList & { cockpitHost?: { configured: boolean; browserOrigin?: string } };
-type Source = { key?: string; page?: SourcePage; error?: string };
+type SourcePage = CockpitList & {
+	cockpitHost?: { configured: boolean; browserOrigin?: string; supportsConversation?: boolean };
+};
+type Source = { host?: SourcePage["cockpitHost"]; key?: string; page?: SourcePage; error?: string };
 type Slice = { id: string; label: string; disabled?: boolean } & Source;
 type Inbox = Omit<CockpitList, "rows"> & { rows: Located<CockpitRow>[] };
 const empty: Directory = { local: "本机", peers: [], revision: 0 };
@@ -382,7 +384,7 @@ export function useInbox(
 							} catch {
 								/* 浏览器可能禁用持久存储。 */
 							}
-						setData((previous) => ({ ...previous, [id]: { key, page } }));
+						setData((previous) => ({ ...previous, [id]: { key, page, host: (page as SourcePage).cockpitHost } }));
 						setLoaded(key);
 					}
 					retry = 2000;
@@ -408,6 +410,7 @@ export function useInbox(
 						[id]: {
 							key,
 							page: !id && previous[id]?.key === key ? previous[id]?.page : undefined,
+							host: !(error instanceof PeerError) || error.reason === "offline" ? previous[id]?.host : undefined,
 							error: peerProblem(error),
 						},
 					}));
@@ -443,11 +446,9 @@ export function useInbox(
 					),
 		[loaded, key, slices, request, target],
 	);
-	// 切换分区时保留上次同一设备的握手声明；设备错误、停用、移除立即失效。
-	const host = enabled.find((p) => data[p.id]?.page?.cockpitHost?.configured);
 	return {
 		page,
-		host: host ? { label: host.label, browserOrigin: data[host.id]?.page?.cockpitHost?.browserOrigin } : undefined,
+		...conversationHost(directory.peers, data, directoryReady, lookupFailed),
 		slices,
 		directoryReady,
 		toggleDevice,
@@ -457,4 +458,45 @@ export function useInbox(
 		lookupFailed,
 		waiting: loaded !== key,
 	};
+}
+
+// 切换分区保留上次握手信息。只有唯一主持端可以成为对话目标，能力仍由转发端逐次核实。
+export function conversationHost(
+	peers: Directory["peers"],
+	data: Record<string, Source>,
+	ready = true,
+	lookupFailed = false,
+) {
+	const hosts = peers.filter((p) => !p.disabled && data[p.id]?.host?.configured);
+	const problem = (
+		label: "连接中" | "请核对" | "连不上" | "权限不足" | "需要更新" | "已停用" | "连接异常",
+		message: string,
+	) => ({ host: undefined, hostProblem: { label, message } });
+	if (hosts.length > 1) return problem("请核对", "多台设备配置了全局 Agent，请到对应设备打开。");
+	const host = hosts[0];
+	if (host)
+		return {
+			hostProblem: undefined,
+			host: { ...data[host.id]?.host, id: host.id, label: host.label },
+		};
+	if (lookupFailed) return problem("连接异常", "无法读取设备清单，请检查本机看板连接后刷新。");
+	if (!ready || peers.some((p) => !p.disabled && !data[p.id]))
+		return problem("连接中", "正在核对全局 Agent 所在设备…");
+	const failures = peers.flatMap((p) => {
+		if (p.disabled) return [problem("已停用", `${p.label} 已停用，请在数据来源中恢复。`)];
+		const error = data[p.id]?.error;
+		if (!error) return [];
+		if (error === "连接中断") return [problem("连不上", `连不上 ${p.label}，请检查网络和对方看板。`)];
+		if (error === reasons.denied) return [problem("权限不足", `${p.label} ${error}，请核对配对权限。`)];
+		if (error === reasons.incompatible) return [problem("请核对", `与 ${p.label} 的协议版本不同，请核对两端版本。`)];
+		if (error === reasons.old) return [problem("需要更新", `${p.label} 需要更新，请核对两端版本。`)];
+		return [problem("连接异常", `${p.label} ${error}。请核对数据来源。`)];
+	});
+	if (failures.length)
+		return problem(
+			failures.length === 1 ? (failures[0]?.hostProblem.label ?? "请核对") : "请核对",
+			failures.map((p) => p.hostProblem.message).join(" "),
+		);
+
+	return { host: undefined, hostProblem: undefined };
 }

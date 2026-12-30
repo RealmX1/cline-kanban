@@ -47,9 +47,11 @@ import { type TrialApi, trialAction, trialTarget } from "../chair/trial-contract
 import type { ConversationConnection } from "../chief-of-staff/connection";
 import { submission as conversationSubmission } from "../chief-of-staff/conversation";
 import type { ClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
+import { sendConversation, snapshotInput, stopInput, waitInput } from "../cockpit/conversation";
 import {
 	cockpitDevices,
 	cockpitForward,
+	cockpitRequest,
 	forwardCockpit,
 	isCockpitRead,
 	serveCockpit,
@@ -314,7 +316,6 @@ import {
 	cockpitItemSchema,
 	cockpitListSchema,
 	cockpitMaterialSchema,
-	cockpitOperationSchema,
 	cockpitOriginalRequestSchema,
 	cockpitOriginalSchema,
 	cockpitReadSchema,
@@ -2888,42 +2889,18 @@ const trialRouter = t.router({
 });
 const conversationRouter = t.router({
 	snapshot: conversationProcedure
-		.input(z.object({ inputId: z.string().uuid().optional() }).strict())
+		.input(snapshotInput)
 		.mutation(({ ctx, input }) => ctx.chiefConversation?.snapshot(input.inputId) ?? null),
 	waitForChange: conversationProcedure
-		.input(z.object({ after: z.string().min(1).max(128) }).strict())
+		.input(waitInput)
 		.mutation(({ ctx, input, signal }) => ctx.chiefConversation?.wait(input.after, signal) ?? null),
-	send: conversationProcedure.input(conversationSubmission).mutation(async ({ ctx, input }) => {
+	send: conversationProcedure
+		.input(conversationSubmission)
+		.mutation(({ ctx, input }) => sendConversation(ctx, ctx.cockpit, input, ctx.session)),
+	stop: conversationProcedure.input(stopInput).mutation(({ ctx, input }) => {
 		if (!ctx.chiefConversation) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
-		// 只有引用穿过边界。页面中的题面、答案、授权和详情不进入会话。
-		const check = async () => {
-			if (input.itemRef) {
-				const item = await ctx.cockpit.getItem(input.itemRef);
-				if (
-					!item ||
-					item.source === "conflict" ||
-					item.revision !== input.itemRef.revision ||
-					item.occurrenceId !== input.itemRef.occurrenceId ||
-					(item.questionId ?? undefined) !== input.itemRef.questionId
-				)
-					return false;
-			}
-			if (input.conflictRef) {
-				const item = await ctx.cockpit.getConflict(input.conflictRef);
-				if (!item || item.revision !== input.conflictRef.revision) return false;
-			}
-			return true;
-		};
-		const accepted = await ctx.chiefConversation.send(input, ctx.session, check);
-		ctx.trial?.invalidatePreview();
-		return accepted;
+		return ctx.chiefConversation.stop(input.inputId, input.turnId);
 	}),
-	stop: conversationProcedure
-		.input(z.object({ inputId: z.string().uuid(), turnId: z.string().min(1).max(256).optional() }).strict())
-		.mutation(({ ctx, input }) => {
-			if (!ctx.chiefConversation) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
-			return ctx.chiefConversation.stop(input.inputId, input.turnId);
-		}),
 });
 function peerCockpitBrowser(ctx: RuntimeTrpcContext) {
 	const peer = ctx.peerKanbanInstanceAccessorPrincipal;
@@ -2962,14 +2939,12 @@ const cockpitRouter = t.router({
 		if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
 		return forwardCockpit(input, ctx.cockpitSessionId, signal);
 	}),
-	serve: peerKanbanInstanceIngressGuardedBaseProcedure
-		.input(cockpitOperationSchema)
-		.mutation(({ ctx, input, signal }) => {
-			const browser = peerCockpitBrowser(ctx);
-			if (!browser) throw new TRPCError({ code: "FORBIDDEN" });
-			if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
-			return serveCockpit(ctx.cockpit, input, browser.peer, browser.session, signal);
-		}),
+	serve: peerKanbanInstanceIngressGuardedBaseProcedure.input(cockpitRequest).mutation(({ ctx, input, signal }) => {
+		const browser = peerCockpitBrowser(ctx);
+		if (!browser) throw new TRPCError({ code: "FORBIDDEN" });
+		if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
+		return serveCockpit(ctx.cockpit, input, browser.peer, browser.session, signal, ctx);
+	}),
 	ask: workspaceProcedure
 		.input(taskAskRequestSchema)
 		.output(taskAskResultSchema)
@@ -5426,7 +5401,11 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 								isCockpitBrowserOrigin(entry.browserOrigin),
 							)
 						: undefined;
-					response.cockpitHost = { configured: !!ctx.trial, browserOrigin: origin?.browserOrigin };
+					response.cockpitHost = {
+						configured: !!ctx.trial,
+						supportsConversation: ctx.trial ? true : undefined,
+						browserOrigin: origin?.browserOrigin,
+					};
 				}
 				return response;
 			} catch (error) {

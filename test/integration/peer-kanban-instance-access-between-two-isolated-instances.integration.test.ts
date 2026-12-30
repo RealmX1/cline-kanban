@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, mkdir, readFile, rename, rmdir, symlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createTRPCProxyClient, httpBatchLink } from "@trpc/client";
+import { build } from "esbuild";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { type CockpitAction, cockpitItemSchema, cockpitListSchema } from "../../src/core/api-contract";
@@ -32,7 +33,7 @@ import {
 	type PersistedAgentRaisedPendingUserDecision,
 } from "../../src/state/agent-raised-pending-user-decision-store";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
-import type { BrowserType } from "../../web-ui/node_modules/playwright-core";
+import type { BrowserContextOptions, BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import {
 	judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline,
@@ -285,7 +286,8 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	const droppedResponses: string[] = [];
 	const calls: string[] = [];
 	const interrupt = new Set<string>();
-	const faults = { legacy: false, offline: false, holdNextWait: false };
+	const conversationCalls: string[] = [];
+	const faults = { legacy: false, offline: false, holdNextWait: false, oldConversation: false, browserOrigin: "" };
 	const server = createHttpServer((request, response) => {
 		const chunks: Buffer[] = [];
 		request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -304,6 +306,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 				}
 				const operation =
 					procedurePath === "cockpit.serve" ? JSON.parse(Buffer.concat(chunks).toString()).name : null;
+				if (operation?.startsWith("conversation")) conversationCalls.push(operation);
 				// 暂挂下一次等待，排除所属端文件变化先唤醒的竞态。停用后由来访端中止连接。
 				if (faults.holdNextWait && operation === "waitForChange") {
 					faults.holdNextWait = false;
@@ -316,10 +319,19 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 					body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
 				});
 				let body = Buffer.from(await upstream.arrayBuffer());
-				if (faults.legacy && procedurePath === "peerInstanceAccess.handshakeWithOwningInstance") {
+				if (
+					upstream.ok &&
+					(faults.legacy || faults.oldConversation || faults.browserOrigin) &&
+					procedurePath === "peerInstanceAccess.handshakeWithOwningInstance"
+				) {
 					const envelope = JSON.parse(body.toString());
-					delete envelope.result.data.supportsCockpit;
-					delete envelope.result.data.cockpitHost;
+					if (faults.legacy) {
+						delete envelope.result.data.supportsCockpit;
+						delete envelope.result.data.cockpitHost;
+					} else if (envelope.result.data.cockpitHost) {
+						if (faults.oldConversation) delete envelope.result.data.cockpitHost.supportsConversation;
+						if (faults.browserOrigin) envelope.result.data.cockpitHost.browserOrigin = faults.browserOrigin;
+					}
 					body = Buffer.from(JSON.stringify(envelope));
 				}
 				if (dropCockpit) {
@@ -345,6 +357,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	return {
 		url: `http://127.0.0.1:${address.port}`,
 		calls,
+		conversationCalls,
 		interrupt,
 		faults,
 		dropNextResponseOf: (procedurePath: string) => proceduresWhoseNextResponseIsDropped.add(procedurePath),
@@ -415,6 +428,266 @@ describe(
 		}),
 	},
 	() => {
+		it.runIf(!!process.env.KANBAN_COCKPIT_PACKAGED_CLI_PATH)(
+			"全局对话真实配对，手机启动、丢回包、断开与停止",
+			async () => {
+				const packaged = process.env.KANBAN_COCKPIT_PACKAGED_CLI_PATH;
+				assert(packaged);
+				// 只替换测试副本的模型子进程。两个真实运行时均无用户登录文件和真实配置。
+				const fixture = createIsolatedGitTestWorkspaceFixture();
+				const root = fixture.fixtureRootDirectoryPath;
+				const dist = join(root, "dist");
+				await cp(dirname(packaged), dist, { recursive: true, filter: (path) => !path.endsWith(".map") });
+				await symlink(resolve("node_modules"), join(root, "node_modules"), "dir");
+				await writeFile(join(root, "package.json"), JSON.stringify({ type: "module" }));
+				await build({
+					entryPoints: ["test/runtime/chief-of-staff/model-worker.fixture.ts"],
+					bundle: true,
+					platform: "node",
+					format: "esm",
+					outfile: join(dist, "chief-model-host.js"),
+				});
+				const [host, visitor] = await Promise.all([
+					startIsolatedInstance(join(dist, "cli.js")),
+					startIsolatedInstance(packaged),
+				]);
+				const origin = (i: IsolatedInstance) => `http://127.0.0.1:${i.runtimePort}`;
+				const name = async (i: IsolatedInstance, displayName: string) => {
+					const client = createTRPCProxyClient<RuntimeAppRouter>({
+						links: [
+							httpBatchLink({
+								url: `${origin(i)}/api/trpc`,
+								headers: {
+									[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]:
+										await issueWebUiPageLoadNonce(i.runtimePort),
+								},
+							}),
+						],
+					});
+					return (await client.peerInstanceAccess.setLocalInstanceDisplayName.mutate({ displayName })).identity
+						.persistentKanbanInstanceId;
+				};
+				const instanceId = await name(host, "画室");
+				const from = await name(visitor, "印厂");
+				const card = async (title: string) => {
+					const created = await host.cli(
+						"task",
+						"create",
+						"--project-path",
+						host.repositoryPath,
+						"--title",
+						title,
+						"--prompt",
+						title,
+						"--start-in-plan-mode",
+						"false",
+					);
+					expect(created.json.ok).toBe(true);
+					const { id } = created.json.task as { id: string };
+					const client = createTRPCProxyClient<RuntimeAppRouter>({
+						links: [
+							httpBatchLink({
+								url: `${origin(host)}/api/trpc`,
+								headers: { "x-kanban-workspace-id": SHARED_PROJECT_DIRECTORY_NAME },
+							}),
+						],
+					});
+					const item = (await client.workspace.getState.query()).board.columns
+						.flatMap((c) => c.cards)
+						.find((c) => c.id === id);
+					assert(item);
+					return { workspaceId: SHARED_PROJECT_DIRECTORY_NAME, taskId: id, taskCreatedAt: item.createdAt };
+				};
+				const trial = {
+					version: 1,
+					instanceId,
+					port: host.runtimePort,
+					creator: await card("编辑"),
+					task: await card("校样"),
+				};
+				await host.stopRuntimeTerminatingHostedSessions();
+				const dir = join(host.isolatedHomeDirectoryPath, ".cline", "kanban", "chief-of-staff");
+				await mkdir(dir, { mode: 0o700, recursive: true });
+				await writeFile(join(dir, "trial.json"), JSON.stringify(trial), { mode: 0o600 });
+				await host.restartRuntime();
+				const { proxy, grantId } = await pairForScenario(host, visitor, {
+					accessorDisplayName: "印厂",
+					permissionLevel: "act_as_user",
+					dropReceipts: true,
+				});
+				assert(proxy);
+				proxy.faults.browserOrigin = "https://studio.example";
+				const { chromium, devices } = createRequire(resolve("web-ui/package.json"))("playwright-core") as {
+					chromium: BrowserType;
+					devices: Record<string, BrowserContextOptions>;
+				};
+				const browser = await chromium.launch({
+					headless: true,
+					args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
+				});
+				try {
+					const directRequests: string[] = [];
+					const open = async (i: IsolatedInstance, mobile = false) => {
+						const page = await browser.newPage({
+							...(mobile ? devices["Pixel 5"] : {}),
+							viewport: { width: mobile ? 360 : 1400, height: 740 },
+						});
+						await page.addInitScript(() => localStorage.setItem("kanban.onboarding.dialog.shown", "true"));
+						const trigger = page.getByRole("button", { name: "全局 Agent 对话", exact: true });
+						if (mobile) {
+							page.on("request", (r) => {
+								if (new URL(r.url()).origin === origin(host)) directRequests.push(r.url());
+							});
+							await page.goto(origin(i));
+							expect(
+								await page.evaluate('navigator.userAgent.includes("Android") && navigator.maxTouchPoints > 0'),
+							).toBe(true);
+							await page
+								.getByRole("link", { name: /驾驶舱/ })
+								.first()
+								.tap();
+							await trigger.tap();
+						} else {
+							await page.goto(`${origin(i)}/?view=cockpit`);
+							await trigger.click();
+						}
+						return page;
+					};
+					const phone = await open(visitor, true);
+					expect(new URL(phone.url()).origin).toBe(origin(visitor));
+					const chat = phone.getByTestId("embedded-conversation");
+					const box = chat.getByLabel("消息", { exact: true });
+					const send = chat.getByRole("button", { name: "发送", exact: true });
+					await chat.getByRole("button", { name: "在 画室 启动", exact: true }).click();
+					await chat.getByText("空闲", { exact: true }).waitFor();
+					const desktop = await open(host);
+					const link = chat.getByRole("link", { name: /打开 画室 驾驶舱/ });
+					const icon = phone.locator('button[aria-controls="cockpit-chat"]');
+					await chat.getByText(/现在这里只能问答，派活和改口请到 画室/).waitFor();
+					expect(await icon.getAttribute("aria-description")).toContain("空闲");
+					const question = "说个笑话。";
+					proxy.dropNextResponseOf("cockpit.serve.conversationSend");
+					await box.pressSequentially(question);
+					const forwarding = phone.waitForRequest(
+						(r) =>
+							new URL(r.url()).pathname.endsWith("/cockpit.forward") &&
+							!!r.postData()?.includes("conversationSend"),
+					);
+					await send.tap();
+					expect(new URL((await forwarding).url()).origin).toBe(origin(visitor));
+					await chat.getByText("收到", { exact: true }).waitFor();
+					const id = await chat.locator("article").first().getAttribute("data-input");
+					expect(id).toBeTruthy();
+					await desktop.locator(`article[data-input="${id}"]`).getByText("收到", { exact: true }).waitFor();
+					expect(await box.inputValue()).toBe("");
+					const rows = async (i: IsolatedInstance) =>
+						(
+							await readFile(
+								join(i.isolatedHomeDirectoryPath, ".cline", "user-intent-records", "browser-submissions.jsonl"),
+								"utf8",
+							).catch(() => "")
+						)
+							.trim()
+							.split("\n")
+							.filter(Boolean)
+							.map((line) => JSON.parse(line));
+					expect(await rows(host)).toMatchObject([
+						{
+							recordId: id,
+							instanceId,
+							openedFromInstanceId: from,
+							channel: "conversation",
+							entries: [{ text: question }],
+						},
+					]);
+					expect(await rows(visitor)).toHaveLength(0);
+					await box.fill("等待停止。");
+					await host.stopRuntimeTerminatingHostedSessions();
+					await chat.getByText(/连不上 画室/).waitFor();
+					expect(await link.getAttribute("href")).toBe("https://studio.example/?view=cockpit");
+					expect(await icon.getAttribute("title")).toContain("连不上 画室");
+					expect(await box.inputValue()).toBe("等待停止。");
+					await host.restartRuntime();
+					await chat.getByRole("button", { name: "在 画室 启动", exact: true }).click();
+					await chat.getByText("收到", { exact: true }).waitFor();
+					expect(proxy.conversationCalls.filter((s) => s === "conversationSend")).toHaveLength(1);
+					await send.click();
+					await chat.getByText("正在回答…", { exact: true }).waitFor();
+					await chat.getByText("正在回答", { exact: true }).waitFor();
+					await phone.getByRole("button", { name: "返回驾驶舱" }).tap();
+					await icon.getByText("全局 Agent", { exact: true }).waitFor({ state: "attached" });
+					expect(await icon.getAttribute("title")).toBe("全局 Agent");
+					expect(await icon.getAttribute("aria-description")).toBe("全局 Agent");
+					await icon.tap();
+					await chat.getByText("正在回答", { exact: true }).waitFor();
+					await chat.getByRole("button", { name: "停止", exact: true }).click();
+					await chat.getByText("已停止这一轮").waitFor();
+					expect(await rows(host)).toHaveLength(2);
+					// 浏览器使用合成麦克风。只替换开窗端识别响应和系统朗读，不接触真实服务商。
+					let attempts = 0;
+					await phone.route(`${origin(visitor)}/api/trpc/voice.transcribe**`, async (route) => {
+						const recording = route.request().postDataJSON();
+						expect(recording.purpose).toBe("chief_conversation");
+						expect(recording.audio).toBeTruthy();
+						const data = attempts++
+							? { ok: true, accounted: true, text: "说个笑话。", corrections: [] }
+							: { ok: false, reason: "configuration" };
+						await route.fulfill({ json: { result: { data } } });
+					});
+					await chat.getByRole("button", { name: "开始录音" }).click();
+					await chat.getByText("保留本次 WAV 供下载").waitFor();
+					await chat.getByRole("button", { name: "停止录音" }).click();
+					await chat.getByText(/请在 AI 与播报设置中配置/).waitFor();
+					await chat.getByRole("button", { name: "重试识别" }).click();
+					await chat.getByText(/语音草稿/).waitFor();
+					expect(await box.inputValue()).toBe(question);
+					await send.click();
+					await chat.getByText("收到", { exact: true }).nth(1).waitFor();
+					expect((await rows(host)).at(-1)).toMatchObject({
+						openedFromInstanceId: from,
+						entries: [{ text: question, voice: true }],
+					});
+					await phone.evaluate(`window.speechSynthesis.speak = (utterance) => {
+						document.body.dataset.read = utterance.text;
+						utterance.dispatchEvent(new Event("end"));
+					}`);
+					await chat.getByRole("button", { name: "念给我听" }).last().click();
+					await phone.locator('body[data-read="收到"]').waitFor();
+					expect(await chat.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+					proxy.faults.oldConversation = true;
+					await phone.evaluate('window.dispatchEvent(new Event("online"))');
+					await chat.getByText(/画室 需要更新/).waitFor();
+					expect(await chat.locator("article").count()).toBe(0);
+					await phone.reload();
+					await phone.getByRole("button", { name: "全局 Agent 对话", exact: true }).click();
+					await chat.getByText(/画室 需要更新/).waitFor();
+					await chat.locator("header").getByText("需要更新", { exact: true }).waitFor();
+					expect(await icon.getAttribute("aria-description")).toContain("需要更新");
+					expect(await link.getAttribute("href")).toBe("https://studio.example/?view=cockpit");
+					const count = proxy.conversationCalls.length;
+					await phone.getByRole("button", { name: "返回驾驶舱" }).click();
+					await phone.getByRole("button", { name: "全局 Agent 对话", exact: true }).click();
+					await chat.getByText(/画室 需要更新/).waitFor();
+					expect(proxy.conversationCalls).toHaveLength(count);
+					proxy.faults.oldConversation = false;
+					await phone.reload();
+					await phone.getByRole("button", { name: "全局 Agent 对话", exact: true }).click();
+					await chat.getByText("空闲", { exact: true }).waitFor();
+					expect((await host.cli("instance", "grant", "revoke", "--grant-id", grantId)).exitCode).toBe(0);
+					await phone.evaluate('window.dispatchEvent(new Event("online"))');
+					await chat
+						.locator("header")
+						.getByText(/权限不足/)
+						.waitFor();
+					expect(await chat.locator("article").count()).toBe(0);
+					expect(await rows(host)).toHaveLength(3);
+					expect(directRequests).toEqual([]);
+				} finally {
+					await browser.close();
+				}
+			},
+		);
+
 		it("驾驶舱真实配对：只在所属端回答、查回执与收录，缺端不影响本机", async (context) => {
 			const packaged = process.env.KANBAN_COCKPIT_PACKAGED_CLI_PATH;
 			const [a, b] = await Promise.all([

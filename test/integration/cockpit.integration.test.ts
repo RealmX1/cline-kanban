@@ -327,6 +327,12 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 		]) {
 			const caller = runtimeAppRouter.createCaller({ ...context, ...patch }).cockpit;
 			await expect(caller.listItems({})).rejects.toMatchObject({ code: "FORBIDDEN" });
+			await expect(
+				caller.forward({
+					owner: "aaaaaaaaaaaa",
+					request: { name: "conversationSend", input: { inputId: randomUUID(), text: "测试" } },
+				}),
+			).rejects.toMatchObject({ code: "FORBIDDEN" });
 			await expect(caller.setDevice({ owner: "aaaaaaaaaaaa", disabled: true })).rejects.toMatchObject({
 				code: "FORBIDDEN",
 			});
@@ -455,6 +461,9 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 				];
 				for (const patch of patches) {
 					const caller = runtimeAppRouter.createCaller({ ...base, ...patch }).cockpit;
+					await expect(
+						caller.serve({ name: "conversationSend", input: { inputId: randomUUID(), text: "测试" } }),
+					).rejects.toMatchObject({ code: "FORBIDDEN" });
 					await expect(caller.serve({ name: "listItems", input: {} })).rejects.toMatchObject({
 						code: "FORBIDDEN",
 					});

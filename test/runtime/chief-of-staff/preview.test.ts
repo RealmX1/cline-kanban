@@ -98,7 +98,7 @@ it("只有当前回合能停止，拒绝并发另启，下一轮不受迟到停�
 	);
 	const input = submission.parse({ inputId: randomUUID(), text: "试停" });
 	await service.submit(input, "b");
-	await expect(service.submit({ ...input, inputId: randomUUID() }, "b")).rejects.toThrow("进行");
+	await expect(service.submit({ ...input, inputId: randomUUID() }, "visitor", "bbbbbbbbbbbb")).rejects.toThrow("进行");
 	await vi.waitFor(async () => expect((await service.snapshot(input.inputId)).turnId).toBe("active"));
 	expect(() => service.stop(input.inputId)).toThrow();
 	expect(() => service.stop(input.inputId, "older")).toThrow();
@@ -239,9 +239,10 @@ it("结束落盘失败明确停止写入，收录失败不提交并能补收", a
 		save,
 	);
 	const input = submission.parse({ inputId: randomUUID(), text: "尚需补收" });
-	await broken.submit(input, "b");
+	await broken.submit(input, "b", "bbbbbbbbbbbb");
 	await broken.close();
 	expect((await broken.snapshot(input.inputId)).inputStatus).toBe("not_recorded");
+	expect((await broken.snapshot()).messages.at(-1)?.reply).toBeUndefined();
 	expect(driver.run).not.toHaveBeenCalled();
 	const restored = await previewStorage(root);
 	const failed = new ConversationService(restored.board, driver, restored.state, async (next) => {
@@ -475,6 +476,7 @@ it("新提交严格校验证据，存档只取已知字段，等价证据重放�
 
 it.each([
 	["纯语音", false, cleanHistory],
+	["远端语音", false, cleanHistory],
 	["先键入再语音", false, { ...cleanHistory, edits: 5 }],
 	["语音后手动校对", false, { ...cleanHistory, edits: 7 }],
 	["混入粘贴", true, { ...cleanHistory, pasted: true }],
@@ -492,30 +494,33 @@ it.each([
 		draftHistory,
 		voiceInput: { original, composed: _name === "未知批量文字" },
 	});
-	await service.submit(input, "browser");
+	const origin = _name === "远端语音" ? "bbbbbbbbbbbb" : undefined;
+	await service.submit(input, "browser", origin);
 	await vi.waitFor(async () => expect((await service.snapshot(input.inputId)).inputStatus).toBe("completed"));
 	expect(JSON.stringify(driver.run.mock.calls)).not.toContain(original);
 	expect(JSON.stringify(await service.snapshot())).not.toContain(original);
 	await service.close();
 	const restored = await previewStorage(root);
-	expect(restored.state.v).toBe(7);
+	expect(restored.state.v).toBe(origin ? 8 : 7);
+	if (origin) expect(conversationSchema.safeParse({ ...restored.state, v: 7 }).success).toBe(false);
 	expect(restored.state.voiceOriginals?.[input.inputId]).toBe(original);
 	expect(restored.state.messages[0]).toMatchObject({ composed: true });
 	expect(conversationSchema.safeParse({ ...restored.state, v: 6 }).success).toBe(false);
 	const next = new ConversationService(restored.board, driver, restored.state, restored.save);
-	await next.submit(input, "browser");
+	await next.submit(input, "browser", origin);
 	for (const voiceInput of [
 		undefined,
 		{ original, composed: !input.voiceInput?.composed },
 		{ original: "另一段", composed: false },
 	]) {
-		await expect(next.submit({ ...input, voiceInput }, "browser")).rejects.toThrow("不同");
+		await expect(next.submit({ ...input, voiceInput }, "browser", origin)).rejects.toThrow("不同");
 	}
 	const read = await loadUtteranceIndex(createRecordsStorage(join(root, "intent")));
 	const [entry] = read.utterances.filter((m) => m.text === input.text);
 	const { records } = await readRecordLines(recordsPaths.browserSubmissions(join(root, "intent")));
 	const saved = records.map((r) => browserRecordSchema.parse(r)).find((r) => r.recordId === input.inputId);
 	expect(saved?.v).toBe(6);
+	expect(saved?.openedFromInstanceId).toBe(origin);
 	expect(browserRecordSchema.safeParse({ ...saved, v: 5 }).success).toBe(false);
 	expect(entry?.inputMethod).toBe("voice");
 	expect(entry?.spans.some((s) => s.kind === "pasted_or_composed")).toBe(mixed);

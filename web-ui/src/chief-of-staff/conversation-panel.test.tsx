@@ -1,11 +1,13 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { PageActive } from "@/hooks/use-page-activity";
 import {
 	BrowserAccessLost,
 	ConversationPanel,
 	type ConversationTransport,
 	RejectedInput,
+	RemoteUnavailable,
 	type Snapshot,
 	StaleReference,
 } from "./conversation-panel";
@@ -1276,4 +1278,177 @@ it("已恢复的语音草稿不响应回车，手改后只有点发送才提交�
 	expect(send).toHaveBeenCalledWith(
 		expect.objectContaining({ text: "手改后的文字", voiceInput: { original, composed: false } }),
 	);
+});
+
+it("来访浮窗保持打开时切回看板会取消长等待，返回驾驶舱先取最新快照再续等", async () => {
+	let generation = "first";
+	const snapshot = vi.fn(async () => ({
+		cursor: 0,
+		generation,
+		messages: [],
+		gaps: [],
+		asOf: "now",
+		writable: true,
+		inputStatus: "not_found" as const,
+	}));
+	const wait = vi.fn(
+		(_after: string, signal: AbortSignal) =>
+			new Promise<string>((resolve) => {
+				signal.addEventListener("abort", () => resolve("discarded"), { once: true });
+			}),
+	);
+	const embedded = { snapshot, wait, send: vi.fn(), stop: vi.fn() };
+	const showCockpit = (active: boolean) =>
+		act(async () =>
+			root.render(
+				<PageActive.Provider value={active}>
+					<ConversationPanel peer={{ id: "studio", label: "画室" }} embedded={embedded} panelVisible />
+				</PageActive.Provider>,
+			),
+		);
+	await showCockpit(true);
+	expect(wait).toHaveBeenCalledWith("first", expect.any(AbortSignal));
+	await showCockpit(false);
+	expect(wait.mock.calls[0]?.[1].aborted).toBe(true);
+	expect(snapshot).toHaveBeenCalledOnce();
+	expect(wait).toHaveBeenCalledOnce();
+	generation = "second";
+	await showCockpit(true);
+	expect(snapshot).toHaveBeenCalledTimes(2);
+	expect(wait).toHaveBeenCalledTimes(2);
+	expect(wait).toHaveBeenLastCalledWith("second", expect.any(AbortSignal));
+	expect(wait.mock.calls[1]?.[1].aborted).toBe(false);
+});
+
+it("来访端按主持设备隔离语音草稿与待核号，收起取消长等待，查无记录只由本人原号重试", async () => {
+	const peer = { id: "studio", label: "画室" };
+	sessionStorage.setItem("chief-embedded-draft-v2", JSON.stringify({ text: "本机输入" }));
+	sessionStorage.setItem(
+		"chief.studio.draft",
+		JSON.stringify({
+			text: "待发送",
+			history: { edits: 1, pasted: false, dropped: false, programmatic: false },
+			voiceInput: { original: "听写", composed: false },
+		}),
+	);
+	sessionStorage.setItem("chief.studio.pending", "retained");
+	const base = {
+		cursor: 0,
+		generation: "now",
+		messages: [],
+		gaps: [],
+		asOf: "now",
+		writable: true,
+		inputStatus: "not_found" as const,
+	};
+	const snapshot = vi.fn(async () => base);
+	const send = vi.fn(async () => null);
+	const wait = vi.fn((_after: string, _signal: AbortSignal) => new Promise<string>(() => {}));
+	const embedded = { snapshot, send, wait, stop: vi.fn() };
+	const render = (panelVisible: boolean) =>
+		act(async () =>
+			root.render(<ConversationPanel peer={peer} embedded={embedded} panelVisible={panelVisible} foreignItem />),
+		);
+	await render(true);
+	expect(container.textContent).toContain("现在这里只能问答，派活和改口请到 画室");
+	expect(container.textContent).toContain("当前事项不在 画室，无法引用");
+	expect(container.querySelector("textarea")?.value).toBe("待发送");
+	expect(snapshot).toHaveBeenCalledWith("retained", expect.any(AbortSignal));
+	expect(send).not.toHaveBeenCalled();
+	await render(false);
+	expect(wait.mock.calls[0]?.[1].aborted).toBe(true);
+	await render(true);
+	expect(send).not.toHaveBeenCalled();
+	const retry = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("按原编号重试"));
+	expect(retry).toBeDefined();
+	await act(async () => retry?.click());
+	expect(send).toHaveBeenCalledWith(
+		expect.objectContaining({
+			inputId: "retained",
+			text: "待发送",
+			voiceInput: { original: "听写", composed: false },
+		}),
+	);
+	expect(sessionStorage.getItem("chief-embedded-draft-v2")).toContain("本机输入");
+});
+
+it("来访等待满额仍可发送，明确拒绝保留可编辑草稿，登录失效提示刷新", async () => {
+	const peer = { id: "studio", label: "画室" };
+	const base = {
+		cursor: 0,
+		generation: "now",
+		messages: [],
+		gaps: [],
+		asOf: "now",
+		writable: true,
+		inputStatus: "not_found" as const,
+	};
+	const snapshot = vi.fn(async () => base);
+	const send = vi.fn().mockRejectedValueOnce(new RejectedInput("未能发送"));
+	const wait = vi.fn().mockRejectedValue(new RemoteUnavailable("busy"));
+	const embedded = { snapshot, send, wait, stop: vi.fn() };
+	await act(async () => root.render(<ConversationPanel peer={peer} embedded={embedded} />));
+	const field = container.querySelector("textarea")!;
+	enter(field, "测试");
+	expect(container.textContent).toContain("等待连接较多");
+	await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.click());
+	expect(send).toHaveBeenCalledOnce();
+	expect(field.value).toBe("测试");
+	expect(field.readOnly).toBe(false);
+	expect(sessionStorage.getItem("chief.studio.pending")).toBeNull();
+	snapshot.mockRejectedValue(new BrowserAccessLost());
+	await act(async () => root.render(<ConversationPanel peer={peer} embedded={embedded} trialMode="retry" />));
+	expect(container.textContent).toContain("刷新页面重新连接");
+	expect(container.textContent).not.toContain("核对配对");
+});
+
+it("远端启动期间保留进度，不能让轮询把窗口切到故障链接", async () => {
+	const peer = { id: "studio", label: "画室" };
+	const snapshot = vi
+		.fn()
+		.mockRejectedValueOnce(new RemoteUnavailable("off", "revision"))
+		.mockRejectedValue(new RemoteUnavailable("off", null));
+	let finish = () => {};
+	const start = vi.fn(
+		() =>
+			new Promise<void>((resolve) => {
+				finish = resolve;
+			}),
+	);
+	const embedded = { snapshot, start, send: vi.fn(), wait: vi.fn(), stop: vi.fn() };
+	vi.useFakeTimers();
+	try {
+		await act(async () =>
+			root.render(<ConversationPanel peer={peer} embedded={embedded} unavailableContent="打开主持端" />),
+		);
+		const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("画室 启动"));
+		act(() => button?.click());
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(3000);
+		});
+		expect(snapshot).toHaveBeenCalledOnce();
+		expect(container.textContent).toContain("正在启动");
+		expect(container.textContent).not.toContain("打开主持端");
+		await act(async () => finish());
+		expect(snapshot).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toContain("打开主持端");
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it("设备清单故障无需等待本机空快照，窗口直接给出恢复办法", async () => {
+	const embedded = { snapshot: vi.fn(() => new Promise<null>(() => {})), wait: vi.fn(), send: vi.fn(), stop: vi.fn() };
+	await act(async () =>
+		root.render(
+			<ConversationPanel
+				embedded={embedded}
+				unavailableLabel="连接异常"
+				unavailableContent="检查本机看板连接后刷新"
+			/>,
+		),
+	);
+	expect(container.querySelector("header")?.textContent).toContain("连接异常");
+	expect(container.textContent).toContain("检查本机看板连接后刷新");
+	expect(embedded.send).not.toHaveBeenCalled();
 });

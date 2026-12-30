@@ -42,6 +42,7 @@ const entry = z
 		draftHistory: draftHistory.optional(),
 		recordedAt: z.number(),
 		browserSessionId: z.string(),
+		openedFromInstanceId: z.string().min(1).optional(),
 		program: z.literal(true).optional(),
 		programToken: z.string().uuid().optional(),
 		lookup: z.literal(true).optional(),
@@ -82,7 +83,37 @@ const entry = z
 	.refine(
 		(e) => !(e.itemRef && e.conflictRef) && (e.program ? !!e.programToken && !e.browserSessionId : !e.programToken),
 	);
-export const CHIEF_CONVERSATION_SCHEMA_VERSION = 7;
+// 只投影两端浮窗都需要的字段。省去开场资料、来源证明、授权选项和交接草稿。
+export const conversationView = z.object({
+	messages: z.array(
+		z.object({
+			inputId: entry.shape.inputId,
+			text: entry.shape.text,
+			composed: entry.shape.composed,
+			recordedAt: entry.shape.recordedAt,
+			inputStatus: entry.shape.inputStatus,
+			turnId: entry.shape.turnId,
+			reply: entry.shape.reply,
+			program: entry.shape.program,
+			lookup: entry.shape.lookup,
+			corrects: entry.shape.corrects,
+			itemRef: entry.shape.itemRef,
+			conflictRef: entry.shape.conflictRef,
+			mixedQuestion: entry.shape.mixedQuestion,
+			topic: z.object({ id: z.uuid(), label: z.string(), active: z.boolean(), complete: z.boolean() }).optional(),
+		}),
+	),
+	cursor: z.number().int().nonnegative(),
+	generation: z.string().min(1).max(128),
+	asOf: z.string(),
+	gaps: z.array(z.string()),
+	writable: z.boolean(),
+	inputStatus: z.union([entry.shape.inputStatus, z.literal("not_found")]),
+	turnId: entry.shape.turnId,
+});
+export type ConversationView = z.infer<typeof conversationView>;
+
+export const CHIEF_CONVERSATION_SCHEMA_VERSION = 8;
 export const conversationSchema = z
 	.object({
 		v: z.union([
@@ -92,6 +123,7 @@ export const conversationSchema = z
 			z.literal(4),
 			z.literal(5),
 			z.literal(6),
+			z.literal(7),
 			z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION),
 		]),
 		cursor: z.number().int().nonnegative(),
@@ -104,13 +136,21 @@ export const conversationSchema = z
 		const originals = data.voiceOriginals ?? {};
 		const voiced = data.messages.filter((m) => m.voice);
 		return (
-			(!data.voiceOriginals || data.v === 7) &&
+			data.messages.every((m) => !m.openedFromInstanceId || (data.v >= 8 && !m.program)) &&
+			(!data.voiceOriginals || data.v >= 7) &&
 			voiced.length === Object.keys(originals).length &&
 			voiced.every((m) => m.composed && !m.program && !!originals[m.inputId])
 		);
 	});
 export type Conversation = z.infer<typeof conversationSchema>;
 export type Exchange = z.infer<typeof entry>;
+
+// 收录为本人输入与允许据此执行是两回事。所有写入口共用这条边界。
+export function questionOnlyReason(message: Exchange) {
+	if (message.voice) return "voice";
+	if (message.openedFromInstanceId) return "remote";
+	return null;
+}
 export const submission = z
 	.object({
 		inputId: z.string().uuid(),
@@ -194,7 +234,7 @@ export class ConversationService {
 	) {}
 	async recover() {
 		if (this.board.readOnly) return;
-		await this.board.recoverInputs?.(this.state.messages.filter((m) => !m.program));
+		await this.board.recoverInputs?.(this.state.messages.filter((m) => !m.program && !questionOnlyReason(m)));
 		for (const m of this.state.messages) {
 			if (m.inputStatus === "received" || m.inputStatus === "running" || m.inputStatus === "not_recorded") {
 				if (m.program) {
@@ -240,7 +280,8 @@ export class ConversationService {
 		for (const id of Object.keys(originals)) if (!retained.has(id)) delete originals[id];
 		const next: Conversation = {
 			...this.state,
-			v: CHIEF_CONVERSATION_SCHEMA_VERSION,
+			// 旧程序会丢弃开窗设备，不能让它把远端原话当成本机执行依据。
+			v: this.state.v === 8 || message.openedFromInstanceId ? CHIEF_CONVERSATION_SCHEMA_VERSION : 7,
 			voiceOriginals: retained.size ? originals : undefined,
 			messages,
 			threadId,
@@ -308,6 +349,7 @@ export class ConversationService {
 			this.board.readOnly ||
 			!message ||
 			message.program ||
+			questionOnlyReason(message) ||
 			message.outsideTrial?.revision !== revision ||
 			message.outsideTrial.result
 		)
@@ -332,6 +374,7 @@ export class ConversationService {
 			if (
 				!message ||
 				message.program ||
+				questionOnlyReason(message) ||
 				!choice ||
 				choice.result ||
 				choice.revision !== revision ||
@@ -346,7 +389,7 @@ export class ConversationService {
 		await this.checkTrial(async () => {
 			for (const message of this.state.messages) {
 				const choice = message.pendingChange;
-				if (!choice || choice.result || message.program) continue;
+				if (!choice || choice.result || message.program || questionOnlyReason(message)) continue;
 				const result = results.get(message.inputId);
 				await this.update({ ...message, pendingChange: { ...choice, revision, result } });
 			}
@@ -423,7 +466,7 @@ export class ConversationService {
 			turnId: found?.turnId,
 		};
 	}
-	async submit(input: z.infer<typeof submission>, browserSessionId: string) {
+	async submit(input: z.infer<typeof submission>, browserSessionId: string, openedFromInstanceId?: string) {
 		if (this.board.readOnly || this.closing || this.persistenceError)
 			throw new ConversationError("服务暂停写入，请核对存储");
 		if (this.accepting?.inputId === input.inputId) await this.accepting.promise;
@@ -431,6 +474,7 @@ export class ConversationService {
 		if (existing) {
 			if (
 				existing.program ||
+				existing.openedFromInstanceId !== openedFromInstanceId ||
 				existing.text !== input.text ||
 				this.state.voiceOriginals?.[input.inputId] !== input.voiceInput?.original ||
 				existing.voice?.composed !== input.voiceInput?.composed ||
@@ -471,6 +515,7 @@ export class ConversationService {
 			// 即使定稿可作为本人原话收录，也不能授予执行权限。
 			composed: !!voiceInput || mixed,
 			browserSessionId,
+			...(openedFromInstanceId ? { openedFromInstanceId } : {}),
 			recordedAt: Date.now(),
 			inputStatus: "received",
 		};

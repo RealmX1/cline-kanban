@@ -91,9 +91,14 @@ async function trial() {
 	};
 	return { control, storage, read, followUp, launch, activate, onDisconnect, cancelled, delegationId };
 }
-async function send(host: TrialHost, text: string, options: Partial<Parameters<typeof host.connection.send>[0]> = {}) {
+async function send(
+	host: TrialHost,
+	text: string,
+	options: Partial<Parameters<typeof host.connection.send>[0]> = {},
+	origin?: string,
+) {
 	const message = submission.parse({ inputId: randomUUID(), text, draftHistory: typed, ...options });
-	await host.connection.send(message, "person", async () => true);
+	await host.connection.send(message, "person", async () => true, origin);
 	await vi.waitFor(
 		async () => {
 			const snapshot = await host.connection.snapshot(message.inputId);
@@ -901,6 +906,57 @@ it("查证可读粘贴材料，但回答不能成为签发、确认、改口或�
 	expect(followUp).not.toHaveBeenCalled();
 });
 
+it("来访端键入收录为本人原话，但不能成为派活依据或写入当前委托", async () => {
+	const { launch, activate, control, storage, followUp, read } = await trial();
+	const host = await launch();
+	const visitor = "bbbbbbbbbbbb";
+	const message = "仅校对目录。";
+	const first = await send(host, message, { inputEvidence: "typed" }, visitor);
+	expect(await host.basis()).toBeNull();
+	const topic = await send(host, message, { fresh: true, inputEvidence: "typed" });
+	const { ref } = await activate(host);
+	const reserve = vi.spyOn(control, "reserve");
+	const apply = vi.spyOn(control, "apply");
+	const before = await control.read();
+	for (const text of ["请安排新卡校对插画。", "转告：请重新检查。", "把纸换成白色。", "这一处改一下。"]) {
+		const id = await send(host, text, { replyTo: topic, inputEvidence: "typed" }, visitor);
+		expect((await host.connection.snapshot()).messages.find((m) => m.inputId === id)?.reply).toContain(
+			"没有改动任何卡",
+		);
+		expect(await host.basis()).toBeNull();
+		expect(await host.basis(ref)).toBeNull();
+	}
+	expect(reserve).not.toHaveBeenCalled();
+	expect(apply).not.toHaveBeenCalled();
+	expect(followUp).not.toHaveBeenCalled();
+	expect(await control.read()).toEqual(before);
+	expect((await read()).decisions).toMatchObject([{ currentVersion: 1 }]);
+	const remote = (await loadUtteranceIndex(storage)).utterances.filter((u) => u.openedFromInstanceId === visitor);
+	expect(remote).toHaveLength(5);
+	const spoken = await send(
+		host,
+		"把纸换成白色。",
+		{ replyTo: topic, voiceInput: { original: "把纸换成白色。", composed: false } },
+		visitor,
+	);
+	expect((await host.connection.snapshot()).messages.find((m) => m.inputId === spoken)?.reply).toContain(
+		"语音消息只用于问答",
+	);
+	expect(reserve).not.toHaveBeenCalled();
+	expect(remote.find((u) => u.text === message)).toMatchObject({ device: instanceId, agent: "browser", spans: [] });
+	await host.close();
+	const reloaded = await launch();
+	const reconcile = vi.spyOn(control, "reconcileInputs");
+	await reloaded.recover?.(control);
+	expect(reconcile).toHaveBeenCalledWith(new Set([topic]));
+	const input = submission.parse({ inputId: first, text: message, draftHistory: typed, inputEvidence: "typed" });
+	await expect(reloaded.connection.send(input, "new-page", async () => true, visitor)).resolves.toMatchObject({
+		inputStatus: "completed",
+	});
+	await expect(reloaded.connection.send(input, "person", async () => true)).rejects.toThrow("同一输入编号");
+	expect(await reloaded.basis(ref)).toBeNull();
+}, 30000);
+
 it("全局对话中语音定稿只用于问答，即使委托已开启也不预占、签发、转告、继续或改口", async () => {
 	const { launch, activate, followUp, read, control, cancelled } = await trial();
 	const host = await launch();
@@ -996,6 +1052,10 @@ it("只问答状态下的语音派活请求与键入得到同一句答复", asyn
 	const answer = messages.find((m) => m.inputId === first)?.reply;
 	expect(answer).toContain("现在只能问答");
 	expect(messages.find((m) => m.inputId === second)?.reply).toBe(answer);
+	for (const remoteText of [text, "转告：请重新检查。"]) {
+		const id = await send(host, remoteText, { inputEvidence: "typed" }, "bbbbbbbbbbbb");
+		expect((await host.connection.snapshot()).messages.find((m) => m.inputId === id)?.reply).toBe(answer);
+	}
 });
 
 it("查证、无关、澄清三种判读下，语音只对明确工作指令附未执行说明", async () => {
