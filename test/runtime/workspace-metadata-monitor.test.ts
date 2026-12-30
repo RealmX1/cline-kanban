@@ -71,6 +71,7 @@ import {
 	GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_HOME_REPOSITORY_AND_ACTIVE_TASK_WORKTREE_MS,
 	GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_IDLE_TASK_WORKTREE_MS,
 	loadTaskWorkspaceMetadata,
+	probeWorkspaceMetadataState,
 	resolveGitMetadataFullRefreshIntervalForTaskWorktreeMs,
 	TASK_WORKTREE_GIT_ACTIVITY_RECENCY_WINDOW_AFTER_LAST_OBSERVED_CHANGE_MS,
 	type TaskWorktreeGitMetadataProbeTarget,
@@ -837,8 +838,42 @@ describe("createWorkspaceMetadataMonitor", () => {
 		}
 	});
 
+	it("同一路径且变化标记一致时共享在途状态，不跨版本或在完成后复用", async () => {
+		await Promise.all([
+			probeWorkspaceMetadataState(WORKSPACE_PATH, "v1"),
+			probeWorkspaceMetadataState(WORKSPACE_PATH, "v1"),
+			probeWorkspaceMetadataState(WORKSPACE_PATH, "v2"),
+			probeWorkspaceMetadataState(BRANCH_TASK_WORKTREE_PATH, "v1"),
+		]);
+		expect(gitSyncMocks.probeGitWorkspaceState).toHaveBeenCalledTimes(3);
+		await probeWorkspaceMetadataState(WORKSPACE_PATH, "v1");
+		expect(gitSyncMocks.probeGitWorkspaceState).toHaveBeenCalledTimes(4);
+	});
+
+	it("同路径的 inplace 卡超过后台名额时，先合并状态和 diff，再独立处理各卡归属", async () => {
+		const cards = Array.from({ length: 12 }, (_, index) => createBoardCard(`shared-${index}`, "inplace"));
+		const metadata = await connectWorkspaceAsWholeProjectSubscriber({
+			workspaceId: "workspace-shared",
+			workspacePath: WORKSPACE_PATH,
+			board: { columns: [{ id: "in_progress", title: "In Progress", cards }] },
+		});
+		// 主仓先完成独立采样，随后 12 张卡并发发起同参请求，只再执行一次。
+		expect(gitSyncMocks.probeGitWorkspaceState).toHaveBeenCalledTimes(2);
+		expect(gitSyncMocks.getGitSyncSummary).toHaveBeenCalledTimes(2);
+		expect(taskCommitIntegrationProvenanceMocks.refreshTaskCommitIntegrationProvenance).toHaveBeenCalledTimes(12);
+		expect(metadata.taskWorkspaces.map((task) => task.taskId)).toEqual(cards.map((card) => card.id));
+	});
+
 	it("单次刷新内所有 task 的真探针被钳到共享并发上限（不随 task 数线性爆发）", async () => {
 		const concurrencyLimit = workspaceMetadataGitSpawnConcurrencyLimiter.concurrency;
+		expect(concurrencyLimit).toBe(3);
+		// 使用独立路径，避免同一工作树的在途状态合并掩盖并发峰值。
+		taskWorktreeMocks.getTaskWorkspacePathInfo.mockImplementation(async (options: TaskWorkspacePathInfoOptions) => ({
+			taskId: options.taskId,
+			path: `${BRANCH_TASK_WORKTREE_PATH}/${options.taskId}`,
+			exists: true,
+			baseRef: options.baseRef,
+		}));
 		// 注入远多于并发上限的 tracked task，逼出「所有 task 同一 poll tick 内并发探针」这一热路径。
 		const trackedTaskCount = concurrencyLimit * 4;
 
@@ -864,14 +899,12 @@ describe("createWorkspaceMetadataMonitor", () => {
 			};
 		});
 
-		const manyInplaceCardsBoard: RuntimeBoardData = {
+		const manyCardsBoard: RuntimeBoardData = {
 			columns: [
 				{
 					id: "in_progress",
 					title: "In Progress",
-					cards: Array.from({ length: trackedTaskCount }, (_unused, index) =>
-						createBoardCard(`task-${index}`, "inplace"),
-					),
+					cards: Array.from({ length: trackedTaskCount }, (_unused, index) => createBoardCard(`task-${index}`)),
 				},
 			],
 		};
@@ -879,7 +912,7 @@ describe("createWorkspaceMetadataMonitor", () => {
 		const metadata = await connectWorkspaceAsWholeProjectSubscriber({
 			workspaceId: "workspace-concurrency",
 			workspacePath: WORKSPACE_PATH,
-			board: manyInplaceCardsBoard,
+			board: manyCardsBoard,
 		});
 
 		// 前置校验：确实触发了远多于上限的 task 探针（否则并发断言不成立）。

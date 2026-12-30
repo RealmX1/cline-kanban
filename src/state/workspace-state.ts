@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from "node:crypto";
-import { channel } from "node:diagnostics_channel";
 import { lstat, readFile, realpath, stat, statfs } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -47,9 +46,10 @@ import {
 	measureDailyWorkProgressSynchronousStage,
 	readUtf8FileWithDailyWorkProgressCostObservation,
 } from "../diagnostics/daily-work-progress-collection-cost-recorder";
+import type { RuntimeStateBroadcastCostOperation } from "../diagnostics/runtime-state-broadcast-cost-recorder";
 import { logFileLockError, logFileLockWarning } from "../fs/lock-diagnostics-logger";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
-import { workspaceMetadataGitSpawnConcurrencyLimiter } from "../workspace/git-concurrency";
+import { shareInFlightGitProbe, workspaceContextGitSpawnConcurrencyLimiter } from "../workspace/git-concurrency";
 import { runGit } from "../workspace/git-utils";
 import {
 	assertNoTransferredTaskIsReintroducedByStaleBoardSnapshot,
@@ -791,26 +791,14 @@ function findWorkspaceEntry(index: WorkspaceIndexFile, repoPath: string): Worksp
 	return entry;
 }
 
-const workspaceContextGitProbeConcurrencyWaitObservationChannel = channel(
-	"cline-kanban.workspace-context-git-probe-concurrency-wait",
-);
-async function runGitCapture(cwd: string, args: string[]): Promise<string | null> {
-	const queuedAtMs = workspaceContextGitProbeConcurrencyWaitObservationChannel.hasSubscribers
-		? performance.now()
-		: null;
-	const result = await workspaceMetadataGitSpawnConcurrencyLimiter(() => {
-		if (queuedAtMs !== null)
-			workspaceContextGitProbeConcurrencyWaitObservationChannel.publish({
-				waitDurationMs: performance.now() - queuedAtMs,
-			});
-		return runGit(cwd, args);
-	});
+const runGitCapture = shareInFlightGitProbe(async (cwd: string, args: string[]): Promise<string | null> => {
+	const result = await workspaceContextGitSpawnConcurrencyLimiter(() => runGit(cwd, args));
 	if (!result.ok) {
 		return null;
 	}
 	const value = result.stdout.trim();
 	return value.length > 0 ? value : null;
-}
+});
 
 async function detectGitRoot(cwd: string): Promise<string | null> {
 	return await runGitCapture(cwd, ["rev-parse", "--show-toplevel"]);
@@ -1542,12 +1530,38 @@ function removeTaskSessionSummariesOwnedByOtherWorkspacesFromWorkspaceSessions(
 	});
 }
 
+// 只供运行时只读投影使用，缓存内不包含 Git、会话归属裁剪或活体覆盖。
+export function createWorkspaceSnapshotReadCache() {
+	return createParsedPersistedJsonFileReadCache<Awaited<ReturnType<typeof readConsistentWorkspaceStateSnapshot>>>();
+}
+
 export async function loadWorkspaceState(
 	cwd: string,
-	options: LoadWorkspaceContextOptions = {},
+	options: LoadWorkspaceContextOptions & {
+		snapshotCache?: ReturnType<typeof createWorkspaceSnapshotReadCache>;
+		operation?: RuntimeStateBroadcastCostOperation;
+	} = {},
 ): Promise<RuntimeWorkspaceStateResponse> {
-	const context = await loadWorkspaceContext(cwd, options);
-	const { board, sessions: persistedSessions, meta } = await readConsistentWorkspaceStateSnapshot(context.workspaceId);
+	const { operation, snapshotCache } = options;
+	const resolveContext = () => loadWorkspaceContext(cwd, options);
+	const context = await (operation
+		? operation.measureAsynchronousStage("workspace_context", resolveContext)
+		: resolveContext());
+	const read = () => readConsistentWorkspaceStateSnapshot(context.workspaceId, operation);
+	// 返回独立副本，避免水合回填和实时 summary 修改缓存。读前读后的完整指纹包含日志、commitId 和投影文件身份。
+	const load = async () =>
+		snapshotCache
+			? structuredClone(
+					await snapshotCache.read(getPersistedWorkspaceBoardFilePathById(context.workspaceId), read, () =>
+						getWorkspaceStateSnapshotReadFingerprintById(context.workspaceId),
+					),
+				)
+			: await read();
+	const {
+		board,
+		sessions: persistedSessions,
+		meta,
+	} = await (operation ? operation.measureAsynchronousStage("snapshot_read", load) : load());
 	// 别的项目串写进来的会话不交给调用方（重启水合、整板快照、浏览器）；盘上的在下一次写入时自愈。
 	const sessions = removeTaskSessionSummariesOwnedByOtherWorkspacesFromWorkspaceSessions(
 		context,
@@ -2041,8 +2055,9 @@ function parseWorkspaceSnapshotSessions(
 // 读取前后同时核对日志和 commitId；业务 revision 不变的身份观察也不能穿过这个围栏。
 async function readConsistentWorkspaceStateProjection<T>(
 	workspaceId: string,
-	readProjectionFiles: () => Promise<T>,
+	readProjectionFiles: (meta: WorkspaceStateMeta) => Promise<T>,
 	readCommittedProjection: (snapshot: WorkspaceStateSnapshotCommit) => T,
+	operation?: RuntimeStateBroadcastCostOperation,
 ): Promise<T> {
 	const directoryPath = getWorkspaceDirectoryPath(workspaceId);
 	for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -2054,7 +2069,12 @@ async function readConsistentWorkspaceStateProjection<T>(
 		const before = await readWorkspaceMeta(workspaceId);
 		let projectionResult: { value: T } | { error: unknown };
 		try {
-			projectionResult = { value: await readProjectionFiles() };
+			projectionResult = {
+				value:
+					attempt > 0 && operation
+						? await operation.measureAsynchronousStage("snapshot_retry", () => readProjectionFiles(before))
+						: await readProjectionFiles(before),
+			};
 		} catch (error) {
 			projectionResult = { error };
 		}
@@ -2076,19 +2096,29 @@ async function readConsistentWorkspaceStateProjection<T>(
 	throw new Error(`项目 ${workspaceId} 的快照持续变化，请重试读取。`);
 }
 
-async function readConsistentWorkspaceStateSnapshot(workspaceId: string) {
+async function readConsistentWorkspaceStateSnapshot(
+	workspaceId: string,
+	operation?: RuntimeStateBroadcastCostOperation,
+) {
 	return await readConsistentWorkspaceStateProjection(
 		workspaceId,
-		async () => ({
-			board: await readWorkspaceBoard(workspaceId),
-			sessions: await readWorkspaceSessions(workspaceId),
-			meta: await readWorkspaceMeta(workspaceId),
-		}),
+		async (meta) => {
+			const readBoard = () => readWorkspaceBoard(workspaceId);
+			const readSessions = () => readWorkspaceSessions(workspaceId);
+			const [board, sessions] = await Promise.all([
+				operation ? operation.measureAsynchronousStage("board_file_read_and_parse", readBoard) : readBoard(),
+				operation
+					? operation.measureAsynchronousStage("sessions_file_read_and_parse", readSessions)
+					: readSessions(),
+			]);
+			return { board, sessions, meta };
+		},
 		(snapshot) => ({
 			board: parseWorkspaceSnapshotBoard(workspaceId, snapshot),
 			sessions: parseWorkspaceSnapshotSessions(workspaceId, snapshot),
 			meta: snapshot.meta,
 		}),
+		operation,
 	);
 }
 

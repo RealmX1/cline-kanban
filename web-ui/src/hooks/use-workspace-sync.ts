@@ -2,7 +2,6 @@ import isDeepEqual from "fast-deep-equal";
 import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { notifyError } from "@/components/app-toaster";
 import { createInitialBoardData } from "@/data/board-data";
 import { selectNewestTaskSessionSummary } from "@/hooks/select-newest-task-session-summary";
 import type {
@@ -11,6 +10,7 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "@/runtime/types";
 import {
+	discardSessionsOfReplacedCards,
 	mergeTaskSessionSummaries as mergeStreamedTaskSessionSummaries,
 	type StreamedTaskSessionSummariesApplier,
 	type StreamedTaskSessionSummariesApplierRef,
@@ -72,6 +72,7 @@ interface UseWorkspaceSyncResult {
 	// 持久化 hook 整板保存成功后回报：发出去的那份 board 成为新基线，revision 只进不退。
 	recordWorkspaceBoardSavedByRuntime: (input: WorkspaceBoardSavedByRuntime) => void;
 	isWorkspaceStateRefreshing: boolean;
+	workspaceRefreshFailed: boolean;
 	isWorkspaceMetadataPending: boolean;
 	refreshWorkspaceState: () => Promise<void>;
 	resetWorkspaceSyncState: () => void;
@@ -130,6 +131,7 @@ export function useWorkspaceSync({
 	onLocalUnsavedBoardChangesDiscardedByRemoteBoardChangeRef.current =
 		onLocalUnsavedBoardChangesDiscardedByRemoteBoardChange;
 	const [isWorkspaceStateRefreshing, setIsWorkspaceStateRefreshing] = useState(false);
+	const [workspaceRefreshFailed, setWorkspaceRefreshFailed] = useState(false);
 	const workspaceVersionRef = useRef<{ projectId: string | null; revision: number | null }>({
 		projectId: null,
 		revision: null,
@@ -230,6 +232,8 @@ export function useWorkspaceSync({
 	const applyWorkspaceState = useCallback(
 		(nextWorkspaceState: RuntimeWorkspaceStateResponse | null) => {
 			if (!nextWorkspaceState) {
+				setWorkspaceRefreshFailed(false);
+				latestStreamedSummariesByWorkspaceRef.current = { workspaceId: null, summaryByTaskId: new Map() };
 				setCanPersistWorkspaceState(false);
 				setWorkspacePath(null);
 				setWorkspaceGit(null);
@@ -251,13 +255,23 @@ export function useWorkspaceSync({
 			if (isSameProject && currentRevision !== null && nextWorkspaceState.revision < currentRevision) {
 				return;
 			}
+			setWorkspaceRefreshFailed(false);
 			// 头一份快照：换了项目，或切项目 reset 后（reset 时 currentProjectId 可能已是目标项目，只看 projectId 会漏判）。
 			const isFirstWorkspaceSnapshotForThisProject = !isSameProject || currentRevision === null;
 			setWorkspacePath(nextWorkspaceState.repoPath);
 			setWorkspaceGit(nextWorkspaceState.git);
 			const incomingSessions = nextWorkspaceState.sessions ?? {};
 			if (!isFirstWorkspaceSnapshotForThisProject) {
-				setSessions((currentSessions) => mergeTaskSessionSummaries(currentSessions, incomingSessions));
+				const previousBoard =
+					currentRevision !== nextWorkspaceState.revision
+						? boardLastAcknowledgedByRuntimeRef.current?.board
+						: undefined;
+				setSessions((currentSessions) =>
+					mergeTaskSessionSummaries(
+						discardSessionsOfReplacedCards(currentSessions, previousBoard, nextWorkspaceState.board),
+						incomingSessions,
+					),
+				);
 			} else {
 				// 换了项目（或切项目 reset 后的头一份快照）就以快照为底整体替换，绝不与上一个项目的 sessions 合并：
 				// taskId 只在一个项目内唯一，合并会让上一个项目的同号任务摘要按 updatedAt 胜出、残留下来（sessionStartedAt
@@ -382,6 +396,7 @@ export function useWorkspaceSync({
 		const requestId = workspaceRefreshRequestIdRef.current + 1;
 		workspaceRefreshRequestIdRef.current = requestId;
 		const requestedProjectId = currentProjectId;
+		const versionAtRequest = workspaceVersionRef.current;
 		setIsWorkspaceStateRefreshing(true);
 		try {
 			const refreshed = await fetchWorkspaceState(requestedProjectId);
@@ -392,15 +407,10 @@ export function useWorkspaceSync({
 				return;
 			}
 			applyWorkspaceState(refreshed);
-		} catch (error) {
-			if (
-				workspaceRefreshRequestIdRef.current !== requestId ||
-				workspaceVersionRef.current.projectId !== requestedProjectId
-			) {
-				return;
-			}
-			const message = error instanceof Error ? error.message : String(error);
-			notifyError(message);
+		} catch {
+			// 同时到达的成功快照已完成同步，不再显示更早的刷新请求的失败。
+			if (workspaceRefreshRequestIdRef.current === requestId && workspaceVersionRef.current === versionAtRequest)
+				setWorkspaceRefreshFailed(true);
 		} finally {
 			if (workspaceRefreshRequestIdRef.current === requestId) {
 				setIsWorkspaceStateRefreshing(false);
@@ -415,6 +425,7 @@ export function useWorkspaceSync({
 		boardLastAcknowledgedByRuntimeRef.current = null;
 		setWorkspaceRevision(null);
 		setIsWorkspaceStateRefreshing(false);
+		setWorkspaceRefreshFailed(false);
 		setAppliedWorkspaceProjectId(null);
 		workspaceVersionRef.current = {
 			projectId: currentProjectId,
@@ -446,6 +457,7 @@ export function useWorkspaceSync({
 		latestWorkspaceBoardHydrationFromRuntime,
 		recordWorkspaceBoardSavedByRuntime,
 		isWorkspaceStateRefreshing,
+		workspaceRefreshFailed,
 		isWorkspaceMetadataPending,
 		refreshWorkspaceState,
 		resetWorkspaceSyncState,

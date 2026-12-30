@@ -2,6 +2,7 @@ import { channel } from "node:diagnostics_channel";
 import { setImmediate } from "node:timers/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { detectGitRepositoryInfo } from "../../../src/state/workspace-state";
+import { workspaceMetadataGitSpawnConcurrencyLimiter } from "../../../src/workspace/git-concurrency";
 import { runGit } from "../../../src/workspace/git-utils";
 
 vi.mock("../../../src/workspace/git-utils", () => ({ runGit: vi.fn() }));
@@ -51,6 +52,50 @@ describe("工作区 Git 探测在等待子进程时让出运行时", () => {
 		currentBranch = "feature/current";
 		expect((await detectGitRepositoryInfo("/isolated/project")).currentBranch).toBe("feature/current");
 	});
+	it("同路径相同命令只读一次，失败或完成后重新采样", async () => {
+		const sample = () => detectGitRepositoryInfo("/isolated/project");
+		vi.mocked(runGit).mockRejectedValueOnce(new Error("probe failed"));
+		const failures = await Promise.allSettled([sample(), sample()]);
+		expect(failures.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+		expect(runGit).toHaveBeenCalledTimes(1);
+		await Promise.all([sample(), sample(), sample()]);
+		expect(runGit).toHaveBeenCalledTimes(5);
+		currentBranch = "next";
+		expect((await sample()).currentBranch).toBe("next");
+		expect(runGit).toHaveBeenCalledTimes(9);
+	});
+
+	it("后台积压时为前台预留一个名额，所有探测总数仍不超过四个", async () => {
+		const observation = channel("cline-kanban.workspace-metadata-git-probe-concurrency-wait");
+		const observed = vi.fn();
+		observation.subscribe(observed);
+		let release: () => void = () => undefined;
+		const waiting = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const background = vi.fn(() => waiting);
+		const backlog = Array.from({ length: 15 }, () => workspaceMetadataGitSpawnConcurrencyLimiter(background));
+		const original = vi.mocked(runGit).getMockImplementation();
+		if (!original) throw new Error("缺少 Git 探测夹具。");
+		vi.mocked(runGit).mockImplementation(async (...args) => {
+			await waiting;
+			return original(...args);
+		});
+		await setImmediate();
+		const readers = [detectGitRepositoryInfo("/isolated/a"), detectGitRepositoryInfo("/isolated/b")];
+		try {
+			await setImmediate();
+			expect(background).toHaveBeenCalledTimes(3);
+			expect(runGit).toHaveBeenCalledTimes(1);
+		} finally {
+			release();
+			observation.unsubscribe(observed);
+			await Promise.all([...readers, ...backlog]);
+		}
+		expect(observed).toHaveBeenCalledWith({ waitDurationMs: expect.any(Number) }, observation.name);
+		expect(background).toHaveBeenCalledTimes(15);
+	});
+
 	it("跨项目并发探测也遵守共享子进程预算", async () => {
 		const observationChannel = channel("cline-kanban.workspace-context-git-probe-concurrency-wait");
 		const waits: number[] = [];

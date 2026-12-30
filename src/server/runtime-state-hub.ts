@@ -125,6 +125,7 @@ import {
 } from "../trpc/task-card-action-per-task-command-serializer";
 import { createAgentSessionResponseGenerationStopObserver } from "./agent-session-response-generation-stop-observer";
 import { reconcileAntigravityUserQuestionTranscriptForTask } from "./antigravity-user-question-transcript-reconciliation";
+import { createCoalescedBroadcast } from "./coalesced-broadcast";
 import { readCodexReplacedQuestionSelectorEvidence } from "./codex-user-question-transcript-reconciliation";
 import {
 	confirmManagedDeliveriesFromCompleteClaudeBaseline,
@@ -423,12 +424,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const buildProjectsPayloadForStream = (
 		operation: RuntimeStateBroadcastCostOperation | undefined,
 		preferredCurrentProjectId: string | null,
+		includePeerSubscribers = false,
 	) => {
 		const build = async () => {
-			const local =
-				await deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(
-					preferredCurrentProjectId,
-				);
+			const localRead =
+				deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(preferredCurrentProjectId);
+			if (includePeerSubscribers && peerStateStreamClients.size > 0) {
+				void broadcastLocalProjectsToPeerStateStreamClients(localRead).catch(() => undefined);
+			}
+			const local = await localRead;
 			const peerProjects = peerKanbanInstanceRuntimeStateSource?.listPeerProjectSummaries() ?? [];
 			if (peerProjects.length === 0 && !isPeerKanbanInstanceWorkspaceId(preferredCurrentProjectId)) return local;
 			return {
@@ -447,13 +451,18 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		workspaceId: string,
 		workspacePath: string,
 	) => {
-		const build = async () =>
+		const build = async () => {
 			// 远端项目的看板由所属实例给出（已是浏览器投影、项目 ID 已带限定）；绝不拿它的 ID 去读本机状态。
-			isPeerKanbanInstanceWorkspaceId(workspaceId)
-				? await requirePeerKanbanInstanceRuntimeStateSource().readWorkspaceState(workspaceId)
-				: projectWorkspaceStateForBrowser(
-						await deps.workspaceRegistry.buildWorkspaceStateSnapshot(workspaceId, workspacePath),
-					);
+			if (isPeerKanbanInstanceWorkspaceId(workspaceId))
+				return await requirePeerKanbanInstanceRuntimeStateSource().readWorkspaceState(workspaceId);
+			const snapshot = await deps.workspaceRegistry.buildWorkspaceStateSnapshot(
+				workspaceId,
+				workspacePath,
+				operation,
+			);
+			const project = () => projectWorkspaceStateForBrowser(snapshot);
+			return operation ? operation.measureSynchronousStage("browser_projection", project) : project();
+		};
 		return operation ? operation.measureAsynchronousStage("workspace_payload_build", build) : build();
 	};
 	let taskVisualizationArtifactService: TaskVisualizationArtifactService | null = null;
@@ -1107,11 +1116,13 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 	};
 
-	const broadcastLocalProjectsToPeerStateStreamClients = async (): Promise<void> => {
+	const broadcastLocalProjectsToPeerStateStreamClients = async (
+		localRead?: ReturnType<typeof deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability>,
+	): Promise<void> => {
 		if (peerStateStreamClients.size === 0) return;
 		const sequence = ++peerProjectsBroadcastStartedSequence;
-		const localProjectsPayload =
-			await deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(null);
+		const localProjectsPayload = await (localRead ??
+			deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(null));
 		const sanitizedProjects = sanitizeResponseDataForPeerKanbanInstance(localProjectsPayload.projects);
 		for (const clientState of [...peerStateStreamClients]) {
 			if (clientState.ws.readyState !== WebSocket.OPEN) continue;
@@ -1514,63 +1525,69 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	let projectsBroadcastStartSequenceNumber = 0;
 	let highestStartSequenceNumberOfCompletedProjectsBroadcast = 0;
 
-	const broadcastRuntimeProjectsUpdated = async (preferredCurrentProjectId: string | null): Promise<void> => {
-		if (peerStateStreamClients.size > 0) {
-			void broadcastLocalProjectsToPeerStateStreamClients().catch(() => undefined);
-		}
-		if (runtimeStateClients.size === 0) {
-			broadcastCostRecorder?.recordBroadcastSkippedWithoutClients("projects_updated");
-			return;
-		}
-		const operation = broadcastCostRecorder?.beginOperation("projects_updated");
-		let outcome: Parameters<RuntimeStateBroadcastCostOperation["finish"]>[0] = "failed";
-		projectsBroadcastStartSequenceNumber += 1;
-		const startSequenceNumberOfThisProjectsBroadcast = projectsBroadcastStartSequenceNumber;
-		try {
-			const payload = await buildProjectsPayloadForStream(operation, preferredCurrentProjectId);
-			const message = {
-				type: "projects_updated",
-				currentProjectId: payload.currentProjectId,
-				projects: payload.projects,
-				initiatives: payload.initiatives,
-			} satisfies RuntimeStateStreamProjectsMessage;
-			const serializedPayload = operation ? operation.serializePayload(message) : JSON.stringify(message);
-			if (startSequenceNumberOfThisProjectsBroadcast < highestStartSequenceNumberOfCompletedProjectsBroadcast) {
-				outcome = "superseded";
+	const queueProjectsBroadcast = createCoalescedBroadcast<null, string | null>(
+		2,
+		async (_, preferredCurrentProjectId) => {
+			if (runtimeStateClients.size === 0) {
+				if (peerStateStreamClients.size > 0)
+					await broadcastLocalProjectsToPeerStateStreamClients().catch(() => undefined);
+				broadcastCostRecorder?.recordBroadcastSkippedWithoutClients("projects_updated");
 				return;
 			}
-			highestStartSequenceNumberOfCompletedProjectsBroadcast = startSequenceNumberOfThisProjectsBroadcast;
-			lastCompletedProjectsMessage = message;
-			const matchesPreviousPayload = () => serializedPayload === lastBroadcastProjectsPayloadFingerprint;
-			if (
-				operation
-					? operation.measureSynchronousStage("projects_fingerprint_compare", matchesPreviousPayload)
-					: matchesPreviousPayload()
-			) {
-				outcome = "deduplicated";
-				return;
-			}
-			const sendToClients = () => {
-				for (const client of runtimeStateClients) {
-					if (runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client)) {
-						runtimeStateClientsSkippedByProjectsBroadcastWhileAwaitingInitialSnapshot.add(client);
-						operation?.recordInitialSnapshotAwaitingClientSkip();
-						continue;
-					}
-					const sendOutcome = sendSerializedRuntimeStateMessage(client, serializedPayload);
-					operation?.recordWebSocketSendOutcome(sendOutcome);
+			const operation = broadcastCostRecorder?.beginOperation("projects_updated");
+			let outcome: Parameters<RuntimeStateBroadcastCostOperation["finish"]>[0] = "failed";
+			projectsBroadcastStartSequenceNumber += 1;
+			const startSequenceNumberOfThisProjectsBroadcast = projectsBroadcastStartSequenceNumber;
+			try {
+				const payload = await buildProjectsPayloadForStream(operation, preferredCurrentProjectId, true);
+				const message = {
+					type: "projects_updated",
+					currentProjectId: payload.currentProjectId,
+					projects: payload.projects,
+					initiatives: payload.initiatives,
+				} satisfies RuntimeStateStreamProjectsMessage;
+				const serializedPayload = operation ? operation.serializePayload(message) : JSON.stringify(message);
+				if (startSequenceNumberOfThisProjectsBroadcast < highestStartSequenceNumberOfCompletedProjectsBroadcast) {
+					outcome = "superseded";
+					return;
 				}
-			};
-			if (operation) operation.measureSynchronousStage("websocket_send_loop", sendToClients);
-			else sendToClients();
-			lastBroadcastProjectsPayloadFingerprint = serializedPayload;
-			outcome = "completed";
-		} catch {
-			// Ignore transient project summary failures; next update will resync.
-		} finally {
-			operation?.finish(outcome);
-		}
-	};
+				highestStartSequenceNumberOfCompletedProjectsBroadcast = startSequenceNumberOfThisProjectsBroadcast;
+				lastCompletedProjectsMessage = message;
+				const matchesPreviousPayload = () => serializedPayload === lastBroadcastProjectsPayloadFingerprint;
+				if (
+					operation
+						? operation.measureSynchronousStage("projects_fingerprint_compare", matchesPreviousPayload)
+						: matchesPreviousPayload()
+				) {
+					outcome = "deduplicated";
+					return;
+				}
+				const sendToClients = () => {
+					for (const client of runtimeStateClients) {
+						if (runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client)) {
+							runtimeStateClientsSkippedByProjectsBroadcastWhileAwaitingInitialSnapshot.add(client);
+							operation?.recordInitialSnapshotAwaitingClientSkip();
+							continue;
+						}
+						const sendOutcome = sendSerializedRuntimeStateMessage(client, serializedPayload);
+						operation?.recordWebSocketSendOutcome(sendOutcome);
+					}
+				};
+				if (operation) operation.measureSynchronousStage("websocket_send_loop", sendToClients);
+				else sendToClients();
+				lastBroadcastProjectsPayloadFingerprint = serializedPayload;
+				outcome = "completed";
+			} catch {
+				// Ignore transient project summary failures; next update will resync.
+			} finally {
+				operation?.finish(outcome);
+			}
+		},
+		// 会话输出等后台请求没有指定目标，保留待办中最后一次显式选择。
+		(previous, latest) => latest ?? previous,
+	);
+	const broadcastRuntimeProjectsUpdated = (preferredCurrentProjectId: string | null) =>
+		queueProjectsBroadcast(null, preferredCurrentProjectId);
 
 	// 首帧已发出或本次构建失败：继续接收项目变化，缺基线的 v2 连接只收来源版本信号。
 	const releaseRuntimeStateClientFromAwaitingInitialSnapshot = (
@@ -1990,8 +2007,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 
 	const workspaceBuildStartedSequenceById = new Map<string, number>();
 	const workspaceBuildCompletedSequenceById = new Map<string, number>();
-	const broadcastRuntimeWorkspaceStateUpdated = async (workspaceId: string, workspacePath: string): Promise<void> => {
-		workspaceChangeSerialById.set(workspaceId, (workspaceChangeSerialById.get(workspaceId) ?? 0) + 1);
+	const queueWorkspaceBroadcast = createCoalescedBroadcast<string, string>(2, async (workspaceId, workspacePath) => {
 		// isDone 刷新：board 变更（含 move-to-done）后重建该 workspace 的通知 feed 并全局广播，使铃铛面板
 		// 即时隐藏已完成卡片。放在下方 per-workspace 0-客户端 guard 之前——即便没人正看该 workspace，
 		// 跨 repo 铃铛仍需拿到它的 isDone 变化（内部按全局客户端数自守卫）。
@@ -1999,7 +2015,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		const clients = runtimeStateClientsByWorkspaceId.get(workspaceId);
 		if (!clients || clients.size === 0) {
 			if (!isPeerKanbanInstanceWorkspaceId(workspaceId) && peerStateStreamClients.size > 0) {
-				void broadcastLocalWorkspaceStateToPeerStateStreamClients(workspaceId, workspacePath).catch(
+				await broadcastLocalWorkspaceStateToPeerStateStreamClients(workspaceId, workspacePath).catch(
 					() => undefined,
 				);
 			}
@@ -2047,6 +2063,11 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		} finally {
 			operation?.finish(outcome);
 		}
+	});
+	const broadcastRuntimeWorkspaceStateUpdated = (workspaceId: string, workspacePath: string) => {
+		// 首帧补读依赖实际变更次数，在排队前登记。
+		workspaceChangeSerialById.set(workspaceId, (workspaceChangeSerialById.get(workspaceId) ?? 0) + 1);
+		return queueWorkspaceBroadcast(workspaceId, workspacePath);
 	};
 
 	const lastNotificationFingerprintByClient = new WeakMap<WebSocket, Map<string, string>>();
@@ -2164,7 +2185,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	// 重建某 workspace 的派生通知 feed 并全局广播（铃铛跨 repo 聚合，故发给所有连接客户端而非仅本 workspace）。
 	// 0 客户端且无来访对端状态流时跳过广播——持久化早已在 appendNotificationLogEntry 完成；
 	// 有来访对端状态流时即便本机无浏览器打开，也必须推送未读交棒任务 ID 给对端。
-	const broadcastNotificationLogUpdated = async (workspaceId: string): Promise<void> => {
+	const queueNotificationBroadcast = createCoalescedBroadcast<string, void>(1, async (workspaceId) => {
 		if (runtimeStateClients.size === 0 && peerStateStreamClients.size === 0) {
 			return;
 		}
@@ -2195,7 +2216,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		} catch {
 			// 通知 feed 重建失败不影响主流程；下次变更会重发。
 		}
-	};
+	});
+	const broadcastNotificationLogUpdated = (workspaceId: string) => queueNotificationBroadcast(workspaceId);
 
 	// Exploratory findings 集合变更推送：持久化早已在 mutation 的串行写队列完成（durable-write-before-ack），这里只把完整集合
 	// （全量替换，恒小）发给本 workspace 在场客户端；0 客户端时跳过——客户端重连后靠
@@ -3310,7 +3332,9 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						}
 					}
 					// 聚合全部 workspace 的通知 feed，随首帧快照下发（铃铛跨 repo）。独立于当前连接的 workspace scope。
-					const notificationLog = await buildAggregatedNotificationFeed();
+					const notificationLog = operation
+						? await operation.measureAsynchronousStage("notification_feed_build", buildAggregatedNotificationFeed)
+						: await buildAggregatedNotificationFeed();
 					if (client.readyState !== WebSocket.OPEN) {
 						snapshotOutcome = "client_closed";
 						cleanupRuntimeStateClient(client);

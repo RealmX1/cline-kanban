@@ -74,6 +74,7 @@ export interface UseProjectNavigationResult {
 		typeof useRuntimeStateStream
 	>["peerUnreadHandoffTaskIdsByWorkspaceId"];
 	streamError: string | null;
+	streamServerError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
 	initialSnapshotRecoveryFailed: boolean;
@@ -133,6 +134,7 @@ export function useProjectNavigation({
 		notificationLogByWorkspaceId,
 		peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError,
+		streamServerError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
 		initialSnapshotRecoveryFailed,
@@ -509,6 +511,7 @@ export function useProjectNavigation({
 		notificationLogByWorkspaceId,
 		peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError,
+		streamServerError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
 		initialSnapshotRecoveryFailed,

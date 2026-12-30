@@ -53,9 +53,11 @@
 
 ## Git 探测与观测
 
-`loadWorkspaceContext` 所经的 Git 根、分支、默认分支等探测改用异步 `runGit`。工作区身份探测与后台元数据探针共用 `git-concurrency.ts` 中的四并发预算，分支仍即时读取；不会因请求数增长而无界启动探测子进程。
+`loadWorkspaceContext` 所经的 Git 根、分支、默认分支等探测使用异步 `runGit`。工作区身份探测与后台元数据探针共用四个名额，后台先经三并发门控，空闲时前台可用全部四个名额。同路径、同参数的身份探测仅合并在途请求。后台工作树状态采样还要求变化标记一致，卡片归属和溯源仍按任务各自处理。
 
-`cline-kanban.workspace-context-git-probe-concurrency-wait` 是内部 Node diagnostics_channel，只在有订阅者时采集等待时间，不包含 prompt、命令正文或身份载荷。基线同步路径没有这条异步队列，零计数不能被解释为基线无阻塞。
+Node diagnostics_channel 的 `cline-kanban.workspace-context-git-probe-concurrency-wait` 记录前台排队时间，`cline-kanban.workspace-metadata-git-probe-concurrency-wait` 记录后台经过两层队列的总等待时间。两个通道仅在有订阅者时采集 `waitDurationMs`，不包含 prompt、命令正文或身份载荷。基线同步路径没有这条异步队列，零计数不能被解释为基线无阻塞。
+
+运行时的 `runtime-state-broadcast-cost-window-sample` 每分钟在 `processGitQueueWait` 记录进程内前台（context）和后台（metadata）的样本数、总时长和最长等待。一次在途合并只产生一个排队样本。性能夹具另计 P95。
 
 性能夹具 `high-load-runtime-workload-profile.integration.test.ts` 默认跳过。显式设置固定的基线 CLI、候选 CLI 和持久证据目录后，通过 `npm run test:guarded` 执行。夹具使用隔离 HOME、CODEX_HOME、CODEX_SQLITE_HOME、Git fixture、随机端口和不调用模型的 agent。
 

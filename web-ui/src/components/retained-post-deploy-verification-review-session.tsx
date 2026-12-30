@@ -28,6 +28,7 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 		alwaysLoadActiveGroupDetails: true,
 	});
 	const [board, setBoard] = useState(props.board);
+	const [submittedClosureId, setSubmittedClosureId] = useState<string>();
 	const [submitting, setSubmitting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [taskComment, setTaskComment] = useState(props.taskCommentToAppendWhenMovingIntoDone);
@@ -92,6 +93,7 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 		setSubmitting(true);
 		try {
 			await completeTaskClosureFromBoundFloatingForm({
+				onClosureSubmission: setSubmittedClosureId,
 				workspaceId: props.workspaceId,
 				taskId: props.taskId,
 				expectedTaskIncarnationCreatedAtEpochMs: incarnation,
@@ -110,6 +112,7 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 			}
 		} finally {
 			if (!cancelledOrUnmountedRef.current) {
+				setSubmittedClosureId(undefined);
 				setSubmitting(false);
 			}
 		}
@@ -120,6 +123,7 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 			<PostDeployVerificationReviewBeforeMoveIntoDoneDialog
 				{...props}
 				board={board}
+				submittedClosureId={submittedClosureId}
 				verification={verification}
 				refreshAndReadBoardBeforeCompletion={refreshBoundBoard}
 				isSubmittingClosure={submitting}
