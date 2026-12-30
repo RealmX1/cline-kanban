@@ -164,6 +164,7 @@ export async function completeTaskClosureAutomaticSideEffect(
 }
 
 export async function recordTaskClosureAutomaticFailure(operation: TaskClosureOperation, error: unknown) {
+	if (error instanceof Error && "code" in error && error.code === "KANBAN_TASK_CLOSURE_LIFECYCLE_CANCELLED") return;
 	if (
 		error instanceof TaskClosureRecoveryPrerequisiteError &&
 		error.classification === "recovery_evidence_unavailable"

@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
-
 import { isBoardOrFocusedTaskProjectScopeToggleKeyboardEvent } from "@/components/top-bar-project-switcher/board-or-focused-task-project-scope-toggle-hotkey-descriptor";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { CardSelection } from "@/types";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { isMacPlatform } from "@/utils/platform";
@@ -59,6 +59,7 @@ export function useAppHotkeys({
 }: UseAppHotkeysInput): void {
 	// ⌘B 收起 / 展开当前页面左栏，⌘⌥B 收起 / 展开 Focus View 工作台侧栏。⌘⇧B（启动全部 Backlog）已随阶段批量动作
 	// 退役，不再拦截（AI 用 `kanban task start`，人用 Backlog 多选发起）。
+	const pageActive = usePageActive();
 	const handleSidebarToggleKeydown = useCallback(
 		(event: KeyboardEvent) => {
 			if (
@@ -79,7 +80,7 @@ export function useAppHotkeys({
 		},
 		[handleToggleCurrentPageLeftSidebar, handleToggleFocusViewWorkbenchSidebar],
 	);
-	useDocumentEvent("keydown", handleSidebarToggleKeydown, true);
+	useDocumentEvent("keydown", pageActive ? handleSidebarToggleKeydown : null, true);
 	const handleBoardOrFocusedTaskProjectScopeToggleKeydown = useCallback(
 		(event: KeyboardEvent) => {
 			if (
@@ -102,7 +103,7 @@ export function useAppHotkeys({
 	);
 	useDocumentEvent(
 		"keydown",
-		handleToggleBetweenBoardScopeAndFocusedTaskProjectScope === null
+		!pageActive || handleToggleBetweenBoardScopeAndFocusedTaskProjectScope === null
 			? null
 			: handleBoardOrFocusedTaskProjectScopeToggleKeydown,
 		true,
@@ -120,6 +121,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[handleToggleDetailTerminal, handleToggleHomeTerminal, selectedCard],
@@ -141,6 +143,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[
@@ -160,7 +163,7 @@ export function useAppHotkeys({
 			}
 			handleOpenCreateTask();
 		},
-		{ preventDefault: true },
+		{ enabled: pageActive, preventDefault: true },
 		[canUseCreateTaskShortcut, handleOpenCreateTask],
 	);
 
@@ -180,6 +183,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[canUseTaskSpotlightSearch, handleToggleTaskSpotlightSearch],
@@ -193,6 +197,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[handleToggleGitHistory],
@@ -206,6 +211,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[handleOpenSettings],
@@ -223,6 +229,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[handleCloseGitHistory, isHomeGitHistoryOpen, selectedCard],

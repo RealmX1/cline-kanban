@@ -1,5 +1,4 @@
 import { useHotkeys } from "react-hotkeys-hook";
-
 import { showAppToast } from "@/components/app-toaster";
 import {
 	buildProjectNumericSlotGroupBindHotkeyBinding,
@@ -8,6 +7,7 @@ import {
 	formatProjectNumericSlotGroupJumpHotkeyLabel,
 	isProjectNumericSlotGroupJumpHotkeyPreemptedByOperatingSystem,
 } from "@/components/top-bar-project-switcher/project-numeric-slot-group-hotkey-descriptors";
+import { usePageActive } from "@/hooks/use-page-activity";
 import {
 	PROJECT_NUMERIC_SLOT_GROUP_NUMBERS,
 	type ProjectNumericSlotGroupAssignments,
@@ -74,6 +74,7 @@ export function useProjectNumericSlotGroupHotkeys({
 	onSelectProject,
 	onAssignProjectToNumericSlotGroupNumber,
 }: UseProjectNumericSlotGroupHotkeysInput): void {
+	const active = usePageActive();
 	useHotkeys(
 		PROJECT_NUMERIC_SLOT_GROUP_JUMP_HOTKEY_BINDINGS,
 		(_keyboardEvent, hotkeysEvent) => {
@@ -92,6 +93,7 @@ export function useProjectNumericSlotGroupHotkeys({
 			onSelectProject(projectId);
 		},
 		{
+			enabled: active,
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
 			preventDefault: true,
@@ -127,6 +129,7 @@ export function useProjectNumericSlotGroupHotkeys({
 			);
 		},
 		{
+			enabled: active,
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
 			preventDefault: true,

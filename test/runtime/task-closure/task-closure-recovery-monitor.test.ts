@@ -3,7 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TaskClosureRecord } from "../../../src/core/task-closure-contract";
 import { reclaimCancelledTaskClosureRestorationWorktrees } from "../../../src/task-closure/task-closure-archive";
 import { getTaskClosureAutomaticRecoveryState } from "../../../src/task-closure/task-closure-automatic-recovery-policy";
-import type { TaskClosureOperation } from "../../../src/task-closure/task-closure-operation-store";
+import {
+	logTaskClosureRecoveryFailure,
+	type TaskClosureOperation,
+	withTaskClosureLifecycleLocks,
+} from "../../../src/task-closure/task-closure-operation-store";
 import { createTaskClosureRecoveryMonitor } from "../../../src/task-closure/task-closure-recovery-monitor";
 
 const recoveryHarness = vi.hoisted(() => ({
@@ -174,6 +178,62 @@ const failArchiveVerification = vi.fn(async (operation: TaskClosureOperation) =>
 });
 
 describe("六请求结案事故的有界恢复", () => {
+	it.each(["close", "reopen"])("恢复过程中取消 %s 后仅待回收，不登记外层错误", async (kind) => {
+		recoveryHarness.operations = recoveryHarness.operations.slice(0, 1);
+		const stored = recoveryHarness.operations[0];
+		stored.schemaVersion = 2;
+		const execute = vi.fn(async () => {
+			stored.progress.phase = kind === "close" ? "cancelled" : "completed";
+			if (kind === "reopen")
+				stored.reopening = {
+					reopeningRequestId: stored.progress.closureRequestId,
+					request: { taskId: stored.taskIdentity.taskId },
+					intent: stored.intent,
+					phase: "cancelled",
+					startedAtEpochMs: 1,
+					sourceTaskUpdatedAtEpochMs: 1,
+					lastError: "取消",
+				};
+			stored.progress.unverifiedCandidateReclamation = {
+				phase: "pending",
+				automaticAttemptCount: 0,
+				lastError: null,
+			};
+			recoveryHarness.operations[0] = stored;
+			throw new Error("PRECONDITION_FAILED");
+		});
+		const monitor = createTaskClosureRecoveryMonitor(execute);
+		monitor.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await monitor.close();
+		expect(execute).toHaveBeenCalledOnce();
+		const progress = recoveryHarness.operations[0].progress;
+		expect(progress.lastError).toBeNull();
+		expect(progress.automaticRecovery?.failureClassification).toBeFalsy();
+		expect(progress.unverifiedCandidateReclamation?.phase).toBe("pending");
+	});
+
+	it("跳过被占用的结案锁，同轮继续恢复后续任务", async () => {
+		vi.mocked(logTaskClosureRecoveryFailure).mockClear();
+		vi.mocked(withTaskClosureLifecycleLocks)
+			.mockClear()
+			.mockRejectedValueOnce(Object.assign(new Error("忙"), { code: "ELOCKED" }));
+		const execute = vi.fn();
+		const monitor = createTaskClosureRecoveryMonitor(execute);
+		monitor.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await monitor.close();
+		expect(withTaskClosureLifecycleLocks).toHaveBeenNthCalledWith(
+			1,
+			"isolated-six-request-incident",
+			["0030c"],
+			expect.any(Function),
+			{ skipLockWait: true },
+		);
+		expect(execute).toHaveBeenCalledTimes(5);
+		expect(logTaskClosureRecoveryFailure).not.toHaveBeenCalled();
+	});
+
 	it("原卡仍在时只广播变化的进度，连续三轮相同的回收失败不再广播", async () => {
 		const reclaim = vi.mocked(reclaimCancelledTaskClosureRestorationWorktrees);
 		reclaim.mockRejectedValue(new Error("候选目录暂不可读"));

@@ -180,6 +180,7 @@ export function RetainedTaskClosureFormSession(props: ComponentProps<typeof Task
 						workspaceId={request.workspaceId}
 						taskId={request.taskId}
 						board={review.board}
+						taskCommentToAppendWhenMovingIntoDone={review.comment}
 						verification={verification}
 						refreshAndReadBoardBeforeCompletion={readBoundTaskBoard}
 						continueConfirmationAfterMove={
@@ -195,6 +196,7 @@ export function RetainedTaskClosureFormSession(props: ComponentProps<typeof Task
 				) : (
 					<PostDeployVerificationUncheckedItemsClosureReasonDialog
 						dialogTitle="确认任务结案"
+						closureProgressTarget={request}
 						submissionErrorMessage={error}
 						verificationStateUnavailableNotice={
 							review.peerPdvReadUnsupported

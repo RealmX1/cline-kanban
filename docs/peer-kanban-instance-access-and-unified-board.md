@@ -4,6 +4,8 @@
 
 背景与路线取舍见 `.plan/docs/multi-machine-kanban-runtime-federation-evaluation-deferred-until-route-decision.md`（浏览器直连多 origin 已排除，这里走的是服务端转发）。
 
+跨实例受托运维见 `my-ai-setup` 的全局技能 [kanban-cross-instance-delegated-ops](https://github.com/RealmX1/my-ai-setup/blob/main/skills/kanban-cross-instance-delegated-ops/SKILL.md)，配套的 Linux VPS 受限 SFTP 存储运维见 [vps-restricted-sftp-storage-ops](https://github.com/RealmX1/my-ai-setup/blob/main/skills/vps-restricted-sftp-storage-ops/SKILL.md)。
+
 ## 术语
 
 - **持久实例身份**：`persistentKanbanInstanceId`（12 位 `[a-z0-9]`）加显示名，一个数据根一份，首次需要时生成后不变。它与每进程一换的 `kanbanRuntimeInstanceId`、runtime 进程实例 ID 不是一回事。

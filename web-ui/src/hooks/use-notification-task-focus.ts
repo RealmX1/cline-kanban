@@ -1,4 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { returnToBoard } from "@/components/cockpit/navigation";
+import { usePageActive } from "./use-page-activity";
 
 export interface NotificationTaskFocusMessage {
 	source: "cline-kanban";
@@ -33,6 +35,14 @@ export function useNotificationTaskFocus(input: {
 	openTaskInProjectInPlace: (workspaceId: string, taskId: string) => void;
 }): void {
 	const { openTaskInProjectInPlace } = input;
+	const active = usePageActive();
+	const pending = useRef<NotificationTaskFocusMessage | null>(null);
+	useEffect(() => {
+		if (!active || !pending.current) return;
+		const { workspaceId, taskId } = pending.current;
+		pending.current = null;
+		openTaskInProjectInPlace(workspaceId, taskId);
+	}, [active, openTaskInProjectInPlace]);
 
 	useEffect(() => {
 		if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
@@ -44,7 +54,11 @@ export function useNotificationTaskFocus(input: {
 			if (!isNotificationTaskFocusMessage(data)) {
 				return;
 			}
-			openTaskInProjectInPlace(data.workspaceId, data.taskId);
+			if (!active) {
+				// 系统通知点击是用户显式跳卡，先让原看板回到前台。
+				pending.current = data;
+				returnToBoard();
+			} else openTaskInProjectInPlace(data.workspaceId, data.taskId);
 			if (typeof window !== "undefined") {
 				window.focus();
 			}
@@ -54,5 +68,5 @@ export function useNotificationTaskFocus(input: {
 		return () => {
 			serviceWorker.removeEventListener("message", handleMessage);
 		};
-	}, [openTaskInProjectInPlace]);
+	}, [active, openTaskInProjectInPlace]);
 }

@@ -8,10 +8,12 @@ import {
 	taskCommandExecutionOwnedProcessesExitConfirmationSchema,
 	taskCommandExecutionSpecificationSchema,
 } from "../core/task-command-execution-contract";
+import { resolveKanbanBoardCardIdentityByBareTaskIdResponseSchema } from "../core/work-unit-relation-read-api-contract";
 import { followAuthorizationSource, readDeployFollowState } from "../cross-device-sync/deploy-follow-state";
 import { digest as followDigest, publicDestination, publicMainRef } from "../cross-device-sync/public-first";
 import { observedTrainConflict } from "../cross-device-sync/train-lease";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
+import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
 import {
 	readTaskCommandExecutions,
 	taskCommandExecutionArtifactDirectory,
@@ -57,6 +59,7 @@ import {
 import { readPublicationMarkerForTarget } from "./local-redeployment-publication-predecessor";
 import { readFailedAutomaticTrain } from "./local-redeployment-repair-continuation";
 import { completedTrainChecks } from "./local-redeployment-reverified-train";
+import { queryLocalRedeploymentRuntime } from "./local-redeployment-state-preservation";
 import { createLocalRedeploymentValidationPlans } from "./local-redeployment-validation";
 
 const stage = "candidate_bootstrap";
@@ -98,7 +101,7 @@ async function confirmedExit(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
 	finishedAt: number,
-	requireCommandCancellation = false,
+	cancellation?: "command" | { producerRevokedAt: number },
 ) {
 	const { workspaceId, executionId, taskId } = frozen.request;
 	const spec = createLocalRedeploymentOwnedCommandSpecification(directory, frozen);
@@ -117,7 +120,7 @@ async function confirmedExit(
 		(record) => record.idempotencyKey === `local-redeployment:${executionId}`,
 	);
 	const record = registered[0];
-	if (requireCommandCancellation) {
+	if (cancellation) {
 		if (
 			!record?.revokedAtEpochMs ||
 			record.revokedAtEpochMs < finishedAt ||
@@ -125,10 +128,27 @@ async function confirmedExit(
 			record.revokedLaunchAttemptCount !== record.launchAttemptCount
 		)
 			return false;
+		const stopped = cancellation !== "command";
+		if (
+			stopped &&
+			(!frozen.owner ||
+				record.revokedAtEpochMs > cancellation.producerRevokedAt ||
+				record.taskIncarnationCreatedAtEpochMs !== frozen.owner.taskIncarnationCreatedAtEpochMs ||
+				record.originatingConversationSessionId !== frozen.owner.conversationSessionId ||
+				record.originatingNativeSessionId !== frozen.owner.nativeSessionId ||
+				record.originatingRuntimeSessionIncarnationId !== frozen.owner.runtimeSessionIncarnationId ||
+				!isDeepStrictEqual(record.worktreeIdentity, frozen.owner.worktreeIdentity) ||
+				record.revocationFile !==
+					join(
+						taskCommandExecutionArtifactDirectory(workspaceId, record.executionId),
+						"execution-revocation.json",
+					))
+		)
+			return false;
 		z.object({
 			executionId: z.literal(record.executionId),
-			source: z.literal("explicit_command_execution_cancel"),
-			scope: z.literal("command_execution"),
+			source: z.literal(stopped ? "explicit_task_session_stop" : "explicit_command_execution_cancel"),
+			scope: z.literal(stopped ? "task_owned_command_executions" : "command_execution"),
 			revokedAtEpochMs: z.literal(record.revokedAtEpochMs),
 		}).parse(await original(record.revocationFile));
 	}
@@ -203,6 +223,7 @@ async function confirmedExit(
 		})
 		.parse(await original(join(root, `supervisor-progress-${nonce}.json`)));
 	const sequence = progress.businessDispatchSequenceNumber;
+	if (typeof cancellation === "object" && progress.status !== "cancelled") return false;
 	const proof = taskCommandExecutionOwnedProcessesExitConfirmationSchema.parse(
 		await original(join(root, `post-process-exit-cleanup-confirmation-${nonce}-dispatch-${sequence}.json`)),
 	);
@@ -488,10 +509,59 @@ export function matchesRecoveryRequest(
 	);
 }
 
+type ReadListener = () => Promise<{ processId: number; processStartTimeText: string } | null>;
+
+/** 仅 missing 的自动跟进使用。任务号可复用，必须核对原来的创建时间和迁移状态。 */
+export async function readRemovedFollowTime(
+	failed: FrozenLocalRedeploymentRequest,
+	producerRevokedAt: number,
+	firstMissingAt: number,
+	readListener: ReadListener,
+) {
+	const { workspaceId, taskId } = failed.request;
+	const before = await readListener();
+	if (!before) return null;
+	const identity = await queryLocalRedeploymentRuntime(
+		failed.request,
+		"workUnit.resolveKanbanBoardCardIdentityByBareTaskId",
+		undefined,
+		{ bareTaskId: taskId },
+	);
+	if (!isDeepStrictEqual(before, await readListener())) return null;
+	const candidates = resolveKanbanBoardCardIdentityByBareTaskIdResponseSchema
+		.parse(identity)
+		.kanbanBoardCardIdentityCandidates.filter(
+			(entry) =>
+				entry.kanbanBoardCard.workspaceId === workspaceId ||
+				entry.canonicalKanbanBoardCard?.workspaceId === workspaceId ||
+				entry.workspaceIdsUsedByTaskIncarnation?.includes(workspaceId),
+		);
+	const old = candidates[0];
+	if (
+		!failed.owner ||
+		candidates.length !== 1 ||
+		!old ||
+		old.kanbanBoardCard.workspaceId !== workspaceId ||
+		old.kanbanBoardCard.taskId !== taskId ||
+		old.kanbanBoardCard.taskIncarnationCreatedAtEpochMs !== failed.owner.taskIncarnationCreatedAtEpochMs ||
+		!isDeepStrictEqual(old.canonicalKanbanBoardCard, old.kanbanBoardCard) ||
+		!isDeepStrictEqual(old.workspaceIdsUsedByTaskIncarnation, [workspaceId]) ||
+		old.continuedOnOtherKanbanInstanceAfterPeerTaskRelease !== null ||
+		!old.permanentlyRemovedFromBoardAt ||
+		old.permanentlyRemovedFromBoardAt < producerRevokedAt ||
+		// 首次缺卡巡检在异步读看板之前取时，不能把它当成永久删除的时间上界。
+		old.permanentlyRemovedFromBoardAt > Date.now() ||
+		firstMissingAt > Date.now()
+	)
+		return null;
+	return old.permanentlyRemovedFromBoardAt;
+}
+
 async function observe(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
 	budget: LocalDeploymentTargetStageRecoveryBudget,
+	readListener: ReadListener,
 ) {
 	const { request } = frozen;
 	const prior = budget.attempts.at(-1);
@@ -622,6 +692,7 @@ async function observe(
 		return null;
 	let check: Awaited<ReturnType<typeof readFailedCheck>>;
 	let trainDigest: string | undefined;
+	let removedFollow: { removedAt: number; producerRevokedAt: number; requestId: string } | undefined;
 	if (commandDir && revocation) {
 		check = await readFailedCheck(
 			old,
@@ -642,8 +713,7 @@ async function observe(
 		if (
 			!train ||
 			train.finishedAtEpochMs < prior.reservedAtEpochMs ||
-			(revocation && revocation.revokedAtEpochMs < train.finishedAtEpochMs) ||
-			!(await confirmedExit(old, failed, train.finishedAtEpochMs, waited))
+			(revocation && revocation.revokedAtEpochMs < train.finishedAtEpochMs)
 		)
 			return null;
 		const follow = (await readDeployFollowState(request.sourceCheckoutPath))?.lastRequest;
@@ -651,15 +721,43 @@ async function observe(
 		if (
 			!marker ||
 			!follow ||
-			(waited
-				? follow.outcome !== "paused" && follow.outcome !== "started"
-				: follow.outcome !== "execution_failed") ||
 			!follow.startedAt ||
 			follow.taskId !== previous.taskId ||
 			follow.workspaceId !== previous.workspaceId ||
 			follow.target !== previous.candidateSourceCommit ||
 			follow.predecessor !== marker.deployedSourceCommit ||
 			follow.authorizationDigest !== followDigest(previous.authorization.userRequestQuote)
+		)
+			return null;
+		if (waited && follow.outcome === "missing") {
+			if (
+				!revocation ||
+				!follow.requestId ||
+				!follow.firstMissingAt ||
+				follow.firstMissingAt < follow.startedAt ||
+				follow.requestedAt > failed.owner.taskIncarnationCreatedAtEpochMs ||
+				follow.startedAt < failed.owner.taskIncarnationCreatedAtEpochMs ||
+				follow.startedAt > prior.reservedAtEpochMs ||
+				frozen.owner.nativeSessionId === failed.owner.nativeSessionId
+			)
+				return null;
+			const { board } = await loadPersistedWorkspaceStateById(previous.workspaceId);
+			if (board.columns.some((column) => column.cards.some((card) => card.id === previous.taskId))) return null;
+			const removedAt = await readRemovedFollowTime(
+				failed,
+				revocation.revokedAtEpochMs,
+				follow.firstMissingAt,
+				readListener,
+			);
+			if (!removedAt) return null;
+			removedFollow = { removedAt, producerRevokedAt: revocation.revokedAtEpochMs, requestId: follow.requestId };
+		} else if (
+			waited ? follow.outcome !== "paused" && follow.outcome !== "started" : follow.outcome !== "execution_failed"
+		) {
+			return null;
+		}
+		if (
+			!(await confirmedExit(old, failed, train.finishedAtEpochMs, removedFollow ?? (waited ? "command" : undefined)))
 		)
 			return null;
 		const index = await loadUtteranceIndex(createRecordsStorage(resolveUserIntentRecordsRootDirectory()));
@@ -669,7 +767,7 @@ async function observe(
 				matchesRecoveryRequest(
 					frozen,
 					message,
-					train.finishedAtEpochMs,
+					removedFollow?.removedAt ?? train.finishedAtEpochMs,
 					waited ? "cancelled_train_wait" : "quality",
 				),
 			)
@@ -768,6 +866,7 @@ async function observe(
 					? { failedAutomaticTrain: failed.requestSha256, trainDigest }
 					: { cancelledSourceFailure: failed.requestSha256 }),
 				attempt: prior.attemptNumber,
+				removedFollow,
 				original: originalFailure.error,
 				tree: snapshot.treeOid,
 			}),
@@ -779,8 +878,9 @@ export async function observeCancelledQualityFailure(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
 	budget: LocalDeploymentTargetStageRecoveryBudget,
+	readListener: ReadListener,
 ) {
-	const observed = await observe(directory, frozen, budget).catch(() => null);
+	const observed = await observe(directory, frozen, budget, readListener).catch(() => null);
 	if (!observed) return null;
 	return {
 		evidenceSha256: observed.evidenceSha256,
@@ -790,7 +890,7 @@ export async function observeCancelledQualityFailure(
 			const current = await readFrozenLocalRedeploymentRequest(directory);
 			if (
 				!isDeepStrictEqual(current, frozen) ||
-				!isDeepStrictEqual(await observe(directory, current, budget).catch(() => null), observed)
+				!isDeepStrictEqual(await observe(directory, current, budget, readListener).catch(() => null), observed)
 			)
 				return false;
 			return excludeCancelledAuthorizationSources(directory, current, observed.excluded);

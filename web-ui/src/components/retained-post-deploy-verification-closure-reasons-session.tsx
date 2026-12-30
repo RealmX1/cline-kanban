@@ -1,6 +1,7 @@
 import { type ComponentProps, useRef, useState } from "react";
 import { PostDeployVerificationUncheckedItemsClosureReasonDialogForm } from "@/components/post-deploy-verification/post-deploy-verification-unchecked-items-closure-reason-dialog";
 import { usePostDeployVerification } from "@/hooks/use-post-deploy-verification";
+import type { ClosureProgressTarget } from "@/hooks/use-task-closure-submission-progress";
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
 import type { RuntimePostDeployVerificationDoneEntryClosureRequest } from "@/runtime/types";
 import { findCardSelection } from "@/state/board-state";
@@ -18,6 +19,7 @@ export function RetainedPostDeployVerificationClosureReasonsSession(
 		showDeploymentNotifications: false,
 	});
 	const [submitting, setSubmitting] = useState(false);
+	const [target, setTarget] = useState<ClosureProgressTarget>();
 	const [error, setError] = useState<string | null>(null);
 	const receipts = useRef(new Map<string, BoundFloatingFormTaskClosureCompletionReceipt>());
 	const complete = async (requests: Record<string, RuntimePostDeployVerificationDoneEntryClosureRequest>) => {
@@ -44,6 +46,13 @@ export function RetainedPostDeployVerificationClosureReasonsSession(
 						throw new Error("原任务身份或所在列已变化，未提交结案。");
 				}
 				await completeTaskClosureFromBoundFloatingForm({
+					onClosureSubmission: (closureRequestId) =>
+						setTarget({
+							workspaceId: context.workspaceId,
+							taskId,
+							expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+							closureRequestId,
+						}),
 					workspaceId: context.workspaceId,
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
@@ -55,6 +64,8 @@ export function RetainedPostDeployVerificationClosureReasonsSession(
 				});
 			} catch (failure) {
 				failures.push(`${card?.title ?? taskId}：${failure instanceof Error ? failure.message : String(failure)}`);
+			} finally {
+				setTarget(undefined);
 			}
 		}
 		setSubmitting(false);
@@ -64,6 +75,7 @@ export function RetainedPostDeployVerificationClosureReasonsSession(
 	return (
 		<PostDeployVerificationUncheckedItemsClosureReasonDialogForm
 			{...props}
+			closureProgressTarget={target}
 			isSubmittingClosure={submitting}
 			submissionErrorMessage={error}
 			onConfirmClosureRequestsBySelectedTaskId={(requests) => {

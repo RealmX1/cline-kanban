@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/detail-panels/task-conversation-transcript-document-reader-panel";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogHeader } from "@/components/ui/dialog";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { useTaskConversationHistory } from "@/hooks/use-task-conversation-history";
 import type { RuntimeTaskChatMessage } from "@/runtime/types";
 import { useBooleanLocalStorageValue, useJsonLocalStorageValue } from "@/utils/react-use";
@@ -51,6 +52,7 @@ export function findQuestionMessage(
 }
 
 function Reader({ item }: { item: DetailItem }) {
+	const active = usePageActive();
 	const scope = {
 		workspaceId: item.owner ? `${item.owner}~${item.workspaceId}` : item.workspaceId,
 		workspaceTaskId: item.taskId!,
@@ -71,7 +73,14 @@ function Reader({ item }: { item: DetailItem }) {
 	const question = !!item.question || !!item.orderedQuestions.length;
 	const match = position?.message ?? (page && question ? findQuestionMessage(item, page.messages) : undefined);
 	useEffect(() => {
-		if (position || isLoading || isRefreshing || !page?.messages.length || page.availability === "unavailable")
+		if (
+			!active ||
+			position ||
+			isLoading ||
+			isRefreshing ||
+			!page?.messages.length ||
+			page.availability === "unavailable"
+		)
 			return;
 		// 手动翻页不重新抢走阅读位置。初次查找至多再取两页。
 		if (
@@ -97,7 +106,7 @@ function Reader({ item }: { item: DetailItem }) {
 			} else setPosition({ filtered: !!match });
 		});
 		return () => cancelAnimationFrame(frame);
-	}, [position, isLoading, isRefreshing, page, match, question, loadOlder, error, cacheFallbackMode]);
+	}, [active, position, isLoading, isRefreshing, page, match, question, loadOlder, error, cacheFallbackMode]);
 	const missing = page?.availability === "unavailable" && !page.notice;
 	return (
 		<>
@@ -116,6 +125,7 @@ function Reader({ item }: { item: DetailItem }) {
 			<TaskConversationTranscriptDocumentReaderPanel
 				{...scope}
 				externalHistory={history}
+				isVisible={active}
 				embeddedMode
 				manualSpeechOnly
 				reserveCorner

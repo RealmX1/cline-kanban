@@ -37,6 +37,7 @@ export class RuntimeStateStreamVersionedReceiver {
 		private readonly reportError: (message: string, isRecoveringInitialSnapshot?: boolean) => void,
 		private readonly reportInitialSnapshotRecoveryExhausted?: () => void,
 		interruptedInitialSnapshotAttempts = 0,
+		private readonly onVersionConfirmed?: () => void,
 	) {
 		this.recoveryAttemptCount = interruptedInitialSnapshotAttempts;
 		if (interruptedInitialSnapshotAttempts > 0) this.recoverySourceFingerprint = INITIAL_SNAPSHOT_MISSING;
@@ -46,8 +47,21 @@ export class RuntimeStateStreamVersionedReceiver {
 		return this.hasReceivedInitialSnapshot ? 0 : this.recoveryAttemptCount;
 	}
 
-	private get hasReceivedInitialSnapshot(): boolean {
+	get hasReceivedInitialSnapshot(): boolean {
 		return this.baseline !== null || this.hasReceivedLegacySnapshot;
+	}
+
+	// 同一轮内的 online / visibilitychange 不追加预算，也不打断尚在等待的第三次请求。
+	resumeExhaustedRecovery(): boolean {
+		if (
+			!this.recoverySourceFingerprint ||
+			this.recoveryPending ||
+			this.recoveryAttemptCount < MAX_SNAPSHOT_RECOVERY_ATTEMPTS
+		)
+			return false;
+		this.recoveryAttemptCount = 0;
+		this.recover(this.recoverySourceFingerprint);
+		return true;
 	}
 
 	get hasVersionedBaseline(): boolean {
@@ -187,6 +201,7 @@ export class RuntimeStateStreamVersionedReceiver {
 				message.workspaceId !== this.baseline?.currentProjectId
 			)
 				this.recover(fingerprint);
+			else if (!this.recoverySourceFingerprint) this.onVersionConfirmed?.();
 			return null;
 		}
 		if (!this.hasReceivedInitialSnapshot && message.type === "projects_updated") return null;

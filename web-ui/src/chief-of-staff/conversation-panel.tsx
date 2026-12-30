@@ -15,6 +15,7 @@ import {
 	X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { RuntimeTaskChatMessage } from "@/runtime/types";
 import { VoiceInput } from "@/voice/input";
 import { useAnswerPlayback } from "@/voice/playback";
@@ -474,9 +475,15 @@ function CardDialog({
 		rejected: "",
 		acceptance: "",
 	};
+	const pageActive = usePageActive();
 	useEffect(() => {
-		dialog.current?.showModal();
-	}, []);
+		const element = dialog.current;
+		if (!pageActive || !element) return;
+		element.showModal();
+		return () => {
+			if (element.open) element.close();
+		};
+	}, [pageActive]);
 	return (
 		<dialog
 			ref={dialog}
@@ -750,6 +757,7 @@ export function ConversationPanel({
 	subject,
 	restoreInputId,
 }: ReferenceProps & { embedded?: ConversationTransport } = {}) {
+	const pageActive = usePageActive();
 	const owner = peer?.id;
 	const keys = useMemo(
 		() =>
@@ -985,7 +993,7 @@ export function ConversationPanel({
 				setStartFailed(false);
 				return;
 			}
-			if (starting) return;
+			if (!pageActive || starting) return;
 			if (owner) setProblem((previous) => (previous?.reason === "busy" ? undefined : previous));
 			let timer: number | undefined;
 			let retry = 600;
@@ -1086,7 +1094,7 @@ export function ConversationPanel({
 			if (events.readyState === EventSource.CLOSED) setExpired(true);
 		};
 		return () => events.close();
-	}, [refresh, embedded, trialMode, collapsed, starting, owner, remoteFailure]);
+	}, [pageActive, refresh, embedded, trialMode, collapsed, starting, owner, remoteFailure]);
 	const current = state?.messages.at(-1);
 	const busy = !current?.program && (current?.inputStatus === "received" || current?.inputStatus === "running");
 	const latest = Array.from(answers.keys()).at(-1);

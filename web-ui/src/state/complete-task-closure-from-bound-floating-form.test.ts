@@ -109,3 +109,21 @@ it("服务端以 PDV 门禁明确拒绝移列时，复位 moveSubmissionAttempte
 	expect(input.receipt.moveCompleted).toBe(false);
 	expect(input.receipt.moveSubmissionAttempted).toBe(false);
 });
+
+it("无说明入口保留同一次请求身份，后置填写的结案请求优先并在重试时复用", async () => {
+	const input = { ...scenario(), onClosureSubmission: vi.fn() };
+	const comment = { taskCommentEntryId: "comment", commentText: "交付", closure: { closureRequestId: "chosen" } };
+	move.mockImplementationOnce(async ({ onClosureSubmission }) => {
+		onClosureSubmission("chosen", comment);
+		throw new Error("响应丢失");
+	});
+	await expect(completeTaskClosureFromBoundFloatingForm(input)).rejects.toThrow("响应丢失");
+	expect(input.onClosureSubmission).toHaveBeenCalledWith("chosen");
+	const id = move.mock.calls[0]?.[0].fallbackClosureRequestId;
+	expect(id).toMatch(/^[0-9a-f-]{36}$/);
+	await completeTaskClosureFromBoundFloatingForm(input);
+	expect(move.mock.calls[1]?.[0]).toMatchObject({
+		taskCommentToAppendWhenMovingIntoDone: comment,
+		fallbackClosureRequestId: id,
+	});
+});

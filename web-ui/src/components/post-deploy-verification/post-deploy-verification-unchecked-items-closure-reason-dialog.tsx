@@ -37,6 +37,10 @@ import {
 	FORM_PRIMARY_ACTION_SUBMIT_SHORTCUT_BUTTON_PROPS,
 	useFormPrimaryActionSubmitKeyboardShortcut,
 } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
+import {
+	type ClosureProgressTarget,
+	useTaskClosureSubmissionProgress,
+} from "@/hooks/use-task-closure-submission-progress";
 import type {
 	RuntimePostDeployVerificationDoneEntryClosureRequest,
 	RuntimePostDeployVerificationUncheckedChecklistItemClosureReasonCode,
@@ -60,6 +64,7 @@ export interface PostDeployVerificationUncheckedItemsClosureReasonDialogProps {
 		board: BoardData;
 		taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
 	};
+	closureProgressTarget?: ClosureProgressTarget;
 	submissionErrorMessage?: string | null;
 	// 当客户端因旧对端不支持而无法读取 PDV 状态时展示，避免误报「已全勾 / 将按通过结案」。
 	verificationStateUnavailableNotice?: string | null;
@@ -322,6 +327,7 @@ function ClosureDialogNoticeBox({
 }
 
 export function PostDeployVerificationUncheckedItemsClosureReasonDialogForm({
+	closureProgressTarget,
 	submissionErrorMessage,
 	verificationStateUnavailableNotice,
 	dialogTitle,
@@ -366,6 +372,7 @@ export function PostDeployVerificationUncheckedItemsClosureReasonDialogForm({
 	const areAllTaskEntriesSelected = selectedTaskEntries.length === taskEntries.length;
 
 	const submissionProgress = useFloatingFormSubmissionProgress();
+	const closureProgress = useTaskClosureSubmissionProgress(submissionProgress.progress, closureProgressTarget);
 	const wasSubmittingRef = useRef(false);
 	useEffect(() => {
 		if (!open) {
@@ -427,7 +434,7 @@ export function PostDeployVerificationUncheckedItemsClosureReasonDialogForm({
 			onKeyDown={handlePrimaryActionKeyDown}
 			open={open}
 			collapseControlLabel={dialogTitle}
-			submissionProgress={submissionProgress.progress}
+			submissionProgress={closureProgress}
 			onOpenChange={(open) => {
 				// 提交进行中忽略关闭，避免半途中断逐个移列。
 				if (!open && !isSubmittingClosure) {

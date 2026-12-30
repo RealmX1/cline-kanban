@@ -1,7 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { buildDetailTaskUrl, parseDetailTaskIdFromSearch, parseProjectIdFromPathname } from "@/hooks/app-utils";
+import { isCockpitLocation, useCanWriteBoardLocation } from "@/hooks/use-page-activity";
 import { findCardSelection } from "@/state/board-state";
 import type { BoardData } from "@/types";
 import { useWindowEvent } from "@/utils/react-use";
@@ -33,6 +33,7 @@ export function useDetailTaskNavigation({
 	isCurrentProjectBoardSettled,
 	onDetailClosed,
 }: UseDetailTaskNavigationInput): UseDetailTaskNavigationResult {
+	const canWriteLocation = useCanWriteBoardLocation();
 	const [pendingTaskLink, setPendingTaskLink] = useState(readTaskLinkFromLocation);
 	const [confirmedTaskId, setSelectedTaskIdState] = useState<string | null>(null);
 	const setSelectedTaskId: Dispatch<SetStateAction<string | null>> = useCallback((nextTaskId) => {
@@ -46,11 +47,31 @@ export function useDetailTaskNavigation({
 		currentProjectId !== null &&
 		(pendingTaskLink?.projectId === null || pendingTaskLink?.projectId === currentProjectId);
 	const candidateTaskId = pendingTaskLink ? (canResolveTaskLink ? pendingTaskLink.taskId : null) : confirmedTaskId;
-	const selectedCard = useMemo(
+	const candidateCard = useMemo(
 		() => (candidateTaskId ? findCardSelection(board, candidateTaskId) : null),
 		[board, candidateTaskId],
 	);
-	const selectedTaskId = pendingTaskLink ? (selectedCard?.card.id ?? null) : confirmedTaskId;
+	// 断线期间旧卡可能被删除并复用短 ID。旧详情和终端不能沿用到另一张卡，即便两次快照之间从未看到空档。
+	const selectedIdentityRef = useRef<{ projectId: string | null; id: string; createdAt: number } | null>(null);
+	const previous = selectedIdentityRef.current;
+	const identityChanged =
+		!pendingTaskLink &&
+		previous !== null &&
+		previous.id === candidateTaskId &&
+		(previous.projectId !== currentProjectId ||
+			(candidateCard !== null && previous.createdAt !== candidateCard.card.createdAt));
+	const selectedCard = identityChanged ? null : candidateCard;
+	const selectedTaskId = pendingTaskLink || identityChanged ? (selectedCard?.card.id ?? null) : confirmedTaskId;
+
+	useEffect(() => {
+		if (selectedCard) {
+			selectedIdentityRef.current = {
+				projectId: currentProjectId,
+				id: selectedCard.card.id,
+				createdAt: selectedCard.card.createdAt,
+			};
+		} else if (!selectedTaskId) selectedIdentityRef.current = null;
+	}, [currentProjectId, selectedCard, selectedTaskId]);
 
 	useEffect(() => {
 		onDetailClosedRef.current = onDetailClosed;
@@ -75,6 +96,11 @@ export function useDetailTaskNavigation({
 	}, [currentProjectId]);
 
 	useEffect(() => {
+		// 已确认身份不同，不必等元数据落定。立即清除旧选择，让同号新卡可以再次主动打开。
+		if (identityChanged) {
+			if (previous?.projectId === currentProjectId) closeDetail();
+			return;
+		}
 		if (!isCurrentProjectBoardSettled) return;
 		if (pendingTaskLink) {
 			setPendingTaskLink(null);
@@ -86,14 +112,16 @@ export function useDetailTaskNavigation({
 		board,
 		closeDetail,
 		currentProjectId,
+		identityChanged,
 		isCurrentProjectBoardSettled,
 		pendingTaskLink,
+		previous?.projectId,
 		selectedCard,
 		selectedTaskId,
 	]);
 
 	useEffect(() => {
-		if (typeof window === "undefined" || pendingTaskLink) {
+		if (!canWriteLocation() || pendingTaskLink) {
 			return;
 		}
 		const currentUrl = new URL(window.location.href);
@@ -112,10 +140,24 @@ export function useDetailTaskNavigation({
 			return;
 		}
 		window.history.replaceState(window.history.state, "", nextUrl);
-	}, [pendingTaskLink, selectedTaskId]);
+	}, [canWriteLocation, pendingTaskLink, selectedTaskId]);
 
+	const selection = useRef({ currentProjectId, selectedTaskId, pendingTaskLink });
+	useLayoutEffect(() => {
+		selection.current = { currentProjectId, selectedTaskId, pendingTaskLink };
+	}, [currentProjectId, selectedTaskId, pendingTaskLink]);
 	const handleTaskDetailPopState = useCallback(() => {
-		setPendingTaskLink(readTaskLinkFromLocation());
+		if (isCockpitLocation()) return;
+		const target = readTaskLinkFromLocation();
+		// 返回原卡无需重开，跨多条历史跳回其他卡时则以实际地址为准。
+		const { currentProjectId, selectedTaskId, pendingTaskLink } = selection.current;
+		if (
+			!pendingTaskLink &&
+			(target?.taskId ?? null) === selectedTaskId &&
+			(!target || target.projectId === currentProjectId)
+		)
+			return;
+		setPendingTaskLink(target);
 		setSelectedTaskIdState(null);
 		onDetailClosedRef.current?.();
 	}, []);

@@ -2963,7 +2963,12 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		if (activeStage === "candidate_bootstrap" && targetBudget) {
 			const train = await observeReverifiedTrain(directory, frozen, targetBudget).catch(() => null);
 			if (train) return train;
-			const repaired = await observeCancelledQualityFailure(directory, frozen, targetBudget);
+			const repaired = await observeCancelledQualityFailure(directory, frozen, targetBudget, async () => {
+				const baseline = await observeLocalRedeploymentRuntimeBaseline(frozen);
+				if (baseline.state !== "verified_online") return null;
+				const listener = await readSingleDeploymentRuntimeListener(frozen.request.runtimeIdentity.runtimePort);
+				return listener === baseline.runtimeBefore.processId ? baseline.runtimeBefore : null;
+			});
 			if (repaired) return repaired;
 		}
 		if (activeStage === "candidate_preparation" && targetBudget) {

@@ -15,6 +15,7 @@ import { DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NonModalFormDialog as Dialog } from "@/components/ui/non-modal-form-dialog";
 import { type UsePostDeployVerificationResult, usePostDeployVerification } from "@/hooks/use-post-deploy-verification";
 import { usePostDeployVerificationReviewBeforeMoveIntoDone } from "@/hooks/use-post-deploy-verification-review-before-move-into-done";
+import { useTaskClosureSubmissionProgress } from "@/hooks/use-task-closure-submission-progress";
 import type {
 	RuntimePostDeployVerificationChecklistItem,
 	RuntimePostDeployVerificationDoneEntryClosureRequest,
@@ -44,6 +45,7 @@ export interface PostDeployVerificationReviewBeforeMoveIntoDoneDialogProps {
 	refreshAndReadBoardBeforeCompletion?: () => Promise<BoardData>;
 	verification: UsePostDeployVerificationResult;
 	realTaskCardRenderingInputs: RealTaskCardRenderingInputsForPostDeployVerificationPanelEntries | null;
+	submittedClosureId?: string;
 	isSubmittingClosure: boolean;
 	isRequestingTaskComment?: boolean;
 	submissionErrorMessage?: string | null;
@@ -121,6 +123,14 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 			? REMOTE_PEER_POST_DEPLOY_VERIFICATION_GATE_REQUIRES_UPGRADE_OR_OWNING_DEVICE_MESSAGE
 			: rawVerificationLoadError;
 	const submissionProgress = useFloatingFormSubmissionProgress();
+	const closureRequestId =
+		props.submittedClosureId ?? props.taskCommentToAppendWhenMovingIntoDone?.closure?.closureRequestId;
+	const createdAt = findCardSelection(board, taskId)?.card.createdAt;
+	const closureProgressTarget =
+		props.isSubmittingClosure && closureRequestId && createdAt !== undefined
+			? { workspaceId, taskId, expectedTaskIncarnationCreatedAtEpochMs: createdAt, closureRequestId }
+			: undefined;
+	const closureProgress = useTaskClosureSubmissionProgress(submissionProgress.progress, closureProgressTarget);
 	const wasClosureSubmittingRef = useRef(false);
 	useEffect(() => {
 		const isOpen = review.phase === "verification" && guidedManualItem === null;
@@ -206,7 +216,7 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 			<Dialog
 				open={review.phase === "verification" && guidedManualItem === null}
 				collapseControlLabel="结案前核对"
-				submissionProgress={submissionProgress.progress}
+				submissionProgress={closureProgress}
 				onOpenChange={(open) => {
 					if (!open && !isBusy) onCancel();
 				}}
@@ -324,6 +334,7 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 				<PostDeployVerificationUncheckedItemsClosureReasonDialog
 					open={review.phase === "closure_reasons"}
 					dialogTitle="带原因结案"
+					closureProgressTarget={closureProgressTarget}
 					submissionErrorMessage={props.submissionErrorMessage}
 					taskEntries={review.taskEntries}
 					taskEntrySelectionMode="single_task_entry_always_included"
