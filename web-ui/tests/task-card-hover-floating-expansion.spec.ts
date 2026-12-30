@@ -53,6 +53,7 @@ async function mountHoverExpansionHarness(
 	includesCompleteReviewCardActions = false,
 	taskIdsKeptExpandedInList: readonly string[] = [],
 	withInterruption = false,
+	otherProject = "",
 ) {
 	const pageErrors: string[] = [];
 	page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -73,6 +74,10 @@ async function mountHoverExpansionHarness(
 										taskCard: {
 											id: input.taskId,
 											title: "悬浮任务 0",
+											prompt: "测试任务",
+											baseRef: "main",
+											startInPlanMode: false,
+											updatedAt: input.expectedTaskIncarnationCreatedAtEpochMs,
 											createdAt: input.expectedTaskIncarnationCreatedAtEpochMs,
 											taskCommentEntries: [],
 										},
@@ -137,7 +142,7 @@ async function mountHoverExpansionHarness(
 		}),
 	);
 	await page.goto(
-		`/isolated-task-card-hover?host=${host}${includesGroupSpacingFixtures ? "&groupSpacing=1" : ""}${includesCompleteReviewCardActions ? "&completeReviewCardActions=1" : ""}${taskIdsKeptExpandedInList.length > 0 ? `&keptExpanded=${taskIdsKeptExpandedInList.join(",")}` : ""}${withInterruption ? "&interruption=1" : ""}`,
+		`/isolated-task-card-hover?host=${host}${otherProject ? `&otherProject=${otherProject}` : ""}${includesGroupSpacingFixtures ? "&groupSpacing=1" : ""}${includesCompleteReviewCardActions ? "&completeReviewCardActions=1" : ""}${taskIdsKeptExpandedInList.length > 0 ? `&keptExpanded=${taskIdsKeptExpandedInList.join(",")}` : ""}${withInterruption ? "&interruption=1" : ""}`,
 	);
 	await page.addScriptTag({
 		type: "module",
@@ -1022,3 +1027,48 @@ test.describe("触屏长按", () => {
 		expect(pageErrors).toEqual([]);
 	});
 });
+
+for (const workspace of ["project-a", "wsaaaaaaaaaa~project-a"]) {
+	test(`Focus View 跨项目首读期间标题更新，首个响应即展示悬停操作 ${workspace}`, async ({ page }) => {
+		const { rows, pageErrors } = await mountHoverExpansionHarness(
+			page,
+			"focus",
+			0,
+			false,
+			false,
+			[],
+			false,
+			workspace,
+		);
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const reads: string[] = [];
+		await page.route("**/api/trpc/taskCardAction.readTaskCardWithBoardColumn**", async (route) => {
+			reads.push(route.request().headers()["x-kanban-workspace-id"] ?? "");
+			await gate;
+			await route.fallback();
+		});
+		const row = rows.first();
+		await hoverRow(page, row);
+		await expect(row.getByText("Loading task…")).toBeVisible();
+		await page
+			.getByRole("button", { name: "模拟卡片内容增长" })
+			.evaluate((button) => (button as HTMLButtonElement).click());
+		await expect(row).toContainText("已更新");
+		expect(reads).toEqual([workspace]);
+		release();
+		await expect(row.getByText("Loading task…")).toHaveCount(0);
+		const toolbar = await taskCardActionToolbar(row);
+		await expect(toolbar.getByRole("button", { name: "View original prompt", exact: true })).toBeVisible();
+		await expect(toolbar.getByRole("button", { name: "Move task to validation", exact: true })).toBeVisible();
+		await toolbar.getByRole("button", { name: "Keep expanded in list", exact: true }).click();
+		await expect(row).toHaveAttribute(expansionStateAttribute, "kept_expanded_in_list");
+		await (await taskCardActionToolbar(row))
+			.getByRole("button", { name: "Collapse to compact row", exact: true })
+			.click();
+		await expect(row).toHaveAttribute(expansionStateAttribute, "compact_row");
+		expect(pageErrors).toEqual([]);
+	});
+}

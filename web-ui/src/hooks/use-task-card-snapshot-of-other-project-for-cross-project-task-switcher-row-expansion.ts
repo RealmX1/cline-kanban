@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
 import type { RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries } from "@/runtime/types";
@@ -8,15 +8,15 @@ export type OtherProjectTaskCardSnapshotLoadState =
 	| {
 			otherProjectTaskCardSnapshotLoadStatus: "loaded";
 			taskCardSnapshot: RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries;
-			/** 本份快照是否为当前 `entryRefreshKey` 已最新读回；缓存旧副本或重读失败留存时为 `false`。 */
-			isCurrentForEntryRefreshKey: boolean;
+			/** 发起读取时的条目，跨挂载缓存不标记为最新。 */
+			loadedForEntryRefreshKey: string | undefined;
+			refreshFailure?: string;
 	  }
 	| { otherProjectTaskCardSnapshotLoadStatus: "task_card_not_found" }
 	| { otherProjectTaskCardSnapshotLoadStatus: "failed"; failureMessage: string };
 
-// 条目随 projects_updated 广播变化（agent 在跑时几秒一次）后重读的去抖间隔：只有展开的行会读，量很小。
-// EXPERIMENT_NODE: 展开行跟随条目变化重读的去抖间隔（500ms）是否需要按「agent 回合中」放宽
-const OTHER_PROJECT_TASK_CARD_SNAPSHOT_REFRESH_DEBOUNCE_MS = 500;
+// 一轮读取完成后合并后续更新，不延迟首次加载。
+const OTHER_PROJECT_TASK_CARD_SNAPSHOT_REFRESH_INTERVAL_MS = 500;
 
 // hover 浮层每次挂载都会取一次：记住每张卡上一次读到的快照，再 hover 同一行时先显示它、再在后台刷新。
 // 只是显示用的近似值，上限内按插入顺序淘汰。
@@ -25,10 +25,6 @@ const lastLoadedOtherProjectTaskCardSnapshotByWorkspaceAndTaskId = new Map<
 	string,
 	RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries
 >();
-
-function buildOtherProjectTaskCardSnapshotCacheKey(workspaceId: string, taskId: string): string {
-	return `${workspaceId}\u0000${taskId}`;
-}
 
 function rememberLastLoadedOtherProjectTaskCardSnapshot(
 	cacheKey: string,
@@ -49,99 +45,172 @@ function rememberLastLoadedOtherProjectTaskCardSnapshot(
 
 /** 测试用：清空跨挂载的快照记忆。 */
 export function resetLastLoadedOtherProjectTaskCardSnapshotCache(): void {
+	for (const reader of expandedCards.values()) reader.dispose();
 	lastLoadedOtherProjectTaskCardSnapshotByWorkspaceAndTaskId.clear();
 }
 
-/**
- * All projects 面板里**其他项目**的行展开成完整卡片时的取数：别的项目的 board 不在浏览器内存里，按需调
- * `taskCardAction.readTaskCardWithBoardColumn`（只读）。条目变了（`entryRefreshKey`）就去抖重读；重读期间与重读
- * 失败时保留上一份快照，展开的卡不会闪成加载态。当前项目的行不走这里，直接读浏览器里的 board（带 overlay）。
- */
+type SnapshotListener = (state: OtherProjectTaskCardSnapshotLoadState) => void;
+
+// Pinned、焦点副本和普通行可能同时挂载。只在最后一个使用者离开时取消请求。
+const expandedCards = new Map<string, ReturnType<typeof createExpandedCardReader>>();
+
+function createExpandedCardReader(cacheKey: string, workspaceId: string, taskId: string, createdAt: number) {
+	const listeners = new Set<SnapshotListener>();
+	let activeRequest: AbortController | undefined;
+	let deadline: number | undefined;
+	let invalidIdentity = false;
+	let failed = false;
+	let retried = false;
+	let refreshKey: string | undefined;
+
+	let timer: number | undefined;
+	let state = cachedSnapshot(cacheKey);
+
+	function publish(next: OtherProjectTaskCardSnapshotLoadState) {
+		state = next;
+		for (const listener of listeners) listener(next);
+	}
+
+	// 更新再频繁也不推迟已安排的读取。期间的变化只要求完成后再读一次。
+	function scheduleRefresh(delay = OTHER_PROJECT_TASK_CARD_SNAPSHOT_REFRESH_INTERVAL_MS) {
+		if (invalidIdentity || activeRequest || timer !== undefined) return;
+		timer = window.setTimeout(read, delay);
+	}
+
+	function retryFailedRead() {
+		if (!failed || activeRequest) return;
+		window.clearTimeout(timer);
+		void read();
+	}
+
+	function discardSnapshot(permanent: boolean) {
+		invalidIdentity = permanent;
+		lastLoadedOtherProjectTaskCardSnapshotByWorkspaceAndTaskId.delete(cacheKey);
+		publish({ otherProjectTaskCardSnapshotLoadStatus: "task_card_not_found" });
+	}
+
+	async function read() {
+		timer = undefined;
+		const controller = new AbortController();
+		activeRequest = controller;
+		const requestedKey = refreshKey;
+		try {
+			const response = await Promise.race([
+				readTaskCardWithBoardColumnInWorkspace(workspaceId, taskId, createdAt, controller.signal),
+				new Promise<never>((_, reject) => {
+					// 给运行时的跨实例只读转发（20 秒）留出返回错误的时间。
+					deadline = window.setTimeout(() => {
+						reject(new Error("等待任务卡片超时。"));
+						controller.abort();
+					}, 25_000);
+				}),
+			]);
+			if (activeRequest !== controller) return;
+			failed = false;
+			retried = false;
+			if (response.taskCardLookupOutcome !== "task_card_found_on_workspace_board") return discardSnapshot(false);
+			if (response.taskCardSnapshot.taskCard.createdAt !== createdAt) return discardSnapshot(true);
+			rememberLastLoadedOtherProjectTaskCardSnapshot(cacheKey, response.taskCardSnapshot);
+			publish({
+				otherProjectTaskCardSnapshotLoadStatus: "loaded",
+				taskCardSnapshot: response.taskCardSnapshot,
+				loadedForEntryRefreshKey: requestedKey,
+			});
+		} catch (error) {
+			if (activeRequest !== controller) return;
+			// 查询携带创建时间。服务端明确拒绝旧身份时，不得把上次的卡片当作断线缓存。
+			const data = error && typeof error === "object" && "data" in error ? error.data : null;
+			if (data && typeof data === "object" && "code" in data && data.code === "CONFLICT") {
+				failed = false;
+				return discardSnapshot(true);
+			}
+			failed = true;
+			const failureMessage = error instanceof Error ? error.message : String(error);
+			publish(
+				state.otherProjectTaskCardSnapshotLoadStatus === "loaded"
+					? { ...state, refreshFailure: failureMessage }
+					: { otherProjectTaskCardSnapshotLoadStatus: "failed", failureMessage },
+			);
+		} finally {
+			window.clearTimeout(deadline);
+			if (activeRequest === controller) {
+				activeRequest = undefined;
+				if (requestedKey !== refreshKey) scheduleRefresh();
+				// 静止任务断线后只自动重试一次；以后等联网、新副本或广播，避免轮询。
+				else if (failed && !retried) {
+					retried = true;
+					scheduleRefresh(3000);
+				}
+			}
+		}
+	}
+
+	function dispose() {
+		window.removeEventListener("online", retryFailedRead);
+		window.clearTimeout(timer);
+		window.clearTimeout(deadline);
+		const request = activeRequest;
+		activeRequest = undefined;
+		request?.abort();
+		expandedCards.delete(cacheKey);
+	}
+	window.addEventListener("online", retryFailedRead);
+	return {
+		dispose,
+		subscribe(listener: SnapshotListener) {
+			listeners.add(listener);
+			listener(state);
+			retryFailedRead();
+			return () => {
+				listeners.delete(listener);
+				if (listeners.size > 0) return;
+				dispose();
+			};
+		},
+		refresh(key: string) {
+			if (refreshKey === key) return;
+			const firstRead = refreshKey === undefined;
+			refreshKey = key;
+
+			if (firstRead) void read();
+			else scheduleRefresh();
+		},
+	};
+}
+
+function cachedSnapshot(cacheKey: string): OtherProjectTaskCardSnapshotLoadState {
+	const taskCardSnapshot = lastLoadedOtherProjectTaskCardSnapshotByWorkspaceAndTaskId.get(cacheKey);
+	return taskCardSnapshot
+		? { otherProjectTaskCardSnapshotLoadStatus: "loaded", taskCardSnapshot, loadedForEntryRefreshKey: undefined }
+		: { otherProjectTaskCardSnapshotLoadStatus: "loading" };
+}
+
 export function useTaskCardSnapshotOfOtherProjectForCrossProjectTaskSwitcherRowExpansion({
 	workspaceId,
 	taskId,
-	isRowExpanded,
+	createdAt,
 	entryRefreshKey,
 }: {
 	workspaceId: string;
 	taskId: string;
-	isRowExpanded: boolean;
+	createdAt: number;
 	entryRefreshKey: string;
 }): OtherProjectTaskCardSnapshotLoadState {
-	const cacheKey = buildOtherProjectTaskCardSnapshotCacheKey(workspaceId, taskId);
-	const [loadState, setLoadState] = useState<OtherProjectTaskCardSnapshotLoadState>(() => {
-		const lastLoadedTaskCardSnapshot = lastLoadedOtherProjectTaskCardSnapshotByWorkspaceAndTaskId.get(cacheKey);
-		return lastLoadedTaskCardSnapshot
-			? {
-					otherProjectTaskCardSnapshotLoadStatus: "loaded",
-					taskCardSnapshot: lastLoadedTaskCardSnapshot,
-					isCurrentForEntryRefreshKey: false,
-				}
-			: { otherProjectTaskCardSnapshotLoadStatus: "loading" };
-	});
-	const hasLoadedOnceRef = useRef(false);
+	const cacheKey = JSON.stringify([workspaceId, taskId, createdAt]);
+	const [result, setResult] = useState(() => ({ cacheKey, state: cachedSnapshot(cacheKey) }));
 
 	useEffect(() => {
-		if (!isRowExpanded) {
-			return;
+		let reader = expandedCards.get(cacheKey);
+		if (!reader) {
+			reader = createExpandedCardReader(cacheKey, workspaceId, taskId, createdAt);
+			expandedCards.set(cacheKey, reader);
 		}
-		// entryRefreshKey 变化时，先将现有快照标为待刷新（不闪成 loading），避免旧快照盖过新广播。
-		void entryRefreshKey;
-		setLoadState((previousLoadState) =>
-			previousLoadState.otherProjectTaskCardSnapshotLoadStatus === "loaded" &&
-			previousLoadState.isCurrentForEntryRefreshKey
-				? { ...previousLoadState, isCurrentForEntryRefreshKey: false }
-				: previousLoadState,
-		);
-		let isSuperseded = false;
-		const readTaskCardSnapshot = (): void => {
-			readTaskCardWithBoardColumnInWorkspace(workspaceId, taskId).then(
-				(response) => {
-					if (isSuperseded) {
-						return;
-					}
-					hasLoadedOnceRef.current = true;
-					const snapshotCacheKey = buildOtherProjectTaskCardSnapshotCacheKey(workspaceId, taskId);
-					if (response.taskCardLookupOutcome === "task_card_found_on_workspace_board") {
-						rememberLastLoadedOtherProjectTaskCardSnapshot(snapshotCacheKey, response.taskCardSnapshot);
-						setLoadState({
-							otherProjectTaskCardSnapshotLoadStatus: "loaded",
-							taskCardSnapshot: response.taskCardSnapshot,
-							isCurrentForEntryRefreshKey: true,
-						});
-						return;
-					}
-					lastLoadedOtherProjectTaskCardSnapshotByWorkspaceAndTaskId.delete(snapshotCacheKey);
-					setLoadState({ otherProjectTaskCardSnapshotLoadStatus: "task_card_not_found" });
-				},
-				(error: unknown) => {
-					if (isSuperseded) {
-						return;
-					}
-					setLoadState((previousLoadState) =>
-						previousLoadState.otherProjectTaskCardSnapshotLoadStatus === "loaded"
-							? previousLoadState
-							: {
-									otherProjectTaskCardSnapshotLoadStatus: "failed",
-									failureMessage: error instanceof Error ? error.message : String(error),
-								},
-					);
-				},
-			);
-		};
-		// 首次挂载立刻读（有上次的快照也读：先显示它，读回来再替换）；之后条目变化去抖重读。
-		if (!hasLoadedOnceRef.current) {
-			readTaskCardSnapshot();
-			return () => {
-				isSuperseded = true;
-			};
-		}
-		const timeoutId = window.setTimeout(readTaskCardSnapshot, OTHER_PROJECT_TASK_CARD_SNAPSHOT_REFRESH_DEBOUNCE_MS);
-		return () => {
-			isSuperseded = true;
-			window.clearTimeout(timeoutId);
-		};
-	}, [entryRefreshKey, isRowExpanded, taskId, workspaceId]);
+		return reader.subscribe((state) => setResult({ cacheKey, state }));
+	}, [cacheKey, workspaceId, taskId, createdAt]);
 
-	return loadState;
+	useEffect(() => {
+		expandedCards.get(cacheKey)?.refresh(entryRefreshKey);
+	}, [cacheKey, entryRefreshKey]);
+
+	return result.cacheKey === cacheKey ? result.state : cachedSnapshot(cacheKey);
 }

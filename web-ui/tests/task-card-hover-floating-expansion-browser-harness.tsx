@@ -89,8 +89,17 @@ function Harness() {
 			...completeReviewCardActionHandlers,
 		},
 	};
+	const otherProject = query.get("otherProject");
 	const host = {
-		projects, notificationLogByWorkspaceId: {}, currentProjectId: "project-a",
+		projects: otherProject ? projects.map(project => ({
+			...project, id: otherProject,
+			owningPeerKanbanInstance: otherProject.includes("~") ? {
+				persistentKanbanInstanceId: "wsaaaaaaaaaa", displayName: "WS-A", reachabilityStatus: "reachable" as const,
+				grantedPermissionLevel: "operate" as const, lastSuccessfulReadAtEpochMs: now,
+			} : undefined,
+			crossProjectTaskSwitcherEntries: entries.map(entry => ({ ...entry, title: entry.title + (fullCardTitleSuffix ? " 已更新" : "") })),
+		})) : projects,
+		notificationLogByWorkspaceId: {}, currentProjectId: otherProject ? "project-b" : "project-a",
 		focusedTaskInProject: null,
 		onOpenTaskInProject: (_workspaceId: string, taskId: string) => setActionResult(`open:${taskId}`),
 		onRequestPinCurrentProjectTaskToTaskPinboard: () => {},
