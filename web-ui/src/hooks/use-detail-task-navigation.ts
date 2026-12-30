@@ -47,11 +47,31 @@ export function useDetailTaskNavigation({
 		currentProjectId !== null &&
 		(pendingTaskLink?.projectId === null || pendingTaskLink?.projectId === currentProjectId);
 	const candidateTaskId = pendingTaskLink ? (canResolveTaskLink ? pendingTaskLink.taskId : null) : confirmedTaskId;
-	const selectedCard = useMemo(
+	const candidateCard = useMemo(
 		() => (candidateTaskId ? findCardSelection(board, candidateTaskId) : null),
 		[board, candidateTaskId],
 	);
-	const selectedTaskId = pendingTaskLink ? (selectedCard?.card.id ?? null) : confirmedTaskId;
+	// 断线期间旧卡可能被删除并复用短 ID。旧详情和终端不能沿用到另一张卡，即便两次快照之间从未看到空档。
+	const selectedIdentityRef = useRef<{ projectId: string | null; id: string; createdAt: number } | null>(null);
+	const previous = selectedIdentityRef.current;
+	const identityChanged =
+		!pendingTaskLink &&
+		previous !== null &&
+		previous.id === candidateTaskId &&
+		(previous.projectId !== currentProjectId ||
+			(candidateCard !== null && previous.createdAt !== candidateCard.card.createdAt));
+	const selectedCard = identityChanged ? null : candidateCard;
+	const selectedTaskId = pendingTaskLink || identityChanged ? (selectedCard?.card.id ?? null) : confirmedTaskId;
+
+	useEffect(() => {
+		if (selectedCard) {
+			selectedIdentityRef.current = {
+				projectId: currentProjectId,
+				id: selectedCard.card.id,
+				createdAt: selectedCard.card.createdAt,
+			};
+		} else if (!selectedTaskId) selectedIdentityRef.current = null;
+	}, [currentProjectId, selectedCard, selectedTaskId]);
 
 	useEffect(() => {
 		onDetailClosedRef.current = onDetailClosed;
@@ -76,6 +96,11 @@ export function useDetailTaskNavigation({
 	}, [currentProjectId]);
 
 	useEffect(() => {
+		// 已确认身份不同，不必等元数据落定。立即清除旧选择，让同号新卡可以再次主动打开。
+		if (identityChanged) {
+			if (previous?.projectId === currentProjectId) closeDetail();
+			return;
+		}
 		if (!isCurrentProjectBoardSettled) return;
 		if (pendingTaskLink) {
 			setPendingTaskLink(null);
@@ -87,8 +112,10 @@ export function useDetailTaskNavigation({
 		board,
 		closeDetail,
 		currentProjectId,
+		identityChanged,
 		isCurrentProjectBoardSettled,
 		pendingTaskLink,
+		previous?.projectId,
 		selectedCard,
 		selectedTaskId,
 	]);

@@ -417,13 +417,100 @@ test("同一项目重连仍保留卡片，补证耗尽后可从看板上重试",
 		await expect.poll(() => snapshotRequests).toBe(attempt);
 	}
 	await page.clock.fastForward(5000);
-	await expect(page.getByText("任务加载失败，正在显示上次加载的看板")).toBeVisible();
+	await expect(page.getByText("后台同步暂未完成，已保留当前内容")).toBeVisible();
 	await expect(page.locator(taskCard)).toBeVisible();
 
 	await page.getByRole("button", { name: "重试", exact: true }).click();
 	await expect(page.getByRole("button", { name: "重试", exact: true })).toHaveCount(0);
 	await expect(page.locator(taskCard)).toBeVisible();
 	expect(connections).toHaveLength(3);
+	await health.assertHealthy();
+});
+
+test("Focus 断线超过 20 秒仍保留详情和选中任务，联网后原地自动恢复", async ({ page }) => {
+	const health = await isolateBrowser(page);
+	const sockets: WebSocketRoute[] = [];
+	let attempts = 0;
+	await page.routeWebSocket("**/api/terminal/**", (socket) => {
+		if (new URL(socket.url()).pathname === "/api/terminal/control")
+			socket.send(JSON.stringify({ type: "restore", cols: 60, rows: 24, snapshot: "隔离终端\r\n> " }));
+	});
+	await page.routeWebSocket("**/api/runtime/ws*", (socket) => {
+		sockets.push(socket);
+		if (sockets.length === 1) socket.send(initialSnapshot());
+		socket.onMessage((message) => {
+			if (JSON.parse(String(message)).type !== "request_state_snapshot_v2") return;
+			if (++attempts === 4) socket.send(initialSnapshot());
+		});
+	});
+	await page.goto(`/${projectId}?task=${taskId}`);
+	const detail = page.locator(taskDetail);
+	await expect(detail).toBeVisible();
+	const terminal = page.locator(".kb-terminal-container .xterm-screen").first();
+	await expect(terminal).toBeVisible();
+	await terminal.evaluate((el) => el.setAttribute("data-test-retained", "true"));
+	await detail.evaluate((el) => el.setAttribute("data-test-retained", "true"));
+	await sockets[0]?.close();
+	await expect.poll(() => sockets.length).toBe(2);
+	const status = page.getByText("后台同步暂未完成，已保留当前内容");
+	await expect(status).toBeVisible();
+	for (const expectedAttempts of [1, 2, 3, 3, 3]) {
+		await page.clock.fastForward(5000);
+		await expect.poll(() => attempts).toBe(expectedAttempts);
+		await expect(detail).toHaveAttribute("data-test-retained", "true");
+		await expect(terminal).toHaveAttribute("data-test-retained", "true");
+		await expect(page).toHaveURL(new RegExp(`task=${taskId}$`));
+		await expect(page.getByText("任务加载失败", { exact: true })).toHaveCount(0);
+		await expect(page.getByText(/状态同步缺少完整基线/)).toHaveCount(0);
+		await expect(status).toHaveCount(1);
+	}
+	await page.evaluate(() => window.dispatchEvent(new Event("online")));
+	await expect(status).toHaveCount(0);
+	await expect(detail).toHaveAttribute("data-test-retained", "true");
+	await expect(terminal).toHaveAttribute("data-test-retained", "true");
+	expect(attempts).toBe(4);
+	expect(sockets).toHaveLength(2);
+	await health.assertHealthy();
+});
+
+test("同项目 330 张卡片已加载后，切换 Focus 无需重新加载项目", async ({ page }, testInfo) => {
+	const health = await isolateBrowser(page);
+	const frame = JSON.parse(initialSnapshot());
+	const project = frame.snapshot.projects[0];
+	const review = frame.snapshot.workspaceState.board.columns[0];
+	const otherTaskId = "t1235";
+	const ids = [taskId, otherTaskId, ...Array.from({ length: 328 }, (_, index) => `k${1000 + index}`)];
+	project.taskCounts.review = ids.length;
+	review.cards = ids.map((id) => ({ ...review.cards[0], id, title: id }));
+	project.crossProjectTaskSwitcherEntries = ids.map((id) => ({
+		...project.crossProjectTaskSwitcherEntries[0],
+		taskId: id,
+		title: id,
+		pinnedToTaskPinboardAt: id === taskId || id === otherTaskId ? 1 : null,
+	}));
+	let connections = 0;
+	await page.routeWebSocket("**/api/runtime/ws*", (socket) => {
+		connections++;
+		socket.send(JSON.stringify(frame));
+	});
+	await page.goto(`/${projectId}?task=${taskId}`);
+	await expect(page.locator(taskDetail)).toBeVisible();
+	const durations: number[] = [];
+	for (let index = 0; index < 20; index++) {
+		const id = index % 2 === 0 ? otherTaskId : taskId;
+		const row = page.locator(`[data-cross-project-task-switcher-task-id="${id}"]:visible`).first();
+		await expect(row).toBeVisible();
+		const start = performance.now();
+		await row.click();
+		await page.locator(`[data-verification-anchor="task-detail:${id}"]`).waitFor({ state: "visible" });
+		durations.push(Math.round(performance.now() - start));
+	}
+	const p95 = durations.toSorted((a, b) => a - b)[18];
+	await testInfo.attach("focus-duration-ms", {
+		body: JSON.stringify({ durations, p95 }),
+		contentType: "application/json",
+	});
+	expect(connections).toBe(1);
 	await health.assertHealthy();
 });
 

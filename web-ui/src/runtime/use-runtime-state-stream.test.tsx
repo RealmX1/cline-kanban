@@ -360,6 +360,74 @@ describe("useRuntimeStateStream", () => {
 		expect(snapshots.at(-1)?.streamError).toBeNull();
 	});
 
+	it("静默工作区收到匹配的版本确认时清除服务端错误，无需等待增量", async () => {
+		const onSnapshot = vi.fn();
+		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		const socket = MockRuntimeStateWebSocket.instances[0];
+		if (!socket) throw new Error("缺少初始连接");
+		act(() => {
+			socket.triggerOpen();
+			socket.triggerMessage(emptyRuntimeSnapshot);
+			socket.triggerMessage({ type: "error", message: "读取暂时失败" });
+		});
+		expect(onSnapshot.mock.lastCall?.[0].streamServerError).toBe("读取暂时失败");
+		act(() =>
+			socket.triggerMessage({
+				type: "state_version_v2",
+				workspaceId: null,
+				runtimeGenerationId: emptyRuntimeSnapshot.runtimeGenerationId,
+				sequenceNumber: 1,
+			}),
+		);
+		expect(onSnapshot.mock.lastCall?.[0].streamError).toBeNull();
+		expect(countSnapshotRequests(socket)).toBe(0);
+	});
+
+	it.each(["legacy", "v2"])("首帧后服务端错误保留原文，后续有效更新清除提示（%s）", async (protocol) => {
+		const onSnapshot = vi.fn();
+		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		const socket = MockRuntimeStateWebSocket.instances[0];
+		if (!socket) throw new Error("缺少初始连接");
+		act(() => {
+			socket.triggerOpen();
+			socket.triggerMessage(
+				protocol === "v2"
+					? emptyRuntimeSnapshot
+					: {
+							type: "snapshot",
+							currentProjectId: "a",
+							projects: [{ id: "a" }],
+							workspaceState: emptyWorkspaceState("a"),
+							workspaceMetadata: null,
+						},
+			);
+			socket.triggerMessage({ type: "error", message: "元数据读取暂时失败" });
+		});
+		expect(onSnapshot.mock.lastCall?.[0].streamServerError).toBe("元数据读取暂时失败");
+		expect(countSnapshotRequests(socket)).toBe(0);
+		act(() =>
+			socket.triggerMessage(
+				protocol === "v2"
+					? {
+							type: "state_delta_v2",
+							runtimeGenerationId: emptyRuntimeSnapshot.runtimeGenerationId,
+							workspaceId: null,
+							previousSequenceNumber: 1,
+							sequenceNumber: 2,
+							update: {
+								type: "projects_patch",
+								currentProjectId: null,
+								projects: { upserts: [], removedKeys: [] },
+								projectDetails: [],
+							},
+						}
+					: { type: "workspace_state_updated", workspaceId: "a", workspaceState: emptyWorkspaceState("a") },
+			),
+		);
+		expect(onSnapshot.mock.lastCall?.[0].streamError).toBeNull();
+		expect(onSnapshot.mock.lastCall?.[0].streamServerError).toBeNull();
+	});
+
 	it("首帧报错后立即断开时，重连沿用三次补证预算", async () => {
 		const onSnapshot = vi.fn();
 		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
@@ -389,6 +457,72 @@ describe("useRuntimeStateStream", () => {
 		});
 		expect(onSnapshot.mock.lastCall?.[0].hasReceivedSnapshot).toBe(true);
 		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(false);
+	});
+
+	it("重连握手不清除已有内容的同步状态，联网后开启一轮有界恢复", async () => {
+		const onSnapshot = vi.fn();
+		await act(async () =>
+			root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} requestedWorkspaceId="a" />),
+		);
+		const initial = MockRuntimeStateWebSocket.instances[0];
+		if (!initial) throw new Error("缺少初始状态流");
+		const frame = {
+			type: "snapshot",
+			currentProjectId: "a",
+			projects: [{ id: "a" }],
+			workspaceState: emptyWorkspaceState("a"),
+			workspaceMetadata: null,
+		};
+		act(() => {
+			initial.triggerOpen();
+			initial.triggerMessage(frame);
+		});
+		const board = onSnapshot.mock.lastCall?.[0].workspaceState.board;
+		act(() => {
+			initial.triggerClose();
+			vi.advanceTimersByTime(500);
+		});
+		const socket = MockRuntimeStateWebSocket.instances[1];
+		if (!socket) throw new Error("缺少重连的状态流");
+		act(() => socket.triggerOpen());
+		expect(onSnapshot.mock.lastCall?.[0].streamError).not.toBeNull();
+		act(() => vi.advanceTimersByTime(20_000));
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(true);
+		expect(onSnapshot.mock.lastCall?.[0].workspaceState.board).toBe(board);
+		expect(countSnapshotRequests(socket)).toBe(3);
+		act(() => {
+			window.dispatchEvent(new Event("online"));
+			window.dispatchEvent(new Event("online"));
+		});
+		expect(countSnapshotRequests(socket)).toBe(4);
+		act(() => vi.advanceTimersByTime(20_000));
+		expect(countSnapshotRequests(socket)).toBe(6);
+		act(() => socket.triggerMessage(frame));
+		expect(onSnapshot.mock.lastCall?.[0].streamError).toBeNull();
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(false);
+	});
+
+	it("三次首帧失败后 WS 已关闭，回到前台只重连一次", async () => {
+		const onSnapshot = vi.fn();
+		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		const initial = MockRuntimeStateWebSocket.instances[0];
+		if (!initial) throw new Error("缺少初始状态流");
+		act(() => {
+			initial.triggerOpen();
+			vi.advanceTimersByTime(20_000);
+			initial.triggerClose();
+		});
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(true);
+		const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+		try {
+			act(() => {
+				document.dispatchEvent(new Event("visibilitychange"));
+				window.dispatchEvent(new Event("online"));
+			});
+			expect(MockRuntimeStateWebSocket.instances).toHaveLength(2);
+		} finally {
+			visibility.mockRestore();
+		}
 	});
 
 	it.each(["switch", "disconnect"])("离开状态流后旧补证计时器失效（%s）", async (leave) => {
@@ -1173,6 +1307,34 @@ describe("useRuntimeStateStream", () => {
 				{ persistentKanbanInstanceId: "kimqcvgglqm5", kind: "terminal_permission_granted" },
 			]);
 
+			// 权限撤销必须在项目更新帧立即清空，后续旧工作区推送也不得重建。
+			act(() =>
+				socket.triggerMessage({
+					type: "exploratory_findings_updated",
+					workspaceId: "kimqcvgglqm5~cline-kanban",
+					findings: [{ findingId: "old" }],
+				}),
+			);
+			expect(captured.current?.exploratoryFindings).toHaveLength(1);
+			act(() => {
+				socket.triggerMessage({
+					type: "projects_updated",
+					currentProjectId: "kimqcvgglqm5~cline-kanban",
+					projects: [
+						{
+							...peerProject("unreachable", "read"),
+							availability: { status: "unavailable", reason: "owning_peer_kanban_instance_access_denied" },
+						},
+					],
+				});
+				socket.triggerMessage({
+					type: "workspace_state_updated",
+					workspaceId: "kimqcvgglqm5~cline-kanban",
+					workspaceState: emptyWorkspaceState("kimqcvgglqm5~cline-kanban"),
+				});
+			});
+			expect(captured.current?.workspaceState).toBeNull();
+			expect(captured.current?.exploratoryFindings).toBeNull();
 			// 撤权（access_denied）的离线 snapshot 不应原地保留旧看板。
 			await act(async () => {
 				socket.triggerMessage({

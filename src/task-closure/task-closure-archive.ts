@@ -1,4 +1,4 @@
-import { lstat, mkdir, open, readdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -8,6 +8,7 @@ import {
 	taskClosureQualifiedTaskReferenceSchema,
 } from "../core/task-closure-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
+import { runSnapshotFileBatch } from "../independent-task-creation/git-working-state-file-batch";
 import {
 	assertSourceGitWorkingStateMatchesSnapshot,
 	captureSourceGitWorkingState,
@@ -131,28 +132,14 @@ export async function reconcileTaskClosureVerifiedArchivePublication(operation: 
 	return true;
 }
 
-async function flushTaskClosureArchiveContentsAndParentDirectories(archiveDirectory: string) {
-	async function flushPath(path: string) {
-		const info = await lstat(path);
-		if (info.isDirectory()) for (const entry of await readdir(path)) await flushPath(join(path, entry));
-		else if (!info.isFile()) throw new Error("成果归档包含无法持久化的特殊文件。");
-		await flushFileOrDirectory(path);
-	}
-	async function flushFileOrDirectory(path: string) {
-		const handle = await open(path, "r");
-		try {
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
-	}
+async function flushTaskClosureArchiveContentsAndParentDirectories(archiveDirectory: string, signal?: AbortSignal) {
 	try {
-		await flushPath(archiveDirectory);
-		for (let path = dirname(archiveDirectory); ; path = dirname(path)) {
-			await flushFileOrDirectory(path);
-			if (path === dirname(taskClosureOperationsRoot()) || path === dirname(path)) break;
-		}
+		await runSnapshotFileBatch(
+			{ kind: "flush", root: archiveDirectory, ancestor: dirname(taskClosureOperationsRoot()) },
+			signal,
+		);
 	} catch (cause) {
+		signal?.throwIfAborted();
 		throw new TaskClosureRecoveryPrerequisiteError(
 			"archive_payload_persistence_failed",
 			`归档持久化失败：${cause instanceof Error ? cause.message : String(cause)}`,
@@ -193,8 +180,9 @@ async function verifyTaskClosureArchiveByRestoring(
 					}
 				: undefined,
 		);
-		await assertSourceGitWorkingStateMatchesSnapshot(target, archiveDirectory);
+		await assertSourceGitWorkingStateMatchesSnapshot(target, archiveDirectory, signal);
 	} catch (cause) {
+		signal?.throwIfAborted();
 		throw new TaskClosureRecoveryPrerequisiteError(
 			"archive_restoration_verification_failed",
 			`归档还原验证失败：${cause instanceof Error ? cause.message : String(cause)}`,
@@ -334,7 +322,7 @@ export async function captureAndVerifyTaskClosureArchive(
 		withTaskClosureLifecycleCancellationSignal(operation, async (signal) => {
 			const alreadyPublished = await recoverVerifiedTaskClosureArchiveManifest(operation, purpose);
 			if (alreadyPublished) {
-				await assertSourceGitWorkingStateMatchesSnapshot(operation.sourceWorktreePath ?? "", directory);
+				await assertSourceGitWorkingStateMatchesSnapshot(operation.sourceWorktreePath ?? "", directory, signal);
 				return alreadyPublished;
 			}
 			let snapshot: SourceGitWorkingStateSnapshot | null = null;
@@ -351,7 +339,8 @@ export async function captureAndVerifyTaskClosureArchive(
 				}
 				if (exists) await reclaimRedundantUnverifiedTaskClosureCandidate(operation, name);
 			}
-			if (snapshot) await assertSourceGitWorkingStateMatchesSnapshot(operation.sourceWorktreePath ?? "", directory);
+			if (snapshot)
+				await assertSourceGitWorkingStateMatchesSnapshot(operation.sourceWorktreePath ?? "", directory, signal);
 			else
 				snapshot = await captureSourceGitWorkingState(operation.sourceWorktreePath ?? "", directory, selected, {
 					maximumPayloadBytes: operation.archiveStorageLimits?.maximumArchivePayloadBytes ?? 0,
@@ -359,13 +348,13 @@ export async function captureAndVerifyTaskClosureArchive(
 				});
 			const reference = `refs/kanban/task-closure-archives/${taskClosureIdentityKey(operation.taskIdentity)}/${operation.progress.closureRequestId}/head`;
 			await getGitStdout(["update-ref", reference, snapshot.headCommit], operation.workspacePath);
-			const before = await fingerprintTaskClosureArchivePayload(directory);
+			const before = await fingerprintTaskClosureArchivePayload(directory, signal);
 			await verifyTaskClosureArchiveByRestoring(operation, directory, snapshot.headCommit, signal);
-			await flushTaskClosureArchiveContentsAndParentDirectories(directory);
-			const after = await fingerprintTaskClosureArchivePayload(directory);
+			await flushTaskClosureArchiveContentsAndParentDirectories(directory, signal);
+			const after = await fingerprintTaskClosureArchivePayload(directory, signal);
 			if (before.archivePayloadIntegritySha256 !== after.archivePayloadIntegritySha256)
 				throw new Error("归档验证期间载荷发生变化。");
-			await assertSourceGitWorkingStateMatchesSnapshot(operation.sourceWorktreePath ?? "", directory);
+			await assertSourceGitWorkingStateMatchesSnapshot(operation.sourceWorktreePath ?? "", directory, signal);
 			const manifest: TaskClosureArchiveManifest = {
 				archiveDirectory: directory,
 				headCommit: snapshot.headCommit,
@@ -376,6 +365,7 @@ export async function captureAndVerifyTaskClosureArchive(
 				selectedArtifactRelativePaths: selected,
 				...after,
 			};
+			await assertTaskClosureLifecycleNotCancelled(operation);
 			await persistVerifiedTaskClosureArchivePublication(operation, manifest, purpose);
 			return manifest;
 		}),
@@ -426,11 +416,11 @@ export async function restoreVerifiedTaskClosureArchive(operation: TaskClosureOp
 				maximumPayloadBytes: operation.archiveStorageLimits?.maximumRestorationWorkspaceBytes ?? 0,
 				signal,
 			});
-			await assertSourceGitWorkingStateMatchesSnapshot(restoration, archive.archiveDirectory);
+			await assertSourceGitWorkingStateMatchesSnapshot(restoration, archive.archiveDirectory, signal);
 			await assertTaskClosureLifecycleNotCancelled(operation);
 			await mkdir(dirname(worktreePath), { recursive: true });
 			await getGitStdout(["worktree", "move", restoration, worktreePath], operation.workspacePath);
-			await assertSourceGitWorkingStateMatchesSnapshot(worktreePath, archive.archiveDirectory);
+			await assertSourceGitWorkingStateMatchesSnapshot(worktreePath, archive.archiveDirectory, signal);
 		}),
 	);
 }

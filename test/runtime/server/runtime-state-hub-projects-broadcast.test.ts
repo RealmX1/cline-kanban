@@ -547,6 +547,41 @@ describe("runtime-state-hub projects_updated 广播去重", { timeout: TEST_TIME
 		}
 	});
 
+	it("两次构建被占用时只保留最后一个请求，所有合并调用都等待补发", async () => {
+		const initialCalls = harness.buildProjectsPayload.mock.calls.length;
+		const first = harness.holdNextProjectsPayloadBuildUntilReleased();
+		const a = harness.hub.broadcastRuntimeProjectsUpdated("first");
+		await first.heldProjectsPayloadBuildStarted;
+		const second = harness.holdNextProjectsPayloadBuildUntilReleased();
+		const b = harness.hub.broadcastRuntimeProjectsUpdated("second");
+		try {
+			await second.heldProjectsPayloadBuildStarted;
+			const pending = Array.from({ length: 64 }, (_, index) =>
+				harness.hub.broadcastRuntimeProjectsUpdated(String(index)),
+			);
+			pending.push(harness.hub.broadcastRuntimeProjectsUpdated(null));
+			expect(harness.buildProjectsPayload).toHaveBeenCalledTimes(initialCalls + 2);
+			const tail = harness.holdNextProjectsPayloadBuildUntilReleased();
+			try {
+				second.releaseHeldProjectsPayloadBuild();
+				await tail.heldProjectsPayloadBuildStarted;
+				expect(harness.buildProjectsPayload).toHaveBeenLastCalledWith("63");
+				expect(pending.every((request) => request === pending[0])).toBe(true);
+			} finally {
+				tail.releaseHeldProjectsPayloadBuild();
+			}
+			await Promise.all(pending);
+			expect(harness.buildProjectsPayload).toHaveBeenCalledTimes(initialCalls + 3);
+			expect((await waitForRuntimeMessage(client, isProjectsUpdatedMessage)).currentProjectId).toBe("second");
+			expect((await waitForRuntimeMessage(client, isProjectsUpdatedMessage)).currentProjectId).toBe("63");
+		} finally {
+			first.releaseHeldProjectsPayloadBuild();
+			second.releaseHeldProjectsPayloadBuild();
+			await Promise.all([a, b]);
+		}
+		expect(harness.readCostWindow().operations.projects_updated.outcomeCounts.superseded).toBe(1);
+	});
+
 	// 广播是 async（先 await 构建再比对 / 发送 / 打标），flush、tRPC mutation、首帧后补发会并发触发。先开始、后完成的
 	// 旧代际广播若照常发送，会把旧 projects 推给全部在场客户端并把去重指纹倒退成旧内容，安静系统里不会再有广播纠正。
 	it("先开始、后完成的旧代际广播被丢弃：不发旧内容、不倒退去重指纹", async () => {

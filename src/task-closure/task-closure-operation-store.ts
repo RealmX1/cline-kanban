@@ -214,7 +214,9 @@ export async function isTaskClosureLifecycleCancellationRequested(operation: Tas
 
 export async function assertTaskClosureLifecycleNotCancelled(operation: TaskClosureOperation) {
 	if (await isTaskClosureLifecycleCancellationRequested(operation))
-		throw new Error("任务生命周期请求已取消，未继续执行。");
+		throw Object.assign(new Error("任务生命周期请求已取消，未继续执行。"), {
+			code: "KANBAN_TASK_CLOSURE_LIFECYCLE_CANCELLED",
+		});
 }
 
 export function taskClosureVerifiedArchivePublicationReceiptPath(

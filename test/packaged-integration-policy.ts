@@ -81,6 +81,7 @@ const separateChecks = new Set([
 	"task-file-downloads-real-browser",
 	"task-visualization-html-task-attribution-layout-real-browser",
 	// 其他专项
+	"local-workspace-first-frame-load",
 	"provenance-unchanged-write-count-benchmark",
 	"runtime-state-broadcast-cost-measurement",
 	"software-factory-kanban-agent-execution",

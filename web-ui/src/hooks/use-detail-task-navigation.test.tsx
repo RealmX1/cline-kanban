@@ -134,6 +134,64 @@ describe("useDetailTaskNavigation", () => {
 		expect(requireSnapshot(latestSnapshot).selectedTaskId).toBe("task-1");
 	});
 
+	it("同项目恢复后同号任务已重建，旧详情不会绑定到新任务", () => {
+		window.history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		const onDetailClosed = vi.fn();
+		const render = (board: BoardData) =>
+			act(() =>
+				root.render(
+					<HookHarness
+						board={board}
+						currentProjectId="project-1"
+						onDetailClosed={onDetailClosed}
+						onSnapshot={onSnapshot}
+					/>,
+				),
+			);
+		render(createBoard());
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		const replacement = createBoard();
+		const card = replacement.columns[0]?.cards[0];
+		if (!card) throw new Error("缺少测试卡片");
+		card.createdAt = 2;
+		render(replacement);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
+		expect(onDetailClosed).toHaveBeenCalledOnce();
+		expect(window.location.search).toBe("");
+	});
+
+	it("同号新卡出现的首帧不泄漏已选择状态，元数据落定前可主动重新选择", () => {
+		window.history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		const render = (board: BoardData, settled: boolean) => {
+			const read = (snapshot: HookSnapshot) => onSnapshot(snapshot);
+			act(() =>
+				root.render(
+					<HookHarness
+						board={board}
+						currentProjectId="project-1"
+						isCurrentProjectBoardSettled={settled}
+						onSnapshot={read}
+					/>,
+				),
+			);
+		};
+		render(createBoard(), true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		const replacement = createBoard();
+		const card = replacement.columns[0]?.cards[0];
+		if (!card) throw new Error("缺少测试卡片");
+		card.createdAt = 2;
+		onSnapshot.mockClear();
+		render(replacement, false);
+		expect(onSnapshot.mock.calls[0]?.[0].selectedTaskId).toBeNull();
+		act(() => onSnapshot.mock.lastCall?.[0].setSelectedTaskId("task-1"));
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		render(replacement, true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+	});
+
 	it("closes the selected task when the project changes", () => {
 		const board = createBoard();
 		let latestSnapshot: HookSnapshot | null = null;

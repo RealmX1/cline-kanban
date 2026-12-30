@@ -7,12 +7,12 @@ import type {
 } from "../core/api-contract";
 import { attachTaskCommitCoverageInCurrentDeploymentToMetadata } from "../deployment/task-commit-coverage-in-current-deployment";
 import { computeWorktreeGitChangeToken } from "../workspace/git-change-token";
-import { getGitSyncSummary, probeGitWorkspaceState } from "../workspace/git-sync";
 import {
 	type CachedTaskWorkspaceMetadata,
 	createEffectiveTaskBaseRefResolver,
 	GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_HOME_REPOSITORY_AND_ACTIVE_TASK_WORKTREE_MS,
 	loadTaskWorkspaceMetadata,
+	probeWorkspaceMetadataState,
 	type TaskWorktreeGitMetadataProbeTarget,
 	workspaceMetadataGitSpawnConcurrencyLimiter,
 } from "../workspace/task-worktree-git-metadata-probe";
@@ -250,27 +250,25 @@ async function loadHomeGitMetadata(entry: WorkspaceMetadataEntry): Promise<Cache
 		) {
 			return cached;
 		}
-		// 门控放行后才进入限流器：真正 spawn git 的探针工作（probe + getGitSyncSummary）钳进共享并发上限。
-		return await workspaceMetadataGitSpawnConcurrencyLimiter(async () => {
-			const probe = await probeGitWorkspaceState(entry.workspacePath, { knownRepoRoot: entry.workspacePath });
-			// 真探针可能刷新 index 的 stat 缓存，故在其后重算 token 存下，保证后续跳过判定稳定。
-			const cheapTokenAfterProbe = await computeWorktreeGitChangeToken(entry.workspacePath);
-			if (cached.stateToken === probe.stateToken) {
-				return {
-					...cached,
-					cheapChangeToken: cheapTokenAfterProbe,
-					lastFullRefreshAtMs: now,
-				};
-			}
-			const summary = await getGitSyncSummary(entry.workspacePath, { probe });
+		const { probe, cheapTokenAfterProbe, readSummary } = await probeWorkspaceMetadataState(
+			entry.workspacePath,
+			cheapTokenBeforeProbe,
+		);
+		if (cached.stateToken === probe.stateToken) {
 			return {
-				summary,
-				stateToken: probe.stateToken,
-				stateVersion: Date.now(),
+				...cached,
 				cheapChangeToken: cheapTokenAfterProbe,
 				lastFullRefreshAtMs: now,
 			};
-		});
+		}
+		const summary = await readSummary();
+		return {
+			summary,
+			stateToken: probe.stateToken,
+			stateVersion: Date.now(),
+			cheapChangeToken: cheapTokenAfterProbe,
+			lastFullRefreshAtMs: now,
+		};
 	} catch {
 		return entry.homeGit;
 	}

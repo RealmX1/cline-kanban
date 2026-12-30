@@ -18,6 +18,7 @@ import {
 	FORM_PRIMARY_ACTION_SUBMIT_SHORTCUT_BUTTON_PROPS,
 	useFormPrimaryActionSubmitKeyboardShortcut,
 } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
+import { useTaskClosureSubmissionProgress } from "@/hooks/use-task-closure-submission-progress";
 import type { TaskCommentBeforeMoveIntoDoneController } from "@/hooks/use-task-comment-before-move-into-done";
 import { isRemotePeerPostDeployVerificationWorkspace } from "@/utils/remote-peer-post-deploy-verification";
 
@@ -37,6 +38,7 @@ export function TaskCommentBeforeMoveIntoDoneDialogForm({
 	const [localError, setLocalError] = useState<string | null>(null);
 	const [resolvingIdentity, setResolvingIdentity] = useState(false);
 	const submissionProgress = useFloatingFormSubmissionProgress();
+	const closureProgress = useTaskClosureSubmissionProgress(submissionProgress.progress, request);
 	const clearSubmissionProgress = submissionProgress.clear;
 	const requestId = request?.taskCommentEntryId;
 	const savedCommentText = request?.commentText ?? "";
@@ -97,7 +99,7 @@ export function TaskCommentBeforeMoveIntoDoneDialogForm({
 		<Dialog
 			onKeyDown={handlePrimaryActionKeyDown}
 			collapseControlLabel="结案任务"
-			submissionProgress={submissionProgress.progress}
+			submissionProgress={closureProgress}
 			onOpenAutoFocus={(event) => {
 				event.preventDefault();
 				textareaRef.current?.focus();
