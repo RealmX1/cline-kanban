@@ -12,6 +12,7 @@ import { connect as connectTls, type TLSSocket } from "node:tls";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import type { ClientOptions as WebSocketClientOptions } from "ws";
 import type { PeerKanbanInstanceTransportSecurityMode } from "../core/peer-kanban-instance-access-contract";
+import { recordNetworkEvent } from "../diagnostics/network-usage";
 import { computeX509CertificateRawSha256Fingerprint } from "./peer-kanban-instance-ingress-tls-certificate";
 
 // 来访实例出站端到端 TLS 传输与证书指纹固定（Cert Pinning）适配层：
@@ -541,6 +542,7 @@ export function executePeerKanbanInstanceStreamingRequest(input: {
 			if (settled) return;
 			settled = true;
 			cleanupAbort();
+			recordNetworkEvent({ layer: "application", feature: "peer.stream", failed: 1 });
 			if (activeRequestStream && !activeRequestStream.destroyed) {
 				activeRequestStream.destroy();
 			}
@@ -603,6 +605,20 @@ export function executePeerKanbanInstanceStreamingRequest(input: {
 				return;
 			}
 			settled = true;
+			res.once("close", () => {
+				const sent = Number(headers["content-length"]),
+					received = Number(res.headers["content-length"]);
+				recordNetworkEvent({
+					layer: "application",
+					feature: "peer.stream",
+					failed: Number(!res.complete || (res.statusCode ?? 502) >= 400),
+					sent: Number.isSafeInteger(sent) && sent >= 0 && req.writableFinished ? sent : 0,
+					received:
+						input.method !== "HEAD" && res.complete && Number.isSafeInteger(received) && received >= 0
+							? received
+							: 0,
+				});
+			});
 			resolve({
 				status: res.statusCode ?? 502,
 				statusText: res.statusMessage ?? "",
@@ -698,13 +714,22 @@ export function createPeerKanbanInstanceIngressFetch(input: {
 	const streamResponseBody = input.streamResponseBody === true;
 	return async (urlInput, init) => {
 		const url = urlInput instanceof URL ? urlInput : new URL(typeof urlInput === "string" ? urlInput : urlInput.url);
-		if (pinnedFingerprint) {
-			if (url.protocol !== "https:") {
-				throw new PeerKanbanInstanceInsecureDowngradeRejectedError();
+		let failed = true;
+		try {
+			if (pinnedFingerprint) {
+				if (url.protocol !== "https:") {
+					throw new PeerKanbanInstanceInsecureDowngradeRejectedError();
+				}
+				const response = await executePinnedHttpsFetch(urlInput, init, pinnedFingerprint, { streamResponseBody });
+				failed = !response.ok;
+				return response;
 			}
-			return await executePinnedHttpsFetch(urlInput, init, pinnedFingerprint, { streamResponseBody });
+			const response = await baseFetch(urlInput, init);
+			failed = !response.ok;
+			return response;
+		} finally {
+			recordNetworkEvent({ layer: "application", feature: "peer.http", failed: Number(failed) });
 		}
-		return await baseFetch(urlInput, init);
 	};
 }
 

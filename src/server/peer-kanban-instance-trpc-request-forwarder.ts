@@ -55,6 +55,7 @@ import {
 	type DirectlyRelatedTaskPreviewEntry,
 	getDirectlyRelatedTaskPreviewPageResponseSchema,
 } from "../core/work-unit-relation-read-api-contract";
+import { recordNetworkEvent } from "../diagnostics/network-usage";
 import type { ResolvedKanbanActorWithEventEnvelopeContext } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { ORIGIN_ACTOR_CONVERSATION_SESSION_CONTEXT_KEY } from "../inter-work-unit-relation-ledger/other-kanban-instance-declared-work-unit-reading";
@@ -1253,6 +1254,11 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 					);
 				}
 				try {
+					recordNetworkEvent({
+						layer: "application",
+						feature: "peer.http.retry",
+						peer: target.persistentKanbanInstanceId,
+					});
 					upstreamResponse = await sendToOwningInstance();
 				} catch (secondError) {
 					if (clientDisconnectedBeforeResponseEnded) return true;
