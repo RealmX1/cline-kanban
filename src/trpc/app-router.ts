@@ -17,6 +17,7 @@ import {
 	workspaceEvidenceSchema,
 } from "../core/task-evidence-search-contract";
 import { queryDeviceActivity } from "../peer-kanban-instance-access/device-activity";
+import { providerSync, actionSchema as providerSyncActionSchema } from "../provider-sync/service";
 import { historySchema, revisionSchema, selectionSchema, targetSchema, withLibrary } from "../voice/library";
 import { localVoiceModel } from "../voice/openvoice";
 import { readVoiceUsage, recognize, recordingSchema, renameDevice, renameSchema } from "../voice/service";
@@ -1059,6 +1060,8 @@ import { describeKanbanActorForWebUiBoardMutationInitiator } from "../inter-work
 import { testKanbanModelProviderConnection } from "../model-provider-access/kanban-model-provider-connectivity-test";
 import {
 	getNotificationIntelligenceSettings,
+	readPersistedSettings,
+	revisionOf,
 	saveKanbanModelProviderProfile,
 	saveNotificationIntelligenceSettings,
 } from "../model-provider-access/kanban-model-provider-settings";
@@ -3146,25 +3149,46 @@ const runtimeApplicationClaudeAccountUsageMonitorProcedureRouter = t.router({
 		}),
 });
 
+const providerSettingsProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+	if (
+		!isVerifiedHumanBrowserSession(ctx) ||
+		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin ||
+		ctx.requestedWorkspaceId ||
+		ctx.browserViewingPeerKanbanInstanceProjectId
+	)
+		throw new TRPCError({ code: "FORBIDDEN", message: "请在本实例的设置页管理 API 配置。" });
+	return next();
+});
 const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
-	getSettings: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+	providerSyncStatus: providerSettingsProcedure.query(() => providerSync.status()),
+	providerSync: providerSettingsProcedure
+		.input(providerSyncActionSchema)
+		.mutation(({ input }) => providerSync.act(input)),
+
+	getSettings: providerSettingsProcedure
 		.output(notificationIntelligenceSettingsResponseSchema)
 		.query(() => getNotificationIntelligenceSettings()),
-	saveSettings: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+	saveSettings: providerSettingsProcedure
 		.input(saveNotificationIntelligenceSettingsRequestSchema)
 		.mutation(async ({ input }) => {
 			await saveNotificationIntelligenceSettings(input);
+			providerSync.changed();
 			return { ok: true };
 		}),
-	saveProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+	saveProvider: providerSettingsProcedure
 		.input(saveKanbanModelProviderProfileRequestSchema)
 		.output(saveKanbanModelProviderProfileResponseSchema)
 		.mutation(async ({ input }) => {
-			const { sharedRoute, ...provider } = await saveKanbanModelProviderProfile(input);
-			return { ok: true as const, provider, sharedRoute };
+			if (input.localOnly)
+				await providerSync.keepLocal(input.profile.modelProviderId).catch(() => {
+					throw new TRPCError({ code: "CONFLICT", message: "未能登记仅本机档案，请等待本次同步完成再保存" });
+				});
+			const { sharedRoute, revision, ...provider } = await saveKanbanModelProviderProfile(input);
+			providerSync.changed();
+			return { ok: true as const, provider, sharedRoute, revision };
 		}),
 	// 只按已保存档案 ID 探活；不进对端实例入口白名单（跨实例默认拒绝）。
-	testProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+	testProvider: providerSettingsProcedure
 		.input(testKanbanModelProviderConnectionRequestSchema)
 		.output(testKanbanModelProviderConnectionResponseSchema)
 		.mutation(({ input }) => testKanbanModelProviderConnection(input)),
@@ -3356,18 +3380,22 @@ const runtimeApplicationSupportProcedureRouter = t.router({
 			if (!ctx.taskIndexingSupportApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
 			return ctx.taskIndexingSupportApi.triageIncomingWorkItem(ctx.workspaceScope, input);
 		}),
-	getTaskAssistanceModelProviderRoutingSettings: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
-		.output(taskAssistanceModelProviderRoutingSettingsSchema)
-		.query(({ ctx }) => {
+	getTaskAssistanceModelProviderRoutingSettings: providerSettingsProcedure
+		.output(taskAssistanceModelProviderRoutingSettingsSchema.extend({ revision: z.string().optional() }))
+		.query(async ({ ctx }) => {
 			if (!ctx.taskIndexingSupportApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskIndexingSupportApi.getTaskAssistanceModelProviderRoutingSettings();
+			const snapshot = await readPersistedSettings();
+			return { ...snapshot.taskAssistanceRoutingSettings, revision: revisionOf(snapshot) };
 		}),
-	setTaskAssistanceModelProviderRoutingSettings: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
-		.input(taskAssistanceModelProviderRoutingSettingsSchema)
-		.output(taskAssistanceModelProviderRoutingSettingsSchema)
+	setTaskAssistanceModelProviderRoutingSettings: providerSettingsProcedure
+		.input(taskAssistanceModelProviderRoutingSettingsSchema.extend({ revision: z.string().optional() }))
+		.output(taskAssistanceModelProviderRoutingSettingsSchema.extend({ revision: z.string().optional() }))
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskIndexingSupportApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskIndexingSupportApi.setTaskAssistanceModelProviderRoutingSettings(input);
+			return ctx.taskIndexingSupportApi.setTaskAssistanceModelProviderRoutingSettings(input).then((saved) => {
+				providerSync.changed();
+				return saved;
+			});
 		}),
 	getGlobalExecutorSettings: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.output(taskIndexingSupportExecutorSettingsSchema)
