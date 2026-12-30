@@ -1182,6 +1182,46 @@ describe("session manager 的 Codex 原生投递", () => {
 		expect(manager.hasPendingProgrammaticTaskChatInputDelivery("conversation-1")).toBe(false);
 	});
 
+	it("Codex 首发登记中与粘贴后收到 ANSI 模式报告，仍只提交一次", async () => {
+		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+		const { active, write } = installSession(manager, "");
+		const prompt = "初始提示正文";
+		Object.assign(active, { workspaceTrustBuffer: null, deferredStartupPromptText: prompt });
+		const handle = { deliveryId: "codex-mode-report", settle: vi.fn() };
+		const report = Buffer.from("\u001b[8;0$y");
+		managedRecording.begin.mockImplementationOnce(async () => {
+			const generation = active.submitConfirmGeneration;
+			manager.writeInput("conversation-1", report);
+			expect(active.submitConfirmGeneration).toBe(generation);
+			return { handle };
+		});
+		const submitted = await (
+			manager as unknown as { trySubmitDeferredStartupPrompt(taskId: string): Promise<boolean> }
+		).trySubmitDeferredStartupPrompt("conversation-1");
+		expect(submitted).toBe(true);
+		expect(managedRecording.begin).toHaveBeenCalledOnce();
+		const generation = active.submitConfirmGeneration;
+		manager.writeInput("conversation-1", report);
+		expect(active.submitConfirmGeneration).toBe(generation);
+		expect(active.lastUserInputAt).toBeNull();
+		await vi.advanceTimersByTimeAsync(1_600);
+		expect(write.mock.calls).toEqual([[report], ["\u001b[200~初始提示正文\u001b[201~"], [report], ["\r"]]);
+		expect(managedRecording.settle).not.toHaveBeenCalled();
+		manager.confirmAcceptedAgentConversationInput("conversation-1", {
+			observedAtMs: Date.now(),
+			eventId: "codex-initial-input",
+			nativeSessionId: "thread-1",
+			runtimeSessionIncarnationId: INCARNATION,
+			submittedPromptText: prompt,
+		});
+		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+			status: "delivered_and_submit_confirmed",
+			reason: null,
+		});
+		await vi.advanceTimersByTimeAsync(70_000);
+		expect(write).toHaveBeenCalledTimes(4);
+	});
+
 	it("延迟首发待发与异步登记期间按 Shift+Tab 不取消首发；纯 /plan 初始化按 Shift+Tab 仍取消", async () => {
 		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
 		const { entry, active, write } = installSession(manager, "");

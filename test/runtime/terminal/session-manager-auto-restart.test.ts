@@ -61,7 +61,7 @@ describe("TerminalSessionManager auto-restart", () => {
 		const promptText = "/plan 检查启动投递\n保留第二行";
 		const acceptedPrompts: string[] = [];
 		const terminalProtocolInput = Buffer.from(
-			"\u001b[?1;2c\u001b[>0;276;0c\u001b[0n\u001b[?2004;1$y\u001b[8;24;80t" +
+			"\u001b[?1;2c\u001b[>0;276;0c\u001b[0n\u001b[?2004;1$y\u001b[12;4$y\u001b[8;24;80t" +
 				"\u001b[I\u001b[O\u001b[<35;10;20M\u001b[M !!\u001b]11;rgb:0000/0000/0000\u0007\u001bP1$r0m\u001b\\",
 		);
 		// 浏览器与服务端 mirror 使用同一个 xterm 解析器；真实解析分片查询后经 onData 回送完整应答。
@@ -134,8 +134,11 @@ describe("TerminalSessionManager auto-restart", () => {
 				});
 				sessions[0].triggerData("\u001b[");
 				sessions[0].triggerData("6n");
+				sessions[0].triggerData("\u001b[8");
+				sessions[0].triggerData("$p");
 				await vi.advanceTimersByTimeAsync(30);
 				expect(sessions[0].write).toHaveBeenCalledWith(Buffer.from("\u001b[1;1R"));
+				expect(sessions[0].write).toHaveBeenCalledWith(Buffer.from("\u001b[8;0$y"));
 				manager.writeInput("task-codex-startup-submit", terminalProtocolInput);
 			}
 			sessions[0].triggerData("\u001b[2J\u001b[Hmodel: gpt-test\r\n› ");
@@ -156,14 +159,21 @@ describe("TerminalSessionManager auto-restart", () => {
 	});
 
 	it.each([
-		"human_input",
-		"arrow_key",
-		"escape_key",
-		"mixed_response_and_input",
-		"mixed_response_and_enter",
-		"permission",
-		"exit",
-	] as const)("首发提交等待遇到 %s 后不再自动写回车", async (intervention) => {
+		["human_input", "人工编辑"],
+		["arrow_key", "\u001b[A"],
+		["escape_key", "\u001b"],
+		["mixed_response_and_input", "\u001b[1;1R人工编辑"],
+		["mixed_response_and_enter", "\u001b[I\n"],
+		["mode_report_and_input", "\u001b[8;0$y人工编辑"],
+		["mode_report_and_enter", "\u001b[8;0$y\r"],
+		["mode_report_and_escape", "\u001b[8;0$y\u001b"],
+		["mode_report_and_interrupt", "\u001b[8;0$y\u0003"],
+		["invalid_mode_status", "\u001b[8;5$y"],
+		["partial_mode_report", "\u001b[8;0$"],
+		["extra_mode_parameter", "\u001b[8;1;0$y"],
+		["permission", null],
+		["exit", null],
+	] as const)("首发提交等待遇到 %s 后不再自动写回车", async (intervention, input) => {
 		vi.useFakeTimers();
 		const manager = new TerminalSessionManager();
 		const capturedSessions: Array<ReturnType<typeof createMockPtySession>> = [];
@@ -193,15 +203,7 @@ describe("TerminalSessionManager auto-restart", () => {
 			session.triggerData("model: gpt-test\r\n› ");
 			await vi.advanceTimersByTimeAsync(30);
 			expect(session.write).toHaveBeenCalledWith("\u001b[200~/plan \u001b[201~\u001b[200~检查\u001b[201~");
-			if (intervention === "human_input") manager.writeInput("startup-cancellation", Buffer.from("人工编辑"));
-			if (intervention === "arrow_key") manager.writeInput("startup-cancellation", Buffer.from("\u001b[A"));
-			if (intervention === "escape_key") manager.writeInput("startup-cancellation", Buffer.from("\u001b"));
-			if (intervention === "mixed_response_and_input") {
-				manager.writeInput("startup-cancellation", Buffer.from("\u001b[1;1R人工编辑"));
-			}
-			if (intervention === "mixed_response_and_enter") {
-				manager.writeInput("startup-cancellation", Buffer.from("\u001b[I\n"));
-			}
+			if (input !== null) manager.writeInput("startup-cancellation", Buffer.from(input));
 			if (intervention === "permission") manager.transitionToReview("startup-cancellation", "hook", "permission");
 			if (intervention === "exit") session.triggerExit(0);
 			await vi.advanceTimersByTimeAsync(70_000);
