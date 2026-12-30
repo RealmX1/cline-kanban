@@ -30,8 +30,8 @@
 		"shapeSha256": "bd75b0055b0a46c66744ce8b25a2f3e15d36ea8f24eaf9198db25c4394ac3d9c"
 	},
 	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
-		"version": 7,
-		"shapeSha256": "7cdbe0cc915d290092ec5f3d1f0073c8489f4639d2bdc3cf6938bdebac422617"
+		"version": 8,
+		"shapeSha256": "ec7eb2de370838af413025657a44d2ddd5f52aaac052b2d3c339d12bca74815e"
 	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,
@@ -39,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "64eab507c3dd1e44d993b549768975a3375e9c027667fd00f496b13dd374f7b2",
-		"compatibleChangeReason": "握手新增可选的 supportsProjectCreation、cockpitHost、delegationCapabilities 及可选的本机委派接收开关。旧端忽略新增字段，新端只在驾驶舱会话保留主机信息，缺少相应能力时不发起项目创建或委派连接。"
+		"shapeSha256": "c92929c8ba78d1b6af516acc7d0451780f6b65474f209ed77b7ce3094d821d7c",
+		"compatibleChangeReason": "本人驾驶舱握手增加可选的 cockpitHost.supportsConversation。旧端忽略，新端在每次请求前确认已配置且能力明确为真，否则不发送对话操作。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

@@ -1,4 +1,6 @@
+import type { ConversationView } from "@chief-conversation";
 import { TRPCClientError } from "@trpc/client";
+import { useMemo } from "react";
 import {
 	reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime as issueNonce,
 	readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests as readNonce,
@@ -11,6 +13,7 @@ import {
 	type ConversationTransport,
 	type ReferenceProps,
 	RejectedInput,
+	RemoteUnavailable,
 	StaleReference,
 } from "./conversation-panel";
 
@@ -101,6 +104,77 @@ export const cockpitConversationTransport: ConversationTransport = {
 		reviewTrialInput({ action, inputId, revision, selectionId }),
 };
 
+type Forward = ReturnType<typeof getRuntimeTrpcClient>["cockpit"]["forward"];
+type Request = Extract<Parameters<Forward["mutate"]>[0]["request"], { name: `conversation${string}` }>;
+
+export function conversationAt(owner: string): ConversationTransport {
+	async function call(request: Request, signal?: AbortSignal) {
+		if (!readNonce()) await renew();
+		const timeout = AbortSignal.timeout(request.name === "conversationStart" ? 100000 : 45000);
+		const result = await getRuntimeTrpcClient(null)
+			.cockpit.forward.mutate(
+				{ owner, request },
+				{
+					signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+					context: { sendAsIndependentHttpRequest: true },
+				},
+			)
+			.catch((error) => {
+				if (denied(error)) throw new BrowserAccessLost();
+				throw error;
+			});
+		// 进入隧道后丢失结果只会返回 unknown。握手阶段拒绝时草稿仍可编辑。
+		if (
+			request.name === "conversationSend" &&
+			["old", "incompatible", "disabled", "denied", "invalid", "offline", "busy"].includes(result.status)
+		) {
+			throw new RejectedInput("未能发送，草稿已保留。");
+		}
+		switch (result.status) {
+			// 两端运行时已按操作名校验和裁剪返回值。
+			case "ok":
+				return result.data;
+			case "stale_reference":
+				throw new StaleReference("引用已失效，请重新选择要讨论的版本");
+			case "conflict":
+				throw new RejectedInput(result.reason ?? "当前回合已变化，请核对对话后再发。");
+			case "bad_input":
+				throw new RejectedInput(result.reason ?? "消息或引用无效，请核对后再发。");
+			case "old":
+			case "incompatible":
+				throw new RemoteUnavailable("old");
+			case "disabled":
+			case "denied":
+				throw new RemoteUnavailable("denied");
+			case "busy":
+				throw new RemoteUnavailable("busy");
+			default:
+				throw new Error("未确认对端结果");
+		}
+	}
+	return {
+		async snapshot(inputId, signal) {
+			const read = () => call({ name: "conversationSnapshot", input: { inputId } }, signal);
+			const snapshot = (await read().catch(async (error) => {
+				if (!(error instanceof BrowserAccessLost)) throw error;
+				await renew();
+				return read();
+			})) as ConversationView | { startRevision: string | null };
+			if ("startRevision" in snapshot) throw new RemoteUnavailable("off", snapshot.startRevision);
+			return snapshot;
+		},
+		wait: (after, signal) => call({ name: "conversationWait", input: { after } }, signal) as Promise<string | null>,
+		send: (input) => call({ name: "conversationSend", input }) as Promise<ConversationView>,
+		stop: (inputId, turnId) =>
+			call({ name: "conversationStop", input: { inputId, turnId } }) as Promise<ConversationView>,
+		start: async (revision) => {
+			await call({ name: "conversationStart", input: { revision } });
+		},
+	};
+}
+
 export function CockpitConversation(props: ReferenceProps) {
-	return <ConversationPanel {...props} embedded={cockpitConversationTransport} />;
+	const owner = props.peer?.id;
+	const transport = useMemo(() => (owner ? conversationAt(owner) : cockpitConversationTransport), [owner]);
+	return <ConversationPanel key={owner ?? "local"} {...props} embedded={transport} />;
 }

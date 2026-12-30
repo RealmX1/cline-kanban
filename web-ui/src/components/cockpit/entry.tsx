@@ -25,7 +25,7 @@ export class PeerError extends Error {
 }
 
 function remote(client: Client, owner: string) {
-	function method<K extends Request["name"]>(name: K) {
+	function method<K extends Request["name"] & keyof Client>(name: K) {
 		// 运行时根据 name 在两端选用与本机过程相同的校验器。
 		return {
 			mutate: async (input: unknown = null, options?: { signal?: AbortSignal }) => {

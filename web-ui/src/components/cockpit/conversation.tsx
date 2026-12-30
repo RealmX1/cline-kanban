@@ -5,6 +5,8 @@ import { AgentWindow, type AgentWindowProps } from "@/chief-of-staff/agent-windo
 import type { ConversationReference } from "@/chief-of-staff/cockpit-conversation";
 import { Button } from "@/components/ui/button";
 import { CockpitActions } from "./actions";
+import { localHref } from "./evidence";
+import type { DetailItem } from "./inbox";
 import { accessLost, type OnChange, readCockpit } from "./request";
 
 type Subject = Omit<ConversationReference, "inputId">;
@@ -61,7 +63,7 @@ function hrefFor({ itemRef: r, conflictRef: c }: Subject) {
 }
 
 type View = {
-	selected: CockpitItem | null;
+	selected: DetailItem | null;
 	online: boolean;
 	generation: string;
 	openDetail: (href: string, inputId: string) => void;
@@ -273,28 +275,48 @@ export function ConversationDock({
 	...view
 }: View & Omit<AgentWindowProps, "subject" | "renderReference"> & { part: string | null }) {
 	const [expanded, setExpanded] = useState<string>();
+	const peer =
+		!view.trial.view && view.trial.status === "ready" && !view.hostProblem && view.host?.supportsConversation
+			? view.host
+			: undefined;
+	const sameOwner = view.selected?.owner === peer?.id;
 	return (
 		<AgentWindow
+			key={peer?.id ?? "local"}
 			wide={view.wide}
 			footerHeight={view.footerHeight}
 			avoidFooter={view.avoidFooter}
 			host={view.host}
+			hostProblem={view.hostProblem}
 			open={view.open}
 			trigger={view.trigger}
 			close={view.close}
 			show={view.show}
 			trial={view.trial}
-			subject={view.online ? subjectOf(view.selected, part) : null}
+			peer={peer}
+			foreignItem={!!peer && !!view.selected && !sameOwner}
+			subject={view.online && sameOwner ? subjectOf(view.selected, part) : null}
 			restoreInputId={view.restoreInputId}
-			renderReference={(reference) => (
-				<ConversationCard
-					key={JSON.stringify(reference)}
-					{...view}
-					reference={reference}
-					expanded={expanded === reference.inputId}
-					expand={(value) => setExpanded(value ? reference.inputId : undefined)}
-				/>
-			)}
+			renderReference={(reference) =>
+				peer ? (
+					<button
+						type="button"
+						className="py-2 text-sm text-status-blue underline"
+						onClick={() => view.openDetail(localHref(hrefFor(reference), peer.id), reference.inputId)}
+					>
+						查看 {peer.label} 的引用{reference.conflictRef ? "矛盾" : "事项"}
+					</button>
+				) : (
+					<ConversationCard
+						key={JSON.stringify(reference)}
+						{...view}
+						selected={sameOwner ? view.selected : null}
+						reference={reference}
+						expanded={expanded === reference.inputId}
+						expand={(value) => setExpanded(value ? reference.inputId : undefined)}
+					/>
+				)
+			}
 		/>
 	);
 }

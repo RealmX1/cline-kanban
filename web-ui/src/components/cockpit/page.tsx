@@ -632,8 +632,19 @@ export function CockpitPage() {
 		};
 	}, []);
 
-	const { page, slices, host, offline, waiting, lookupFailed, directoryReady, toggleDevice, saving, deviceError } =
-		useInbox(request, anchor, refresh, change, denied, changed);
+	const {
+		page,
+		slices,
+		host,
+		hostProblem,
+		offline,
+		waiting,
+		lookupFailed,
+		directoryReady,
+		toggleDevice,
+		saving,
+		deviceError,
+	} = useInbox(request, anchor, refresh, change, denied, changed);
 	const paired = slices.length > 1;
 	// 其他浏览器也可能停用当前设备，清掉旧链接与带设备限定的项目筛选。
 	useEffect(() => {
@@ -1427,6 +1438,7 @@ export function CockpitPage() {
 					footerHeight={footerHeight}
 					avoidFooter={!transcript.expanded || !wide}
 					host={host}
+					hostProblem={hostProblem}
 					trigger={chatTrigger}
 					show={() => {
 						setRestoreInputId(null);
@@ -1437,7 +1449,7 @@ export function CockpitPage() {
 					open={chatOpen}
 					close={closeChat}
 					restoreInputId={restoreInputId}
-					selected={item?.owner || error || (showList && mobile) ? null : item}
+					selected={error || (showList && mobile) ? null : item}
 					generation={page ? JSON.stringify([page.generation, refresh]) : ""}
 					online={!!page && !offline}
 					openDetail={openDetail}

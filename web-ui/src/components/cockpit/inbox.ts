@@ -8,8 +8,10 @@ export type Located<T> = T & { owner?: string };
 export type Target = Located<CockpitTarget> & { conflictId?: string };
 export type DetailItem = Located<CockpitItem>;
 type Directory = Awaited<ReturnType<typeof devices>>;
-type SourcePage = CockpitList & { cockpitHost?: { configured: boolean; browserOrigin?: string } };
-type Source = { key?: string; page?: SourcePage; error?: string };
+type SourcePage = CockpitList & {
+	cockpitHost?: { configured: boolean; browserOrigin?: string; supportsConversation?: boolean };
+};
+type Source = { host?: SourcePage["cockpitHost"]; key?: string; page?: SourcePage; error?: string };
 type Slice = { id: string; label: string; disabled?: boolean } & Source;
 type Inbox = Omit<CockpitList, "rows"> & { rows: Located<CockpitRow>[] };
 const empty: Directory = { local: "本机", peers: [], revision: 0 };
@@ -380,7 +382,7 @@ export function useInbox(
 							} catch {
 								/* 浏览器可能禁用持久存储。 */
 							}
-						setData((previous) => ({ ...previous, [id]: { key, page } }));
+						setData((previous) => ({ ...previous, [id]: { key, page, host: (page as SourcePage).cockpitHost } }));
 						setLoaded(key);
 					}
 					retry = 2000;
@@ -406,6 +408,7 @@ export function useInbox(
 						[id]: {
 							key,
 							page: !id && previous[id]?.key === key ? previous[id]?.page : undefined,
+							host: !(error instanceof PeerError) || error.reason === "offline" ? previous[id]?.host : undefined,
 							error: peerProblem(error),
 						},
 					}));
@@ -441,11 +444,9 @@ export function useInbox(
 					),
 		[loaded, key, slices, request, target],
 	);
-	// 切换分区时保留上次同一设备的握手声明；设备错误、停用、移除立即失效。
-	const host = enabled.find((p) => data[p.id]?.page?.cockpitHost?.configured);
 	return {
 		page,
-		host: host ? { label: host.label, browserOrigin: data[host.id]?.page?.cockpitHost?.browserOrigin } : undefined,
+		...conversationHost(directory.peers, data),
 		slices,
 		directoryReady,
 		toggleDevice,
@@ -454,5 +455,25 @@ export function useInbox(
 		offline: !!data[""]?.error || connectionLost,
 		lookupFailed,
 		waiting: loaded !== key,
+	};
+}
+
+// 切换分区保留上次握手信息。只有唯一主持端可以成为对话目标，能力仍由转发端逐次核实。
+export function conversationHost(peers: Directory["peers"], data: Record<string, Source>) {
+	const hosts = peers.filter((p) => !p.disabled && data[p.id]?.host?.configured);
+	if (hosts.length > 1) return { hostProblem: "多台设备配置了全局 Agent，请到对应设备打开。" };
+	const host = hosts[0];
+	if (host) return { host: { ...data[host.id]?.host, id: host.id, label: host.label } };
+	const problems = peers.flatMap((p) => {
+		if (p.disabled) return [`${p.label} 已停用`];
+		const error = data[p.id]?.error;
+		return error ? [`${p.label} ${error === "连接中断" ? "连不上" : error}`] : [];
+	});
+	return {
+		hostProblem: problems.length
+			? `${problems.join("，")}。请核对数据来源。`
+			: peers.some((p) => !data[p.id])
+				? "正在核对全局 Agent 所在设备…"
+				: undefined,
 	};
 }

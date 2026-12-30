@@ -52,6 +52,8 @@ export type TrialView = {
 };
 
 export interface TrialApi {
+	conversationStartRevision(): string | null;
+	startConversation(revision: string): Promise<void>;
 	invalidatePreview(): void;
 	status(session: string, target?: z.infer<typeof trialTarget>): Promise<TrialView | null>;
 	act(session: string, input: z.infer<typeof trialAction>): Promise<TrialView | null>;

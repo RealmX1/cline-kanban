@@ -740,6 +740,35 @@ export class Trial {
 		// 交接时旧进程先停写，HTTP 请求仍可能在排空。不能把这段暂停当作新进程可确认的预览。
 		if (this.closed) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "看板正在重新连接" });
 	}
+	// 远端只允许打开尚未启动的对话。普通 status 会准备签发票据，act 还可能归档原卡。
+	conversationStartRevision() {
+		this.ensureServing();
+		return this.board?.trial &&
+			this.mode === "off" &&
+			!this.work &&
+			!this.recoveryOnly &&
+			!this.busy &&
+			!this.retiring &&
+			!this.suspending &&
+			!this.unconfirmedFreeze &&
+			!this.grant &&
+			!this.owner.attached() &&
+			this.store.matches()
+			? this.revision
+			: null;
+	}
+	async startConversation(revision: string) {
+		if (this.conversationStartRevision() !== revision) decline("试用状态已改变，请刷新");
+		this.busy = true;
+		try {
+			await this.launch(false, this.generation);
+			this.notice = "";
+		} catch {
+			decline("启动失败，请在主持设备核对试用状态。");
+		} finally {
+			this.busy = false;
+		}
+	}
 	async status(session: string, target?: z.infer<typeof trialTarget>): Promise<TrialView | null> {
 		this.ensureServing();
 		const { task } = this.store.selected;

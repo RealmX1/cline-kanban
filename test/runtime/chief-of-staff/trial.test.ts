@@ -131,6 +131,29 @@ it("未选择本机卡时不建库，不接受错误端口、公开文件或跨�
 	writeFileSync(path, readFileSync(path, "utf8").replace("studio", "away~studio"));
 	expect(await findTrial()).toBeUndefined();
 });
+it("远端只能凭当前版本从关闭状态启动一次，不触发选卡或签发预览", async () => {
+	select();
+	const { trial, launch, preview } = await setup();
+	const revision = trial.conversationStartRevision();
+	expect(revision).toBeTruthy();
+	await expect(trial.startConversation("expired")).rejects.toThrow();
+	const first = trial.startConversation(revision ?? "");
+	await expect(trial.startConversation(revision ?? "")).rejects.toThrow();
+	await first;
+	expect(trial.conversationStartRevision()).toBeNull();
+	expect(launch).toHaveBeenCalledTimes(1);
+	expect(preview).not.toHaveBeenCalled();
+	expect(trial.connection).toBeDefined();
+});
+it("远端启动失败不泄漏模型目录，可重新核验资格", async () => {
+	select();
+	const { trial, launch } = await setup();
+	launch.mockRejectedValueOnce(new Error("private"));
+	await expect(trial.startConversation(trial.conversationStartRevision() ?? "")).rejects.toThrow(
+		"启动失败，请在主持设备核对试用状态。",
+	);
+	expect(trial.conversationStartRevision()).toBeTruthy();
+});
 it("仅查看启动不签发、不收录，停止后单例锁已释放", async () => {
 	select();
 	const { trial, store, launch } = await setup();

@@ -1,6 +1,6 @@
 import type { CockpitList, CockpitRow } from "@runtime-contract";
 import { expect, it, vi } from "vitest";
-import { mergeInbox, sourceWaiter } from "./inbox";
+import { conversationHost, mergeInbox, sourceWaiter } from "./inbox";
 import { requestKey } from "./request";
 
 function source(id: string, parity: number, length: number) {
@@ -121,4 +121,17 @@ it("一条连接合并两端等待，同代续订，单端失败和目录变更�
 		controller.abort();
 		vi.useRealTimers();
 	}
+});
+
+it("多个主持端不按清单顺序选取，无法确认时分设备提示", () => {
+	const peers = [
+		{ id: "a", label: "展厅", disabled: false },
+		{ id: "b", label: "画室", disabled: false },
+	];
+	const source = { host: { configured: true, supportsConversation: true } };
+	expect(conversationHost(peers, { a: source, b: source })).toEqual({ hostProblem: expect.stringContaining("多台") });
+	expect(conversationHost(peers, { b: source }).host).toMatchObject({ id: "b", label: "画室" });
+	expect(conversationHost(peers, { a: { error: "权限不足" }, b: { error: "连接中断" } }).hostProblem).toContain(
+		"展厅 权限不足，画室 连不上",
+	);
 });

@@ -29,7 +29,8 @@ export type AgentWindowProps = ReferenceProps & {
 	wide: boolean;
 	avoidFooter?: boolean;
 	footerHeight?: number;
-	host?: { label: string; browserOrigin?: string };
+	host?: { id: string; label: string; browserOrigin?: string; supportsConversation?: boolean };
+	hostProblem?: string;
 	open: boolean;
 	show: () => void;
 	close: () => void;
@@ -37,10 +38,12 @@ export type AgentWindowProps = ReferenceProps & {
 	trial: Trial;
 };
 
-function HostLink({ host }: Pick<AgentWindowProps, "host">) {
+function HostLink({ host, hostProblem }: Pick<AgentWindowProps, "host" | "hostProblem">) {
 	if (!host)
 		return (
-			<p className="my-auto text-sm text-text-secondary">本机未配置全局 Agent。请在已配置的设备上打开驾驶舱。</p>
+			<p className="my-auto text-sm text-text-secondary">
+				{hostProblem ?? "本机未配置全局 Agent。请在已配置的设备上打开驾驶舱。"}
+			</p>
 		);
 	const label = host.label;
 	const origin = host.browserOrigin;
@@ -137,8 +140,11 @@ const indicators = {
 	正在回答: "bg-status-orange",
 	有新回复: "bg-status-blue ring-2 ring-white",
 	未启动: "bg-text-secondary",
+	正在启动: "bg-status-orange",
+	未连接: "bg-text-secondary",
 	不在这台: "border-2 border-text-secondary bg-surface-0",
 	连接中: "bg-surface-3",
+	远端对话: "bg-surface-3",
 	连接异常: "bg-status-red",
 };
 
@@ -152,6 +158,7 @@ export function AgentWindow({
 	avoidFooter,
 	footerHeight = 0,
 	host,
+	hostProblem,
 	...props
 }: AgentWindowProps) {
 	const [design, select] = useAgentAvatar();
@@ -179,23 +186,28 @@ export function AgentWindow({
 			dismiss.current?.focus({ preventScroll: true });
 	}, [open, wide, props.restoreInputId]);
 	const { view, status } = trial;
-	const remote = status === "ready" && !view && activity?.available === false;
+	const remote = !props.peer && status === "ready" && !view && activity?.available === false;
 	const start = view && ["off", "ended", "readOnly"].includes(view.mode) && !view.retryFreeze;
-	const label = remote
-		? "不在这台"
-		: start
-			? "未启动"
-			: activity?.busy
-				? "正在回答"
-				: unread
-					? "有新回复"
-					: activity?.available
-						? "空闲"
-						: status === "error"
-							? "连接异常"
-							: view
-								? "未启动"
-								: "连接中";
+	const label =
+		props.peer && !open
+			? "远端对话"
+			: props.peer && activity?.issue
+				? activity.issue
+				: remote
+					? "不在这台"
+					: start
+						? "未启动"
+						: activity?.busy
+							? "正在回答"
+							: unread
+								? "有新回复"
+								: activity?.available
+									? "空闲"
+									: status === "error"
+										? "连接异常"
+										: view
+											? "未启动"
+											: "连接中";
 	return (
 		<>
 			<button
@@ -310,9 +322,9 @@ export function AgentWindow({
 							trialMode={view?.mode}
 							onActivity={update}
 							unavailableContent={
-								remote ? (
+								remote || props.peer ? (
 									open ? (
-										<HostLink host={host} />
+										<HostLink host={host} hostProblem={hostProblem} />
 									) : (
 										<span />
 									)

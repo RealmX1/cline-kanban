@@ -2,8 +2,9 @@ import type { CockpitAction, CockpitItem } from "@runtime-contract";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as windows from "@/chief-of-staff/agent-window";
 import { CockpitActions, clearAnswerDrafts, hasUnsavedAnswers } from "./actions";
-import { ConversationCard } from "./conversation";
+import { ConversationCard, ConversationDock } from "./conversation";
 
 const api = vi.hoisted(() => ({
 	getInboxBadgeSummary: { mutate: vi.fn() },
@@ -682,4 +683,39 @@ it("重启后原作答被拒只核实会话，不重投答案", async () => {
 	expect(sessionStorage.getItem("cockpit.request.restart.issue.r1")).toBeNull();
 	expect(container.textContent).toContain("本次未受理");
 	expect(container.querySelector("input")?.checked).toBe(true);
+});
+
+it("仅在本机确定未配置时使用来访对话，同号本机事项不能引用，历史只跳转到主持设备", async () => {
+	const dock = vi.spyOn(windows, "AgentWindow").mockImplementation((p) => <>{p.renderReference?.(props.reference)}</>);
+	try {
+		const host = { id: "studio", label: "画室", supportsConversation: true };
+		const render = async (status: "error" | "ready", owner?: string) => {
+			const trial = { view: null, pending: null, error: "", act: vi.fn(), refresh: vi.fn(), left: [], status };
+			await act(async () =>
+				root.render(
+					<ConversationDock
+						{...props}
+						selected={{ ...item, owner }}
+						host={host}
+						trial={trial}
+						part={null}
+						wide
+						open
+						show={vi.fn()}
+						close={vi.fn()}
+						trigger={{ current: null }}
+					/>,
+				),
+			);
+			return dock.mock.calls.at(-1)?.[0];
+		};
+		expect((await render("error", host.id))?.peer).toBeUndefined();
+		expect(await render("ready")).toMatchObject({ foreignItem: true, subject: null });
+		expect(await render("ready", host.id)).toMatchObject({ peer: host, subject: { itemRef } });
+		act(() => container.querySelector("button")?.click());
+		expect(openDetail).toHaveBeenCalledWith(expect.stringContaining("owner=studio"), "message");
+		expect(api.handleItem.mutate).not.toHaveBeenCalled();
+	} finally {
+		dock.mockRestore();
+	}
 });

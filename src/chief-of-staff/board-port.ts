@@ -71,7 +71,7 @@ import {
 	deviceScopeForUtterances,
 } from "../user-intent-records/utterance-scope";
 import type { CardPort, Exchange, Opening } from "./conversation";
-import { CHIEF_CONVERSATION_SCHEMA_VERSION, type Conversation, conversationSchema } from "./conversation";
+import { type Conversation, conversationSchema, questionsOnly } from "./conversation";
 import type { Hosting } from "./hosting";
 import {
 	type Card,
@@ -164,7 +164,13 @@ export async function trialStorage(
 			return view.current.content;
 		},
 		async typed(message: Exchange) {
-			if (message.composed || !message.draftHistory || !message.browserSessionId || !safeForPreview(message.text))
+			if (
+				questionsOnly(message) ||
+				message.composed ||
+				!message.draftHistory ||
+				!message.browserSessionId ||
+				!safeForPreview(message.text)
+			)
 				return false;
 			const index = await loadUtteranceIndex(storage);
 			if (index.unreadableLineCount) throw new Error("原话记录不完整");
@@ -251,7 +257,7 @@ async function conversationStorage(
 				recordedBy: null,
 			});
 	}
-	const state = conversationSchema.parse(data ?? { v: CHIEF_CONVERSATION_SCHEMA_VERSION, cursor: 0, messages: [] });
+	const state = conversationSchema.parse(data ?? { v: 7, cursor: 0, messages: [] });
 	for (const message of state.messages) {
 		if (message.pendingChange && !safeLookupReply(message.pendingChange.proposal)) {
 			delete message.pendingChange;
@@ -276,6 +282,7 @@ async function conversationStorage(
 				instanceId,
 				recordId: m.inputId,
 				browserSessionId: m.browserSessionId,
+				...(m.openedFromInstanceId ? { openedFromInstanceId: m.openedFromInstanceId } : {}),
 				recordedAt: m.recordedAt,
 				channel: "conversation",
 				kind: "message",
