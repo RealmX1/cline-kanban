@@ -104,6 +104,8 @@ GitHub 工作优先 `gh issue view <number> --json title,body,comments,labels,st
 
 需要本人决策时，通过当前任务的绑定 CLI 运行 `task ask --file <JSON 文件路径>`。一个文件对应一道题。在私有 scratch 准备 JSON，不把真实题面提交进仓库。原生工具不能携带结构时用此入口，同一问题只发一次。登记后结束当前回合让会话接收回复，不在本回合轮询。必要时用 `task ask --result <requestId>` 查自己的原题。相同请求号只认原题。改问用新号并填 `supersedes` 指向同会话原请求号，旧题只读，原标注仍可查。不能撤销用户已经给出的答案。
 
+用户在聊天里回答后，用 `user-intent search --task-id <id>` 核对原话和题意，再用 `task ask --withdraw <requestId> --reason answered_in_chat --utterance-id <原话编号>` 撤下对应的普通题。只认提问后同一会话的本人输入。若问题已失效，用 `--reason obsolete --note "<失效原因>"`，不可用它代替聊天原话核验。用户在填、已有草稿、已处理或本人重新打开的题不能撤下。权限、计划确认等仍由本人处理。结果 `withdrawn` 仅表示提问方撤下，不代表选择、决定或授权。
+
 只在有原生会话身份的绑定任务里使用。没有该身份的会话（例如 Kimi、OMP）或明确拒绝登记时，改用原生工具，将各维度的利弊直接写入题面。原生题不推测结构或授权范围。登记结果不明时，用原号核对，不另起第二题。
 
 ```json

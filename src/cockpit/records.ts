@@ -54,7 +54,10 @@ export function useDatabase<T>(write: boolean, missing: T, work: (db: Database.D
  );
  CREATE INDEX IF NOT EXISTS records_item ON records(item_id,kind);
  CREATE TABLE IF NOT EXISTS questions(item_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, body TEXT NOT NULL, draft TEXT);
- CREATE INDEX IF NOT EXISTS questions_workspace ON questions(workspace);`);
+ CREATE INDEX IF NOT EXISTS questions_workspace ON questions(workspace);
+ CREATE TABLE IF NOT EXISTS question_withdrawals (
+  item_id TEXT PRIMARY KEY, withdrawal TEXT NOT NULL, reopened INTEGER NOT NULL DEFAULT 0
+ );`);
 			if (db.pragma("user_version", { simple: true }) === 0) installConfirmationIndex(db);
 			// 原生与 CLI 问题的新处理类型不可交由旧版写端覆盖，升级保留原确认序号。
 			if (db.pragma("user_version", { simple: true }) === 1) db.pragma("user_version=2");
@@ -149,15 +152,24 @@ export function readHandlingRecords() {
 export function storeEvidence(evidence: CockpitEvidence, workspace: string | null = null) {
 	const r = evidence.receipt;
 	useDatabase(true, undefined, (db) => {
-		db.prepare("INSERT INTO records VALUES (?,?,?,?,?,?,?)").run(
-			r.requestId,
-			r.recordId,
-			r.itemId,
-			r.kind,
-			JSON.stringify(evidence),
-			workspace,
-			workspace ? 0 : 1,
-		);
+		db.transaction(() => {
+			// 复用本人 resume 回执，重开与回执同提交。保留撤下记录，迟到的撤下重试不能覆盖本人意见。
+			if (evidence.action.kind === "resume")
+				db.prepare(`UPDATE question_withdrawals SET reopened=1
+					WHERE item_id=? AND json_extract(withdrawal,'$.version')=?`).run(
+					r.itemId,
+					evidence.action.expectedHandlingVersion,
+				);
+			db.prepare("INSERT INTO records VALUES (?,?,?,?,?,?,?)").run(
+				r.requestId,
+				r.recordId,
+				r.itemId,
+				r.kind,
+				JSON.stringify(evidence),
+				workspace,
+				workspace ? 0 : 1,
+			);
+		})();
 	});
 }
 export function confirmAnswer(requestId: string) {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
@@ -26,6 +27,7 @@ import {
 	type RuntimeTaskSessionSummary,
 	runtimeTaskSessionSummarySchema,
 	taskAskFileSchema,
+	taskAskRequestSchema,
 } from "../../src/core/api-contract";
 import { parseAnswerAgentRaisedPendingUserDecisionRequest } from "../../src/core/api-validation";
 import { cockpitHandleSchema } from "../../src/core/cockpit-contract";
@@ -51,6 +53,14 @@ import {
 } from "../../src/state/agent-raised-pending-user-decision-store";
 import { getWorkspaceDirectoryPath, saveWorkspaceState } from "../../src/state/workspace-state";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../../src/trpc/app-router";
+import { createRecordsStorage, ensureRecordsRoot, recordsPaths } from "../../src/user-intent-records/records-storage";
+import {
+	appendUtterances,
+	buildUtteranceId,
+	retractUtterance,
+	sha256Hex,
+	type UtteranceRecord,
+} from "../../src/user-intent-records/utterance-index";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
 import { browser } from "./cockpit-browser-fixture";
 import { type RegisterIsolatedWorkspace, withIsolatedWorkspaceHome } from "./isolated-workspace-home-fixture";
@@ -937,6 +947,242 @@ async function boundQuestion(register: RegisterIsolatedWorkspace, enqueue?: Repl
 }
 
 describe.sequential("驾驶舱提问与反馈", () => {
+	it("核验同一会话本人聊天原话，撤下仅改变题目，原件失效不泄露，重开后不能被旧请求撤下", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const root = join(homedir(), "intent");
+			vi.stubEnv("KANBAN_USER_INTENT_RECORDS_STORAGE_ROOT", root);
+			const storage = createRecordsStorage(root);
+			const enqueue = vi.fn<ReplyEnqueue>(async () => true);
+			const { file, scope, actor, item, service, client, target, action } = await boundQuestion(register, enqueue);
+			try {
+				await ensureRecordsRoot(storage);
+				const text = "用哑光纸打样";
+				const task = {
+					workspaceId: scope.workspaceId,
+					taskId: "album",
+					taskCreatedAt: 10,
+					conversationSessionId: "album",
+				};
+				const now = new Date().toISOString();
+				function message(edit: Partial<UtteranceRecord>): UtteranceRecord {
+					const key = {
+						agent: "codex",
+						nativeSessionId: actor.actorNativeConversationSessionIdentity.nativeConversationSessionId,
+						messageId: randomUUID(),
+						...edit,
+					};
+					return {
+						v: 1,
+						recordType: "utterance",
+						device: "studio",
+						kind: "typed",
+						channel: "terminal",
+						text,
+						textSha256: sha256Hex(text),
+						utteredAt: now,
+						spans: [],
+						question: null,
+						kanbanTask: task,
+						transcript: { path: "isolated", startLine: 1 },
+						redactionPolicyVersion: "1",
+						classifierVersion: 1,
+						collectedAt: now,
+						...key,
+						utteranceId: buildUtteranceId(key),
+						dedupKey: key.messageId,
+					};
+				}
+				const original = message({ spans: [{ kind: "pasted_or_composed", start: 1, end: 4 }] });
+				const invalid = [
+					message({ utteredAt: null }),
+					message({ utteredAt: new Date(item.askedAt ?? 0).toISOString() }),
+					message({ kanbanTask: { ...task, conversationSessionId: "other" } }),
+					message({ kanbanTask: { ...task, taskCreatedAt: 9 } }),
+					message({ nativeSessionId: "other" }),
+					message({ agent: "claude" }),
+					message({ supersededBy: "later" }),
+					message({ kind: "option_answer", selection: "plan_approval" }),
+					message({ channel: "kanban_task_creation" }),
+					message({ spans: [{ kind: "program_delivered", start: 0, end: text.length }] }),
+					message({ spans: [{ kind: "pasted_or_composed", start: 0, end: text.length }] }),
+				];
+				await appendUtterances(storage, [...invalid, original]);
+				// 旧版不认识的浏览器证据不参与同会话的聊天原话核验。
+				await writeFile(recordsPaths.browserSubmissions(root), '{"v":999}\n');
+				const withdraw = (utteranceId: string) =>
+					taskQuestion(scope, actor, {
+						withdraw: file.requestId,
+						withdrawal: { reason: "answered_in_chat", utteranceId },
+					});
+				for (const u of invalid) await expect(withdraw(u.utteranceId)).rejects.toThrow("无法核验");
+				const result = await withdraw(original.messageId);
+				expect(result).toMatchObject({
+					outcome: "withdrawn",
+					response: null,
+					withdrawal: { reason: "answered_in_chat", utteranceId: original.utteranceId },
+				});
+				expect(await withdraw(original.utteranceId)).toEqual(result);
+				expect(await taskQuestion(scope, actor, { result: file.requestId })).toEqual(result);
+				expect(await taskQuestion(scope, actor, { ask: file })).toEqual(result);
+				service.invalidate();
+				const handled = await client.getItem(target);
+				expect(handled).toMatchObject({
+					section: "handled",
+					sourceStatus: "已在聊天里回答",
+					waitingOn: null,
+					deliveryOutcome: "not_applicable",
+				});
+				expect(handled?.capabilities).toContain("resume");
+				expect(handled?.capabilities).not.toContain("answer");
+				expect(JSON.stringify(handled)).not.toContain(text);
+				expect((await client.listItems({ section: "pending" })).rows.some((r) => r.itemId === item.itemId)).toBe(
+					false,
+				);
+				expect((await client.listItems({ section: "handled" })).rows.some((r) => r.itemId === item.itemId)).toBe(
+					true,
+				);
+				expect(await client.listRecentHandlingRequests()).toEqual([]);
+				expect(enqueue).not.toHaveBeenCalled();
+				await expect(readFile(recordsPaths.decisionChanges(root))).rejects.toMatchObject({ code: "ENOENT" });
+				const { questionId: _, ...ref } = target;
+				const evidence = { ...ref, partId: "chat-answer" };
+				expect(await client.getEvidence(evidence)).toEqual({ kind: "text", text });
+				expect(await client.getEvidence({ ...evidence, revision: "stale" })).toEqual({
+					kind: "unavailable",
+					reason: "expired",
+				});
+				await expect(client.handleItem({ ...action, kind: "noOpinion" })).rejects.toThrow();
+				await expect(
+					taskQuestion(scope, actor, { ask: { ...file, requestId: "new", supersedes: file.requestId } }),
+				).rejects.toThrow();
+				await retractUtterance(storage, original.utteranceId, "样本撤回");
+				expect(await withdraw(original.utteranceId)).toEqual(result);
+				expect(await withdraw(original.messageId)).toEqual(result);
+				expect((await client.getEvidence(evidence)).kind).toBe("unavailable");
+				const reopen = {
+					...action,
+					kind: "resume" as const,
+					expectedHandlingVersion: handled?.handlingVersion ?? "",
+				};
+				const receipt = await client.handleItem(reopen);
+				expect(receipt.seenStatus).toBe("已在聊天里回答");
+				expect((await client.handleItem(reopen)).recordId).toBe(receipt.recordId);
+				const restored = await client.getItem(target);
+				expect(restored?.section).toBe("pending");
+				expect(restored?.evidence.some((e) => e.partId === "reopened")).toBe(true);
+				expect((await taskQuestion(scope, actor, { result: file.requestId })).outcome).toBe("pending");
+				await expect(
+					taskQuestion(scope, actor, {
+						withdraw: file.requestId,
+						withdrawal: { reason: "obsolete", note: "过期" },
+					}),
+				).rejects.toThrow("重新打开");
+				await client.handleItem({
+					...action,
+					kind: "noOpinion",
+					requestId: randomUUID(),
+					expectedHandlingVersion: receipt.handlingVersion,
+				});
+				expect(enqueue).toHaveBeenCalledOnce();
+			} finally {
+				service.dispose();
+				vi.unstubAllEnvs();
+			}
+		}));
+	it("撤下只接受有原因的本会话普通题，拒绝授权题、其他会话与填写中的题", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { scope, actor, service, file, client, target, live } = await boundQuestion(register);
+			const withdrawal = { reason: "obsolete" as const, note: "样书不再需要" };
+			const input = { withdraw: file.requestId, withdrawal };
+			try {
+				for (const value of [
+					undefined,
+					{ reason: "answered_in_chat" },
+					{ reason: "obsolete", note: " " },
+					{ ...withdrawal, utteranceId: "fake" },
+				])
+					expect(taskAskRequestSchema.safeParse({ ...input, withdrawal: value }).success).toBe(false);
+				await expect(
+					taskQuestion(scope, { ...actor, actorKanbanTaskConversationSessionId: "another" }, input, live),
+				).rejects.toThrow();
+				await taskQuestion(scope, actor, { ask: { ...file, requestId: "gate", purpose: "authorization" } });
+				await expect(taskQuestion(scope, actor, { withdraw: "gate", withdrawal })).rejects.toThrow("本人许可");
+				await expect(taskQuestion(scope, actor, { withdraw: "native", withdrawal })).rejects.toThrow();
+				const read = vi.fn(async () => ({ items: [], sources: [] }));
+				const isolated = createCockpitService(read);
+				try {
+					await isolated.saveDraft({
+						...target,
+						editing: true,
+						answerDraftEditVersion: 0,
+						orderedQuestionAnswers: [],
+					});
+					expect(read).not.toHaveBeenCalled();
+				} finally {
+					isolated.dispose();
+				}
+				expect(
+					await client.saveDraft({
+						...target,
+						editing: true,
+						answerDraftEditVersion: 0,
+						orderedQuestionAnswers: [],
+					}),
+				).toBe(true);
+				await expect(taskQuestion(scope, actor, input)).rejects.toThrow("正在填写");
+				const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61000);
+				try {
+					expect((await taskQuestion(scope, actor, input)).outcome).toBe("withdrawn");
+				} finally {
+					clock.mockRestore();
+				}
+				const next = await taskQuestion(scope, actor, { ask: { ...file, requestId: "extra" } });
+				service.invalidate();
+				const extra = await client.getItem({ itemId: next.itemId });
+				await expect(
+					client.saveDraft({
+						itemId: next.itemId,
+						revision: next.revision,
+						occurrenceId: extra?.occurrenceId,
+						questionId: extra?.questionId ?? undefined,
+						editing: true,
+						returnNote: "无效",
+						orderedQuestionAnswers: [],
+						answerDraftEditVersion: 1,
+					}),
+				).rejects.toThrow();
+				expect((await taskQuestion(scope, actor, { withdraw: "extra", withdrawal })).outcome).toBe("withdrawn");
+				service.invalidate();
+				expect((await client.getItem({ itemId: next.itemId }))?.handling).toContain(withdrawal.note);
+			} finally {
+				service.dispose();
+			}
+		}));
+	it("退回标注单独保存，过期占位不影响草稿保护，清除标注不能覆盖已填答案", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { scope, actor, file, client, service, target, action } = await boundQuestion(register);
+			try {
+				const note = { ...target, answerDraftEditVersion: 2, returnNote: "需要尺寸", orderedQuestionAnswers: [] };
+				expect(await client.saveDraft(note)).toBe(true);
+				const input = { withdraw: file.requestId, withdrawal: { reason: "obsolete" as const, note: "纸张已停产" } };
+				await expect(taskQuestion(scope, actor, input)).rejects.toThrow("草稿");
+				const answers = [{ decisionQuestionId: file.requestId, selectedOptionIds: ["a"], freeformText: null }];
+				expect(
+					await client.saveDraft({ ...target, answerDraftEditVersion: 1, orderedQuestionAnswers: answers }),
+				).toBe(true);
+				expect((await client.getItem(target))?.draft?.returnNote?.text).toBe(note.returnNote);
+				expect(await client.saveDraft({ ...note, returnNote: "", answerDraftEditVersion: 3 })).toBe(true);
+				expect(await client.saveDraft(note)).toBe(false);
+				expect((await client.getItem(target))?.draft?.orderedQuestionAnswers).toEqual(answers);
+				await client.handleItem({ ...action, kind: "answer", orderedQuestionAnswers: answers });
+				await expect(
+					client.saveDraft({ ...target, editing: true, answerDraftEditVersion: 0, orderedQuestionAnswers: [] }),
+				).rejects.toThrow();
+				await expect(taskQuestion(scope, actor, input)).rejects.toThrow("已处理");
+			} finally {
+				service.dispose();
+			}
+		}));
 	it("利弊逐维度覆盖，按实际会话登记，原号重读不能替换问题或冒认别人的题", async () =>
 		withIsolatedWorkspaceHome(async (register) => {
 			const { file, scope, actor, item, initial, service } = await boundQuestion(register);
@@ -1098,6 +1344,14 @@ describe.sequential("驾驶舱提问与反馈", () => {
 				};
 				const draft = { ...target, answerDraftEditVersion: 1, orderedQuestionAnswers: [a] };
 				expect(await client.saveDraft(draft)).toBe(true);
+				const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61000);
+				try {
+					await expect(
+						taskQuestion(scope, actor, { withdraw: "paper", withdrawal: { reason: "obsolete", note: "改版" } }),
+					).rejects.toThrow("草稿");
+				} finally {
+					clock.mockRestore();
+				}
 				expect((await client.getItem(target))?.draft?.orderedQuestionAnswers[0]?.optionComments).toEqual(
 					a.optionComments,
 				);
@@ -1158,6 +1412,9 @@ describe.sequential("驾驶舱提问与反馈", () => {
 					).rejects.toThrow();
 				}
 				const win = await client.handleItem({ ...action, kind: "noOpinion" });
+				await expect(
+					taskQuestion(scope, actor, { withdraw: "paper", withdrawal: { reason: "obsolete", note: "改版" } }),
+				).rejects.toThrow("已处理");
 				const result = await taskQuestion(scope, actor, { result: "paper" });
 				expect(result.outcome).toBe("noOpinion");
 				expect(result.response).toContain("不构成用户决定或授权");

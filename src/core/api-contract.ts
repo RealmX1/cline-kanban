@@ -7929,10 +7929,15 @@ export const taskAskFileSchema = /* @__PURE__ */ (() =>
 				ctx.addIssue({ code: "custom", message: "问题过长，请拆成更小的问题。" });
 		}))();
 export type TaskAskFile = z.infer<typeof taskAskFileSchema>;
+export const questionWithdrawalSchema = z.discriminatedUnion("reason", [
+	z.strictObject({ reason: z.literal("answered_in_chat"), utteranceId: z.string().trim().min(1).max(512) }),
+	z.strictObject({ reason: z.literal("obsolete"), note: z.string().trim().min(1).max(500) }),
+]);
 export const taskAskRequestSchema = /* @__PURE__ */ (() =>
 	z.union([
 		z.object({ ask: taskAskFileSchema }).strict(),
 		z.object({ result: z.string().min(1).max(120) }).strict(),
+		z.strictObject({ withdraw: askRequestId, withdrawal: questionWithdrawalSchema }),
 	]))();
 export const taskAskResultSchema = /* @__PURE__ */ (() =>
 	z.object({
@@ -7940,7 +7945,8 @@ export const taskAskResultSchema = /* @__PURE__ */ (() =>
 		itemId: z.string(),
 		revision: z.string(),
 		href: z.string(),
-		outcome: z.enum(["pending", "answer", "noOpinion", "returnQuestion", "superseded"]),
+		outcome: z.enum(["pending", "answer", "noOpinion", "returnQuestion", "superseded", "withdrawn"]),
+		withdrawal: questionWithdrawalSchema.optional(),
 		response: z.string().nullable(),
 	}))();
 export const runtimeAgentRaisedUserQuestionPayloadSchema = z.object({
@@ -8134,7 +8140,11 @@ export type RuntimeAgentRaisedPendingUserDecisionAnswerDraft = z.infer<
 
 export const cockpitItemSchema = cockpitRowSchema.extend({
 	comments: z.array(cockpitCommentSchema),
-	draft: runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema.nullable(),
+	draft: runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema
+		.extend({
+			returnNote: z.object({ text: z.string().max(4000), version: z.number().int().nonnegative() }).optional(),
+		})
+		.nullable(),
 	sourceRef: z.object({
 		decisionReferences: z.array(z.string()).optional(),
 		candidate: z.string().optional(),

@@ -2959,7 +2959,7 @@ const cockpitRouter = t.router({
 			);
 			if (!ctx.askTaskQuestion) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
 			const answer = await ctx.askTaskQuestion(ctx.workspaceScope, caller, input);
-			if ("ask" in input) ctx.onCockpitSourceChange?.();
+			if (!("result" in input)) ctx.onCockpitSourceChange?.();
 			return answer;
 		}),
 	listAnnotations: cockpitProcedure

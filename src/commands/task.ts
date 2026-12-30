@@ -33,6 +33,7 @@ import {
 	runtimeTaskAgentPermissionModeSchema,
 	runtimeTaskWorktreeModeSchema,
 	taskAskFileSchema,
+	taskAskRequestSchema,
 } from "../core/api-contract";
 import {
 	mergeAbortSignals,
@@ -3326,26 +3327,55 @@ export function registerTaskCommand(program: Command): void {
 	registerTaskVisualizationCommand(task);
 	task
 		.command("ask")
-		.description("从本卡当前会话向驾驶舱提问，或按原请求号查回答与退回标注。")
+		.description("从本卡当前会话向驾驶舱提问、查处理结果或撤下自己的普通问题。")
 		.option("--file <path>", "结构化问题 JSON（requestId、question、options，可带 dimensions 与 recommendation）")
 		.option("--result <requestId>", "只查本会话已登记原题的处理结果")
-		.action(async (options: { file?: string; result?: string }) => {
-			await runTaskCommand(async () => {
-				if (!!options.file === !!options.result) throw new Error("task ask 只接受 --file 或 --result 其中之一");
-				const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
-				if (
-					!projectPath ||
-					!process.env.KANBAN_TASK_ID?.trim() ||
-					!process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim()
-				)
-					throw new Error("请从已绑定的任务会话提问");
-				const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
-				const input = options.file
-					? { ask: taskAskFileSchema.parse(JSON.parse(await readFile(options.file, "utf8"))) }
-					: { result: options.result ?? "" };
-				return createRuntimeTrpcClient(workspaceId).cockpit.ask.mutate(input);
-			});
-		});
+		.option("--withdraw <requestId>", "撤下本会话的未答题，不代表用户选择或授权")
+		.option("--reason <reason>", "answered_in_chat（须附 --utterance-id）或 obsolete（须附 --note）")
+		.option("--utterance-id <id>", "提问后同会话的本人聊天原话编号")
+		.option("--note <text>", "说明为何已无需提问")
+		.action(
+			async (options: {
+				file?: string;
+				result?: string;
+				withdraw?: string;
+				reason?: string;
+				utteranceId?: string;
+				note?: string;
+			}) => {
+				await runTaskCommand(async () => {
+					const { file, result, withdraw, reason, utteranceId, note } = options;
+					if ([file, result, withdraw].filter((v) => v !== undefined).length !== 1)
+						throw new Error("task ask 只接受 --file、--result 或 --withdraw 其中之一");
+					if (withdraw === undefined && (reason !== undefined || utteranceId !== undefined || note !== undefined))
+						throw new Error("撤下原因只能与 --withdraw 一起使用");
+					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+					if (
+						!projectPath ||
+						!process.env.KANBAN_TASK_ID?.trim() ||
+						!process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim()
+					)
+						throw new Error("请从已绑定的任务会话提问");
+					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+					const input =
+						file !== undefined
+							? { ask: taskAskFileSchema.parse(JSON.parse(await readFile(file, "utf8"))) }
+							: taskAskRequestSchema.parse(
+									result !== undefined
+										? { result }
+										: {
+												withdraw,
+												withdrawal: {
+													reason,
+													...(utteranceId !== undefined ? { utteranceId } : {}),
+													...(note !== undefined ? { note } : {}),
+												},
+											},
+								);
+					return createRuntimeTrpcClient(workspaceId).cockpit.ask.mutate(input);
+				});
+			},
+		);
 	registerTaskExternalWorkflowCommands(task, {
 		resolveWorkspace: async (projectPath) =>
 			resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd())),

@@ -34,7 +34,14 @@ import { type Cards, decisionItems, patrolItem, readVerification, verificationIt
 import { type AnswerNative, applyHandling, createHandling, readHandlingRecords } from "./handling";
 import { createInvalidation } from "./invalidation";
 import { identity, monitoringItem, nativeItem, reviewItem, row } from "./projection";
-import { listAnnotations, matchesQuestionOwner, type ReplyEnqueue, readQuestions, reconcileReplies } from "./questions";
+import {
+	listAnnotations,
+	matchesQuestionOwner,
+	type ReplyEnqueue,
+	readChatOriginal,
+	readQuestions,
+	reconcileReplies,
+} from "./questions";
 import { type CockpitProviders, readOriginal, readRegistrations } from "./registry";
 
 type Snapshot = { items: CockpitItem[]; sources: CockpitHealth[] };
@@ -224,7 +231,7 @@ export async function collectItems(
 								entries
 									.filter(
 										({ item }) =>
-											!item.historical &&
+											item.section === "pending" &&
 											!recordsByItem
 												.get(item.itemId)
 												?.some((e) => ["returnQuestion", "noOpinion", "answer"].includes(e.action.kind)),
@@ -244,7 +251,7 @@ export async function collectItems(
 								if (!owned || isTaskCardMovedOutToPeerInstance(owned.card)) return false;
 								const history = recordsByItem.get(q.itemId);
 								if (
-									!q.historical &&
+									q.section === "pending" &&
 									!history?.some((e) => ["returnQuestion", "noOpinion", "answer"].includes(e.action.kind))
 								) {
 									const summary = live.get(owner.sessionId) ?? view?.sessions[owner.sessionId];
@@ -265,7 +272,9 @@ export async function collectItems(
 											!!summary &&
 											resolveSessionFacets(summary).liveness === "live")
 									) {
-										q.capabilities = ["returnQuestion"];
+										q.capabilities = q.capabilities.filter(
+											(c) => c === "returnQuestion" || c === "protectEdit",
+										);
 										q.section = "review";
 										q.risk = "原会话不可用、身份已变或任务暂不可执行。可以标注，记录将保留。";
 									}
@@ -498,7 +507,7 @@ export function createCockpitService(
 		listAnnotations: async (input: CockpitAnnotationsQuery) => listAnnotations(input),
 		async saveDraft(input: CockpitDraft) {
 			const saved = await handling.saveDraft(input);
-			if (saved) {
+			if (saved && !input.editing) {
 				current = undefined;
 				events.invalidate();
 			}
@@ -579,7 +588,19 @@ export function createCockpitService(
 				generation,
 			};
 		},
-		getEvidence(input: CockpitOriginalRequest) {
+		async getEvidence(input: CockpitOriginalRequest) {
+			if (input.partId === "chat-answer") {
+				const item = (await load()).items.find(
+					(i) =>
+						i.itemId === input.itemId &&
+						i.occurrenceId === input.occurrenceId &&
+						i.revision === input.revision &&
+						i.source === "ask" &&
+						i.evidence.some((p) => p.partId === input.partId),
+				);
+				// 登记材料的部件号都是摘要。「chat-answer」只属于普通提问。
+				return item ? readChatOriginal(item) : ({ kind: "unavailable", reason: "expired" } as const);
+			}
 			return readOriginal(input, providers);
 		},
 		async getConflict({ conflictId, revision, partId }: CockpitConflictTarget) {

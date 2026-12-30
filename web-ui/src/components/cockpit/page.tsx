@@ -520,7 +520,8 @@ function RecentReceipts({ onChange, owner }: { onChange: OnChange; owner?: strin
 						owner,
 					)}
 				>
-					{new Date(r.recordedAt).toLocaleString()} · {names[r.kind]} ·{" "}
+					{new Date(r.recordedAt).toLocaleString()} ·{" "}
+					{r.kind === "resume" && r.seenStatus ? "重新打开" : names[r.kind]} ·{" "}
 					{r.result === "cancelled"
 						? "未受理"
 						: r.result === "superseded"
