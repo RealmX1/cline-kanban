@@ -9,6 +9,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { VoiceInput } from "@/voice/input";
 import { editVoice, keyboardEdit, type VoiceSource } from "@/voice/source";
 import { cockpitClient } from "./entry";
@@ -474,6 +475,7 @@ export function CockpitActions({
 		}
 	}, [answered, item, key]);
 	// 只在支持的提问端占位。聚焦、输入法组字和退回标注都早于答卷保存，不能用空答卷覆盖已有草稿。
+	const pageActive = usePageActive();
 	const [answerFocused, setAnswerFocused] = useState(false);
 	const protect =
 		!readonly &&
@@ -483,7 +485,7 @@ export function CockpitActions({
 	const filling = answerFocused || (!!displayedNote.text && !note.saved);
 	const { itemId, occurrenceId, revision, questionId, owner } = item;
 	useEffect(() => {
-		if (!protect || !filling || !questionId) return;
+		if (!pageActive || !protect || !filling || !questionId) return;
 		let active = true;
 		async function reserve() {
 			try {
@@ -508,7 +510,7 @@ export function CockpitActions({
 			active = false;
 			window.clearInterval(timer);
 		};
-	}, [protect, filling, itemId, occurrenceId, revision, questionId, owner, onChange]);
+	}, [pageActive, protect, filling, itemId, occurrenceId, revision, questionId, owner, onChange]);
 	const editEvents = protect
 		? {
 				onFocusCapture: (e: React.FocusEvent) =>
@@ -719,7 +721,7 @@ export function CockpitActions({
 				</div>
 			))}
 			<Dialog
-				open={!!editing}
+				open={pageActive && !!editing}
 				onOpenChange={(open) => {
 					if (!open && !busy) {
 						setMode(null);

@@ -1,8 +1,8 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import { useNotificationTaskFocus } from "@/hooks/use-notification-task-focus";
+import { PageActive } from "./use-page-activity";
 
 const openTaskInProjectInPlace = vi.fn<(workspaceId: string, taskId: string) => void>();
 
@@ -69,6 +69,31 @@ describe("useNotificationTaskFocus", () => {
 			serviceWorkerTarget.dispatchEvent(new MessageEvent("message", { data }));
 		});
 	}
+
+	it("驾驶舱收到通知点击时先返回看板，显示后只打开一次目标", () => {
+		const show = (active: boolean) =>
+			act(() => root?.render(createElement(PageActive.Provider, { value: active }, createElement(HookHarness))));
+		const back = vi.spyOn(history, "back").mockImplementation(() => {});
+		const href = location.href;
+		try {
+			history.replaceState({ fromBoard: true, boardUrl: href }, "", "/?view=cockpit");
+			show(false);
+			dispatchServiceWorkerMessage({
+				source: "cline-kanban",
+				type: "focus-task-from-notification",
+				workspaceId: "studio",
+				taskId: "book",
+			});
+			expect(back).toHaveBeenCalledOnce();
+			expect(openTaskInProjectInPlace).not.toHaveBeenCalled();
+			show(true);
+			show(true);
+			expect(openTaskInProjectInPlace).toHaveBeenCalledExactlyOnceWith("studio", "book");
+		} finally {
+			back.mockRestore();
+			history.replaceState(null, "", href);
+		}
+	});
 
 	// 同项目与跨项目一律交给统一入口：它在切项目途中挂 pending、目标 board 落定再选中，找不到卡时提示而不关 Focus
 	// （cf427：此前同项目分支直接 setSelectedTaskId，切项目途中会被 closeDetail 吞掉）。

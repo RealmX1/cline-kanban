@@ -20,20 +20,27 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { TrialControls, useTrial } from "@/chief-of-staff/trial";
-
 import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-is-mobile";
-import { useDocumentTitle, useMedia } from "@/utils/react-use";
+import { usePageActive, usePagePortal } from "@/hooks/use-page-activity";
+import { useMedia } from "@/utils/react-use";
 import { CockpitActions, clearAnswerDrafts, hasUnsavedAnswers } from "./actions";
 import { Annotations } from "./annotations";
 import { ConversationDock, delivery } from "./conversation";
 import { cockpitClient, plainClick } from "./entry";
 import { Context, localHref, type Mark, Original } from "./evidence";
 import { type DetailItem, type Located, peerProblem, type Target, useInbox } from "./inbox";
-import { closeDetached, isDetached, popOutCockpit } from "./navigation";
+import {
+	changedCockpitTarget,
+	closeDetached,
+	isCockpit,
+	isDetached,
+	popOutCockpit,
+	replaceCockpitLocation,
+} from "./navigation";
 import { QuestionOptions, QuestionText, splitHeadline } from "./question";
 import {
 	accessLost,
@@ -153,8 +160,11 @@ function Detail({
 		};
 	}, [footer, onFooterResize]);
 	const [mark, setMark] = useState<Mark | null>(null);
-	const part = new URLSearchParams(location.search).get("part");
+	const active = usePageActive();
+	const lastPart = useRef<string | null>(null);
+	const part = active ? new URLSearchParams(location.search).get("part") : lastPart.current;
 	useEffect(() => {
+		lastPart.current = part;
 		if (part) document.getElementById(`part-${part}`)?.focus();
 	}, [part]);
 	const actions = (
@@ -289,7 +299,7 @@ function Detail({
 								onClick={(event) => {
 									if (!event.metaKey && !event.ctrlKey) {
 										event.preventDefault();
-										history.replaceState(history.state, "", detailsLink(item, e.partId));
+										replaceCockpitLocation(detailsLink(item, e.partId));
 										onPartChange(e.partId);
 										document.getElementById(`part-${e.partId}`)?.focus();
 									}
@@ -557,7 +567,11 @@ function sectionCount(page: CockpitList, section: CockpitList["section"], worksp
 	return count;
 }
 export function CockpitPage() {
-	useDocumentTitle("驾驶舱 · Kanban");
+	useEffect(() => {
+		if (isCockpit()) document.title = "驾驶舱 · Kanban";
+	}, []);
+	const active = usePageActive();
+	const portal = usePagePortal();
 	const mobile = useIsMobile();
 	const trial = useTrial();
 	const [trialOpen, setTrialOpen] = useState(false);
@@ -638,6 +652,7 @@ export function CockpitPage() {
 	// 其他浏览器也可能停用当前设备，清掉旧链接与带设备限定的项目筛选。
 	useEffect(() => {
 		if (
+			!active ||
 			!slices.some(
 				(s) =>
 					s.disabled &&
@@ -652,9 +667,9 @@ export function CockpitPage() {
 		setError("");
 		setFeedback("");
 		setOriginMessage(null);
-		history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
+		replaceCockpitLocation(`${location.pathname}?view=cockpit`);
 		setRequest({ section: request.section, filter: request.filter });
-	}, [slices, target, anchor, request]);
+	}, [active, slices, target, anchor, request]);
 	const label = (owner?: string) => (paired ? slices.find((s) => s.id === (owner ?? ""))?.label : undefined);
 	const projectLabel = (key: string) => {
 		const [first, second] = key.split("~");
@@ -663,6 +678,7 @@ export function CockpitPage() {
 	useEffect(() => {
 		if (denied) return;
 		function sync() {
+			if (!isCockpit() || !changedCockpitTarget()) return;
 			setAnchor(initialTarget());
 			setTarget(initialTarget());
 			setPart(new URLSearchParams(location.search).get("part"));
@@ -684,7 +700,7 @@ export function CockpitPage() {
 	const unavailable = directoryReady && !selectedSource;
 	const loading = waiting || (!page && !offline);
 	useEffect(() => {
-		if (denied) return;
+		if (!active || denied) return;
 		if (selectedSource?.disabled) return;
 		if (target?.owner && (selectedFailure || unavailable)) {
 			setItem(null);
@@ -753,7 +769,7 @@ export function CockpitPage() {
 				if (replacement) {
 					setFeedback("问题已更新，请核对新问题。");
 					setItem(null);
-					history.replaceState(history.state, "", localHref(replacement.href, owner));
+					replaceCockpitLocation(localHref(replacement.href, owner));
 					setAnchor(initialTarget());
 					setTarget(initialTarget());
 					return;
@@ -785,7 +801,7 @@ export function CockpitPage() {
 					revision: located.revision,
 					conflictId: located.conflictId,
 				});
-				history.replaceState(history.state, "", detailsLink(located, part));
+				replaceCockpitLocation(detailsLink(located, part));
 			}
 			setItem(located);
 			setError(!detail ? "原位置不可用，事项可能已经更新。" : "");
@@ -816,6 +832,7 @@ export function CockpitPage() {
 			window.clearTimeout(retryTimer);
 		};
 	}, [
+		active,
 		retryDetail,
 		target,
 		unavailable,
@@ -832,6 +849,7 @@ export function CockpitPage() {
 		changed,
 	]);
 	const move = (href: string, onPage = false) => {
+		if (!isCockpit()) return;
 		focusOnArrival.current = false;
 		setError("");
 		setFeedback("");
@@ -839,7 +857,7 @@ export function CockpitPage() {
 		setShowList(false);
 		setOriginMessage(null);
 		setItem(null);
-		history.replaceState(history.state, "", href);
+		replaceCockpitLocation(href);
 		if (!onPage) setAnchor(initialTarget());
 		else if (anchor) {
 			setAnchor(null);
@@ -857,10 +875,10 @@ export function CockpitPage() {
 		setOriginMessage(inputId);
 	}
 	useEffect(() => {
-		if (!focusOnArrival.current || !originMessage || busy || (!item && !error)) return;
+		if (!active || !focusOnArrival.current || !originMessage || busy || (!item && !error)) return;
 		focusOnArrival.current = false;
 		if (!part || !document.getElementById(`part-${part}`)) detailPane.current?.focus({ preventScroll: true });
-	}, [originMessage, item, part, error, busy]);
+	}, [active, originMessage, item, part, error, busy]);
 	const select = (r: Located<CockpitRow>) => move(detailsLink(r), true);
 	function latest() {
 		if (!target) return;
@@ -913,7 +931,7 @@ export function CockpitPage() {
 	const openSection = (section: CockpitList["section"], offset = 0, filter?: CockpitRead["filter"]) => {
 		setOriginMessage(null);
 		setPart(null);
-		history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
+		replaceCockpitLocation(`${location.pathname}?view=cockpit`);
 		setFeedback("");
 		setError("");
 		conflict.current = undefined;
@@ -935,7 +953,7 @@ export function CockpitPage() {
 				<Button onClick={() => location.reload()}>重新连接</Button>
 			</div>
 		);
-	const modal = chatOpen && !wide;
+	const modal = active && chatOpen && !wide;
 
 	const deviceProblem = !!deviceError || lookupFailed || offline || slices.some((s) => s.error);
 	const deviceLabel = deviceProblem ? "设备连接异常，查看详情" : "设备与数据来源";
@@ -1041,7 +1059,7 @@ export function CockpitPage() {
 			aria-label="返回看板"
 			onClick={(event) => {
 				if (!plainClick(event)) return;
-				if (!canLeave()) {
+				if (!history.state?.fromBoard && !canLeave()) {
 					event.preventDefault();
 					return;
 				}
@@ -1143,7 +1161,7 @@ export function CockpitPage() {
 					onClick={() => setSourcesOpen(true)}
 					icon={deviceProblem ? <MonitorOff size={18} /> : <MonitorSmartphone size={18} />}
 				/>
-				<Popover.Root open={menu} onOpenChange={setMenu}>
+				<Popover.Root open={active && menu} onOpenChange={setMenu}>
 					<Popover.Trigger asChild>
 						<Button
 							variant="ghost"
@@ -1152,7 +1170,7 @@ export function CockpitPage() {
 							icon={<Ellipsis size={19} />}
 						/>
 					</Popover.Trigger>
-					<Popover.Portal>
+					<Popover.Portal container={portal}>
 						<Popover.Content
 							align="end"
 							sideOffset={4}
@@ -1237,7 +1255,7 @@ export function CockpitPage() {
 											setAnchor(null);
 											setTarget(null);
 											setItem(null);
-											history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
+											replaceCockpitLocation(`${location.pathname}?view=cockpit`);
 										}}
 									>
 										<option value="">{paired ? "所有项目" : "所有本机项目"}</option>
@@ -1434,7 +1452,7 @@ export function CockpitPage() {
 					}}
 					part={part}
 					wide={wide}
-					open={chatOpen}
+					open={active && chatOpen}
 					close={closeChat}
 					restoreInputId={restoreInputId}
 					selected={item?.owner || error || (showList && mobile) ? null : item}
@@ -1444,7 +1462,7 @@ export function CockpitPage() {
 					changed={changed}
 				/>
 			</div>
-			<Dialog open={sourcesOpen} onOpenChange={setSourcesOpen} contentAriaDescribedBy={undefined}>
+			<Dialog open={active && sourcesOpen} onOpenChange={setSourcesOpen} contentAriaDescribedBy={undefined}>
 				<DialogHeader title="数据来源" />
 				<DialogBody>
 					{deviceError && (

@@ -1,13 +1,13 @@
 import { Compass } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { cn } from "@/components/ui/cn";
+import { usePageActive } from "@/hooks/use-page-activity";
 import {
 	reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime as issueNonce,
 	readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests as readNonce,
 } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
-import { focusCockpit } from "./navigation";
+import { focusCockpit, openCockpit } from "./navigation";
 
 export class SessionExpired extends Error {}
 
@@ -98,9 +98,10 @@ export async function setDevice(owner: string, disabled: boolean) {
 }
 
 export function CockpitEntry({ compact = false }: { compact?: boolean }) {
-	const forms = useNonModalFloatingFormWindowHost();
+	const activePage = usePageActive();
 	const [count, setCount] = useState<string>("");
 	useEffect(() => {
+		if (!activePage) return;
 		let active = true;
 		let revision = 0;
 		let lastDirectory: string | undefined;
@@ -169,7 +170,7 @@ export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 			window.removeEventListener("focus", refresh);
 			document.removeEventListener("visibilitychange", visible);
 		};
-	}, []);
+	}, [activePage]);
 	return (
 		<a
 			href={`${location.pathname}?view=cockpit`}
@@ -177,15 +178,7 @@ export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 				if (!plainClick(event)) return;
 				event.preventDefault();
 				if (focusCockpit()) return;
-				if (
-					(forms?.hasOpenWindows || document.querySelector("[data-non-modal-floating-form-window]")) &&
-					!window.confirm(
-						"进入驾驶舱会关闭当前填写窗口，未保存的内容可能丢失。要继续吗？可取消后用修饰键或中键在新标签页打开。",
-					)
-				)
-					return;
-				history.pushState({ fromBoard: true, boardUrl: location.href }, "", event.currentTarget.href);
-				window.dispatchEvent(new Event("open-cockpit"));
+				openCockpit(event.currentTarget.href);
 			}}
 			data-verification-anchor="cockpit-entry"
 			title="驾驶舱"

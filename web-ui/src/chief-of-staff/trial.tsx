@@ -2,6 +2,7 @@ import { AlertCircle, Check, CircleStop, Pause, Play, RotateCcw } from "lucide-r
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cockpitClient } from "@/components/cockpit/entry";
 import { Button } from "@/components/ui/button";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { TaskMessageDraftTarget } from "@/hooks/use-task-message-draft";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 
@@ -13,6 +14,7 @@ type Target = Pick<TaskMessageDraftTarget, "taskId" | "workspaceId" | "taskCreat
 
 const changed = "chief-trial-changed";
 export function useTrial(target?: Target) {
+	const pageActive = usePageActive();
 	const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
 	const [view, setView] = useState<View | null>(null);
 	const [pending, setPending] = useState<Action | null>(null);
@@ -64,6 +66,7 @@ export function useTrial(target?: Target) {
 		}
 	}, [taskId, workspaceId, taskCreatedAtEpochMs]);
 	useEffect(() => {
+		if (!pageActive) return;
 		let disposed = false;
 		let timer: number | undefined;
 		const again = () => {
@@ -90,7 +93,7 @@ export function useTrial(target?: Target) {
 			window.removeEventListener("online", again);
 			document.removeEventListener("visibilitychange", again);
 		};
-	}, [refresh]);
+	}, [pageActive, refresh]);
 	const act = async (action: Action) => {
 		if (!view) return;
 		setPending(action);

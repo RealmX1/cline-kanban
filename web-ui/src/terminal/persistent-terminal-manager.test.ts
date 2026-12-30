@@ -17,6 +17,7 @@ import {
 	disposeAllPersistentTerminalsForWorkspace,
 	disposePersistentTerminal,
 	ensurePersistentTerminal,
+	setBoardTerminalsVisible,
 } from "@/terminal/persistent-terminal-manager";
 import {
 	STALE_AGENT_TERMINAL_SESSION_AUTOMATIC_RESUME_VISIBLE_DWELL_MS,
@@ -1343,6 +1344,40 @@ describe("persistent-terminal-manager", () => {
 		terminal.unmount(container);
 		await vi.advanceTimersByTimeAsync(5000);
 		expect(parseControlMessages(control)).toContainEqual({ type: "declare_output_demand", demand: "paused_output" });
+	});
+
+	it("驾驶舱隐藏看板期间保留连接，跳过终端写入与测量，返回对齐一次", async () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({ ...appearance, taskId: "task-a", workspaceId: "workspace-1" });
+		const container = createContainer();
+		const writes = vi.fn();
+		terminalWriteSideEffect.current = writes;
+		terminal.mount(container, appearance, { isVisible: true });
+		const io = findNewestTerminalSocket("io");
+		const control = findNewestTerminalSocket("control");
+		dispatchSocketMessage(control, JSON.stringify({ type: "restore", snapshot: "", cols: 80, rows: 30 }));
+		vi.advanceTimersByTime(60);
+		writes.mockClear();
+		fitAddonProposeDimensionsMock.mockClear();
+		setBoardTerminalsVisible(false);
+		try {
+			setDocumentHidden(true);
+			setDocumentHidden(false);
+			dispatchSocketMessage(io, "新消息");
+			const observer = MockResizeObserver.instances.at(-1)!;
+			observer.callback([], observer);
+			vi.advanceTimersByTime(60);
+			expect(writes).not.toHaveBeenCalled();
+			expect(fitAddonProposeDimensionsMock).not.toHaveBeenCalled();
+			expect(getTerminalGeometry("task-a")?.cols).toBeGreaterThan(0);
+			fitAddonProposeDimensionsMock.mockReturnValue({ cols: 94, rows: 33 });
+		} finally {
+			setBoardTerminalsVisible(true);
+		}
+		expect(fitAddonProposeDimensionsMock).toHaveBeenCalledTimes(1);
+		expect(getTerminalGeometry("task-a")).toEqual({ cols: 94, rows: 33 });
+		expect(findNewestTerminalSocket("io")).toBe(io);
+		expect(parseControlMessages(control).filter((m) => m.type === "request_restore")).toHaveLength(1);
 	});
 
 	it("suspends rendering while hidden and snaps to a fresh snapshot on return", async () => {

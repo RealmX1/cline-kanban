@@ -2,8 +2,8 @@ import type { Dispatch, SetStateAction } from "react";
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import { useDetailTaskNavigation } from "@/hooks/use-detail-task-navigation";
+import { PageActive } from "@/hooks/use-page-activity";
 import type { BoardData } from "@/types";
 
 function createBoard(): BoardData {
@@ -198,6 +198,52 @@ describe("useDetailTaskNavigation", () => {
 		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
 		expect(location.search).toBe("?task=task-1&source=restored");
 		expect(location.hash).toBe("#anchor");
+	});
+
+	it("驾驶舱前进后退不重置选卡，隐藏看板更新不改驾驶舱 URL", () => {
+		history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		const render = (active: boolean) =>
+			act(() =>
+				root.render(
+					<PageActive.Provider value={active}>
+						<HookHarness board={createBoard()} currentProjectId="project-1" onSnapshot={onSnapshot} />
+					</PageActive.Provider>,
+				),
+			);
+		render(true);
+		history.replaceState({}, "", "/project-1?view=cockpit&item=paper");
+		act(() => window.dispatchEvent(new PopStateEvent("popstate")));
+		render(false);
+		expect(location.search).toBe("?view=cockpit&item=paper");
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		history.replaceState({}, "", "/project-1?task=task-1");
+		act(() => window.dispatchEvent(new PopStateEvent("popstate")));
+		render(true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+	});
+
+	it("从驾驶舱直接跳回没有选卡的历史项时按地址关闭详情", () => {
+		const onSnapshot = vi.fn();
+		const render = (active: boolean) =>
+			act(() =>
+				root.render(
+					<PageActive.Provider value={active}>
+						<HookHarness board={createBoard()} currentProjectId="project-1" onSnapshot={onSnapshot} />
+					</PageActive.Provider>,
+				),
+			);
+		history.replaceState({}, "", "/project-1?task=task-1");
+		render(true);
+		history.replaceState({}, "", "/project-1?view=cockpit");
+		render(false);
+		history.replaceState({}, "", "/project-1");
+		act(() => {
+			window.dispatchEvent(new PopStateEvent("popstate"));
+		});
+		render(true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
+		expect(location.search).toBe("");
 	});
 
 	it("同一任务的浏览器历史导航不会清除当前详情", () => {

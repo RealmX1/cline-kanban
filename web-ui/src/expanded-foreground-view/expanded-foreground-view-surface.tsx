@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import type { ExpandedForegroundViewSurfaceController } from "@/expanded-foreground-view/use-expanded-foreground-view-surface";
 import { useIsNonModalFloatingFormWindowPresent } from "@/hooks/use-is-non-modal-floating-form-window-present";
+import { usePageActive } from "@/hooks/use-page-activity";
 
 // 只禁用宿主祖先链外的兄弟；宿主自身及随后打开的 Radix portal 继续可交互。
 function suspendBackgroundSiblings(element: HTMLElement): () => void {
@@ -13,7 +14,8 @@ function suspendBackgroundSiblings(element: HTMLElement): () => void {
 	while (current?.parentElement && current !== document.body) {
 		for (const sibling of current.parentElement.children) {
 			if (!(sibling instanceof HTMLElement) || sibling === current) continue;
-			if (sibling.closest('[role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper]')) continue;
+			if (sibling.closest('dialog,[role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper]'))
+				continue;
 			suspended.push({ element: sibling, inert: sibling.inert, ariaHidden: sibling.getAttribute("aria-hidden") });
 			sibling.inert = true;
 			sibling.setAttribute("aria-hidden", "true");
@@ -42,12 +44,13 @@ export function ExpandedForegroundViewSurface({
 	children: ReactNode;
 	as?: "div" | "section";
 }) {
+	const pageActive = usePageActive();
 	const hasFloatingFormWindows = useIsNonModalFloatingFormWindowPresent();
 	const closeRef = useRef(controller.close);
 	closeRef.current = controller.close;
 	useEffect(() => {
 		const element = controller.elementRef.current;
-		if (!controller.isExpanded || !element) return;
+		if (!pageActive || !controller.isExpanded || !element) return;
 		const previousFocus = document.activeElement;
 		const restoreBackground = suspendBackgroundSiblings(element);
 		const previousOverflow = document.body.style.overflow;
@@ -73,12 +76,12 @@ export function ExpandedForegroundViewSurface({
 			if (previousFocus instanceof HTMLElement && previousFocus.isConnected)
 				previousFocus.focus({ preventScroll: true });
 		};
-	}, [controller.isExpanded, controller.elementRef]);
+	}, [pageActive, controller.isExpanded, controller.elementRef]);
 	return (
 		<FocusScope
 			asChild
-			loop={controller.isExpanded}
-			trapped={controller.isExpanded && !hasFloatingFormWindows}
+			loop={pageActive && controller.isExpanded}
+			trapped={pageActive && controller.isExpanded && !hasFloatingFormWindows}
 			onMountAutoFocus={(event) => event.preventDefault()}
 			onUnmountAutoFocus={(event) => event.preventDefault()}
 		>

@@ -3,7 +3,6 @@ import * as RadixSwitch from "@radix-ui/react-switch";
 import { Search, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
-
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import {
 	resolveTaskSpotlightSearchResultRowTimePillKind,
@@ -15,6 +14,7 @@ import { cn } from "@/components/ui/cn";
 import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { TaskSpotlightSearchController } from "@/hooks/use-task-spotlight-search-controller";
 import { useTextInputValueCommittedAfterImeCompositionEnds } from "@/hooks/use-text-input-value-committed-after-ime-composition-ends";
 import { spotlightDocumentKey } from "@/search/spotlight-device-tasks";
@@ -92,6 +92,7 @@ export function TaskSpotlightSearchDialog({
 	onAskTaskLookupAgent?: (questionText: string) => void;
 	onSearchEvidence?: (query: string) => void;
 }): React.ReactElement {
+	const pageActive = usePageActive();
 	const inputRef = useRef<HTMLInputElement | null>(null);
 	const openingEvidence = useRef(false);
 	const virtuosoRef = useRef<VirtuosoHandle | null>(null);
@@ -236,7 +237,7 @@ export function TaskSpotlightSearchDialog({
 
 	return (
 		<RadixDialog.Root
-			open={isOpen}
+			open={pageActive && isOpen}
 			onOpenChange={(open) => {
 				if (!open) {
 					close();

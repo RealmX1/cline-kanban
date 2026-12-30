@@ -1,12 +1,36 @@
 import { showAppToast } from "@/components/app-toaster";
+import { isCockpitLocation as isCockpit } from "@/hooks/use-page-activity";
 
 const channelName = "kanban-cockpit-window";
 const prefix = "kanban-cockpit-";
 let detached: Window | null = null;
+let retainedUrl: string | undefined;
 
-export function isCockpit() {
-	return new URLSearchParams(location.search).get("view") === "cockpit";
+export function openCockpit(href: string) {
+	const destination = retainedUrl ? new URL(retainedUrl) : new URL(href, location.href);
+	destination.pathname = location.pathname;
+	history.pushState({ fromBoard: true, boardUrl: location.href }, "", destination);
+	retainedUrl = location.href;
+	window.dispatchEvent(new Event("open-cockpit"));
 }
+
+export function replaceCockpitLocation(href: string) {
+	if (!isCockpit()) return;
+	history.replaceState(history.state, "", href);
+	retainedUrl = location.href;
+}
+
+export function changedCockpitTarget() {
+	const changed = !retainedUrl || new URL(retainedUrl).search !== location.search;
+	retainedUrl = location.href;
+	return changed;
+}
+
+export function forgetCockpit() {
+	retainedUrl = undefined;
+}
+
+export { isCockpit };
 
 export function isDetached() {
 	return !!window.opener && window.name.startsWith(prefix);
@@ -97,10 +121,10 @@ export function focusCockpit() {
 	return false;
 }
 
-export function returnToBoard() {
+export function returnToBoard(transferToWindow = false) {
 	if (history.state?.fromBoard) {
 		// 已移交独立窗口，不让浏览器前进键重新载入同一个驾驶舱。
-		if (history.state.boardUrl) history.replaceState(null, "", history.state.boardUrl);
+		if (transferToWindow && history.state.boardUrl) history.replaceState(null, "", history.state.boardUrl);
 		history.back();
 	} else {
 		history.replaceState(null, "", location.pathname);
@@ -121,7 +145,10 @@ export function popOutCockpit() {
 		}
 		detached = child;
 	}
-	returnToBoard();
+	// 所有权和 sessionStorage 草稿已移交给新窗口，父页不得继续持有旧实例。
+	forgetCockpit();
+	window.dispatchEvent(new Event("detach-cockpit"));
+	returnToBoard(true);
 }
 
 export function closeDetached() {

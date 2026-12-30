@@ -36,6 +36,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
 import { buildProjectTaskDeepLinkUrl } from "@/hooks/app-utils";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { useSharedCoarseClockTimestampMs } from "@/hooks/use-shared-coarse-clock";
 import type { RuntimeAgentDefinition, RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import {
@@ -381,6 +382,7 @@ export function TaskConversationSessionsPanel({
 			return nextReadReceipts;
 		});
 	}, []);
+	const pageActive = usePageActive();
 	const mainSessionTurnNumber = getMainSessionTurnNumber(mainSessionSummary);
 	const sideConversationSessions = useMemo(
 		() =>
@@ -391,12 +393,13 @@ export function TaskConversationSessionsPanel({
 	);
 
 	useEffect(() => {
+		if (!pageActive) return;
 		const selectedSummary = taskSessions[selectedTaskConversationSessionId];
 		if (!selectedSummary) {
 			return;
 		}
 		markSessionUserHandoffAsRead(selectedSummary);
-	}, [selectedTaskConversationSessionId, taskSessions, markSessionUserHandoffAsRead]);
+	}, [pageActive, selectedTaskConversationSessionId, taskSessions, markSessionUserHandoffAsRead]);
 
 	useEffect(() => {
 		const synchronizeReadReceiptsAcrossTabs = (event: StorageEvent) => {

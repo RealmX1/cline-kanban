@@ -1,8 +1,8 @@
 import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
 import { notifyError } from "@/components/app-toaster";
 import { buildProjectPathname, parseProjectIdFromPathname } from "@/hooks/app-utils";
+import { isCockpitLocation, useCanWriteBoardLocation } from "@/hooks/use-page-activity";
 import {
 	type ProjectNumericSlotGroupAssignments,
 	type ProjectNumericSlotGroupNumber,
@@ -347,8 +347,9 @@ export function useProjectNavigation({
 		[currentProjectId, onProjectSwitchStart, permanentlyDeletingProjectId],
 	);
 
+	const canWriteLocation = useCanWriteBoardLocation();
 	const handlePopState = useCallback(() => {
-		if (typeof window === "undefined") {
+		if (typeof window === "undefined" || isCockpitLocation()) {
 			return;
 		}
 		const nextProjectId = parseProjectIdFromPathname(window.location.pathname);
@@ -357,10 +358,14 @@ export function useProjectNavigation({
 	useWindowEvent("popstate", handlePopState);
 
 	useEffect(() => {
-		if (typeof window === "undefined") {
+		if (!canWriteLocation()) {
 			return;
 		}
-		if (!hasReceivedSnapshot || !currentProjectId) {
+		if (
+			!hasReceivedSnapshot ||
+			!currentProjectId ||
+			(requestedProjectId && requestedProjectId !== currentProjectId)
+		) {
 			return;
 		}
 		const nextUrl = new URL(window.location.href);
@@ -369,10 +374,10 @@ export function useProjectNavigation({
 			return;
 		}
 		window.history.replaceState(window.history.state, "", `${nextPathname}${nextUrl.search}${nextUrl.hash}`);
-	}, [currentProjectId, hasReceivedSnapshot]);
+	}, [canWriteLocation, requestedProjectId, currentProjectId, hasReceivedSnapshot]);
 
 	useEffect(() => {
-		if (typeof window === "undefined") {
+		if (!canWriteLocation()) {
 			return;
 		}
 		if (!hasNoProjects || !requestedProjectId) {
@@ -383,7 +388,7 @@ export function useProjectNavigation({
 			window.history.replaceState(window.history.state, "", `/${nextUrl.search}${nextUrl.hash}`);
 		}
 		setRequestedProjectId(null);
-	}, [hasNoProjects, requestedProjectId]);
+	}, [canWriteLocation, hasNoProjects, requestedProjectId]);
 
 	useEffect(() => {
 		if (!pendingAddedProjectId) {
@@ -411,14 +416,14 @@ export function useProjectNavigation({
 		// 若本机无注册项目导致服务端返回 currentProjectId 为 null 但列表中仍有其他远端项目，
 		// 回落到首个存活项目（或清空 requestedProjectId），防止 isProjectSwitching 永久卡在加载界面。
 		const fallbackProjectId = currentProjectId ?? projects[0]?.id ?? null;
-		if (fallbackProjectId === null && typeof window !== "undefined") {
+		if (fallbackProjectId === null && canWriteLocation()) {
 			const nextUrl = new URL(window.location.href);
 			if (nextUrl.pathname !== "/") {
 				window.history.replaceState(window.history.state, "", `/${nextUrl.search}${nextUrl.hash}`);
 			}
 		}
 		setRequestedProjectId(fallbackProjectId);
-	}, [currentProjectId, hasReceivedSnapshot, pendingAddedProjectId, projects, requestedProjectId]);
+	}, [canWriteLocation, currentProjectId, hasReceivedSnapshot, pendingAddedProjectId, projects, requestedProjectId]);
 
 	const resetProjectNavigationState = useCallback(() => {
 		setPermanentlyDeletingProjectId(null);

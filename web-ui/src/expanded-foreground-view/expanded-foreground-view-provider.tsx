@@ -9,6 +9,7 @@ import {
 	removeExpandedForegroundViewFromUrl,
 } from "@/expanded-foreground-view/expanded-foreground-view-navigation";
 import { buildProjectTaskDeepLinkUrl } from "@/hooks/app-utils";
+import { isCockpitLocation, usePageActive } from "@/hooks/use-page-activity";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 
 interface ForegroundHistoryEntry {
@@ -40,6 +41,7 @@ function readHistoryEntry(): ForegroundHistoryEntry | null {
 }
 
 export function ExpandedForegroundViewProvider({ children }: { children: ReactNode }) {
+	const active = usePageActive();
 	const [providerSessionId] = useState(createRandomUuidV4WithInsecureContextFallback);
 	const [route, setRoute] = useState(() => ({
 		...parseExpandedForegroundViewTarget(window.location.href),
@@ -50,10 +52,13 @@ export function ExpandedForegroundViewProvider({ children }: { children: ReactNo
 	const registeredSurfaceContentIdentitiesRef = useRef(new Map<string, string>());
 	routeRef.current = route;
 	useEffect(() => {
-		if (!route.target && !route.error && returnFocusRef.current?.isConnected)
-			returnFocusRef.current.focus({ preventScroll: true });
-	}, [route.target, route.error]);
+		if (!route.target && !route.error) {
+			if (active && returnFocusRef.current?.isConnected) returnFocusRef.current.focus({ preventScroll: true });
+			returnFocusRef.current = null;
+		}
+	}, [active, route.target, route.error]);
 	const readLocation = useCallback(() => {
+		if (isCockpitLocation()) return;
 		const entry = readHistoryEntry();
 		const parsed = parseExpandedForegroundViewTarget(window.location.href);
 		const ownerSurfaceId =
@@ -81,6 +86,7 @@ export function ExpandedForegroundViewProvider({ children }: { children: ReactNo
 	}, [readLocation]);
 	const open = useCallback(
 		(target: ExpandedForegroundViewTarget, ownerSurfaceId?: string) => {
+			if (!active || isCockpitLocation()) return;
 			const entry = readHistoryEntry();
 			const previous = routeRef.current;
 			const nextOwnerSurfaceId =
@@ -118,9 +124,10 @@ export function ExpandedForegroundViewProvider({ children }: { children: ReactNo
 			else window.history.pushState(state, "", url);
 			setRoute({ target, error: null, ownerSurfaceId: nextOwnerSurfaceId });
 		},
-		[providerSessionId],
+		[active, providerSessionId],
 	);
 	const close = useCallback(() => {
+		if (!active || isCockpitLocation()) return;
 		const entry = readHistoryEntry();
 		if (entry?.providerSessionId === providerSessionId && entry.returnNavigationMode === "source_history_entry") {
 			window.history.back();
@@ -134,11 +141,12 @@ export function ExpandedForegroundViewProvider({ children }: { children: ReactNo
 		delete state.kanbanExpandedForegroundView;
 		window.history.replaceState(state, "", url);
 		window.dispatchEvent(new PopStateEvent("popstate"));
-	}, [providerSessionId]);
+	}, [active, providerSessionId]);
 	const registerSurface = useCallback((surfaceId: string, contentIdentity: string) => {
 		registeredSurfaceContentIdentitiesRef.current.set(surfaceId, contentIdentity);
 	}, []);
 	const dismissForTaskNavigation = useCallback(() => {
+		if (!active || isCockpitLocation()) return;
 		// 任务导航自己接管 URL；不能再异步 back，否则 popstate 会覆盖刚打开的目标任务。
 		returnFocusRef.current = null;
 		const state = { ...window.history.state };
@@ -147,10 +155,11 @@ export function ExpandedForegroundViewProvider({ children }: { children: ReactNo
 		const dismissedRoute = { target: null, error: null, ownerSurfaceId: null };
 		routeRef.current = dismissedRoute;
 		setRoute(dismissedRoute);
-	}, []);
+	}, [active]);
 	const releaseSurface = useCallback((surfaceId: string) => {
 		registeredSurfaceContentIdentitiesRef.current.delete(surfaceId);
 		if (routeRef.current.ownerSurfaceId !== surfaceId) return;
+		if (isCockpitLocation()) return;
 		const entry = readHistoryEntry();
 		if (entry?.ownerSurfaceId === surfaceId)
 			window.history.replaceState(
