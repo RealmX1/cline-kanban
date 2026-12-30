@@ -45,10 +45,7 @@ it.skipIf(!cli)(
 		const port = address.port;
 		await new Promise<void>((done) => reservation.close(() => done()));
 		expect(port).not.toBe(3484);
-		const environment = fixture.createIsolatedChildProcessEnvironment();
-		for (const key of Object.keys(environment))
-			if (/^(KANBAN_|RVF_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_)/u.test(key))
-				delete environment[key];
+		const environment = fixture.createIsolatedChildProcessEnvironment({}, { stripInheritedAgentEnvironment: true });
 		Object.assign(environment, {
 			PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
 			KANBAN_RUNTIME_PORT: String(port),
@@ -132,9 +129,9 @@ it.skipIf(!cli)(
 			});
 		const previousHome = process.env.HOME;
 		process.env.HOME = fixture.isolatedHomeDirectoryPath;
-		let workspaceId: string;
+		let _workspaceId: string;
 		try {
-			workspaceId = (await loadWorkspaceContext(project.repositoryPath)).workspaceId;
+			_workspaceId = (await loadWorkspaceContext(project.repositoryPath)).workspaceId;
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;

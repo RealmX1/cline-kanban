@@ -29,17 +29,14 @@ it.skipIf(process.env.KANBAN_AUTOMATIC_FAILURE_CONTINUATION_PACKAGED_RUNTIME_CHE
 			else process.env.HOME = previousHome;
 		}
 		const sourceCheckout = resolve(import.meta.dirname, "../..");
-		const distribution = join(sourceCheckout, "dist");
+		const distribution = join(process.env.KANBAN_TRAIN_PACKAGED_ROOT ?? sourceCheckout, "dist");
 		expect(await realpath(distribution)).toBe(distribution);
 		const reservation = createServer();
 		await new Promise<void>((accept) => reservation.listen(0, "127.0.0.1", accept));
 		const address = reservation.address();
 		if (!address || typeof address === "string") throw new Error("隔离实例端口分配失败");
 		await new Promise<void>((accept) => reservation.close(() => accept()));
-		const environment = fixture.createIsolatedChildProcessEnvironment();
-		for (const name of Object.keys(environment)) {
-			if (/^(KANBAN_|CLINE_KANBAN_|CODEX_|OPENAI_|ANTHROPIC_|CLAUDE_)/u.test(name)) delete environment[name];
-		}
+		const environment = fixture.createIsolatedChildProcessEnvironment({}, { stripInheritedAgentEnvironment: true });
 		Object.assign(environment, {
 			KANBAN_RUNTIME_HOST: "127.0.0.1",
 			KANBAN_RUNTIME_PORT: String(address.port),

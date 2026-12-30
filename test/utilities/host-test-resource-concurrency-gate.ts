@@ -15,6 +15,7 @@ import { setPriority } from "node:os";
 import { basename, join } from "node:path";
 
 import { reserveDependencies, resolveHostTestResourceGateRootDirectory } from "../../scripts/dependency-gate.mjs";
+import type { CleanCandidateTreeSnapshot } from "../../src/validation-cache/shared-validation-receipt-store";
 export { resolveHostTestResourceGateRootDirectory };
 
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
@@ -195,6 +196,16 @@ const ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES = [
 ] as const;
 
 export type InvokingRepositoryMutationCategory = (typeof ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES)[number];
+
+// 只读契约与可执行入口分离。打包 CLI 也读取列车状态，不能在其依赖图中加载 canary 的命令入口。
+export const CANARY_OUTCOME_FILE_ENV_VAR = "KANBAN_TEST_CANARY_OUTCOME_FILE";
+export const CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT";
+export const CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_ENVIRONMENT_KEY";
+export const CANARY_PACKAGED_TEST_ENV_VAR = "KANBAN_TEST_CANARY_PACKAGED_TEST";
+
+export function formatCleanTreeBaselineFingerprint(snapshot: CleanCandidateTreeSnapshot): string {
+	return `${snapshot.commitSha}:${snapshot.treeOid}:${snapshot.contentManifestSha256}`;
+}
 
 export interface CanaryStructuredOutcome {
 	toolUnavailable?: true;

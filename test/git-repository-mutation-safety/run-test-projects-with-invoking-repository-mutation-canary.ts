@@ -16,7 +16,6 @@ import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME } from "../../src/core/quota-blind-environment-scrubbing";
 import {
-	type CleanCandidateTreeSnapshot,
 	captureCleanCandidateTreeSnapshot,
 	capturePackagedCliSnapshot,
 	computeValidationRuntimeEnvironment,
@@ -32,10 +31,15 @@ import {
 import { DIST_TRIGGERED_RUNTIME_TEST } from "../runtime-integration-serial-files";
 import {
 	acquireHostTestResourceSlot,
+	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
+	CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR,
+	CANARY_OUTCOME_FILE_ENV_VAR,
+	CANARY_PACKAGED_TEST_ENV_VAR,
 	type CanaryStructuredOutcome,
 	classifyVitestResourcePool,
 	clearTestRunIdentity,
 	evaluateFullTestSuiteExecutionGuard,
+	formatCleanTreeBaselineFingerprint,
 	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
@@ -76,14 +80,13 @@ export interface InvokingRepositoryEvidenceSnapshot {
 	workingTreeContentEvidenceSha256: string;
 }
 
-export const CANARY_OUTCOME_FILE_ENV_VAR = "KANBAN_TEST_CANARY_OUTCOME_FILE";
-export const CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT";
-export const CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_ENVIRONMENT_KEY";
-export const CANARY_PACKAGED_TEST_ENV_VAR = "KANBAN_TEST_CANARY_PACKAGED_TEST";
-
-export function formatCleanTreeBaselineFingerprint(snapshot: CleanCandidateTreeSnapshot): string {
-	return `${snapshot.commitSha}:${snapshot.treeOid}:${snapshot.contentManifestSha256}`;
-}
+export {
+	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
+	CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR,
+	CANARY_OUTCOME_FILE_ENV_VAR,
+	CANARY_PACKAGED_TEST_ENV_VAR,
+	formatCleanTreeBaselineFingerprint,
+};
 
 export interface InvokingRepositoryMutationCanaryRunResult {
 	toolUnavailable?: true;
@@ -654,18 +657,21 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 	const expectedCleanTreeFingerprint = process.env[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR]?.trim() || null;
 	const expectedEnvironmentKey = process.env[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR]?.trim() || null;
 	const packagedTest = process.env[CANARY_PACKAGED_TEST_ENV_VAR];
+	// 列车在源码工作树外构建。检查该包在取槽及退出时的身份，同时保持工作树无 dist 的约束。
+	const externalPackage = vitestCommand ? process.env.KANBAN_TRAIN_PACKAGED_ROOT : undefined;
 	const checkPackagedCli = Boolean(
-		(packagedTest?.endsWith(".integration.test.ts") &&
-			vitestCommand &&
-			effectiveArguments.includes("runtime-integration-serial") &&
-			effectiveArguments.includes(packagedTest)) ||
+		externalPackage ||
+			(packagedTest?.endsWith(".integration.test.ts") &&
+				vitestCommand &&
+				effectiveArguments.includes("runtime-integration-serial") &&
+				effectiveArguments.includes(packagedTest)) ||
 			(vitestCommand && options.observePackagedTest && effectiveArguments.includes(DIST_TRIGGERED_RUNTIME_TEST)),
 	);
 
 	const checkSlotCleanTreeAndEnvironmentBaseline = (worktreePath: string): boolean => {
 		if (!expectedCleanTreeFingerprint) return true;
 		try {
-			if (hasPackagedDistributionArtifact(worktreePath) !== checkPackagedCli) {
+			if (hasPackagedDistributionArtifact(worktreePath) !== (checkPackagedCli && !externalPackage)) {
 				return false;
 			}
 			const snapshot = captureCleanCandidateTreeSnapshot(worktreePath);
@@ -690,7 +696,8 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 		await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
 		const before = captureInvokingRepositoryEvidenceSnapshot(options.invokingDirectoryPath);
 		// 排队期间的部署可换入新包，取槽后以真正要运行的版本为准。不能拿排队前的摘要为新包背书。
-		const packagedBefore = checkPackagedCli ? capturePackagedCliSnapshot(before.invokingWorktreePath) : null;
+		const packageRoot = externalPackage || before.invokingWorktreePath;
+		const packagedBefore = checkPackagedCli ? capturePackagedCliSnapshot(packageRoot) : null;
 		const postSlotBaselineMatched: boolean | null =
 			expectedCleanTreeFingerprint || checkPackagedCli
 				? (!checkPackagedCli || !!packagedBefore) &&
@@ -736,7 +743,7 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 			toolUnavailable = !started && unavailableValidationTool(error);
 			childCompletion = { exitCode: 1, signal: null };
 		}
-		const packagedAfter = checkPackagedCli ? capturePackagedCliSnapshot(before.invokingWorktreePath) : null;
+		const packagedAfter = checkPackagedCli ? capturePackagedCliSnapshot(packageRoot) : null;
 		const packageChanged =
 			checkPackagedCli &&
 			(!packagedAfter ||

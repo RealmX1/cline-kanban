@@ -87,6 +87,8 @@ function createControllerRepo(packageLinks: boolean) {
 	for (const path of [
 		...Object.keys(metafile.inputs),
 		launcher,
+		// canary 作为独立命令执行，不再由列车入口静态导入。兼容性检查仍核对它的内容。
+		"test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary.ts",
 		"test/mainline-test-train-policy.json",
 		"package.json",
 		"tsconfig.json",
@@ -485,6 +487,13 @@ describe("集中列车入口回退", () => {
 			expect(degraded.stderr).not.toContain("    at ");
 			expect(readControllerHealth(common).status).toBe("fallback");
 
+			for (const file of ["packaged-targets.ts", "packaged-integration.ts", "integration-results.ts"]) {
+				const path = join(root, "src/mainline-test-train", file);
+				const previous = readFileSync(path);
+				writeFileSync(path, "changed packaged coverage");
+				expect(compatibleTrainController(root, stable)).toBe(false);
+				writeFileSync(path, previous);
+			}
 			const catalog = join(root, "src/validation-cache/core-commit-validation-suite-catalog.ts");
 			const contract = readFileSync(catalog);
 			writeFileSync(catalog, "changed coverage");

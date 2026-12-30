@@ -7,6 +7,7 @@ import { describeTrainCoordination } from "../src/cross-device-sync/train-lease"
 import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
 import { isDedicatedTrain, refreshAfterTrain } from "../src/mainline-test-train/dedicated-train";
 import { effectiveTrainWatermark } from "../src/mainline-test-train/effective-train-watermark";
+import { integrationSummary, readIntegrationResults } from "../src/mainline-test-train/integration-results";
 import {
 	readPersistedProvenanceSnapshotStrict,
 	triageAndAttributeMainlineFailure,
@@ -610,6 +611,14 @@ export async function main(): Promise<void> {
 						: {}),
 					latestRun,
 					latestRunTelemetry,
+					integrationTests: latestRun
+						? integrationSummary(
+								await readIntegrationResults(
+									resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory }),
+									latestRun.runId,
+								),
+							)
+						: null,
 					mainlineHealth,
 					latestAlert,
 					dispatchReadiness,
@@ -813,6 +822,7 @@ export async function main(): Promise<void> {
 				batchedCommitsCount: result.runRecord.batchedCommitShas.length,
 				watermark: result.watermarks.watermarksByPlatform[result.runRecord.platformKey] ?? null,
 				runRecordPath: result.runRecordPath,
+				integrationTests: integrationSummary(result.integrationTests),
 				triage: triageOutput,
 			},
 			null,

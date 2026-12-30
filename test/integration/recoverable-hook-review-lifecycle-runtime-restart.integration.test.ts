@@ -52,12 +52,7 @@ describe.skipIf(!cliPath)("完成事件在真实运行时强杀后的自动对�
 		const address = reservation.address();
 		if (!address || typeof address === "string") throw new Error("隔离端口不可用。");
 		await new Promise<void>((resolve) => reservation.close(() => resolve()));
-		const environment = fixture.createIsolatedChildProcessEnvironment();
-		for (const key of Object.keys(environment))
-			if (
-				/^(KANBAN_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_|AGENT_CONVERSATION_)/u.test(key)
-			)
-				delete environment[key];
+		const environment = fixture.createIsolatedChildProcessEnvironment({}, { stripInheritedAgentEnvironment: true });
 		Object.assign(environment, {
 			PATH: `${binaries}:${dirname(process.execPath)}:/usr/bin:/bin`,
 			CODEX_HOME: join(fixture.fixtureRootDirectoryPath, "isolated-codex-home"),
