@@ -27,6 +27,7 @@ import {
 	isWorkspaceHomeUserShellTerminalSessionTaskId,
 	parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId,
 } from "../core/user-shell-terminal-session-task-id";
+import { observeNetworkServer } from "../diagnostics/network-usage";
 import {
 	PEER_FILE_EXCHANGE_ENTRY_FILE_PATH,
 	PEER_FILE_EXCHANGE_FORMAT_HEADER,
@@ -1836,6 +1837,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 					requestListener,
 				)
 			: createHttpServer(requestListener);
+		observeNetworkServer(server, Boolean(wantedTlsMaterial), true, runtimeAppRouter._def.procedures);
 		server.keepAliveTimeout = PEER_KANBAN_INSTANCE_INGRESS_KEEP_ALIVE_TIMEOUT_MS;
 		server.headersTimeout = PEER_KANBAN_INSTANCE_INGRESS_HEADERS_TIMEOUT_MS;
 		const trackConnectedSocket = (socket: Socket) => {
