@@ -1,3 +1,4 @@
+import type { RawData } from "ws";
 import { WebSocket } from "ws";
 import type {
 	RuntimeLiveTaskResourceUsageSnapshot,
@@ -25,6 +26,7 @@ import {
 } from "../core/peer-kanban-instance-state-stream-contract";
 import { qualifyBareWorkspaceIdsFromOwningKanbanInstance } from "../core/peer-kanban-instance-workspace-id-json-rewriting";
 import { applyRuntimeStateEntityUpdate } from "../core/runtime-state-stream-entity-synchronization";
+import { recordNetworkMessage } from "../diagnostics/network-usage";
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
@@ -256,7 +258,9 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 	) => {
 		if (!state.socket || state.socket.readyState !== WebSocket.OPEN) return;
 		try {
-			state.socket.send(JSON.stringify(message));
+			const payload = JSON.stringify(message);
+			state.socket.send(payload);
+			recordNetworkMessage("peer.request", payload, false, state.record.persistentKanbanInstanceId);
 		} catch {
 			// 发送失败交由 socket 的 close/error 路径统一处理。
 		}
@@ -340,13 +344,14 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 			state.reconnectDelayMs === null ? initialDelay : Math.min(state.reconnectDelayMs * 2, maximumDelay);
 		state.reconnectDelayMs = delayMs;
 		state.reconnectTimer = setTimeout(() => {
+			recordNetworkMessage("peer.reconnect", 0, false, state.record.persistentKanbanInstanceId);
 			state.reconnectTimer = null;
 			ensureConnected(state);
 		}, delayMs);
 		state.reconnectTimer.unref();
 	};
 
-	const handleServerMessage = (state: PeerStreamConnectionState, rawData: unknown): void => {
+	const handleServerMessage = (state: PeerStreamConnectionState, rawData: RawData): void => {
 		let parsedJson: unknown;
 		try {
 			parsedJson = JSON.parse(String(rawData));
@@ -357,6 +362,7 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 		if (!parsed.success) return;
 		const message = parsed.data;
 		const peerId = state.record.persistentKanbanInstanceId;
+		recordNetworkMessage("peer.received." + message.type, rawData, true, peerId);
 
 		if (message.type === "peer_stream_hello") {
 			state.connected = true;

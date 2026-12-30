@@ -18,6 +18,7 @@ import {
 	WEBSOCKET_CLOSE_REASON_KANBAN_RUNTIME_HANDOVER_RESTART,
 } from "../core/kanban-runtime-handover-restart-websocket-close";
 import { getKanbanRuntimeOrigin } from "../core/runtime-endpoint";
+import { markNetworkUpgrade, recordNetworkMessage } from "../diagnostics/network-usage";
 import { logTuiFreezeInfo, logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
 import { handleSocketUpgrade } from "../server/middleware";
 import { RUNTIME_WEBSOCKET_COMPRESSION_OPTIONS } from "../server/runtime-websocket-compression-options";
@@ -212,11 +213,14 @@ function parseWebSocketPayload(message: RawData) {
 	}
 }
 
+const peerByTerminalSocket = new WeakMap<WebSocket, string>();
 function sendControlMessage(ws: WebSocket, message: RuntimeTerminalWsServerMessage): void {
 	if (ws.readyState !== ws.OPEN) {
 		return;
 	}
-	ws.send(JSON.stringify(message));
+	const payload = JSON.stringify(message);
+	ws.send(payload);
+	recordNetworkMessage("terminal.control", payload, false, peerByTerminalSocket.get(ws));
 }
 
 function buildConnectionKey(workspaceId: string, taskId: string): string {
@@ -562,6 +566,7 @@ export function createTerminalWebSocketBridge({
 				return;
 			}
 			ws.send(chunk);
+			recordNetworkMessage("terminal.io", chunk, false, peerByTerminalSocket.get(ws));
 			lastOutputSentAt = Date.now();
 			checkBackpressureAfterSend(chunk);
 		};
@@ -758,6 +763,13 @@ export function createTerminalWebSocketBridge({
 			const targetServer = isIoRequest ? ioServer : controlServer;
 			const clientId = `${clientIdPrefix}${getTerminalClientId(url)}`;
 			targetServer.handleUpgrade(request, socket, head, (ws: WebSocket) => {
+				if (clientIdPrefix.startsWith("peer-")) peerByTerminalSocket.set(ws, clientIdPrefix.slice(5, -1));
+				markNetworkUpgrade(
+					socket,
+					"terminal",
+					clientIdPrefix ? "peer-ingress" : "ui",
+					clientIdPrefix.startsWith("peer-") ? clientIdPrefix.slice(5, -1) : "",
+				);
 				targetServer.emit("connection", ws, {
 					taskId,
 					workspaceId,
@@ -831,6 +843,7 @@ export function createTerminalWebSocketBridge({
 		}
 
 		ws.on("message", async (rawMessage: RawData) => {
+			recordNetworkMessage("terminal.input", rawMessage, true, peerByTerminalSocket.get(ws));
 			if (viewerState.ioSocket !== ws || viewerState.ioInputRevoked) return;
 			try {
 				// 进程已回收时，保留画面仍可能产生鼠标或焦点报告。没有输入接收者不代表传输故障；
@@ -987,9 +1000,11 @@ export function createTerminalWebSocketBridge({
 								chunkSequenceNumber: attempt.sentChunkCount++,
 								snapshotPart: snapshotBytes.subarray(offset, end).toString("utf8"),
 							};
-							await new Promise<void>((resolve, reject) =>
-								ws.send(JSON.stringify(message), (error) => (error ? reject(error) : resolve())),
-							);
+							await new Promise<void>((resolve, reject) => {
+								const payload = JSON.stringify(message);
+								ws.send(payload, (error) => (error ? reject(error) : resolve()));
+								recordNetworkMessage("terminal.restore", payload, false, peerByTerminalSocket.get(ws));
+							});
 							offset = end;
 						}
 						if (isCurrentRestore() && verifyRestoreMirror(attempt)) {
@@ -1021,6 +1036,7 @@ export function createTerminalWebSocketBridge({
 		sendRestoreSnapshot();
 
 		ws.on("message", (rawMessage: RawData) => {
+			recordNetworkMessage("terminal.input", rawMessage, true, peerByTerminalSocket.get(ws));
 			if (viewerState.controlSocket !== ws || ws.readyState !== ws.OPEN) return;
 			const message = parseWebSocketPayload(rawMessage);
 			if (!message) {

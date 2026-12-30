@@ -112,6 +112,8 @@ import { startVerificationExecutionRecoveryLifecycle } from "../deployment/verif
 import { startEventLoopDelayMonitor } from "../diagnostics/event-loop-delay-monitor";
 import { startExternallyAppendedDiagnosticLogRotation } from "../diagnostics/externally-appended-diagnostic-log-rotation";
 import { startKanbanRuntimeProcessSelfResourceSampleMonitor } from "../diagnostics/kanban-runtime-process-self-resource-sample-monitor";
+import { createNetworkProcessSampler } from "../diagnostics/network-process-sampler";
+import { observeNetworkServer } from "../diagnostics/network-usage";
 import { readPosixProcessResourceTable } from "../diagnostics/posix-process-table-with-resource-columns-reader";
 import { startProcessFileDescriptorWatermarkMonitor } from "../diagnostics/process-file-descriptor-watermark-monitor";
 import { createTaskAgentConversationModelTokenUsageJournalMonitor } from "../diagnostics/task-agent-conversation-model-token-usage-journal-monitor";
@@ -159,6 +161,7 @@ import { startOutboundMessageChecks } from "../peer-kanban-instance-access/outbo
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
+	listPairedPeerKanbanInstances,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import { onPeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access/peer-kanban-instance-access-token-rejection-observation";
@@ -166,6 +169,7 @@ import { getPeerKanbanInstanceConfigurationGeneration } from "../peer-kanban-ins
 import { createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout } from "../peer-kanban-instance-access/peer-kanban-instance-cross-project-worktree-git-metadata-fanout";
 import { createPeerKanbanInstanceDailyWorkProgressTokenUsageFanout } from "../peer-kanban-instance-access/peer-kanban-instance-daily-work-progress-token-usage-fanout";
 import {
+	getActivePeerKanbanInstanceIngressListener,
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
@@ -1543,7 +1547,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			listAcpSessionSources: listAcpTaskResourceUsageAttributionSessionSources,
 		});
 	// harness 根进程、MCP、agent 命令、残留孤儿、用户 shell / dev server 的内存与 CPU，按 task 归因后写 journal。
+	const networkSampler = createNetworkProcessSampler({
+		ui: getKanbanRuntimePort,
+		ingress: () => getActivePeerKanbanInstanceIngressListener()?.port,
+		peers: listPairedPeerKanbanInstances,
+	});
 	const taskAttributedProcessTreeResourceSampler = createTaskAttributedProcessTreeResourceSampler({
+		onNetworkOwners: networkSampler.observe,
 		enumerateAttributionRoots: enumerateCurrentTaskResourceUsageAttributionRoots,
 		// 卡片上的实时内存 / CPU 药丸：独立推流消息，不进 session summary。
 		onLiveTaskResourceUsageSnapshotsUpdated: (snapshots) => {
@@ -3868,6 +3878,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const server = tlsConfig
 		? createHttpsServer({ key: tlsConfig.key, cert: tlsConfig.cert }, requestHandler)
 		: createServer(requestHandler);
+	observeNetworkServer(server, Boolean(tlsConfig), false, runtimeAppRouter._def.procedures);
 	server.on("upgrade", (request, socket, head) => {
 		if (handleSocketUpgrade(request, socket).end) {
 			return;
@@ -4068,6 +4079,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		await beginRuntimeOwnedBackgroundServicesShutdown();
 		// 先于会话拆除停止：把此刻仍存活进程的生命周期冲刷成 episode，而不是记成「进程退出」。
 		taskAttributedProcessTreeResourceSampler.stop();
+		networkSampler.stop();
 		stopSystemLoadAndRuntimeStatusSampler?.();
 		await subscriptionQuotaForecastService.stop();
 		taskAgentConversationModelTokenUsageJournalMonitor.stop();
@@ -4167,6 +4179,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			deps.warn("全局 Agent 试用状态暂不可用，已停止试用写入。普通看板继续运行。");
 		}
 		await new Promise<void>((resolveListen, rejectListen) => {
+			networkSampler.start();
 			server.once("error", rejectListen);
 			server.listen(getKanbanRuntimePort(), getKanbanRuntimeHost(), () => {
 				server.off("error", rejectListen);
