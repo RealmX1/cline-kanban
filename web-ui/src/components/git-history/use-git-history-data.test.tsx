@@ -310,7 +310,9 @@ describe("useGitHistoryData", () => {
 			expect.objectContaining({ taskScope: inplaceScope }),
 			expect.anything(),
 		);
-		expect(getChangesQueryMock).toHaveBeenCalledWith(inplaceScope);
+		expect(getChangesQueryMock).toHaveBeenCalledWith(inplaceScope, {
+			context: { sendAsIndependentHttpRequest: true },
+		});
 		expect(getCommitChangedFileMetadataQueryMock).toHaveBeenCalledWith(
 			expect.objectContaining({ taskScope: inplaceScope }),
 		);
