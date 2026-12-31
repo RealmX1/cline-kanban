@@ -1,4 +1,5 @@
 import { monitorEventLoopDelay } from "node:perf_hooks";
+import { startPerformanceWindows, takePerformanceWindow } from "./performance-window";
 
 import { appendDiagnosticEventToRotatingJsonlJournal } from "./rotating-jsonl-diagnostic-event-journal";
 import { logTuiFreezeWarning } from "./tui-freeze-logger";
@@ -163,6 +164,7 @@ export function deriveEventLoopDelayDegradationReport(
 export function startEventLoopDelayMonitor(): () => void {
 	const histogram = monitorEventLoopDelay({ resolution: EVENT_LOOP_DELAY_SAMPLE_RESOLUTION_MS });
 	histogram.enable();
+	const stopMeasurement = process.env.KANBAN_PERFORMANCE_WINDOWS === "0" ? undefined : startPerformanceWindows();
 	let reportingState = createEventLoopDelayDegradationReportingState();
 	const reportTimer = setInterval(() => {
 		const sample: EventLoopDelayWindowSample = {
@@ -174,6 +176,7 @@ export function startEventLoopDelayMonitor(): () => void {
 
 		appendDiagnosticEventToRotatingJsonlJournal("event-loop-delay-window-sample", {
 			windowMs: EVENT_LOOP_DELAY_REPORT_INTERVAL_MS,
+			performanceWindow: takePerformanceWindow(),
 			p50Ms: roundToOneDecimal(sample.p50Ms),
 			p99Ms: roundToOneDecimal(sample.p99Ms),
 			maxMs: roundToOneDecimal(sample.maxMs),
@@ -192,5 +195,6 @@ export function startEventLoopDelayMonitor(): () => void {
 	return () => {
 		clearInterval(reportTimer);
 		histogram.disable();
+		stopMeasurement?.();
 	};
 }

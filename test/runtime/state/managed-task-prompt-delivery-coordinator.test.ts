@@ -14,6 +14,7 @@ import {
 	recordTaskMessageTerminalDeliveryOutcome,
 	withTaskMessageInjectionLedgerLock,
 } from "../../../src/core/task-message-injection-ledger";
+import { startPerformanceWindows, takePerformanceWindow } from "../../../src/diagnostics/performance-window";
 import { reconcileOwnedCommandResultPromptDelivery } from "../../../src/server/owned-command-result-prompt-delivery";
 import {
 	beginManagedTaskPromptDelivery,
@@ -111,6 +112,26 @@ describe("所有主动投递使用统一记录", () => {
 		}
 	});
 
+	it("同一投递在重入时首次结算，重复确认不放大耗时样本", async () => {
+		const stop = startPerformanceWindows();
+		try {
+			const registration = {
+				workspaceId: "workspace",
+				taskId: "session-1",
+				text: "提交",
+				origin: { messageType: "human_message" as const },
+				deliveryRequestId: "retry-perf",
+			};
+			const first = await beginManagedTaskPromptDelivery(registration);
+			const second = await beginManagedTaskPromptDelivery(registration);
+			expect(second.newlyRegistered).toBe(false);
+			for (const { handle } of [second, first])
+				await handle.settle({ status: "delivered_and_submit_confirmed", reason: null });
+			expect(takePerformanceWindow()?.latency.deliveryConfirmed?.buckets.reduce((a, b) => a + b, 0)).toBe(1);
+		} finally {
+			stop();
+		}
+	});
 	// 4c0ba：断线的浏览器可能隔很久才用同一标识重试，那时原记录已归档。
 	it("真人消息的记录归档后，同一标识再来仍认出是同一条，不再登记也不再排队", async () => {
 		const registration = {

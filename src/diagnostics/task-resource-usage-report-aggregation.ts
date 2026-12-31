@@ -68,8 +68,15 @@ export interface PerTaskResourceUsageReport {
 	completedToolCallCount: number;
 	failedToolCallCount: number;
 	interruptedToolCallCount: number;
-	totalToolExecutionDurationMs: number;
-	toolCallsByToolName: Array<{ toolName: string; callCount: number; totalDurationMs: number; maxDurationMs: number }>;
+	timedToolCallCount: number;
+	totalToolExecutionDurationMs: number | null;
+	toolCallsByToolName: Array<{
+		toolName: string;
+		callCount: number;
+		timedCallCount: number;
+		totalDurationMs: number | null;
+		maxDurationMs: number | null;
+	}>;
 	slowestToolCalls: ToolCallReportEntry[];
 	hookCliInvocationCount: number;
 	modelTokenUsage: TaskModelTokenUsageReport | null;
@@ -201,7 +208,8 @@ function createEmptyPerTaskReport(
 		completedToolCallCount: 0,
 		failedToolCallCount: 0,
 		interruptedToolCallCount: 0,
-		totalToolExecutionDurationMs: 0,
+		timedToolCallCount: 0,
+		totalToolExecutionDurationMs: null,
 		toolCallsByToolName: [],
 		slowestToolCalls: [],
 		hookCliInvocationCount: 0,
@@ -441,38 +449,34 @@ export function aggregateTaskResourceUsageReport(input: TaskResourceUsageReportI
 			report.interruptedToolCallCount += 1;
 		}
 		const toolName = readString(record, "toolName") ?? "unknown";
-		const durationMs = readNumber(record, "toolExecutionDurationMs") ?? 0;
-		report.totalToolExecutionDurationMs += durationMs;
-		const byTool = report.toolCallsByToolName.find((entry) => entry.toolName === toolName);
-		if (byTool) {
-			byTool.callCount += 1;
-			byTool.totalDurationMs += durationMs;
-			byTool.maxDurationMs = Math.max(byTool.maxDurationMs, durationMs);
-		} else {
-			report.toolCallsByToolName.push({
-				toolName,
-				callCount: 1,
-				totalDurationMs: durationMs,
-				maxDurationMs: durationMs,
-			});
+		let byTool = report.toolCallsByToolName.find((entry) => entry.toolName === toolName);
+		if (!byTool) {
+			byTool = { toolName, callCount: 0, timedCallCount: 0, totalDurationMs: null, maxDurationMs: null };
+			report.toolCallsByToolName.push(byTool);
 		}
+		byTool.callCount++;
+		const durationMs = readNumber(record, "toolExecutionDurationMs");
+		if (durationMs === null || durationMs < 0) continue;
+		report.timedToolCallCount++;
+		report.totalToolExecutionDurationMs = (report.totalToolExecutionDurationMs ?? 0) + durationMs;
+		byTool.timedCallCount++;
+		byTool.totalDurationMs = (byTool.totalDurationMs ?? 0) + durationMs;
+		byTool.maxDurationMs = Math.max(byTool.maxDurationMs ?? 0, durationMs);
 		const key = taskGroupKey(report.workspaceId, report.attributedTaskCardId);
-		toolCallsByTaskKey.set(key, [
-			...(toolCallsByTaskKey.get(key) ?? []),
-			{
-				toolName,
-				commandLineTextForJournal: readString(record, "commandLineTextForJournal"),
-				toolExecutionDurationMs: durationMs,
-				recordedAtIso: readString(record, "recordedAtIso"),
-			},
-		]);
+		const calls = toolCallsByTaskKey.get(key) ?? [];
+		calls.push({
+			toolName,
+			commandLineTextForJournal: readString(record, "commandLineTextForJournal"),
+			toolExecutionDurationMs: durationMs,
+			recordedAtIso: readString(record, "recordedAtIso"),
+		});
+		toolCallsByTaskKey.set(key, calls);
 	}
 	for (const [key, toolCalls] of toolCallsByTaskKey) {
 		const report = perTaskReportsByKey.get(key);
 		if (!report) {
 			continue;
 		}
-		report.toolCallsByToolName.sort((left, right) => right.totalDurationMs - left.totalDurationMs);
 		report.slowestToolCalls = toolCalls
 			.slice()
 			.sort((left, right) => right.toolExecutionDurationMs - left.toolExecutionDurationMs)
@@ -543,7 +547,11 @@ export function aggregateTaskResourceUsageReport(input: TaskResourceUsageReportI
 		}
 		target.completedToolCallCount += report.completedToolCallCount;
 		target.failedToolCallCount += report.failedToolCallCount;
-		target.totalToolExecutionDurationMs += report.totalToolExecutionDurationMs;
+		target.timedToolCallCount += report.timedToolCallCount;
+		target.interruptedToolCallCount += report.interruptedToolCallCount;
+		if (report.totalToolExecutionDurationMs !== null)
+			target.totalToolExecutionDurationMs =
+				(target.totalToolExecutionDurationMs ?? 0) + report.totalToolExecutionDurationMs;
 		target.toolCallsByToolName.push(...report.toolCallsByToolName);
 		target.slowestToolCalls = [...target.slowestToolCalls, ...report.slowestToolCalls]
 			.sort((left, right) => right.toolExecutionDurationMs - left.toolExecutionDurationMs)
@@ -573,6 +581,11 @@ export function aggregateTaskResourceUsageReport(input: TaskResourceUsageReportI
 		perTaskReportsByKey.delete(key);
 	}
 
+	for (const report of perTaskReportsByKey.values()) {
+		report.toolCallsByToolName.sort(
+			(a, b) => (b.totalDurationMs ?? -1) - (a.totalDurationMs ?? -1) || b.callCount - a.callCount,
+		);
+	}
 	return {
 		reportWindowStartedAtIso:
 			input.reportWindowStartedAtEpochMs === null
