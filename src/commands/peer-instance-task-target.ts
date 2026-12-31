@@ -28,6 +28,7 @@ export function resetActivePeerInstanceTaskTargetForTest(): void {
 // 已接入跨实例目标的子命令（相对 `kanban task` 的命令路径）。其余子命令带 --instance 时直接拒绝：
 // 它们会在 CLI 进程里读写本机的项目状态文件，对着另一个实例的项目执行只会读错或写错地方。
 export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<string> = new Set([
+	"deployment-status",
 	"get",
 	"search",
 	"list",
@@ -48,6 +49,8 @@ export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<strin
 	"unshelve",
 	"trash",
 	"delete",
+	"file list",
+	"file inspect",
 ]);
 
 // 会改变目标卡的子命令；只有它们接受 --expect-task-incarnation。
@@ -99,7 +102,14 @@ export async function activatePeerInstanceTaskTargetFromCommandOptions(input: {
 	const expectTaskIncarnation = input.options.expectTaskIncarnation?.trim();
 	if (!instance) {
 		if (project) throw new Error("--project 只与 --instance 一起使用；本机项目请用 --project-path。");
-		if (hasExpectTaskIncarnationOption) throw new Error("--expect-task-incarnation 只与 --instance 一起使用。");
+		// file send / file pull 使用 --to-instance / --from-instance 并自行消费 --expect-task-incarnation，不在此拦。
+		if (
+			hasExpectTaskIncarnationOption &&
+			input.taskSubcommandPath !== "file send" &&
+			input.taskSubcommandPath !== "file pull"
+		) {
+			throw new Error("--expect-task-incarnation 只与 --instance 一起使用。");
+		}
 		return;
 	}
 	if (!project) throw new Error("--instance 需要同时用 --project 指明所属实例上的项目 ID（workspaceId）。");

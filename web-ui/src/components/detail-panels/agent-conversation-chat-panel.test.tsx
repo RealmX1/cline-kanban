@@ -128,6 +128,233 @@ describe("AgentConversationChatPanel", () => {
 		}
 	});
 
+	it("原生表单保留自由文本和多选题的独立答案，忽略旧代题目", async () => {
+		const answer = vi.fn().mockResolvedValue({ ok: true });
+		const question: AgentConversationChatMessage = {
+			id: "request",
+			createdAt: 1,
+			role: "status",
+			content: "请答复",
+			projection: { generation: "new", sequence: 1, conversationSessionId: "task-1", workspaceTaskId: "task-1" },
+			meta: {
+				source: "codex_app_server",
+				userDecision: {
+					decisionId: "q1",
+					kind: "elicitation_form",
+					options: [],
+					resolvedOutcome: null,
+					resolvedOptionId: null,
+					questions: [
+						{ id: "target", question: "目标", options: [], freeText: true, multiple: false },
+						{
+							id: "actions",
+							question: "操作",
+							options: [{ label: "编译" }, { label: "测试" }],
+							freeText: false,
+							multiple: true,
+						},
+					],
+				},
+			},
+		};
+		await act(async () =>
+			renderPanel(
+				root,
+				<AgentConversationChatPanel
+					taskId="task-1"
+					summary={createSummary("awaiting_review", null, {
+						agentId: "codex",
+						sessionTransport: "codex_app_server_subprocess",
+						runtimeSessionIncarnationId: "new",
+					})}
+					incomingMessages={[question]}
+					onResolveUserDecision={answer}
+					onLoadMessages={async () => [
+						{
+							...question,
+							id: "old",
+							content: "旧代问题",
+							projection: { ...question.projection!, generation: "old" },
+						},
+					]}
+				/>,
+			),
+		);
+		expect(container.textContent).not.toContain("旧代问题");
+		const text = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="目标"]');
+		if (!text) throw new Error("未显示文本问题");
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(text, "测试项目");
+			text.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		for (const checkbox of container.querySelectorAll<HTMLInputElement>('form input[type="checkbox"]'))
+			await act(async () => checkbox.click());
+		await act(async () => container.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+		expect(answer).toHaveBeenCalledWith("task-1", "q1", null, { target: ["测试项目"], actions: ["编译", "测试"] });
+	});
+	it("首次启动结果不明时先预览原题，明确确认才重发", async () => {
+		const run = vi.fn().mockResolvedValue({ ok: true });
+		await act(async () =>
+			renderPanel(
+				root,
+				<AgentConversationChatPanel
+					taskId="task-1"
+					agentId="codex"
+					summary={null}
+					sessionControl={{ action: "start", originalPromptToResend: "核对这条原题", run }}
+				/>,
+			),
+		);
+		const button = (label: string) =>
+			Array.from(document.querySelectorAll("button")).find((entry) => entry.textContent?.trim() === label);
+		await act(async () => button("用原 prompt 全新开局")?.click());
+		expect(document.body.textContent).toContain("核对这条原题");
+		expect(run).not.toHaveBeenCalled();
+		await act(async () => button("全新开局")?.click());
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+	it("断网时保留选项和输入，重连验证前不可答复，清空或同名自由输入不会产生空项和重复项", async () => {
+		const question: AgentConversationChatMessage = {
+			id: "request",
+			createdAt: 1,
+			role: "status",
+			content: "请答复",
+			projection: { generation: "gen", sequence: 31, conversationSessionId: "task-1", workspaceTaskId: "task-1" },
+			meta: {
+				source: "codex_app_server",
+				userDecision: {
+					decisionId: "q1",
+					kind: "elicitation_form",
+					options: [],
+					resolvedOutcome: null,
+					resolvedOptionId: null,
+					questions: [
+						{ id: "actions", question: "操作", options: [{ label: "编译" }], freeText: true, multiple: true },
+					],
+				},
+			},
+		};
+		const summary = createSummary("awaiting_review", null, {
+			agentId: "codex",
+			sessionTransport: "codex_app_server_subprocess",
+			runtimeSessionIncarnationId: "gen",
+		});
+		const answer = vi.fn().mockResolvedValue({ ok: true });
+		const load = vi.fn(async (): Promise<AgentConversationChatMessage[] | null> => [question]);
+		const control = vi.fn().mockResolvedValue({ ok: true });
+		const render = async (offline: boolean, key: number) =>
+			act(async () =>
+				renderPanel(
+					root,
+					<AgentConversationChatPanel
+						taskId="task-1"
+						summary={summary}
+						isRuntimeDisconnected={offline}
+						refreshKey={key}
+						onResolveUserDecision={answer}
+						onLoadMessages={load}
+						sessionControl={{ action: "stop", run: control }}
+					/>,
+				),
+			);
+		await render(false, 1);
+		const text = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="操作"]')!;
+		const checkbox = container.querySelector<HTMLInputElement>('form input[type="checkbox"]')!;
+		const submit = container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+		const stop = Array.from(container.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("停止任务"),
+		)!;
+		const type = (value: string) =>
+			act(async () => {
+				Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(text, value);
+				text.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+		await type("编译");
+		expect(text.value).toBe("编译");
+		expect(checkbox.checked).toBe(false);
+		await type("编译器");
+		await act(async () => checkbox.click());
+		await render(true, 1);
+		expect(container.textContent).toContain("连接恢复后重新核验");
+		expect(stop.disabled).toBe(true);
+		expect(submit.disabled).toBe(true);
+		await render(false, 1);
+		expect(submit.disabled).toBe(true);
+		const retryButton = () =>
+			Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "重新核验");
+		load.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("原生对话历史尚未核验，请稍后重新核验。"));
+		await render(false, 2);
+		expect(container.textContent).toContain("核验失败");
+		expect(container.textContent).not.toContain("正在重新核验待答请求");
+		expect(submit.disabled).toBe(true);
+		await act(async () => retryButton()!.click());
+		expect(container.textContent).toContain("原生对话历史尚未核验，请稍后重新核验。");
+		expect(checkbox.checked).toBe(true);
+		expect(text.value).toBe("编译器");
+		expect(submit.disabled).toBe(true);
+		let resolveSnapshot!: (messages: AgentConversationChatMessage[]) => void;
+		load.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveSnapshot = resolve;
+			}),
+		);
+		await act(async () => retryButton()!.click());
+		expect(retryButton()).toBeUndefined();
+		expect(submit.disabled).toBe(true);
+		await act(async () => resolveSnapshot([{ ...question }]));
+		expect(checkbox.checked).toBe(true);
+		expect(text.value).toBe("编译器");
+		expect(submit.disabled).toBe(false);
+		expect(load).toHaveBeenCalledTimes(4);
+		for (const input of ["编译", "", "   "]) {
+			await type(input);
+			await act(async () => submit.click());
+			expect(answer).toHaveBeenLastCalledWith("task-1", "q1", null, { actions: ["编译"] });
+		}
+		expect(answer).toHaveBeenCalledTimes(3);
+		await act(async () => checkbox.click());
+		expect(submit.disabled).toBe(true);
+		await act(async () => stop.click());
+		expect(control).toHaveBeenCalledTimes(1);
+	});
+
+	it("只按真实断档重查，已合并的流式分片和切卡留下的高序号不触发重查", async () => {
+		const summary = createSummary("running", null, {
+			agentId: "codex",
+			sessionTransport: "codex_app_server_subprocess",
+			runtimeSessionIncarnationId: "gen",
+		});
+		const load = vi.fn(async () => []);
+		const render = async (sequence: number, refreshKey: string) => {
+			const message: AgentConversationChatMessage = {
+				id: "answer",
+				role: "assistant",
+				content: `回答 ${sequence}`,
+				createdAt: 1,
+				projection: { generation: "gen", sequence, conversationSessionId: "task-1", workspaceTaskId: "task-1" },
+			};
+			await act(async () =>
+				renderPanel(
+					root,
+					<AgentConversationChatPanel
+						taskId="task-1"
+						summary={summary}
+						incomingMessages={[message]}
+						incomingMessage={message}
+						refreshKey={refreshKey}
+						onLoadMessages={load}
+					/>,
+				),
+			);
+		};
+		await render(31, "1:0");
+		await render(34, "1:0");
+		expect(container.textContent).toContain("回答 34");
+		expect(load).toHaveBeenCalledTimes(1);
+		await render(36, "1:1");
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toContain("回答 36");
+	});
 	it("切到另一张任务卡时，没发出的文字不会带过去，切回来仍在", async () => {
 		const renderTask = async (taskId: string) => {
 			await act(async () => {
@@ -1389,10 +1616,9 @@ describe("AgentConversationChatPanel", () => {
 		expect(onMoveToTrash).not.toHaveBeenCalled();
 	});
 
-	it("ACP 菜单保留合格 Git 操作，取消自动动作独立可见且不重建输入框", async () => {
+	it("ACP 菜单保留合格 Git 操作，不重建输入框", async () => {
 		const onCommit = vi.fn();
 		const onOpenPr = vi.fn();
-		const onCancelAutomaticAction = vi.fn();
 		setTaskWorkspaceSnapshot({
 			taskId: "task-1",
 			path: "/tmp/worktree",
@@ -1422,16 +1648,10 @@ describe("AgentConversationChatPanel", () => {
 					onOpenPr={onOpenPr}
 					onMoveToTrash={() => {}}
 					showMoveToTrash
-					onCancelAutomaticAction={onCancelAutomaticAction}
-					cancelAutomaticActionLabel="取消自动动作"
 				/>,
 			),
 		);
 		const composer = container.querySelector("textarea");
-		const cancelAutomaticAction = container.querySelector<HTMLButtonElement>('[aria-label="取消自动动作"]');
-		expect(cancelAutomaticAction).not.toBeNull();
-		await act(async () => cancelAutomaticAction!.click());
-		expect(onCancelAutomaticAction).toHaveBeenCalledTimes(1);
 		expect(container.querySelector("textarea")).toBe(composer);
 		for (const [label, callback] of [
 			["Commit", onCommit],
@@ -1446,33 +1666,6 @@ describe("AgentConversationChatPanel", () => {
 			expect(callback).toHaveBeenCalledTimes(1);
 			expect(container.querySelector("textarea")).toBe(composer);
 		}
-	});
-
-	it("ACP 仅有取消自动动作资格时仍保留默认入口和回调", async () => {
-		const onCancelAutomaticAction = vi.fn();
-		await act(async () =>
-			renderPanel(
-				root,
-				<AgentConversationChatPanel
-					taskId="task-1"
-					agentId="omp"
-					summary={createSummary("running", null, {
-						agentId: "omp",
-						sessionTransport: "acp_stdio_subprocess",
-					})}
-					onLoadMessages={async () => []}
-					taskColumnId="in_progress"
-					onCancelAutomaticAction={onCancelAutomaticAction}
-					cancelAutomaticActionLabel="取消自动动作"
-				/>,
-			),
-		);
-		const cancelAutomaticAction = container.querySelector<HTMLButtonElement>('[aria-label="取消自动动作"]');
-		expect(cancelAutomaticAction).not.toBeNull();
-		expect(container.querySelector('[aria-label="任务操作"]')).toBeNull();
-		expect(cancelAutomaticAction!.closest('[hidden], [role="menu"]')).toBeNull();
-		await act(async () => cancelAutomaticAction!.click());
-		expect(onCancelAutomaticAction).toHaveBeenCalledTimes(1);
 	});
 
 	it("shows only 结案任务 (no Validation) for validation-column cards", async () => {

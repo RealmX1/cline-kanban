@@ -66,10 +66,10 @@ describe("打包运行时固定工作量资源观察", () => {
 					},
 					value: undefined,
 				}));
-				const environment = fixture.createIsolatedChildProcessEnvironment();
-				for (const key of Object.keys(environment))
-					if (/^(KANBAN_|CLINE_KANBAN_|RVF_|CODEX_|OPENAI_|ANTHROPIC_|CLAUDE_)/u.test(key))
-						delete environment[key];
+				const environment = fixture.createIsolatedChildProcessEnvironment(
+					{},
+					{ stripInheritedAgentEnvironment: true },
+				);
 				environment.CODEX_HOME = process.env.CODEX_HOME;
 				environment.CODEX_SQLITE_HOME = process.env.CODEX_SQLITE_HOME;
 				environment.KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR = join(
@@ -77,11 +77,21 @@ describe("打包运行时固定工作量资源观察", () => {
 					"isolated-runtime-journals",
 				);
 				const child = children.register(
-					spawn(process.execPath, [resolve("dist/cli.js"), "--port", "auto", "--no-open", "--no-passcode"], {
-						cwd: repository.repositoryPath,
-						env: environment,
-						stdio: ["ignore", "pipe", "pipe"],
-					}),
+					spawn(
+						process.execPath,
+						[
+							resolve(process.env.KANBAN_TRAIN_PACKAGED_ROOT ?? ".", "dist/cli.js"),
+							"--port",
+							"auto",
+							"--no-open",
+							"--no-passcode",
+						],
+						{
+							cwd: repository.repositoryPath,
+							env: environment,
+							stdio: ["ignore", "pipe", "pipe"],
+						},
+					),
 				);
 				const retainRuntimeOutput = (chunk: Buffer) => {
 					boundedRuntimeOutput = `${boundedRuntimeOutput}${String(chunk)}`.slice(-64 * 1024);

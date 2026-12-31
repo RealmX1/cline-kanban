@@ -4,6 +4,7 @@ import {
 } from "@runtime-notification-intelligence-purpose-binding-problems";
 import { useEffect, useId, useState } from "react";
 import { AuxiliaryAiPurposeSettings } from "@/components/auxiliary-ai-purpose-settings";
+import { ProviderSyncSettings } from "@/components/provider-sync-settings";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import {
@@ -240,6 +241,16 @@ function NotificationProviderCredentialsEditor({
 							: "新配置，尚未保存"}
 						{savedProfile?.credentialStatusMessage ? ` · ${savedProfile.credentialStatusMessage}` : ""}
 					</p>
+					{draft.hasSyncDevice && !savedProfile && profile.credentialSource === "system_credential_store" && (
+						<label className="flex items-center gap-2">
+							<input
+								type="checkbox"
+								checked={editor.localOnly}
+								onChange={(e) => editor.setLocalOnly(e.target.checked)}
+							/>
+							仅保存在本机，不共享此档案
+						</label>
+					)}
 					<p className="break-all text-text-secondary" data-provider-identity="">
 						{profile.displayName}
 						{profile.providerProtocol === "openai_compatible" ? ` · ${profile.baseUrl || "未设置 Base URL"}` : ""}
@@ -490,7 +501,12 @@ function NotificationProviderCredentialsEditor({
 								) : connectionTestModel ? (
 									<span className="break-all text-text-secondary" data-provider-test-model="">
 										将测试：{connectionTestModel.modelId}（来源：
-										{connectionTestModel.source === "purpose_route" ? "用途路由" : "默认模型"}）
+										{connectionTestModel.source === "requested"
+											? "本机覆盖"
+											: connectionTestModel.source === "purpose_route"
+												? "用途路由"
+												: "默认模型"}
+										）
 									</span>
 								) : null}
 							</>
@@ -645,6 +661,16 @@ export function NotificationIntelligenceSettingsSection({
 			className="mb-4 space-y-5 text-sm"
 		>
 			<h3 className="font-semibold">AI 与播报</h3>
+			{draft.revision && (
+				<ProviderSyncSettings
+					profiles={draft.savedProviders}
+					revision={draft.revision}
+					onPaired={draft.setHasSyncDevice}
+					dirty={draft.hasUnsavedChanges || draft.isAnyProviderSaving}
+					refresh={draft.refresh}
+					disabled={busy || disabled}
+				/>
+			)}
 			<p className="text-text-secondary">
 				Provider 可单独保存并测试。共享首选空缺时会自动选用本次配置完整的语言模型，手动清空后除外。其余设置由底部
 				Save 保存，Cancel 放弃未保存的修改。密钥只显示尾号，凭据来源不会自动切换。
@@ -733,7 +759,15 @@ export function NotificationIntelligenceSettingsSection({
 								onChange={(event) =>
 									patch({
 										speechProvider: event.target.value as NotificationIntelligenceSettings["speechProvider"],
-										notificationSpeechBinding: null,
+										notificationSpeechBinding:
+											event.target.value === "browser" ||
+											providers.some(
+												(p) =>
+													p.modelProviderId === settings.notificationSpeechBinding?.modelProviderId &&
+													p.providerProtocol === event.target.value,
+											)
+												? settings.notificationSpeechBinding
+												: null,
 										speechVoice: "",
 										speechStyleInstruction: "",
 										speechSpeed: 1,

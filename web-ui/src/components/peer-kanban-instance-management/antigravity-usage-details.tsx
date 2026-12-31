@@ -10,31 +10,6 @@ const statuses = {
 	unavailable: "读取失败",
 };
 
-function timestamp(value: number | string | null | undefined) {
-	if (value == null) return null;
-	const date = new Date(value);
-	if (!Number.isFinite(date.getTime())) return null;
-	return (
-		<time dateTime={date.toISOString()} title={date.toLocaleString()}>
-			{date.toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
-		</time>
-	);
-}
-
 export function AntigravityUsageDetails({ account }: { account: DeviceAccountUsage }) {
-	const sampled = timestamp(account.sampledAtEpochMs);
-	const shortReset = timestamp(account.fiveHour?.resetsAtIso);
-	const weekReset = timestamp(account.sevenDay?.resetsAtIso);
-	return (
-		<>
-			<span>{statuses[account.antigravityStatus ?? "unknown"]}</span>
-			{sampled && <span>采样 {sampled}</span>}
-			{(shortReset || weekReset) && (
-				<div className="flex w-full flex-wrap gap-x-2 tabular-nums">
-					{shortReset && <span>5h 重置 {shortReset}</span>}
-					{weekReset && <span>周重置 {weekReset}</span>}
-				</div>
-			)}
-		</>
-	);
+	return <span>{statuses[account.antigravityStatus ?? "unknown"]}</span>;
 }

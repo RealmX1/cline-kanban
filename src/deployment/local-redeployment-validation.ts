@@ -55,6 +55,7 @@ import {
 	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
 	resolveLocalRedeploymentCurrentOwner,
+	sourceValidationArguments,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 import { cleanupLocalRedeploymentPostSuccessCandidateNodeModules } from "./local-redeployment-storage-governance";
@@ -192,6 +193,7 @@ export async function verifySourceValidationForPublication(
 	frozen: FrozenLocalRedeploymentRequest,
 	options: { fast: boolean; extended?: boolean },
 	inspect: (args: string[]) => Promise<unknown>,
+	recheck?: { outputDirectory: string; evidencePaths: string[] },
 ) {
 	const planPath = join(directory, "frozen-source-validation-plan.json");
 	const expected = createLocalRedeploymentValidationPlans(frozen, options).source;
@@ -201,9 +203,11 @@ export async function verifySourceValidationForPublication(
 	const report = sourceValidationReportSchema.parse(await readLocalRedeploymentJson(original));
 	if (report.candidateSourceCommit !== frozen.request.candidateSourceCommit || report.status !== "passed")
 		throw new LocalRedeploymentIdentityMismatch("缺少当前候选的源码验证通过结论");
-	const output = await mkdtemp(join(directory, "publication-validation-"));
+	const output = recheck?.outputDirectory ?? (await mkdtemp(join(directory, "publication-validation-")));
 	await inspect([
-		...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen, output)),
+		...(recheck
+			? sourceValidationArguments(directory, frozen, output, recheck.evidencePaths)
+			: await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen, output)),
 		"--validation-plan",
 		planPath,
 		"--source-validation-evidence-file-path",

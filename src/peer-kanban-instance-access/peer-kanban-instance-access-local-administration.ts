@@ -27,6 +27,7 @@ import {
 } from "../core/peer-kanban-instance-access-contract";
 import type { RuntimeAgentId } from "../core/runtime-agent-id-schema";
 import { getKanbanRuntimeHost, getKanbanRuntimePort } from "../core/runtime-endpoint";
+import { DEFAULT_FILE_EXCHANGE_LIMITS } from "../file-exchange/file-exchange-contract";
 import { detectInstalledCommands } from "../terminal/agent-registry";
 import {
 	bindPeerKanbanInstanceAccessGrantToAccessorInstance,
@@ -143,6 +144,7 @@ async function resolveConfiguredIngressTlsCertificateSha256FingerprintBestEffort
 const EMPTY_LOCAL_PEER_ACCESS_SETTINGS: PeerKanbanInstanceAccessLocalSettings = {
 	acceptsNewTasksFromPeerInstances: false,
 	releasesTasksToPeerInstances: false,
+	acceptsPeerFileTransfers: false,
 	ingressListener: null,
 };
 
@@ -319,13 +321,27 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		owningPeerProtocolVersion: local.peerProtocolVersion,
 		owningKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
 		supportsTaskVisualizationRead: true,
+		supportsTaskWorkspaceFiles: true,
+		supportsTaskInterruptionDetails: true,
 		supportsTaskEvidenceSearch: true,
+		supportsTaskEvidenceFilter: true,
+		supportsTaskDeployment: true,
 		grantId: bound.grant.grantId,
 		supportsTaskTopics: true,
+		supportsDeviceActivity: true,
 		supportsDeviceAccountUsage: true,
+		supportsCockpit: true,
+		supportsProjectCreation: true,
 		grantedPermissionLevel: bound.grant.permissionLevel,
 		acceptsNewTasksFromPeerInstances: local.settings.acceptsNewTasksFromPeerInstances,
 		releasesTasksToPeerInstances: local.settings.releasesTasksToPeerInstances,
+		acceptsPeerFileTransfers: local.settings.acceptsPeerFileTransfers,
+		delegationCapabilities: { version: 1, acceptsDelegations: local.settings.acceptsDelegations === true },
+		fileExchangeCapabilities: {
+			version: 1,
+			acceptsPeerFileTransfers: local.settings.acceptsPeerFileTransfers,
+			maxTransferBytes: DEFAULT_FILE_EXCHANGE_LIMITS.maxTransferBytes,
+		},
 		defaultAgentId: advertisedAgents.defaultAgentId,
 		...(advertisedAgents.installedAgentIds !== undefined
 			? { installedAgentIds: advertisedAgents.installedAgentIds }
@@ -337,11 +353,12 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 
 export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 	endpoint: PeerKanbanInstanceIngressEndpoint,
-	options: { requestTimeoutMs?: number; signal?: AbortSignal } = {},
+	options: { requestTimeoutMs?: number; signal?: AbortSignal; cockpitBrowserSession?: string } = {},
 ): Promise<PeerKanbanInstanceIngressHandshakeResponse> {
 	const local = await describeLocalKanbanInstanceForPeerAccess();
 	const rawResponse = await createPeerKanbanInstanceIngressTrpcClient(endpoint, {
 		requestTimeoutMs: options.requestTimeoutMs ?? PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS,
+		cockpitBrowserSession: options.cockpitBrowserSession,
 	}).peerInstanceAccess.handshakeWithOwningInstance.mutate(
 		{
 			accessorPersistentKanbanInstanceId: local.identity.persistentKanbanInstanceId,
@@ -352,7 +369,10 @@ export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 		options.signal ? { signal: options.signal } : undefined,
 	);
 	// 入口边界统一按向前兼容 schema 归一化（未知 Agent ID 降级为 null / 过滤，不流入本机运行时摘要）。
-	return peerKanbanInstanceIngressHandshakeResponseSchema.parse(rawResponse);
+	const response = peerKanbanInstanceIngressHandshakeResponseSchema.parse(rawResponse);
+	// 即使对端意外附带地址，常规配对和诊断也不保留它。
+	if (!options.cockpitBrowserSession) delete response.cockpitHost;
+	return response;
 }
 
 export type PeerKanbanInstanceCompatibility = "compatible" | "protocol_version_mismatch";
@@ -785,6 +805,7 @@ export async function listPairedPeerKanbanInstancesWithLiveStatus(): Promise<Pai
 			grantedPermissionLevel: live?.grantedPermissionLevel ?? null,
 			acceptsNewTasksFromPeerInstances: live?.acceptsNewTasksFromPeerInstances ?? null,
 			releasesTasksToPeerInstances: live?.releasesTasksToPeerInstances ?? null,
+			acceptsPeerFileTransfers: live?.acceptsPeerFileTransfers ?? null,
 			peerProtocolVersionCompatible: live?.peerProtocolVersionCompatible ?? null,
 			lastObservedRoundTripLatencyMs: live?.lastObservedRoundTripLatencyMs ?? null,
 			lastObservedOwningDisplayName: getLastObservedOwningDisplayNameForPeer(record.persistentKanbanInstanceId),

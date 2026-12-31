@@ -313,6 +313,45 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 		}
 	});
 
+	it("旧提交保留原始指纹，重复受理的活动卡不携带自动评审设置", async () => {
+		const test = await scenario();
+		const request = test.request("old01", false);
+		request.newTaskCard.autoReviewEnabled = true;
+		request.newTaskCard.autoReviewMode = "pr";
+		request.startAgentAfterCreation = false;
+		const parsed = taskEditorCreationSubmissionRequestSchema.parse(request);
+		await test.service.submit(test.source, parsed, evidence);
+		await test.service.settle();
+		await test.service.submit(test.source, parsed, evidence);
+		await test.service.settle();
+		const record = await readTaskEditorCreationSubmission(test.source.workspaceId, parsed.submissionId);
+		expect(record?.request.newTaskCard).toMatchObject({ autoReviewEnabled: true, autoReviewMode: "pr" });
+		const cards = (await loadPersistedWorkspaceStateById(test.source.workspaceId)).board.columns
+			.flatMap((c) => c.cards)
+			.filter((card) => card.id === "old01");
+		expect(cards).toHaveLength(1);
+		expect(cards[0]).not.toHaveProperty("autoReviewEnabled");
+		expect(cards[0]).not.toHaveProperty("autoReviewMode");
+	});
+	it("Codex 对话仅接受全新 Codex 主会话，拒绝把其他 Agent 或历史绑定混进冻结请求", async () => {
+		const test = await scenario();
+		const request = test.request("cht01", false);
+		const card = request.newTaskCard;
+		card.agentId = "codex";
+		card.initialSessionTransport = "codex_app_server_subprocess";
+		expect(taskEditorCreationSubmissionRequestSchema.parse(request).newTaskCard.initialSessionTransport).toBe(
+			"codex_app_server_subprocess",
+		);
+		card.agentId = "claude";
+		expect(taskEditorCreationSubmissionRequestSchema.safeParse(request).success).toBe(false);
+		card.agentId = "codex";
+		card.taskAgentSessionInitialization = {
+			sourceAgentId: "codex",
+			sourceSessionId: randomUUID(),
+			sourceSessionReuseMode: "resume_existing_session",
+		};
+		expect(taskEditorCreationSubmissionRequestSchema.safeParse(request).success).toBe(false);
+	});
 	it("创建提交契约与持久卡片保留独立 Codex effort ", async () => {
 		const test = await scenario();
 		const request = test.request("eff01", false);
@@ -1183,7 +1222,8 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 			const status = await restarted.getStatus(test.source, request);
 			expect(status?.startCompleted).toBe(false);
 			expect(status?.phase).toBe("waiting_for_evidence");
-			expect(status?.lastError).toContain("连接尚未启动");
+			expect(status?.lastError).toBe("ACP 启动失败");
+			expect(status?.lastError).not.toContain("连接尚未启动");
 			await assertStartupVisible();
 			expect(test.start).toHaveBeenCalledTimes(1);
 		} finally {

@@ -60,7 +60,7 @@ describe("buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch", () 
 	it("images: null 清空附图并推进 Description 时间戳；不提 images 时附图原样保留", () => {
 		const withImages = createCard({ images: [{ id: "image-1", data: "aGVsbG8=", mimeType: "image/png" }] });
 
-		expect(applyPatch(withImages, { autoReviewEnabled: false }).images).toEqual(withImages.images);
+		expect(applyPatch(withImages, { title: "edited" }).images).toEqual(withImages.images);
 		const imagesCleared = applyPatch(withImages, { images: null });
 		expect(imagesCleared.images).toBeUndefined();
 		expect(imagesCleared.taskDescriptionLastUpdatedAt).toBe(99);
@@ -127,9 +127,11 @@ describe("resolveRuntimeUpdateTaskInputFromTaskCardFieldUpdateAgainstLatestTaskC
 	it("按输入种类分派：三态 patch", () => {
 		const resolved = resolveRuntimeUpdateTaskInputFromTaskCardFieldUpdateAgainstLatestTaskCard(createCard(), {
 			taskCardFieldUpdateInputKind: "three_state_task_card_field_value_patch",
-			taskCardFieldValuePatch: { autoReviewEnabled: false },
+			taskCardFieldValuePatch: { title: "edited" },
 		});
 
-		expect(resolved).toMatchObject({ autoReviewEnabled: false, autoReviewMode: "pr", prompt: "Original prompt" });
+		expect(resolved).toMatchObject({ title: "edited", prompt: "Original prompt" });
+		expect(resolved).not.toHaveProperty("autoReviewEnabled");
+		expect(resolved).not.toHaveProperty("autoReviewMode");
 	});
 });

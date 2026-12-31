@@ -22,7 +22,10 @@ import {
 	buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor,
 	type TaskEditorSubmittedTaskCardFieldValues,
 } from "@/hooks/task-editor-changed-task-card-field-value-patch";
-import { useGitRepositoryInfoOfOtherProjectForTaskEditorDialog } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
+import {
+	type TaskBranchLoad,
+	useGitRepositoryInfoOfOtherProjectForTaskEditorDialog,
+} from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
 import { buildTaskBranchOptions, resolveDefaultTaskBranchRef } from "@/hooks/use-task-branch-options";
 import {
 	ensureRuntimeAllocatedTaskIdPrefetchPoolFilled,
@@ -45,10 +48,6 @@ import type {
 	RuntimeTaskWorktreeMode,
 } from "@/runtime/types";
 import {
-	useNewTaskAutoReviewEnabledPreference,
-	useNewTaskAutoReviewModePreference,
-} from "@/runtime/use-user-interface-preferences-shared-across-browser-origins";
-import {
 	readEffectiveUserInterfacePreferenceValue,
 	saveUserInterfacePreferencesSharedAcrossBrowserOrigins,
 } from "@/runtime/user-interface-preferences-shared-across-browser-origins-store";
@@ -66,15 +65,8 @@ import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import { recordWebUiBoardMutationInitiatorForTaskCardsChangedBetweenBoards } from "@/state/web-ui-board-mutation-initiator-records-pending-until-successful-save-state";
 import { toTelemetrySelectedAgentId, trackTaskCreated } from "@/telemetry/events";
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
-import type {
-	BoardCard,
-	BoardColumnId,
-	BoardData,
-	TaskAutoReviewMode,
-	TaskEditorSubmitOptions,
-	TaskImage,
-} from "@/types";
-import { resolveTaskAutoReviewMode, TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE } from "@/types";
+import type { BoardCard, BoardColumnId, BoardData, TaskEditorSubmitOptions, TaskImage } from "@/types";
+import { TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE } from "@/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 import { useDebouncedEffect } from "@/utils/react-use";
 
@@ -125,7 +117,7 @@ function takeRuntimeAllocatedTaskIdsForNewTaskCardsOrExplainWhyTaskCreationIsBlo
 
 // 命令式读取（不在 React 渲染里），所以直接问外部 store 拿生效值：服务端优先、回落本地镜像。
 
-function readMostRecentlyUsedTaskCreateBaseRefForProject(projectId: string): string | null {
+export function readMostRecentlyUsedTaskCreateBaseRefForProject(projectId: string): string | null {
 	return (
 		readEffectiveUserInterfacePreferenceValue("mostRecentlyUsedTaskCreateBaseRefByProjectId")?.[projectId] ?? null
 	);
@@ -267,12 +259,10 @@ export interface UseTaskEditorResult {
 	setNewTaskCodexReasoningEffortOverride: Dispatch<SetStateAction<string | undefined>>;
 	newTaskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
 	setNewTaskAgentPermissionMode: Dispatch<SetStateAction<RuntimeTaskAgentPermissionMode>>;
+	newTaskUsesNativeChat: boolean | undefined;
+	setNewTaskUsesNativeChat: Dispatch<SetStateAction<boolean | undefined>>;
 	newTaskConversationMode: RuntimeTaskConversationMode;
 	setNewTaskConversationMode: Dispatch<SetStateAction<RuntimeTaskConversationMode>>;
-	newTaskAutoReviewEnabled: boolean;
-	setNewTaskAutoReviewEnabled: Dispatch<SetStateAction<boolean>>;
-	newTaskAutoReviewMode: TaskAutoReviewMode;
-	setNewTaskAutoReviewMode: Dispatch<SetStateAction<TaskAutoReviewMode>>;
 	isNewTaskStartInPlanModeDisabled: boolean;
 	newTaskBranchRef: string;
 	setNewTaskBranchRef: Dispatch<SetStateAction<string>>;
@@ -304,10 +294,6 @@ export interface UseTaskEditorResult {
 	setEditTaskAgentPermissionMode: Dispatch<SetStateAction<RuntimeTaskAgentPermissionMode>>;
 	editTaskConversationMode: RuntimeTaskConversationMode;
 	setEditTaskConversationMode: Dispatch<SetStateAction<RuntimeTaskConversationMode>>;
-	editTaskAutoReviewEnabled: boolean;
-	setEditTaskAutoReviewEnabled: Dispatch<SetStateAction<boolean>>;
-	editTaskAutoReviewMode: TaskAutoReviewMode;
-	setEditTaskAutoReviewMode: Dispatch<SetStateAction<TaskAutoReviewMode>>;
 	isEditTaskStartInPlanModeDisabled: boolean;
 	editTaskBranchRef: string;
 	setEditTaskBranchRef: Dispatch<SetStateAction<string>>;
@@ -346,6 +332,7 @@ export interface UseTaskEditorResult {
 	handleOpenCreateTaskInBoardScope: (defaultTargetWorkspaceId: string) => void;
 	handleSelectTaskCreationTargetProject: (targetWorkspaceId: string) => void;
 	createTaskBranchOptionsForCreationTarget: Array<{ value: string; label: string }>;
+	creationTargetBranchLoad: TaskBranchLoad | null;
 	resolvedDefaultCreateTaskBranchRefForCreationTarget: string;
 	rememberedTaskCreateBaseRefForCreationTargetOtherProject: string | null;
 	repositoryDefaultBranchRefOfCreationTargetOtherProject: string | null;
@@ -422,9 +409,8 @@ export function useTaskEditor({
 	const [newTaskAgentPermissionMode, setNewTaskAgentPermissionMode] = useState<RuntimeTaskAgentPermissionMode>(
 		newTaskAgentPermissionModeByDefault,
 	);
+	const [nativeChatSelected, setNewTaskUsesNativeChat] = useState<boolean>();
 	const [newTaskConversationMode, setNewTaskConversationMode] = useState<RuntimeTaskConversationMode>("operational");
-	const [newTaskAutoReviewEnabled, setNewTaskAutoReviewEnabled] = useNewTaskAutoReviewEnabledPreference();
-	const [newTaskAutoReviewMode, setNewTaskAutoReviewMode] = useNewTaskAutoReviewModePreference();
 	const isNewTaskStartInPlanModeDisabled = false;
 	const [newTaskBranchRef, setNewTaskBranchRef] = useState("");
 	const [newTaskWorktreeMode, setNewTaskWorktreeMode] = useState<RuntimeTaskWorktreeMode>("branch");
@@ -442,8 +428,6 @@ export function useTaskEditor({
 		DEFAULT_TASK_AGENT_PERMISSION_MODE,
 	);
 	const [editTaskConversationMode, setEditTaskConversationMode] = useState<RuntimeTaskConversationMode>("operational");
-	const [editTaskAutoReviewEnabled, setEditTaskAutoReviewEnabled] = useState(false);
-	const [editTaskAutoReviewMode, setEditTaskAutoReviewMode] = useState<TaskAutoReviewMode>("commit");
 	const isEditTaskStartInPlanModeDisabled = false;
 	const [editTaskBranchRef, setEditTaskBranchRef] = useState("");
 	const [editTaskWorktreeMode, setEditTaskWorktreeMode] = useState<RuntimeTaskWorktreeMode>("branch");
@@ -550,8 +534,10 @@ export function useTaskEditor({
 		[],
 	);
 
-	const { gitRepositoryInfoOfOtherProject: gitRepositoryInfoOfTaskCreationTargetOtherProject } =
-		useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(taskCreationTargetOtherProjectWorkspaceId);
+	const {
+		gitRepositoryInfoOfOtherProject: gitRepositoryInfoOfTaskCreationTargetOtherProject,
+		branchLoad: creationTargetBranchLoad,
+	} = useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(taskCreationTargetOtherProjectWorkspaceId);
 	const createTaskBranchOptionsForCreationTarget = useMemo(
 		() =>
 			taskCreationTargetOtherProjectWorkspaceId
@@ -630,6 +616,11 @@ export function useTaskEditor({
 		? resolvedPeerDefaultAgentIdForCreationTarget
 		: taskCreationDefaultAgentId;
 
+	const mayUseNativeChat =
+		!isCreationTargetPeerInstance &&
+		(newTaskAgentId ?? resolvedDefaultAgentIdForCreationTarget) === "codex" &&
+		!newTaskAgentSessionInitialization;
+	const newTaskUsesNativeChat = mayUseNativeChat ? nativeChatSelected : undefined;
 	const restoredTaskCreationDraftModelSettingsAwaitingFirstEffectRef = useRef(false);
 	const previousTaskCreationTargetWorkspaceIdRef = useRef(taskCreationTargetWorkspaceId);
 	useEffect(() => {
@@ -715,8 +706,6 @@ export function useTaskEditor({
 		taskAgentPermissionMode: editTaskAgentPermissionMode,
 		taskAgentPermissionModeExplicitlySelected: editTaskAgentPermissionModeExplicitlySelected,
 		codexReasoningEffortOverride: editTaskCodexReasoningEffortOverride,
-		autoReviewEnabled: editTaskAutoReviewEnabled,
-		autoReviewMode: editTaskAutoReviewMode,
 		branchRef: editTaskBranchRef,
 		worktreeMode: editTaskWorktreeMode,
 		agentId: editTaskAgentId,
@@ -798,8 +787,6 @@ export function useTaskEditor({
 			setEditTaskAgentPermissionMode(DEFAULT_TASK_AGENT_PERMISSION_MODE);
 			setEditTaskCodexReasoningEffortOverride(undefined);
 			setEditTaskConversationMode("operational");
-			setEditTaskAutoReviewEnabled(false);
-			setEditTaskAutoReviewMode("commit");
 			setEditTaskImages([]);
 			setEditTaskBranchRef("");
 			setEditTaskWorktreeMode("branch");
@@ -842,8 +829,6 @@ export function useTaskEditor({
 				taskAgentPermissionModeExplicitlySelected: editTaskAgentPermissionModeExplicitlySelected,
 				codexReasoningEffortOverride: editTaskCodexReasoningEffortOverride,
 				taskConversationMode: editTaskConversationMode,
-				autoReviewEnabled: editTaskAutoReviewEnabled,
-				autoReviewMode: editTaskAutoReviewMode,
 				branchRef: editTaskBranchRef || resolvedDefaultEditTaskBranchRefForEditTarget,
 				worktreeMode: editTaskWorktreeMode,
 				agentId: editTaskAgentId,
@@ -874,8 +859,6 @@ export function useTaskEditor({
 			editTaskAgentPermissionMode,
 			editTaskAgentPermissionModeExplicitlySelected,
 			editTaskConversationMode,
-			editTaskAutoReviewEnabled,
-			editTaskAutoReviewMode,
 			editTaskBranchRef,
 			editTaskTerminalAgentModelOverrideSettings,
 			editTaskAgentSessionInitialization,
@@ -898,6 +881,7 @@ export function useTaskEditor({
 				workspaceId: string | null;
 				sessionWorkspaceId: string | null;
 				defaultAgentId: RuntimeAgentId | null;
+				nativeChatPreference?: boolean;
 				formValues: TaskEditDraftFormValues;
 		  }
 		| null
@@ -912,6 +896,7 @@ export function useTaskEditor({
 					workspaceId: taskCreationTargetWorkspaceId,
 					sessionWorkspaceId: taskEditorSessionWorkspaceId,
 					defaultAgentId: taskEditorDefaultAgentIdAtSessionOpen,
+					nativeChatPreference: newTaskUsesNativeChat,
 					formValues: {
 						taskTitleOverride: newTaskName,
 						taskDescription: newTaskDescription,
@@ -922,11 +907,10 @@ export function useTaskEditor({
 						taskAgentPermissionMode: newTaskAgentPermissionMode,
 						codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 						taskConversationMode: newTaskConversationMode,
-						autoReviewEnabled: newTaskAutoReviewEnabled,
-						autoReviewMode: newTaskAutoReviewMode,
 						branchRef: newTaskBranchRef,
 						worktreeMode: newTaskWorktreeMode,
-						agentId: newTaskAgentId,
+						agentId: newTaskUsesNativeChat ? "codex" : newTaskAgentId,
+						initialSessionTransport: newTaskUsesNativeChat ? "codex_app_server_subprocess" : undefined,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
 						taskAgentSessionInitialization: newTaskAgentSessionInitialization,
 					},
@@ -968,9 +952,8 @@ export function useTaskEditor({
 			newTaskStartInPlanMode,
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
-			newTaskAutoReviewEnabled,
-			newTaskAutoReviewMode,
 			newTaskBranchRef,
 			newTaskWorktreeMode,
 			newTaskAgentId,
@@ -1072,6 +1055,7 @@ export function useTaskEditor({
 		setNewTaskStartInPlanMode(newTaskStartInPlanModeByDefault);
 		setNewTaskAgentPermissionMode(newTaskAgentPermissionModeByDefault);
 		setNewTaskCodexReasoningEffortOverride(undefined);
+		setNewTaskUsesNativeChat(undefined);
 		setNewTaskConversationMode("operational");
 		setNewTaskBranchRef(resolvedDefaultCreateTaskBranchRef);
 		setNewTaskWorktreeMode("branch");
@@ -1099,8 +1083,6 @@ export function useTaskEditor({
 			startInPlanMode: savedDraft?.startInPlanMode ?? task.startInPlanMode,
 			...restoreStartupSettings(task, savedDraft, newTaskAgentPermissionModeByDefault),
 			taskConversationMode: savedDraft?.taskConversationMode ?? task.taskConversationMode ?? "operational",
-			autoReviewEnabled: savedDraft?.autoReviewEnabled ?? task.autoReviewEnabled === true,
-			autoReviewMode: savedDraft?.autoReviewMode ?? resolveTaskAutoReviewMode(task.autoReviewMode),
 			branchRef: savedDraft?.branchRef ?? (task.baseRef || resolvedDefaultEditTaskBranchRefForEditTarget),
 			worktreeMode: savedDraft?.worktreeMode ?? task.worktreeMode ?? "branch",
 		}),
@@ -1125,8 +1107,6 @@ export function useTaskEditor({
 			setEditTaskCodexReasoningEffortOverride(formValues.codexReasoningEffortOverride);
 			setEditTaskAgentPermissionMode(formValues.taskAgentPermissionMode ?? newTaskAgentPermissionModeByDefault);
 			setEditTaskConversationMode(formValues.taskConversationMode ?? "operational");
-			setEditTaskAutoReviewEnabled(formValues.autoReviewEnabled);
-			setEditTaskAutoReviewMode(formValues.autoReviewMode);
 			setEditTaskBranchRef(formValues.branchRef);
 			setEditTaskWorktreeMode(formValues.worktreeMode ?? "branch");
 			setEditTaskAgentId(formValues.agentId);
@@ -1312,8 +1292,6 @@ export function useTaskEditor({
 		setEditTaskAgentPermissionMode(DEFAULT_TASK_AGENT_PERMISSION_MODE);
 		setEditTaskCodexReasoningEffortOverride(undefined);
 		setEditTaskConversationMode("operational");
-		setEditTaskAutoReviewEnabled(false);
-		setEditTaskAutoReviewMode("commit");
 		setEditTaskImages([]);
 		setEditTaskBranchRef("");
 		setEditTaskWorktreeMode("branch");
@@ -1379,8 +1357,6 @@ export function useTaskEditor({
 				taskAgentPermissionModeExplicitlySelected: editTaskAgentPermissionModeExplicitlySelected,
 				codexReasoningEffortOverride: editTaskCodexReasoningEffortOverride,
 				taskConversationMode: editTaskConversationMode,
-				autoReviewEnabled: editTaskAutoReviewEnabled,
-				autoReviewMode: editTaskAutoReviewMode,
 				baseRef: options?.baseRefOverride || editTaskBranchRef || resolvedDefaultEditTaskBranchRefForEditTarget,
 				worktreeMode: editTaskWorktreeMode,
 				agentId: editTaskAgentId,
@@ -1415,8 +1391,6 @@ export function useTaskEditor({
 						taskAgentPermissionModeExplicitlySelected: submitted.taskAgentPermissionModeExplicitlySelected,
 						codexReasoningEffortOverride: submitted.codexReasoningEffortOverride,
 						taskConversationMode: submitted.taskConversationMode,
-						autoReviewEnabled: submitted.autoReviewEnabled,
-						autoReviewMode: submitted.autoReviewMode,
 						branchRef: submitted.baseRef,
 						worktreeMode: submitted.worktreeMode,
 						agentId: submitted.agentId,
@@ -1551,8 +1525,6 @@ export function useTaskEditor({
 				setEditTaskAgentPermissionMode(DEFAULT_TASK_AGENT_PERMISSION_MODE);
 				setEditTaskCodexReasoningEffortOverride(undefined);
 				setEditTaskConversationMode("operational");
-				setEditTaskAutoReviewEnabled(false);
-				setEditTaskAutoReviewMode("commit");
 				setEditTaskImages([]);
 				setEditTaskBranchRef("");
 				setEditTaskWorktreeMode("branch");
@@ -1574,8 +1546,6 @@ export function useTaskEditor({
 			editTaskAgentPermissionMode,
 			editTaskAgentPermissionModeExplicitlySelected,
 			editTaskConversationMode,
-			editTaskAutoReviewEnabled,
-			editTaskAutoReviewMode,
 			editTaskBranchRef,
 			editTaskTerminalAgentModelOverrideSettings,
 			editTaskAgentSessionInitialization,
@@ -1694,6 +1664,7 @@ export function useTaskEditor({
 				backlogTaskStartReadinessConditionsText?: string;
 			}>,
 			baseRef: string,
+			useNativeChat: boolean,
 		): BoardCard[] | null => {
 			const runtimeAllocatedTaskIds = takeRuntimeAllocatedTaskIdsForNewTaskCardsOrExplainWhyTaskCreationIsBlocked(
 				workspaceId,
@@ -1721,10 +1692,9 @@ export function useTaskEditor({
 						taskAgentPermissionMode: newTaskAgentPermissionMode,
 						codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 						taskConversationMode: newTaskConversationMode,
-						autoReviewEnabled: newTaskAutoReviewEnabled,
-						autoReviewMode: newTaskAutoReviewMode,
 						images: newTaskImages,
-						agentId: newTaskAgentId,
+						agentId: useNativeChat ? "codex" : newTaskAgentId,
+						initialSessionTransport: useNativeChat ? "codex_app_server_subprocess" : undefined,
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
@@ -1760,8 +1730,6 @@ export function useTaskEditor({
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentSessionInitialization,
-			newTaskAutoReviewEnabled,
-			newTaskAutoReviewMode,
 			newTaskConversationMode,
 			newTaskImages,
 			newBacklogTaskStartReadinessConditionsText,
@@ -1825,6 +1793,7 @@ export function useTaskEditor({
 			setNewTaskAgentPermissionMode(
 				options?.keepDialogOpen ? newTaskAgentPermissionMode : newTaskAgentPermissionModeByDefault,
 			);
+			if (!options?.keepDialogOpen) setNewTaskUsesNativeChat(undefined);
 			setNewTaskConversationMode(options?.keepDialogOpen ? newTaskConversationMode : "operational");
 			setNewTaskBranchRef(baseRef);
 			setNewTaskWorktreeMode(options?.keepDialogOpen ? newTaskWorktreeMode : "branch");
@@ -1840,6 +1809,7 @@ export function useTaskEditor({
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentPermissionModeByDefault,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
 			newTaskStartInPlanMode,
 			newTaskStartInPlanModeByDefault,
@@ -1920,8 +1890,6 @@ export function useTaskEditor({
 					baseRef,
 					startInPlanMode: newTaskStartInPlanMode,
 					taskAgentPermissionMode: newTaskAgentPermissionMode,
-					autoReviewEnabled: newTaskAutoReviewEnabled,
-					autoReviewMode: newTaskAutoReviewMode,
 					agentId: submittedAgentId,
 					modelId,
 					worktreeMode: newTaskWorktreeMode,
@@ -1937,6 +1905,13 @@ export function useTaskEditor({
 				});
 				return TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE;
 			}
+			const useNativeChat =
+				mayUseNativeChat &&
+				!(
+					explicitTargetOtherWorkspaceId &&
+					looksLikePeerKanbanInstanceQualifiedWorkspaceId(explicitTargetOtherWorkspaceId)
+				) &&
+				(options?.usesNativeChat ?? newTaskUsesNativeChat ?? false);
 			if (options?.delegateNewTaskCardPersistenceToRuntimeCreationSubmission) {
 				const workspaceId = options.targetWorkspaceIdOverride ?? taskCreationTargetWorkspaceId;
 				const taskId = takeRuntimeAllocatedTaskIdsForNewTaskCardsOrExplainWhyTaskCreationIsBlocked(
@@ -1958,10 +1933,9 @@ export function useTaskEditor({
 						startInPlanMode: newTaskStartInPlanMode,
 						taskAgentPermissionMode: newTaskAgentPermissionMode,
 						taskConversationMode: newTaskConversationMode,
-						autoReviewEnabled: newTaskAutoReviewEnabled,
-						autoReviewMode: newTaskAutoReviewMode,
 						images: newTaskImages,
-						agentId: newTaskAgentId,
+						agentId: useNativeChat ? "codex" : newTaskAgentId,
+						initialSessionTransport: useNativeChat ? "codex_app_server_subprocess" : undefined,
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
@@ -1988,6 +1962,7 @@ export function useTaskEditor({
 						},
 					],
 					baseRef,
+					useNativeChat,
 				)?.[0];
 				if (!createdTaskCard) {
 					return null;
@@ -2005,7 +1980,6 @@ export function useTaskEditor({
 				trackTaskCreated({
 					selected_agent_id: toTelemetrySelectedAgentId(newTaskAgentId ?? taskCreationDefaultAgentId),
 					start_in_plan_mode: newTaskStartInPlanMode,
-					...(newTaskAutoReviewEnabled ? { auto_review_mode: newTaskAutoReviewMode } : {}),
 					prompt_character_count: prompt.length,
 				});
 				resetNewTaskFormAfterTaskCardsCreatedInOtherProject(explicitTargetOtherWorkspaceId, options, baseRef);
@@ -2033,10 +2007,9 @@ export function useTaskEditor({
 					taskAgentPermissionMode: newTaskAgentPermissionMode,
 					codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 					taskConversationMode: newTaskConversationMode,
-					autoReviewEnabled: newTaskAutoReviewEnabled,
-					autoReviewMode: newTaskAutoReviewMode,
 					images: newTaskImages,
-					agentId: newTaskAgentId,
+					agentId: useNativeChat ? "codex" : newTaskAgentId,
+					initialSessionTransport: useNativeChat ? "codex_app_server_subprocess" : undefined,
 					// 用户没在建卡对话框里挑 agent 时 newTaskAgentId 是空的，这张卡会跑工作区默认 agent。
 					// 会话通道要不要固化看的正是「实际会跑哪个 agent」，所以工作区默认也得一起下沉到域层。
 					workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
@@ -2070,7 +2043,6 @@ export function useTaskEditor({
 			trackTaskCreated({
 				selected_agent_id: toTelemetrySelectedAgentId(newTaskAgentId ?? taskCreationDefaultAgentId),
 				start_in_plan_mode: newTaskStartInPlanMode,
-				...(newTaskAutoReviewEnabled ? { auto_review_mode: newTaskAutoReviewMode } : {}),
 				prompt_character_count: prompt.length,
 			});
 			if (options?.preserveFormUntilCreationConfirmed) return created.task.id;
@@ -2086,6 +2058,7 @@ export function useTaskEditor({
 			);
 			// 会话模式没有全局默认档（恒 operational 缺省），keepDialogOpen 时保留当前选择，
 			// 与 worktreeMode 的「连续建同类卡」语义一致。
+			if (!options?.keepDialogOpen) setNewTaskUsesNativeChat(undefined);
 			setNewTaskConversationMode(options?.keepDialogOpen ? newTaskConversationMode : "operational");
 			// 刚用掉的那条 ref 就是这个项目新的默认值（上面已写进记忆），所以两条路径都设回 baseRef。
 			// 不能沿用「关掉对话框就复位成 resolvedDefaultCreateTaskBranchRef」：那是闭包里捕获的旧值，
@@ -2114,8 +2087,6 @@ export function useTaskEditor({
 			isInlineTaskCreateOpen,
 			liveTaskCreationTargetAvailability,
 			newTaskAgentId,
-			newTaskAutoReviewEnabled,
-			newTaskAutoReviewMode,
 			newTaskBranchRef,
 			newTaskTerminalAgentModelOverrideSettings,
 			newTaskAgentSessionInitialization,
@@ -2130,6 +2101,8 @@ export function useTaskEditor({
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentPermissionModeByDefault,
+			mayUseNativeChat,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
 			newTaskStartInPlanMode,
 			newTaskStartInPlanModeByDefault,
@@ -2165,7 +2138,6 @@ export function useTaskEditor({
 				selected_agent_id: toTelemetrySelectedAgentId(card.agentId ?? taskCreationDefaultAgentId),
 				start_in_plan_mode: card.startInPlanMode,
 				prompt_character_count: card.prompt.length,
-				...(card.autoReviewEnabled ? { auto_review_mode: resolveTaskAutoReviewMode(card.autoReviewMode) } : {}),
 			});
 		},
 		[currentProjectId, onTaskCardsCreatedInOtherProject, taskCreationDefaultAgentId],
@@ -2187,11 +2159,13 @@ export function useTaskEditor({
 			if (!baseRef) {
 				return [];
 			}
+			const useNativeChat = mayUseNativeChat && (options?.usesNativeChat ?? newTaskUsesNativeChat ?? false);
 			if (taskCreationTargetOtherProjectWorkspaceId) {
 				const createdTaskCards = createBacklogTaskCardsInOtherProject(
 					taskCreationTargetOtherProjectWorkspaceId,
 					validPrompts.map((prompt) => ({ prompt })),
 					baseRef,
+					useNativeChat,
 				);
 				if (!createdTaskCards) {
 					return [];
@@ -2200,7 +2174,6 @@ export function useTaskEditor({
 					trackTaskCreated({
 						selected_agent_id: toTelemetrySelectedAgentId(newTaskAgentId ?? taskCreationDefaultAgentId),
 						start_in_plan_mode: newTaskStartInPlanMode,
-						...(newTaskAutoReviewEnabled ? { auto_review_mode: newTaskAutoReviewMode } : {}),
 						prompt_character_count: prompt.length,
 					});
 				}
@@ -2235,10 +2208,9 @@ export function useTaskEditor({
 						taskAgentPermissionMode: newTaskAgentPermissionMode,
 						codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 						taskConversationMode: newTaskConversationMode,
-						autoReviewEnabled: newTaskAutoReviewEnabled,
-						autoReviewMode: newTaskAutoReviewMode,
 						images: newTaskImages,
-						agentId: newTaskAgentId,
+						agentId: useNativeChat ? "codex" : newTaskAgentId,
+						initialSessionTransport: useNativeChat ? "codex_app_server_subprocess" : undefined,
 						// 同 handleCreateTask：agentId 留空的卡片跑的是工作区默认 agent，固化判据要看它。
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
@@ -2274,7 +2246,6 @@ export function useTaskEditor({
 				trackTaskCreated({
 					selected_agent_id: toTelemetrySelectedAgentId(newTaskAgentId ?? taskCreationDefaultAgentId),
 					start_in_plan_mode: newTaskStartInPlanMode,
-					...(newTaskAutoReviewEnabled ? { auto_review_mode: newTaskAutoReviewMode } : {}),
 					prompt_character_count: prompt.length,
 				});
 			}
@@ -2290,6 +2261,7 @@ export function useTaskEditor({
 			);
 			// 会话模式没有全局默认档（恒 operational 缺省），keepDialogOpen 时保留当前选择，
 			// 与 worktreeMode 的「连续建同类卡」语义一致。
+			if (!options?.keepDialogOpen) setNewTaskUsesNativeChat(undefined);
 			setNewTaskConversationMode(options?.keepDialogOpen ? newTaskConversationMode : "operational");
 			// 刚用掉的那条 ref 就是这个项目新的默认值（上面已写进记忆），所以两条路径都设回 baseRef。
 			// 不能沿用「关掉对话框就复位成 resolvedDefaultCreateTaskBranchRef」：那是闭包里捕获的旧值，
@@ -2314,8 +2286,6 @@ export function useTaskEditor({
 			isNewTaskStartInPlanModeDefaultLoaded,
 			isInlineTaskCreateOpen,
 			newTaskAgentId,
-			newTaskAutoReviewEnabled,
-			newTaskAutoReviewMode,
 			newTaskBranchRef,
 			newTaskTerminalAgentModelOverrideSettings,
 			newTaskImages,
@@ -2324,6 +2294,8 @@ export function useTaskEditor({
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentPermissionModeByDefault,
+			mayUseNativeChat,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
 			newBacklogTaskStartReadinessConditionsText,
 			newTaskStartInPlanMode,
@@ -2403,6 +2375,7 @@ export function useTaskEditor({
 		setNewTaskStartInPlanMode(newTaskStartInPlanModeByDefault);
 		setNewTaskAgentPermissionMode(newTaskAgentPermissionModeByDefault);
 		setNewTaskCodexReasoningEffortOverride(undefined);
+		setNewTaskUsesNativeChat(undefined);
 		setNewTaskConversationMode("operational");
 
 		setEditTaskPrompt("");
@@ -2410,8 +2383,6 @@ export function useTaskEditor({
 		setEditTaskAgentPermissionMode(DEFAULT_TASK_AGENT_PERMISSION_MODE);
 		setEditTaskCodexReasoningEffortOverride(undefined);
 		setEditTaskConversationMode("operational");
-		setEditTaskAutoReviewEnabled(false);
-		setEditTaskAutoReviewMode("commit");
 		setEditTaskImages([]);
 		setEditTaskBranchRef("");
 		setEditTaskAgentId(undefined);
@@ -2448,9 +2419,8 @@ export function useTaskEditor({
 		setNewTaskStartInPlanMode(values.startInPlanMode);
 		setNewTaskAgentPermissionMode(values.taskAgentPermissionMode ?? newTaskAgentPermissionModeByDefault);
 		setNewTaskCodexReasoningEffortOverride(values.codexReasoningEffortOverride);
+		setNewTaskUsesNativeChat(seed.nativeChatPreference);
 		setNewTaskConversationMode(values.taskConversationMode ?? "operational");
-		setNewTaskAutoReviewEnabled(values.autoReviewEnabled);
-		setNewTaskAutoReviewMode(values.autoReviewMode);
 		setNewTaskBranchRef(values.branchRef);
 		setNewTaskWorktreeMode(values.worktreeMode ?? "branch");
 		setNewTaskAgentId(values.agentId);
@@ -2464,8 +2434,6 @@ export function useTaskEditor({
 		handleOpenEditTaskCardInOtherProject,
 		setEditingTaskCardInOtherProject,
 		newTaskAgentPermissionModeByDefault,
-		setNewTaskAutoReviewEnabled,
-		setNewTaskAutoReviewMode,
 	]);
 
 	return {
@@ -2497,12 +2465,10 @@ export function useTaskEditor({
 		newTaskAgentPermissionMode,
 		setNewTaskAgentPermissionMode,
 		setNewTaskCodexReasoningEffortOverride,
+		newTaskUsesNativeChat,
 		newTaskConversationMode,
+		setNewTaskUsesNativeChat,
 		setNewTaskConversationMode,
-		newTaskAutoReviewEnabled,
-		setNewTaskAutoReviewEnabled,
-		newTaskAutoReviewMode,
-		setNewTaskAutoReviewMode,
 		isNewTaskStartInPlanModeDisabled,
 		newTaskBranchRef,
 		setNewTaskBranchRef,
@@ -2534,10 +2500,6 @@ export function useTaskEditor({
 		setEditTaskCodexReasoningEffortOverride,
 		editTaskConversationMode,
 		setEditTaskConversationMode,
-		editTaskAutoReviewEnabled,
-		setEditTaskAutoReviewEnabled,
-		editTaskAutoReviewMode,
-		setEditTaskAutoReviewMode,
 		isEditTaskStartInPlanModeDisabled,
 		editTaskBranchRef,
 		setEditTaskBranchRef,
@@ -2564,6 +2526,7 @@ export function useTaskEditor({
 		taskCreationTargetOtherProjectWorkspaceId,
 		handleOpenCreateTaskInBoardScope,
 		handleSelectTaskCreationTargetProject: pinTaskCreationTargetProject,
+		creationTargetBranchLoad,
 		createTaskBranchOptionsForCreationTarget,
 		resolvedDefaultCreateTaskBranchRefForCreationTarget,
 		rememberedTaskCreateBaseRefForCreationTargetOtherProject,

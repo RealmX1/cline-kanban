@@ -54,8 +54,8 @@ import {
 	waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
 
-// false 分支（非 root）串联全部 vi.waitFor 合计 510s（含 3×10s 监督者重启与收尾轮询）及多次 CLI 调用，外层须闭合覆盖。
-describe("标准重部署打包入口全程隔离验收", { timeout: 600_000 }, () => {
+// false 分支（非 root）串联全部 vi.waitFor 合计 565s（含 3×10s 监督者重启与收尾轮询）及多次 CLI 调用，外层须闭合覆盖。
+describe("标准重部署打包入口全程隔离验收", { timeout: 660_000 }, () => {
 	const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 	// 两个分支只共享从同一份源码生成的字符串。每次仍独立写入、执行和清理自己的部署目录。
 	let executorSource: string;
@@ -820,8 +820,17 @@ process.stdout.write(receipt);
 						await writeRecoveryTrain(worktreePath, environment, new Date(1).toISOString());
 						expect((await observe()).recoveryEvidenceReady).toBe(false);
 						const green = await writeRecoveryTrain(worktreePath, environment);
+						environment.KANBAN_3484_SERVICE_RUNTIME_PORT = String(port);
+						environment.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY = join(failedDirectory, "dist");
+						environment.KANBAN_LOCAL_DEPLOYMENT_STAGE = "runtime_restart";
+						environment.KANBAN_UNKNOWN_ROOT_TEST_OPTION = "1";
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						delete environment.KANBAN_UNKNOWN_ROOT_TEST_OPTION;
 						const ready = await observe();
 						expect(ready.recoveryEvidenceReady, JSON.stringify(ready)).toBe(true);
+						delete environment.KANBAN_3484_SERVICE_RUNTIME_PORT;
+						delete environment.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY;
+						delete environment.KANBAN_LOCAL_DEPLOYMENT_STAGE;
 						expect(existsSync(join(executionDirectory, "candidate-source-checkout"))).toBe(false);
 						const scope = { workspaceId, workspacePath: repository.repositoryPath };
 						const stops = createTaskConversationSessionOperationStore(
@@ -1270,7 +1279,8 @@ process.stdout.write(receipt);
 					await chmod(unavailableBackupEntry, 0o600);
 				}
 				const restartEffectPath = join(executionDirectory, "fixture-runtime-restart-effect-observed.json");
-				await vi.waitFor(() => readFile(restartEffectPath, "utf8").then(JSON.parse), { timeout: 55_000 });
+				// 恢复备份后还要等待监督器复查、交接和进程冷启动。桩写入该事件后才开始 120 秒的中断窗口。
+				await vi.waitFor(() => readFile(restartEffectPath, "utf8").then(JSON.parse), { timeout: 110_000 });
 				const restartEffect = JSON.parse(await readFile(restartEffectPath, "utf8"));
 				const restartBaseline = JSON.parse(
 					await readFile(join(executionDirectory, "runtime-restart-target-baseline.json"), "utf8"),

@@ -23,20 +23,15 @@ legacy `state` 字段只是纯派生投影 `projectLegacyState(facets)`（`src/c
 
 ### 铁律 1：绝不手写 `state:` 进 summary patch
 
-每一笔 summary 写入都必须经过**三个** `updateSummary` 漏斗之一，它们内部统一调
-`mergeSummaryWithFacets(prev, patch)`（`session-activity.ts:246`）：
+终端与 ACP 各有一个 summary 写入入口。两者均调用 `mergeSummaryWithFacets(prev, patch)`。
 
-- Cline SDK 通道：`src/cline-sdk/cline-session-state.ts:186`（`updateSummary`）
-- 终端 agent 通道：`src/terminal/session-manager.ts:731`（`updateSummary`）
-- ACP 通道：`src/acp-client-session/acp-session-state.ts:121`（`updateAcpSummary`）
-
-（早期文档写「两个漏斗」是陈旧说法——ACP 通道后加，是第三个漏斗。）
+- 终端 agent 经 `src/terminal/session-manager.ts` 的 `updateSummary`。
+- ACP 经 `src/acp-client-session/acp-session-state.ts` 的 `updateAcpSummary`。
 
 新写入一律发 **facet-only patch**，由各自的构造器产出完整三元组：
 
-- Cline SDK：`deriveClineFacetPatch`（`cline-session-state.ts:23`）
-- 终端 agent：`buildTerminalFacetPatch`（`session-manager.ts:741`）
-- 终端 reducer 内部：`buildFacetPatch`（`src/terminal/session-state-machine.ts:53`）
+- ACP 调用 `deriveAcpFacetPatch`。
+- 终端调用 `buildTerminalFacetPatch`，reducer 内部使用 `src/terminal/session-state-machine.ts` 的 `buildFacetPatch`。
 
 带 `state:` 的 patch 只存在于 legacy/seed 兼容路径（旧盘数据、构造种子），新代码不得新增。
 
@@ -103,20 +98,14 @@ Codex 复用本代原生控制面的执行观测：同一工作区、会话、�
 
 ## `userTurnKind` 收集链（Stage 4 Phase B 采集增强）
 
-两条采集路径，分别对应两类 harness：
+- **ACP** 在 `src/acp-client-session/acp-task-session-service.ts` 中把表单决策映射到 `plan_review`，工具授权映射到 `permission`。
+- **终端** 的 `classifyHookUserTurnKind`（`src/core/harness-user-turn-kind-collection.ts`）识别 Claude Code、Kimi 的 hook，以及 Codex 的 `request_user_input`。
 
-1. **原生 Cline SDK**：`classifyClineUserAttentionTool`（`cline-session-state.ts:40`）——
-   `ask_followup_question` → `question`，`plan_mode_respond` → `plan_review`，其余 → `null`。
-2. **Claude Code（终端 agent）**：`classifyHookUserTurnKind`
-   （`src/core/harness-user-turn-kind-collection.ts:23`），gated `source === "claude"`。
-
-接线：`hooks-api.ts` → `transitionToReview(taskId, "hook", override)`（`src/trpc/hooks-api.ts:402`）
-→ reducer 的 `hook.to_review` `userTurnKindOverride`。采集过程有结构化 `[user-turn-kind]` 日志
+终端入口 `src/trpc/hooks-api.ts` 经 `transitionToReview` 把分类结果传给 reducer 的 `hook.to_review`（`userTurnKindOverride`）。采集过程有结构化 `[user-turn-kind]` 日志
 （`src/diagnostics/user-turn-kind-logger.ts`）；signal 脆弱（Claude 改工具名即静默退化），
 由调用点的 expected-but-absent 日志兜底观测。
 
-**Claude ≠ Cline**：`agentId === "cline"` 是进程内 SDK；`agentId === "claude"` 是**终端** agent，
-经 `runtime-api.ts` 的 `useClinePath` 分流。改动收集逻辑时先确认自己站在哪条通道上。
+[Cline 已退役](cline-agent-retirement.md)，历史身份与存储字段只读保留，不能据此启动或续跑会话。
 
 ### Claude 侧三类人轴与「顺序承重」的分支匹配
 
@@ -153,8 +142,7 @@ Codex 复用本代原生控制面的执行观测：同一工作区、会话、�
 
 ACP 通道（`src/acp-client-session/`，omp 等 agent）逐字适用上述三条铁律：不裸写单个
 `userTurnKind`、entry 构造必过 `applySessionFacets`、只推存活度的事件必须显式带当前实质戳。
-唯一差别是 pid：ACP agent 是真子进程，`deriveAcpFacetPatch` 如实传 pid（Cline 写死 `null`），
-于是 `session-activity.ts` 既有的 `pid !== null ? live : exited` 判定自动正确。
+`deriveAcpFacetPatch` 传入 ACP 子进程的真实 pid，供 `session-activity.ts` 在待答时区分 `live` 与 `exited`。
 ACP 层骨架与接入坑详见 `docs/agent-harness-omp-acp.md`。
 
 ## 相关文档

@@ -66,8 +66,6 @@ function createBoard(cardOverrides?: Partial<BoardCard>): BoardData {
 						title: "Ship it",
 						prompt: "Ship it",
 						startInPlanMode: false,
-						autoReviewEnabled: false,
-						autoReviewMode: "commit",
 						baseRef: "main",
 						createdAt: 1,
 						updatedAt: 1,
@@ -246,7 +244,7 @@ describe("useGitActions", () => {
 		);
 	});
 
-	it.each(["commit", "pr"] as const)("自动 Review 的 %s 投递保持来源、防重与失败清理", async (action) => {
+	it.each(["commit", "pr"] as const)("手动 %s 投递保持来源、防重与失败清理", async (action) => {
 		let actions: UseGitActionsResult | null = null;
 		let finishDelivery: ((result: { ok: boolean; message?: string }) => void) | undefined;
 		const sendTaskChatMessage = vi.fn(
@@ -271,37 +269,34 @@ describe("useGitActions", () => {
 			return null;
 		}
 		await act(async () => root.render(<Harness />));
-		let delivery: Promise<boolean> | undefined;
+		const click = () =>
+			action === "commit" ? actions!.handleAgentCommitTask("task-1") : actions!.handleAgentOpenPrTask("task-1");
 		await act(async () => {
-			delivery = actions!.runAutoReviewGitAction("task-1", action);
+			click();
+			click();
 		});
-		const sourceField = action === "commit" ? "commitSource" : "prSource";
-		expect(actions!.taskGitActionLoadingByTaskId["task-1"]?.[sourceField]).toBe("automatic_review");
-		expect(actions!.agentCommitTaskLoadingById).toEqual({});
-		expect(actions!.agentOpenPrTaskLoadingById).toEqual({});
-		await act(async () => {
-			expect(await actions!.runAutoReviewGitAction("task-1", action)).toBe(false);
-		});
+		expect(
+			(action === "commit" ? actions!.agentCommitTaskLoadingById : actions!.agentOpenPrTaskLoadingById)["task-1"],
+		).toBe(true);
 		expect(sendTaskChatMessage).toHaveBeenCalledExactlyOnceWith("task-1", action, {
 			mode: "act",
 			deliveryOrigin: { messageType: "task_action", sourceLabel: action },
+			manualGitAction: action,
 		});
 		await act(async () => {
 			finishDelivery!({ ok: false, message: "模拟投递失败" });
-			await delivery;
 		});
-		expect(await delivery).toBe(false);
-		expect(actions!.taskGitActionLoadingByTaskId).toEqual({});
+		expect(actions!.agentCommitTaskLoadingById).toEqual({});
+		expect(actions!.agentOpenPrTaskLoadingById).toEqual({});
 		expect(showAppToastMock).toHaveBeenCalledWith(expect.objectContaining({ message: "模拟投递失败" }));
 		await act(async () => {
-			delivery = actions!.runAutoReviewGitAction("task-1", action);
+			click();
 		});
 		await act(async () => {
 			finishDelivery!({ ok: true });
-			await delivery;
 		});
-		expect(await delivery).toBe(true);
-		expect(actions!.taskGitActionLoadingByTaskId).toEqual({});
+		expect(actions!.agentCommitTaskLoadingById).toEqual({});
+		expect(actions!.agentOpenPrTaskLoadingById).toEqual({});
 	});
 
 	it.each(["commit", "pr"] as const)("终端 %s 也通过统一消息出口，保留类型并禁止绕行粘贴", async (action) => {
@@ -337,9 +332,11 @@ describe("useGitActions", () => {
 			expect(sendTaskChatMessage).toHaveBeenCalledExactlyOnceWith("task-1", `${action} main`, {
 				mode: "act",
 				deliveryOrigin: { messageType: "task_action", sourceLabel: action },
+				manualGitAction: action,
 			});
 			expect(sendTaskSessionInput).not.toHaveBeenCalled();
-			expect(actions!.taskGitActionLoadingByTaskId).toEqual({});
+			expect(actions!.agentCommitTaskLoadingById).toEqual({});
+			expect(actions!.agentOpenPrTaskLoadingById).toEqual({});
 		} finally {
 			vi.useRealTimers();
 		}
@@ -431,6 +428,7 @@ describe("useGitActions", () => {
 		expect(sendTaskChatMessage).toHaveBeenCalledWith("task-1", expect.any(String), {
 			mode: "act",
 			deliveryOrigin: { messageType: "task_action", sourceLabel: "commit" },
+			manualGitAction: "commit",
 		});
 		expect(sendTaskSessionInput).not.toHaveBeenCalled();
 		expect(showAppToastMock).not.toHaveBeenCalled();

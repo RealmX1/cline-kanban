@@ -9,6 +9,7 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -49,15 +50,15 @@ type ReuseReport = {
 	availableSourceValidationChecks: Array<{ status: string; sourceFormat: string }>;
 	sourceValidationCheckResults: Array<{ decision: string }>;
 	evidenceDiscoveryIssues: Array<{ reason: string }>;
-	evidenceVerificationStatistics: { hashedFiles: number; evidenceBytesHashed: number };
+	evidenceVerificationStatistics: { hashedFiles: number; evidenceBytesHashed: number; uniqueEvidenceBytes: number };
 	consumedEvidenceSnapshots: Array<{ snapshotPath: string; sha256: string }>;
 	inputFingerprintSha256: string;
 };
 
-function createValidationFixture() {
+function createValidationFixture(repositoryDirectoryName = "candidate-source") {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	onTestFinished(() => fixture.cleanup());
-	const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "candidate-source" });
+	const repository = fixture.createNonBareRepository({ repositoryDirectoryName });
 	const sourceCheckoutPath = repository.repositoryPath;
 	writeFileSync(join(sourceCheckoutPath, "candidate-source.txt"), "已固定候选\n");
 	const commit = repository.commitAllRepositoryFilesAtDate({
@@ -144,7 +145,9 @@ function createValidationFixture() {
 	}
 	function run(
 		options: {
+			script?: string;
 			inspectOnly?: boolean;
+			requireOriginal?: boolean;
 			isolateTestPtyLifetime?: boolean;
 			observeRecovery?: boolean;
 			plan?: boolean;
@@ -156,7 +159,7 @@ function createValidationFixture() {
 		} = {},
 	) {
 		const arguments_ = [
-			preparationScript,
+			options.script ?? preparationScript,
 			"--source-checkout-path",
 			options.checkoutPath ?? sourceCheckoutPath,
 			"--candidate-source-commit",
@@ -167,6 +170,7 @@ function createValidationFixture() {
 			options.outputDirectory ?? output,
 			...(options.plan === false ? [] : ["--validation-plan", planPath]),
 			...(options.inspectOnly ? ["--inspect-only"] : []),
+			...(options.requireOriginal ? ["--require-original-evidence"] : []),
 			...(options.isolateTestPtyLifetime ? ["--isolate-test-pty-lifetime"] : []),
 			...(options.observeRecovery ? ["--observe-recovery-evidence"] : []),
 			...[...(options.evidenceFilePaths ?? sourceValidationEvidenceFilePaths)].flatMap((path) => [
@@ -663,6 +667,79 @@ describe("local deploy 自动复用源码验证证据", () => {
 		expect(result.stdout.length).toBeLessThan(4096);
 		expect(result.report().consumedEvidenceSnapshots).toHaveLength(3);
 		expect(result.report().evidenceVerificationStatistics.hashedFiles).toBe(7);
+	});
+
+	it("原件与异路径快照逐份计算摘要，只对唯一内容计费，超出一个字节也拒绝", () => {
+		const fixture = createValidationFixture();
+		fixture.addStandardRecord();
+		const initial = fixture.run({ inspectOnly: true });
+		const { evidenceBytesHashed, uniqueEvidenceBytes } = initial.report().evidenceVerificationStatistics;
+		const snapshotBytes = initial
+			.report()
+			.consumedEvidenceSnapshots.reduce((sum, item) => sum + statSync(item.snapshotPath).size, 0);
+		expect(snapshotBytes).toBeGreaterThan(0);
+		expect(evidenceBytesHashed - uniqueEvidenceBytes).toBe(snapshotBytes);
+
+		// 缩小隔离脚本的上限，避免每次测试生成数百 MiB 日志。不给生产入口增加预算开关。
+		const script = join(fixture.fixture.fixtureRootDirectoryPath, "limited.mjs");
+		const run = (limit: number, readLimit = evidenceBytesHashed) => {
+			writeFileSync(
+				script,
+				readFileSync(preparationScript, "utf8")
+					.replace("const MAXIMUM_EVIDENCE_BYTES = 384 * 1024 * 1024;", `const MAXIMUM_EVIDENCE_BYTES = ${limit};`)
+					.replace(
+						"const MAXIMUM_EVIDENCE_READ_BYTES = 1024 * 1024 * 1024;",
+						`const MAXIMUM_EVIDENCE_READ_BYTES = ${readLimit};`,
+					),
+			);
+			return fixture.run({
+				script,
+				inspectOnly: true,
+				outputDirectory: join(fixture.output, `${limit}-${readLimit}`),
+			});
+		};
+		expect(run(uniqueEvidenceBytes).summary.reusedSourceValidationCheckCount).toBe(1);
+		expect(run(uniqueEvidenceBytes, evidenceBytesHashed - 1).status).toBe(2);
+		const over = run(uniqueEvidenceBytes - 1);
+		expect(over.status).toBe(2);
+		expect(over.summary).toMatchObject({
+			status: "machine_evidence_pending",
+			reason: "证据摘要预算已用完，保留待补证状态",
+		});
+	});
+
+	it("可选来源超出总预算也保持待证，不能用后续较小的记录覆盖", () => {
+		const fixture = createValidationFixture();
+		const large = fixture.addStandardRecord({ operationName: "oversize" });
+		truncateSync(large.stdoutPath, 256 * 1024 * 1024 + 1);
+		fixture.addStandardRecord({ operationName: "small" });
+		const result = fixture.run({ inspectOnly: true });
+		expect(result.status).toBe(2);
+		expect(result.summary.reason).toContain("证据摘要预算已用完");
+	});
+
+	it("发布恢复复查不复制证据，当前报告的快照损坏时不能回退原件冒充快照", () => {
+		const fixture = createValidationFixture("candidate-source-checkout");
+		fixture.addStandardRecord();
+		const outputDirectory = join(dirname(fixture.sourceCheckoutPath), "source-validation");
+		const first = fixture.run({ outputDirectory });
+		const reportPath = join(outputDirectory, "source-validation-evidence-reuse-report.json");
+		const inspect = (requireOriginal: boolean) =>
+			fixture.run({
+				inspectOnly: true,
+				requireOriginal,
+				evidenceFilePaths: [reportPath],
+				outputDirectory: join(
+					fixture.fixture.fixtureRootDirectoryPath,
+					requireOriginal ? "recovery" : "publication",
+				),
+			});
+		const before = inspect(true);
+		expect(before.summary.reusedSourceValidationCheckCount).toBe(1);
+		expect(before.report().consumedEvidenceSnapshots).toEqual([]);
+		writeFileSync(first.report().consumedEvidenceSnapshots[0].snapshotPath, "损坏");
+		expect(inspect(false).summary.reusedSourceValidationCheckCount).toBe(1);
+		expect(inspect(true).summary.reusedSourceValidationCheckCount).toBe(0);
 	});
 
 	it("备用路径自动静态还原双端命令，原件清理后仍消费同摘要持久副本", () => {

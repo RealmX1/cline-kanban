@@ -1,7 +1,9 @@
+import { collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries } from "@runtime-cross-project-task-switcher-entry-projection";
 import { Terminal } from "@xterm/xterm";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { NonModalFloatingFormWindowHostProvider } from "../src/components/non-modal-floating-form-window-host-provider";
+import { RecentlyCreatedTaskMenu } from "../src/components/recently-created-task-menu";
 import { TaskEditorDialog } from "../src/components/task-editor-dialog";
 import { TopBar } from "../src/components/top-bar";
 import { Button } from "../src/components/ui/button";
@@ -17,7 +19,14 @@ import "@xterm/xterm/css/xterm.css";
 const projects = [
 	{ id: "project-a", name: "项目甲" },
 	{ id: "project-b", name: "项目乙" },
-];
+].map((project) => ({
+	...project,
+	path: `/repos/${project.id}`,
+	taskCounts: { backlog: 1, in_progress: 0, review: 1, validation: 0, trash: 0 },
+	availability: { status: "available" as const },
+	inProgressTaskDetails: [],
+	crossProjectTaskSwitcherEntries: [],
+}));
 const cards: Record<string, BoardCard[]> = {
 	"project-a": [
 		{
@@ -61,6 +70,24 @@ const cards: Record<string, BoardCard[]> = {
 	],
 };
 
+function boardFor(workspaceId: string): BoardData {
+	return {
+		columns: [
+			{ id: "review", title: "Review", cards: (cards[workspaceId] ?? []).filter((card) => card.id === "same1") },
+			{ id: "backlog", title: "Backlog", cards: (cards[workspaceId] ?? []).filter((card) => card.id !== "same1") },
+		],
+	};
+}
+
+const recentTasks = projects.flatMap(({ id: workspaceId, name: projectName }) =>
+	collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries({
+		board: boardFor(workspaceId),
+		sessionSummariesByTaskId: {},
+		directoryEntriesOfSameProject: [],
+		nowMs: 400,
+	}).map((entry) => ({ workspaceId, projectName, entry })),
+);
+
 function AgentTerminalKeyboardProbe() {
 	const container = useRef<HTMLDivElement>(null);
 	const [sent, setSent] = useState("");
@@ -89,6 +116,7 @@ function Harness() {
 	const [editor, setEditor] = useState<{ workspaceId: string; card: BoardCard; request: symbol } | null>(null);
 	const [modalOpen, setModalOpen] = useState(false);
 	const [refreshCount, setRefreshCount] = useState(0);
+	const [published, setPublished] = useState(false);
 	const [connected, setConnected] = useState(true);
 	const cancelHistory = useRef<() => void>(() => {});
 	useEffect(() => {
@@ -97,12 +125,7 @@ function Harness() {
 		const timer = window.setTimeout(() => setWorkspaceId(requestedProjectId), 40);
 		return () => window.clearTimeout(timer);
 	}, [requestedProjectId, workspaceId]);
-	const board: BoardData = {
-		columns: [
-			{ id: "review", title: "Review", cards: (cards[workspaceId] ?? []).filter((card) => card.id === "same1") },
-			{ id: "backlog", title: "Backlog", cards: (cards[workspaceId] ?? []).filter((card) => card.id !== "same1") },
-		],
-	};
+	const board = boardFor(workspaceId);
 	const opening = useCrossProjectTaskOpenInProject({
 		board,
 		currentProjectId: workspaceId,
@@ -142,6 +165,7 @@ function Harness() {
 	return (
 		<main className="min-h-screen bg-surface-0 text-text-primary">
 			<TopBar
+				devicePaceControl={<span aria-hidden className="w-[264px] shrink-0" />}
 				onToggleSidebar={() => {}}
 				onBack={() => {
 					history.cancelNavigation();
@@ -150,7 +174,18 @@ function Harness() {
 				}}
 				onOpenTaskSpotlightSearch={() => {}}
 				onToggleTaskLookupWorkbench={() => {}}
-				visitedTaskNavigationControl={<VisitedTaskNavigationControls controller={history} />}
+				taskNavigationControls={
+					<>
+						<VisitedTaskNavigationControls controller={history} />
+						<RecentlyCreatedTaskMenu
+							entriesInProjects={published ? recentTasks.filter((row) => row.workspaceId !== workspaceId) : []}
+							projects={projects}
+							movedOutSourceKeys={new Set()}
+							currentBoard={published ? { workspaceId, board, sessions: {} } : undefined}
+							onOpenTaskInProject={opening.handleOpenTaskInProject}
+						/>
+					</>
+				}
 				openTargetOptions={[]}
 				selectedOpenTargetId="vscode"
 				onSelectOpenTarget={() => {}}
@@ -170,6 +205,7 @@ function Harness() {
 					)),
 				)}
 				<Button onClick={() => setRefreshCount((value) => value + 1)}>刷新元数据 {refreshCount}</Button>
+				<Button onClick={() => setPublished(true)}>推送新卡</Button>
 				<Button onClick={() => setModalOpen(true)}>打开模态确认</Button>
 				<Button onClick={() => setConnected((value) => !value)}>切换连接</Button>
 			</div>
@@ -208,10 +244,6 @@ function Harness() {
 					onTaskAgentPermissionModeChange={() => {}}
 					taskConversationMode="operational"
 					onTaskConversationModeChange={() => {}}
-					autoReviewEnabled={false}
-					onAutoReviewEnabledChange={() => {}}
-					autoReviewMode="commit"
-					onAutoReviewModeChange={() => {}}
 					branchRef="main"
 					branchOptions={[{ value: "main", label: "main" }]}
 					onBranchRefChange={() => {}}

@@ -860,20 +860,20 @@ describe.sequential("原生会话身份的独立持久化", () => {
 					event: "activity",
 					agentNativeConversationSessionIdentity: {
 						...summary.agentNativeConversationSessionIdentity,
-						observedAt: 999,
+						observedAt: 60_001,
 					},
 				});
 				const confirmed = await loadPersistedWorkspaceStateById(context.workspaceId);
-				// 同身份的新确认必须推进磁盘上的 observedAt 水位，但不推进 revision（cf427：否则每个 hook 都让客户端整板重水合）。
+				// 同身份满一分钟的新确认必须推进磁盘上的 observedAt 水位，但不推进 revision（cf427：否则每个 hook 都让客户端整板重水合）。
 				expect(confirmed.revision).toBe(persisted.revision);
-				expect(confirmed.sessions[sessionKeys[1]].agentNativeConversationSessionIdentity?.observedAt).toBe(999);
+				expect(confirmed.sessions[sessionKeys[1]].agentNativeConversationSessionIdentity?.observedAt).toBe(60_001);
 				await api.ingest({
 					workspaceId: context.workspaceId,
 					taskId: sessionKeys[1],
 					event: "agent_conversation_session_identity_observed",
 					agentNativeConversationSessionIdentity: {
 						...summary.agentNativeConversationSessionIdentity,
-						observedAt: 999,
+						observedAt: 60_001,
 					},
 				});
 				expect((await loadPersistedWorkspaceStateById(context.workspaceId)).revision).toBe(confirmed.revision);
@@ -954,7 +954,7 @@ describe.sequential("原生会话身份的独立持久化", () => {
 		},
 	);
 
-	it("同一身份的再次确认只推进 observedAt 水位，不推进 revision；之后的陈旧整板保存不会冲突也不回退水位", async () => {
+	it("同一身份的再次确认不足一分钟不写盘，满一分钟只推进 observedAt 水位、不推进 revision；之后的陈旧整板保存不会冲突也不回退水位", async () => {
 		await withIsolatedWorkspaceStateHome(async ({ createRepository }) => {
 			const repo = createRepository(["native-identity-reconfirmation"]);
 			const context = await loadWorkspaceContext(repo.repositoryPath);
@@ -962,7 +962,8 @@ describe.sequential("原生会话身份的独立持久化", () => {
 				board: createBoard("identity"),
 				sessions: {},
 			});
-			const summary = createNativeSummary(sessionKeys[0], nativeSessionIds[0]);
+			// 运行时的摘要都经 facet 漏斗写入。
+			const summary = applySessionFacets(createNativeSummary(sessionKeys[0], nativeSessionIds[0]));
 			expect(
 				await persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(
 					context.workspaceId,
@@ -972,15 +973,24 @@ describe.sequential("原生会话身份的独立持久化", () => {
 			).toBe("persisted_new_identity_and_invalidated_stale_snapshot_revision");
 			// 浏览器在这一刻拿到的快照：之后它会带着这份 sessions 与 revision 发起整板保存。
 			const snapshotHeldByBrowser = await loadPersistedWorkspaceStateById(context.workspaceId);
-			const reconfirmedSummary: RuntimeTaskSessionSummary = {
+			const reconfirmedAt = (observedAt: number): RuntimeTaskSessionSummary => ({
 				...summary,
 				agentNativeConversationSessionIdentity: {
 					sourceAgentId: "codex",
 					nativeSessionId: nativeSessionIds[0],
 					transcriptPath: null,
-					observedAt: 50,
+					observedAt,
 				},
-			};
+			});
+			expect(
+				await persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(
+					context.workspaceId,
+					summary.taskId,
+					() => reconfirmedAt(60_000),
+				),
+			).toBe("already_persisted_without_write");
+			expect(await loadPersistedWorkspaceStateById(context.workspaceId)).toEqual(snapshotHeldByBrowser);
+			const reconfirmedSummary = reconfirmedAt(60_001);
 			expect(
 				await persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(
 					context.workspaceId,
@@ -991,7 +1001,7 @@ describe.sequential("原生会话身份的独立持久化", () => {
 			const afterReconfirmation = await loadPersistedWorkspaceStateById(context.workspaceId);
 			expect(afterReconfirmation.revision).toBe(snapshotHeldByBrowser.revision);
 			expect(afterReconfirmation.sessions[summary.taskId].agentNativeConversationSessionIdentity?.observedAt).toBe(
-				50,
+				60_001,
 			);
 			expect(
 				await persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(
@@ -1011,7 +1021,7 @@ describe.sequential("原生会话身份的独立持久化", () => {
 			expect(
 				(await loadPersistedWorkspaceStateById(context.workspaceId)).sessions[summary.taskId]
 					.agentNativeConversationSessionIdentity?.observedAt,
-			).toBe(50);
+			).toBe(60_001);
 		});
 	});
 
@@ -1098,7 +1108,7 @@ it("原生身份在无浏览器保存时落盘，重复观察幂等且不推进�
 		const repository = createRepository(["identity-persistence"]);
 		const cwd = repository.repositoryPath;
 		const identity = { sourceAgentId: "codex", nativeSessionId: "native-A", transcriptPath: null, observedAt: 1 };
-		const summary: RuntimeTaskSessionSummary = {
+		const summary: RuntimeTaskSessionSummary = applySessionFacets({
 			taskId: "task-1",
 			agentId: "codex",
 			state: "awaiting_review",
@@ -1112,7 +1122,7 @@ it("原生身份在无浏览器保存时落盘，重复观察幂等且不推进�
 			lastHookAt: null,
 			latestHookActivity: null,
 			agentNativeConversationSessionIdentity: identity,
-		};
+		});
 		await loadWorkspaceState(cwd);
 		const { workspaceId } = await loadWorkspaceContext(cwd);
 		await persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(workspaceId, "task-1", () => summary);

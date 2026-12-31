@@ -153,6 +153,8 @@ Dogfood launcher behavior:
 
 The global CLI link workflow (`npm run link`, verifying with `which kanban` / `kanban --version`, rebuilding after code changes, re-linking when switching worktrees, and `npm run unlink`) is documented in [`installation.md`](installation.md).
 
+For a source checkout or a CLI linked to it, use the [local deployment workflow](docs/local-redeployment-standard-entry-and-offline-recovery.md) to update. `kanban update` exits with a nonzero status before checking the registry or installing a package. Recognized global installations keep their package manager's update command.
+
 See [retired sidebar sessions](docs/home-agent-retirement.md) for historical compatibility and execution boundaries.
 
 ## Scripts
@@ -220,16 +222,15 @@ CLI timeout and runtime connection env vars (`KANBAN_CLI_HARD_TIMEOUT_MS`, `KANB
 Current agent mappings:
 
 These are external agent/file-hook names where the agent config requires them.
-They are distinct from Cline SDK plugin runtime hooks such as `beforeRun`,
-`beforeTool`, `afterTool`, and `afterRun`.
 
 The authoritative wiring lives in `src/terminal/agent-session-adapters.ts` (per-agent
 adapters) and `src/terminal/kimi-hook-config.ts` (Kimi's TOML hooks) — update this list
 when those change.
 
 - Claude
-  - `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure` emit `to_in_progress`
-  - `Stop`, `PermissionRequest`, and `Notification` with `permission_prompt` emit `to_review`
+  - `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure`, and `Notification` with `quota_auto_resume_fired` emit `to_in_progress`
+  - `Stop`, `StopFailure`, `PermissionRequest`, and `Notification` with `permission_prompt` emit `to_review`
+  - a turn that ends on an API error (usage limit, 5xx, lost connection, login, billing) fires `StopFailure` and never `Stop`. The card shows the error, and the `error` type is kept on the session summary; see [`docs/automatic-agent-failure-continuation.md`](docs/automatic-agent-failure-continuation.md#claude-出错停下)
 - Codex
   - wrapper enables TUI session logging and maps:
     - `task_started` and `exec_command_begin` to `to_in_progress`
@@ -266,6 +267,12 @@ Important behavior details:
 For a full technical breakdown, see:
 
 - `.plan/docs/runtime-hooks-architecture.md`
+
+## Error handling and terminal clipboard
+
+The runtime and web UI do not report errors to Sentry. CLI failures go to stderr. If the UI fails to render, the local error page offers **Try again** and **Reload page**. Builds generate source maps locally without uploading them to Sentry.
+
+The terminal answers OSC 52 clipboard queries with empty text. Selection copies can still write to the system clipboard when the browser allows it. User-initiated paste is unchanged.
 
 ## PostHog telemetry config
 

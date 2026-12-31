@@ -94,8 +94,6 @@ function createDraft(
 		prompt: "",
 		images: [],
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		branchRef: "main",
 		savedAt: 0,
 		...overrides,
@@ -106,8 +104,6 @@ const CURRENT_FORM_VALUES: TaskEditDraftComparableValues = {
 	prompt: "表单里此刻这份",
 	images: [],
 	startInPlanMode: false,
-	autoReviewEnabled: false,
-	autoReviewMode: "commit",
 	branchRef: "main",
 };
 

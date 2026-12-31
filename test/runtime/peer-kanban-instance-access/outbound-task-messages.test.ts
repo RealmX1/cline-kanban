@@ -140,6 +140,12 @@ describe("跨实例发送观察", () => {
 				"unknown",
 			],
 			["delivery_failed", { terminal_delivery_failure_reason: "cancelled_before_delivery" }, "failed"],
+			["delivery_failed", { terminal_delivery_failure_reason: "session_ended_before_delivery" }, "unknown"],
+			[
+				"delivery_failed",
+				{ terminal_delivery_failure_reason: "session_ended_before_delivery", submission_may_have_started: false },
+				"failed",
+			],
 			["delivered_queued_behind_active_agent_turn", {}, "queued"],
 			["delivered_and_submit_confirmed", { task_id: "other" }, "unknown"],
 		] as const) {

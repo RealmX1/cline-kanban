@@ -1,25 +1,15 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import {
-	chmod,
-	copyFile,
-	lchmod,
-	lstat,
-	mkdir,
-	readdir,
-	readFile,
-	readlink,
-	rm,
-	symlink,
-	writeFile,
-} from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { copyFile, lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { createGitProcessEnv } from "../core/git-process-env";
 import { getGitStdout } from "../workspace/git-utils";
+
+import { runSnapshotFileBatch } from "./git-working-state-file-batch";
 
 const snapshotSchema = z.object({
 	headCommit: z.string(),
@@ -57,26 +47,6 @@ const fingerprint = (content: Buffer | string) => createHash("sha256").update(co
 const gitReadOptions = () => ({ trimStdout: false, env: createGitProcessEnv({ GIT_OPTIONAL_LOCKS: "0" }) });
 const git = async (cwd: string, args: string[]) =>
 	await getGitStdout(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], cwd, gitReadOptions());
-
-async function assertSafeParentDirectories(root: string, path: string): Promise<string> {
-	if (isAbsolute(path) || path.split(/[\\/]/u).some((part) => part === ".." || part === ".git")) {
-		throw new Error("Git 快照包含不安全路径。");
-	}
-	const destination = resolve(root, path);
-	if (!relative(resolve(root), destination) || relative(resolve(root), destination).startsWith(`..${sep}`)) {
-		throw new Error("Git 快照路径超出任务目录。");
-	}
-	let parent = dirname(destination);
-	while (parent !== resolve(root)) {
-		try {
-			if ((await lstat(parent)).isSymbolicLink()) throw new Error(`路径父目录是符号链接，无法安全复制：${path}`);
-		} catch (error) {
-			if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-		}
-		parent = dirname(parent);
-	}
-	return destination;
-}
 
 async function fingerprintFile(path: string) {
 	const hash = createHash("sha256");
@@ -139,6 +109,8 @@ async function transferGitObjectPack(
 	} catch (error) {
 		child.kill("SIGKILL");
 		await exited.catch(() => {});
+		// spawn 可能包装成 AbortError，管道也可能先报告提前关闭。只还原外部取消，不掩盖 Git 自身超时。
+		signal?.throwIfAborted();
 		throw error;
 	}
 }
@@ -151,27 +123,6 @@ export async function restoreSourceGitObjectSnapshot(repoPath: string, artifactD
 	const path = join(artifactDirectory, "source-git-objects.pack");
 	if ((await fingerprintFile(path)) !== snapshot.objectPackHash) throw new Error("持久 Git 对象快照校验失败。");
 	await transferGitObjectPack(repoPath, path);
-}
-
-async function inspectEntry(root: string, path: string) {
-	const absolutePath = await assertSafeParentDirectories(root, path);
-	try {
-		const info = await lstat(absolutePath);
-		if (info.isSymbolicLink()) {
-			const content = await readlink(absolutePath);
-			return { kind: "symlink" as const, content, hash: fingerprint(content), mode: info.mode };
-		}
-		if (info.isDirectory()) {
-			// HEAD 中的文件可能已被工作目录中的目录替代；目录内容由各 Git 路径单独保存。
-			return { kind: "absent" as const, content: "", hash: "", mode: 0 };
-		}
-		if (!info.isFile()) throw new Error(`暂不支持复制 Git 子模块或特殊文件：${path}`);
-		const content = await readFile(absolutePath);
-		return { kind: "file" as const, content, hash: fingerprint(content), mode: info.mode };
-	} catch (error) {
-		if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-		return { kind: "absent" as const, content: "", hash: "", mode: 0 };
-	}
 }
 
 async function readSnapshotIdentity(sourcePath: string) {
@@ -192,21 +143,12 @@ async function readSnapshotIdentity(sourcePath: string) {
 	return { head: head.trim(), common: common.trim(), indexPath: indexPath.trim(), shared: shared.trim(), paths };
 }
 
-async function collectExplicitArtifactFilePaths(root: string, selectedPaths: string[]): Promise<string[]> {
-	const files: string[] = [];
-	for (const path of selectedPaths) {
-		const absolutePath = await assertSafeParentDirectories(root, path);
-		const info = await lstat(absolutePath);
-		if (info.isDirectory() && !info.isSymbolicLink()) {
-			files.push(
-				...(await collectExplicitArtifactFilePaths(
-					root,
-					(await readdir(absolutePath)).map((entry) => join(path, entry)),
-				)),
-			);
-		} else files.push(path);
-	}
-	return files;
+async function collectExplicitArtifactFilePaths(
+	root: string,
+	paths: string[],
+	signal?: AbortSignal,
+): Promise<string[]> {
+	return paths.length ? runSnapshotFileBatch({ kind: "selected", root, paths }, signal) : [];
 }
 
 export async function captureSourceGitWorkingState(
@@ -216,12 +158,16 @@ export async function captureSourceGitWorkingState(
 	limits?: GitWorkingStateSnapshotStorageLimits,
 ) {
 	const accountBytes = createSnapshotPayloadByteAccount(limits);
-	const inventory = await readSourceGitWorkingStateCaptureInventory(sourcePath, selectedArtifactRelativePaths);
+	const inventory = await readSourceGitWorkingStateCaptureInventory(
+		sourcePath,
+		selectedArtifactRelativePaths,
+		limits?.signal,
+	);
 	const identity = await readSnapshotIdentity(sourcePath);
 	identity.paths = [
 		...new Set([
 			...identity.paths,
-			...(await collectExplicitArtifactFilePaths(sourcePath, selectedArtifactRelativePaths)),
+			...(await collectExplicitArtifactFilePaths(sourcePath, selectedArtifactRelativePaths, limits?.signal)),
 		]),
 	].sort();
 	const index = await readFile(identity.indexPath);
@@ -230,20 +176,22 @@ export async function captureSourceGitWorkingState(
 	const inventoryText = JSON.stringify(inventory);
 	accountBytes(Buffer.byteLength(inventoryText));
 	await writeFile(join(artifactDirectory, "git-working-state-capture-inventory.json"), inventoryText);
-	const entries: SourceGitWorkingStateSnapshot["entries"] = [];
-	for (const path of identity.paths) {
-		const entry = await inspectEntry(sourcePath, path);
-		const expected = inventory.entries.find((entry) => entry.path === path);
-		if (!expected || expected.hash !== entry.hash || expected.kind !== entry.kind || expected.mode !== entry.mode)
-			throw new Error("复制期间来源文件发生变化，请等写入结束后重试。");
-		entries.push({ path, kind: entry.kind, hash: entry.hash, mode: entry.mode });
-		if (entry.kind === "absent") continue;
-		const target = await assertSafeParentDirectories(join(artifactDirectory, "working-files"), path);
-		await mkdir(dirname(target), { recursive: true });
-		// 符号链接在快照中以链接文本保存，避免交接目录自身出现可穿越的链接。
-		accountBytes(Buffer.byteLength(entry.content));
-		await writeFile(target, entry.content);
-	}
+	const entries = inventory.entries;
+	// 两次路径列表均去重并按相同规则排序，逐项核对即可，不再为每个文件重扫清单。
+	if (identity.paths.length !== entries.length || identity.paths.some((path, index) => path !== entries[index]?.path))
+		throw new Error("复制期间来源文件发生变化，请等写入结束后重试。");
+	accountBytes(
+		await runSnapshotFileBatch(
+			{
+				kind: "copy",
+				root: sourcePath,
+				workingFiles: join(artifactDirectory, "working-files"),
+				entries,
+				remainingBytes: (limits?.maximumPayloadBytes ?? Infinity) - Buffer.byteLength(inventoryText),
+			},
+			limits?.signal,
+		),
+	);
 	accountBytes(index.byteLength);
 	await writeFile(join(artifactDirectory, "source-git-index"), index);
 	if (identity.shared) {
@@ -267,7 +215,7 @@ export async function captureSourceGitWorkingState(
 	after.paths = [
 		...new Set([
 			...after.paths,
-			...(await collectExplicitArtifactFilePaths(sourcePath, selectedArtifactRelativePaths)),
+			...(await collectExplicitArtifactFilePaths(sourcePath, selectedArtifactRelativePaths, limits?.signal)),
 		]),
 	].sort();
 	if (
@@ -277,12 +225,7 @@ export async function captureSourceGitWorkingState(
 	) {
 		throw new Error("复制期间来源 Git 状态发生变化，请等写入结束后重试。");
 	}
-	for (const entry of entries) {
-		const current = await inspectEntry(sourcePath, entry.path);
-		if (entry.hash !== current.hash || entry.kind !== current.kind || entry.mode !== current.mode) {
-			throw new Error("复制期间来源文件发生变化，请等写入结束后重试。");
-		}
-	}
+	await runSnapshotFileBatch({ kind: "verify", phase: "capture", root: sourcePath, entries }, limits?.signal);
 	const snapshot: SourceGitWorkingStateSnapshot = {
 		headCommit: identity.head,
 		gitCommonDirectory: identity.common,
@@ -303,16 +246,13 @@ export async function captureSourceGitWorkingState(
 export async function readSourceGitWorkingStateCaptureInventory(
 	sourcePath: string,
 	selectedPaths: string[] = [],
+	signal?: AbortSignal,
 ): Promise<SourceGitWorkingStateSnapshot> {
 	const identity = await readSnapshotIdentity(sourcePath);
 	const paths = [
-		...new Set([...identity.paths, ...(await collectExplicitArtifactFilePaths(sourcePath, selectedPaths))]),
+		...new Set([...identity.paths, ...(await collectExplicitArtifactFilePaths(sourcePath, selectedPaths, signal))]),
 	].sort();
-	const entries: SourceGitWorkingStateSnapshot["entries"] = [];
-	for (const path of paths) {
-		const entry = await inspectEntry(sourcePath, path);
-		entries.push({ path, kind: entry.kind, hash: entry.hash, mode: entry.mode });
-	}
+	const entries = await runSnapshotFileBatch({ kind: "inventory", root: sourcePath, paths }, signal);
 	return {
 		headCommit: identity.head,
 		gitCommonDirectory: identity.common,
@@ -327,25 +267,13 @@ export async function readSourceGitWorkingStateCaptureInventory(
 export async function estimateSourceGitWorkingStateStorageRequirements(
 	sourcePath: string,
 	selectedPaths: string[] = [],
+	signal?: AbortSignal,
 ) {
 	const identity = await readSnapshotIdentity(sourcePath);
 	const paths = [
-		...new Set([...identity.paths, ...(await collectExplicitArtifactFilePaths(sourcePath, selectedPaths))]),
+		...new Set([...identity.paths, ...(await collectExplicitArtifactFilePaths(sourcePath, selectedPaths, signal))]),
 	];
-	let workingFileBytes = 0;
-	for (const path of paths) {
-		try {
-			const absolute = await assertSafeParentDirectories(sourcePath, path);
-			const info = await lstat(absolute);
-			workingFileBytes += info.isSymbolicLink()
-				? Buffer.byteLength(await readlink(absolute))
-				: info.isFile()
-					? info.size
-					: 0;
-		} catch (error) {
-			if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-		}
-	}
+	const workingFileBytes = await runSnapshotFileBatch({ kind: "estimate", root: sourcePath, paths }, signal);
 	const objectSizes = (await git(sourcePath, ["cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"]))
 		.trim()
 		.split("\n")
@@ -386,13 +314,17 @@ export async function assertSourceGitWorkingStateMatchesInventory(
 }
 
 /** 清理与恢复共用同一比对，包含 ignored 成果和原始 index，任何未知都不放行删除。 */
-export async function assertSourceGitWorkingStateMatchesSnapshot(sourcePath: string, artifactDirectory: string) {
+export async function assertSourceGitWorkingStateMatchesSnapshot(
+	sourcePath: string,
+	artifactDirectory: string,
+	signal?: AbortSignal,
+) {
 	const snapshot = await readSourceGitWorkingStateSnapshot(artifactDirectory);
 	const identity = await readSnapshotIdentity(sourcePath);
 	const paths = [
 		...new Set([
 			...identity.paths,
-			...(await collectExplicitArtifactFilePaths(sourcePath, snapshot.selectedArtifactRelativePaths)),
+			...(await collectExplicitArtifactFilePaths(sourcePath, snapshot.selectedArtifactRelativePaths, signal)),
 		]),
 	].sort();
 	if (
@@ -402,11 +334,10 @@ export async function assertSourceGitWorkingStateMatchesSnapshot(sourcePath: str
 		JSON.stringify(paths) !== JSON.stringify(snapshot.entries.map((entry) => entry.path))
 	)
 		throw new Error("来源 Git 状态发生变化，归档不再覆盖当前工作树。");
-	for (const entry of snapshot.entries) {
-		const current = await inspectEntry(sourcePath, entry.path);
-		if (current.hash !== entry.hash || current.kind !== entry.kind || current.mode !== entry.mode)
-			throw new Error(`来源文件发生变化：${entry.path}`);
-	}
+	await runSnapshotFileBatch(
+		{ kind: "verify", phase: "snapshot", root: sourcePath, entries: snapshot.entries },
+		signal,
+	);
 }
 
 export async function readSourceGitWorkingStateSnapshot(artifactDirectory: string) {
@@ -425,33 +356,18 @@ export async function restoreSourceGitWorkingState(
 	if (identity.common !== snapshot.gitCommonDirectory || identity.head !== snapshot.headCommit) {
 		throw new Error("目标 worktree 的仓库或起始提交与来源快照不一致，未应用复制。");
 	}
-	for (const entry of snapshot.entries
-		.filter((entry) => entry.kind === "absent")
-		.sort((a, b) => b.path.length - a.path.length)) {
-		const target = await assertSafeParentDirectories(targetPath, entry.path);
-		try {
-			await rm(target, { force: true, recursive: true });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
-		}
-	}
-	for (const entry of snapshot.entries.filter((entry) => entry.kind !== "absent")) {
-		const target = await assertSafeParentDirectories(targetPath, entry.path);
-		const content = await readFile(join(artifactDirectory, "working-files", entry.path));
-		accountBytes(content.byteLength);
-		if (fingerprint(content) !== entry.hash) throw new Error("持久 Git 快照校验失败。");
-		await mkdir(dirname(target), { recursive: true });
-		await rm(target, { force: true, recursive: true });
-		if (entry.kind === "symlink") {
-			await symlink(content.toString(), target);
-			// macOS 创建软链时采用当前进程的 umask，原归档的权限可能不同。
-			// 0o777 会丢掉 sticky/setuid/setgid。macOS 软链的 lstat 保留这些位，归档核对按完整 mode 比较。
-			if ((await lstat(target)).mode !== entry.mode) await lchmod(target, entry.mode & 0o7777);
-		} else {
-			await writeFile(target, content);
-			await chmod(target, entry.mode & 0o777);
-		}
-	}
+	accountBytes(
+		await runSnapshotFileBatch(
+			{
+				kind: "restore",
+				root: targetPath,
+				workingFiles: join(artifactDirectory, "working-files"),
+				entries: snapshot.entries,
+				remainingBytes: limits?.maximumPayloadBytes ?? Infinity,
+			},
+			limits?.signal,
+		),
+	);
 	const index = await readFile(join(artifactDirectory, "source-git-index"));
 	accountBytes(index.byteLength);
 	if (fingerprint(index) !== snapshot.indexHash) throw new Error("持久 Git index 快照校验失败。");

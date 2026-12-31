@@ -517,6 +517,10 @@ export async function probeCodexQuotaViaAppServer(
 
 	const rpcResult = await new Promise<{ ok: true; result: unknown } | { ok: false; error: string }>(
 		(resolvePromise) => {
+			if (options.signal?.aborted) {
+				resolvePromise({ ok: false, error: "Codex quota probe aborted." });
+				return;
+			}
 			let settled = false;
 			let stdoutBuffer = "";
 			let stderrBuffer = "";
@@ -560,10 +564,6 @@ export async function probeCodexQuotaViaAppServer(
 				finish({ ok: false, error: "Codex quota probe aborted." });
 			};
 
-			if (options.signal?.aborted) {
-				onAbort();
-				return;
-			}
 			options.signal?.addEventListener("abort", onAbort, { once: true });
 
 			// F07：捕获 stdin 异步写入错误（如子进程提前关闭管道引发 EPIPE），严禁触发全局 uncaughtException 杀掉运行时！

@@ -11,8 +11,9 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeWorkspaceStateResponse,
 } from "../../src/core/api-contract";
+import { projectWorkspaceStateForBrowser } from "../../src/core/browser-task-session-summary-projection";
 import { resolveCreationStartupSettings } from "../../src/core/creation-startup-settings";
-import { applySessionFacets } from "../../src/core/session-activity";
+import { applySessionFacets, mergeSummaryWithFacets } from "../../src/core/session-activity";
 import * as fileReadObservation from "../../src/diagnostics/daily-work-progress-collection-cost-recorder";
 import { LockedFileSystem, lockedFileSystem } from "../../src/fs/locked-file-system";
 import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "../../src/server/persisted-task-session-facts-cache-for-unloaded-projects";
@@ -57,6 +58,8 @@ let repositoryPath: string;
 let workspaceId: string;
 let directoryPath: string;
 
+// 同一次启动内、会话状态未变的再次确认满一分钟才重新落盘。
+const RECONFIRMATION_PERSISTENCE_INTERVAL_MS = 60_000;
 function session(observedAt: number): RuntimeTaskSessionSummary {
 	return applySessionFacets({
 		taskId: "task-1",
@@ -228,11 +231,11 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 					),
 				),
 			);
-			for (let observedAt = 11; observedAt <= 16; observedAt++) {
+			for (let confirmation = 1; confirmation <= 6; confirmation++) {
 				pending.push(
 					writer.run("identity", () =>
 						persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(workspaceId, "task-1", () =>
-							session(observedAt),
+							session(10 + confirmation * RECONFIRMATION_PERSISTENCE_INTERVAL_MS),
 						),
 					),
 				);
@@ -255,7 +258,9 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 				expect.objectContaining({ title: "自动", taskAgentPermissionMode: "ask_for_every_tool_use" }),
 			]),
 		);
-		expect(state.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(16);
+		expect(state.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(
+			10 + 6 * RECONFIRMATION_PERSISTENCE_INTERVAL_MS,
+		);
 	});
 
 	it("启动提示词交付证据只更新同代摘要并保留其它已持久化的字段", async () => {
@@ -405,6 +410,125 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			lastAppliedHookReviewLifecycleEventDelivery: receipt,
 		});
 	});
+	it("停在第一轮的旧页面整板保存，不丢掉之后触限停下的失败记录", async () => {
+		const initial = await saveInitialSnapshot();
+		const agentTurnFailureReportedByHarness = {
+			failureType: "rate_limit",
+			observedAtMs: 40,
+			runtimeSessionIncarnationId: "runtime-incarnation-1",
+			turnSequence: 3,
+		};
+		const firstTurnCompleted = applySessionFacets({
+			...session(30),
+			state: "awaiting_review",
+			turnOwner: "user",
+			userTurnKind: "review",
+			liveness: "live",
+			reviewReason: "hook",
+			runtimeSessionIncarnationId: "runtime-incarnation-1",
+			agentResponseGenerationTurnSequence: 1,
+		});
+		const failed: RuntimeTaskSessionSummary = {
+			...firstTurnCompleted,
+			userTurnKind: "error",
+			agentResponseGenerationTurnSequence: 3,
+			agentTurnFailureReportedByHarness,
+			lastAppliedHookReviewLifecycleEventDelivery: {
+				deliveryIdempotencyKey: "second-turn-completion",
+				capturedAtEpochMs: 20,
+				runtimeSessionIncarnationId: "runtime-incarnation-1",
+			},
+		};
+		await savePersistedWorkspaceSessionsById(workspaceId, { "task-1": failed }, initial.revision);
+		const current = await loadWorkspaceState(repositoryPath);
+		await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+			board: current.board,
+			sessions: { "task-1": firstTurnCompleted },
+			expectedRevision: current.revision,
+		});
+		expect((await loadWorkspaceState(repositoryPath)).sessions["task-1"]).toMatchObject({
+			turnOwner: "user",
+			userTurnKind: "error",
+			agentTurnFailureReportedByHarness,
+		});
+	});
+	it.each([1, null])(
+		"整板回传旧 ACP 失败分类时保留盘上原件，新回合不恢复旧告警（startedAt=%s）",
+		async (startedAt) => {
+			const initial = await saveInitialSnapshot();
+			const warningMessage = "Error: connection lost";
+			const failed = mergeSummaryWithFacets(session(20), {
+				sessionTransport: "acp_stdio_subprocess",
+				startedAt,
+				turnOwner: "user",
+				liveness: "failed",
+				userTurnKind: "error",
+				reviewReason: "error",
+				agentResponseGenerationTurnSequence: 2,
+				warningMessage,
+			});
+			await savePersistedWorkspaceSessionsById(workspaceId, { "task-1": failed }, initial.revision);
+			const browser = projectWorkspaceStateForBrowser(await loadWorkspaceState(repositoryPath));
+			const incoming = browser.sessions["task-1"];
+			if (!incoming) throw new Error("缺少 ACP 测试会话");
+			expect(incoming.warningMessage).toBe("ACP 原因未知");
+			const saved = await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: withCard(browser.board, "重命名"),
+				sessions: browser.sessions,
+				expectedRevision: browser.revision,
+			});
+			expect((await loadPersistedWorkspaceSessionsById(workspaceId))["task-1"]?.warningMessage).toBe(warningMessage);
+			await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: saved.board,
+				sessions: { "task-1": { ...incoming, agentResponseGenerationTurnSequence: 3 } },
+				expectedRevision: saved.revision,
+			});
+			expect((await loadPersistedWorkspaceSessionsById(workspaceId))["task-1"]?.warningMessage).toBe("ACP 原因未知");
+		},
+	);
+	it("滞后快照还原 hook 终态时同步保留中断原因与所属轮次", async () => {
+		const initial = await saveInitialSnapshot();
+		const runtimeSessionIncarnationId = "runtime-incarnation-1";
+		const stale = applySessionFacets({
+			...session(10),
+			state: "running",
+			runtimeSessionIncarnationId,
+			agentResponseGenerationTurnSequence: 1,
+		});
+		const interruptionEvidence = {
+			kind: "user_interrupted" as const,
+			runtimeSessionIncarnationId,
+			turnSequence: 2,
+			observedAtMs: 40,
+		};
+		const interrupted: RuntimeTaskSessionSummary = {
+			...stale,
+			state: "awaiting_review",
+			turnOwner: "user",
+			userTurnKind: "interrupted",
+			reviewReason: "hook",
+			agentResponseGenerationTurnSequence: 2,
+			lastAppliedHookReviewLifecycleEventDelivery: {
+				deliveryIdempotencyKey: "stop-2",
+				capturedAtEpochMs: 40,
+				runtimeSessionIncarnationId,
+			},
+			interruptionEvidence,
+		};
+		await savePersistedWorkspaceSessionsById(workspaceId, { "task-1": interrupted }, initial.revision);
+		const current = await loadWorkspaceState(repositoryPath);
+		await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+			board: current.board,
+			sessions: { "task-1": stale },
+			expectedRevision: current.revision,
+		});
+		expect((await loadWorkspaceState(repositoryPath)).sessions["task-1"]).toMatchObject({
+			turnOwner: "user",
+			userTurnKind: "interrupted",
+			agentResponseGenerationTurnSequence: 2,
+			interruptionEvidence,
+		});
+	});
 	it("带同一完成回执的合法人工审阅更新仍然保留", async () => {
 		const initial = await saveInitialSnapshot();
 		const completed = applySessionFacets({
@@ -439,7 +563,8 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			const originalBoardText = `${JSON.stringify({ dependencies: ["legacy-observation"], ...originalBoard }, null, "\t")}\n`;
 			await writeFile(boardPath, originalBoardText);
 			const originalMeta = JSON.parse(await readFile(join(directoryPath, "meta.json"), "utf8"));
-			const nextSession = session(30);
+			const nextSessionUpdatedAt = 10 + RECONFIRMATION_PERSISTENCE_INTERVAL_MS;
+			const nextSession = session(nextSessionUpdatedAt);
 			if (saveKind === "new-identity") {
 				nextSession.agentNativeConversationSessionIdentity = {
 					sourceAgentId: "codex",
@@ -471,7 +596,9 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 				expect(committed.boardJsonText).toBe(originalBoardText);
 				expect(committed.workspaceStateSnapshotCommitId).not.toBe(originalMeta.workspaceStateSnapshotCommitId);
 				expect(committed.meta.revision).toBe(initial.revision + (saveKind === "identity-reconfirmation" ? 0 : 1));
-				expect((await loadPersistedWorkspaceSessionsById(workspaceId))["task-1"]?.updatedAt).toBe(30);
+				expect((await loadPersistedWorkspaceSessionsById(workspaceId))["task-1"]?.updatedAt).toBe(
+					nextSessionUpdatedAt,
+				);
 			} finally {
 				projectionFailure.mockRestore();
 				await recover();
@@ -997,7 +1124,7 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			await readStarted;
 			expect(
 				await persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(workspaceId, "task-1", () =>
-					session(30),
+					session(10 + RECONFIRMATION_PERSISTENCE_INTERVAL_MS),
 				),
 			).toBe("persisted_reconfirmed_identity_observation_time_without_revision_change");
 		} finally {
@@ -1005,7 +1132,9 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 		}
 		const loaded = await racingRead;
 		expect(loaded.revision).toBe(initial.revision);
-		expect(loaded.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(30);
+		expect(loaded.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(
+			10 + RECONFIRMATION_PERSISTENCE_INTERVAL_MS,
+		);
 		const afterMeta = JSON.parse(await readFile(join(directoryPath, "meta.json"), "utf8"));
 		expect(afterMeta.workspaceStateSnapshotCommitId).not.toBe(beforeMeta.workspaceStateSnapshotCommitId);
 		expect(await getWorkspaceStateSnapshotReadFingerprintById(workspaceId)).not.toBe(beforeFingerprint);

@@ -175,3 +175,18 @@ for (const transport of ["pty", "acp"] as const) {
 		}
 	});
 }
+
+test("Prompt 库切换 Markdown 视图后长正文高度可以恢复", async ({ page }) => {
+	await openShortcutInputFocusHarness(page, "acp", false);
+	await page.getByLabel("工作台格位 1", { exact: true }).selectOption("prompt_tools");
+	await page.getByRole("tab", { name: "Prompts", exact: true }).click();
+	const row = page.locator("[data-prompt-library-entry-id]").first();
+	const source = row.locator("textarea");
+	await source.fill("第一行\n第二行\n第三行\n第四行\n第五行\n第六行");
+	await row.getByRole("button", { name: "即时渲染" }).click();
+	await row.getByRole("button", { name: "预览", exact: true }).click();
+	await row.getByRole("button", { name: "源码高亮" }).click();
+	await expect(source).toBeFocused();
+	expect(await source.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+	expect((await source.boundingBox())?.height).toBeGreaterThan(100);
+});

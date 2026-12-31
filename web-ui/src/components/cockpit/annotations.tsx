@@ -6,10 +6,12 @@ import { accessLost, type OnChange, readCockpit } from "./request";
 
 export function Annotations({
 	onChange,
+	owner,
 	projects,
 	move,
 }: {
 	onChange: OnChange;
+	owner?: string;
 	projects: string[];
 	move: (href: string) => void;
 }) {
@@ -23,12 +25,15 @@ export function Annotations({
 		setBusy(true);
 		setFailed(false);
 		try {
-			const page = await readCockpit((c) =>
-				c.listAnnotations.mutate({
-					workspaceId: workspaceId || undefined,
-					sessionId: sessionId.trim() || undefined,
-					before,
-				}),
+			const page = await readCockpit(
+				(c) =>
+					c.listAnnotations.mutate({
+						workspaceId: workspaceId || undefined,
+						sessionId: sessionId.trim() || undefined,
+						before,
+					}),
+				false,
+				owner,
 			);
 			setEarlier(before && data ? [...earlier, data] : []);
 			setData(page);
@@ -93,7 +98,9 @@ export function Annotations({
 						className="text-left hover:underline"
 						type="button"
 						onClick={() =>
-							move(`?${new URLSearchParams({ view: "cockpit", item: row.itemId, rev: row.revision })}`)
+							move(
+								`?${new URLSearchParams({ view: "cockpit", ...(owner ? { owner } : {}), item: row.itemId, rev: row.revision })}`,
+							)
 						}
 					>
 						{row.question.trim() || "待核对的提问"}

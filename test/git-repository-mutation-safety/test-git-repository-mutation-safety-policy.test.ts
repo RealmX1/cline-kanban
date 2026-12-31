@@ -13,6 +13,40 @@ function collectViolationCodes(filePath: string, sourceText: string): string[] {
 
 describe("Git 测试安全 AST 策略", () => {
 	it.each([
+		'["--import", "tsx", "--input-type=module", "-e", source]',
+		'["--import", "tsx", scriptPath]',
+		'["dist/cli.js"]',
+		'[resolve("dist/cli.js")]',
+		'[join(dist, "cli.js")]',
+	])("子进程 %s 手写环境漏掉或清除锁预加载时失败", (args) => {
+		const check = (env: string) =>
+			collectViolationCodes(
+				"test/child.test.ts",
+				`import { spawn as launch } from "node:child_process"; launch(process.execPath, ${args}, { env: ${env} });`,
+			);
+		expect(check("{ HOME: tmp }")).toContain("missing-kernel-lock-preload");
+		expect(check("{ ...fixture.env, NODE_OPTIONS: undefined }")).toContain("missing-kernel-lock-preload");
+		expect(check("{ NODE_OPTIONS: process.env.NODE_OPTIONS, ...{ NODE_OPTIONS: '' } }")).toContain(
+			"missing-kernel-lock-preload",
+		);
+		expect(check("{ HOME: tmp, NODE_OPTIONS: process.env.NODE_OPTIONS }")).toEqual([]);
+		expect(check("{ ...fixture.createIsolatedChildProcessEnvironment(), HOME: tmp }")).toEqual([]);
+		expect(check('{ NODE_OPTIONS: (environment.NODE_OPTIONS ?? "") + " --require extra.cjs" }')).toEqual([]);
+		expect(check("fixture.createIsolatedChildProcessEnvironment()")).toEqual([]);
+	});
+	it.each(["fork(entry, [], { env })", "spawn(process.execPath, [packagedCliPath], { env })"])(
+		"检查变量和简写环境 %s",
+		(call) => {
+			expect(
+				collectViolationCodes(
+					"test/child.test.ts",
+					`import { spawn, fork } from "node:child_process"; const env = { HOME: tmp }; ${call};`,
+				),
+			).toContain("missing-kernel-lock-preload");
+		},
+	);
+
+	it.each([
 		'import { spawn } from "node:child_process"; spawn("tmux", ["kill-server"]);',
 		'import { spawn as launch } from "node:child_process"; launch("/opt/homebrew/bin/tmux", ["-S", ownedSocket, "list-sessions"]);',
 		'import * as childProcess from "node:child_process"; childProcess.spawnSync("tmux", ["list-sessions"]);',

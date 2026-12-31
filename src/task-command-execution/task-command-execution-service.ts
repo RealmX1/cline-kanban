@@ -68,6 +68,7 @@ export interface TaskCommandExecutionDependencies {
 		workspaceId: string,
 		taskId: string,
 		execution?: TaskCommandExecutionRecord,
+		observationOnly?: boolean,
 	) => Promise<TaskCommandExecutionOwner | null>;
 	park: (record: TaskCommandExecutionRecord) => Promise<boolean>;
 	onOwnedBackgroundWorkWaitingProjectionChanged?: (workspaceId: string, taskId: string) => void;
@@ -253,7 +254,7 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 			current.custodianRuntimeProcessInstanceId !== getThisRuntimeProcessInstanceId()
 		)
 			throw new Error("所属执行已撤销或托管者已变化");
-		const owner = await deps.readOwner(record.workspaceId, record.taskId, record);
+		const owner = await deps.readOwner(record.workspaceId, record.taskId, record, observationOnly);
 		if (!owner || owner.taskIncarnationCreatedAtEpochMs !== record.taskIncarnationCreatedAtEpochMs)
 			throw new Error("原任务 incarnation 尚未核实");
 		const metadata = await stat(owner.worktreePath);
@@ -343,8 +344,8 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 	const readDeliveryRecoveryEvidenceSha256 = async (
 		record: TaskCommandExecutionRecord,
 		purpose: "reconcile_submission" | "retry_before_write",
+		owner: TaskCommandExecutionOwner | null,
 	) => {
-		const owner = await deps.readOwner(record.workspaceId, record.taskId, record);
 		const park = owner?.summary?.awaitingDispatchedBackgroundWork;
 		return sha256(
 			JSON.stringify({
@@ -1405,19 +1406,32 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 				return;
 			}
 			if (record.resultDelivery?.awaitingTransportReceipt) return;
-			const deliveryOwner = await deps.readOwner(record.workspaceId, record.taskId, record);
-			const requiresCodexReadinessTimeoutProof = deliveryOwner?.summary?.agentId === "codex";
+			let deliveryOwner = await deps.readOwner(record.workspaceId, record.taskId, record, true);
 			if (record.resultDelivery?.state === "known_not_submitted" && deliveryOwner?.isNativeInputSubmissionBusy) {
-				await retainOwnedWait(record);
+				if (
+					!record.parkOwned ||
+					!deliveryOwner.summary?.awaitingDispatchedBackgroundWork?.owningCommandExecutionIds?.includes(
+						executionId,
+					)
+				)
+					await retainOwnedWait(record);
 				return;
 			}
 			if (record.resultDelivery?.state === "submission_unknown") {
-				const fingerprint = await readDeliveryRecoveryEvidenceSha256(record, "reconcile_submission");
+				const fingerprint = await readDeliveryRecoveryEvidenceSha256(record, "reconcile_submission", deliveryOwner);
 				const changed = fingerprint !== record.resultDelivery.lastReconciliationEvidenceSha256;
 				if (
 					!changed &&
 					(record.resultDelivery.reconciliationAttemptCount >= 2 ||
 						(record.resultDelivery.nextReconciliationAtEpochMs ?? 0) > Date.now())
+				)
+					return;
+				// 指纹只筛选候选。重新对账、登记投递尝试及实际写入均绕过观察缓存。
+				const current = await assertOwnership(record).catch(() => null);
+				if (
+					current?.resultDelivery?.state !== "submission_unknown" ||
+					current.resultDelivery.resultId !== record.resultDelivery.resultId ||
+					current.resultDelivery.attemptId !== record.resultDelivery.attemptId
 				)
 					return;
 				record = await update(workspaceId, executionId, (value) => ({
@@ -1446,13 +1460,19 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 					return;
 				}
 				if (record.resultDelivery?.state !== "known_not_submitted") return;
+				deliveryOwner = await deps.readOwner(record.workspaceId, record.taskId, record, true);
 			}
 			try {
-				await assertOwnership(record, true);
+				await assertOwnership(record, true, true);
 			} catch {
 				return;
 			}
-			const preflightEvidence = await readDeliveryRecoveryEvidenceSha256(record, "retry_before_write");
+			const preflightEvidence = await readDeliveryRecoveryEvidenceSha256(
+				record,
+				"retry_before_write",
+				deliveryOwner,
+			);
+			const requiresCodexReadinessTimeoutProof = deliveryOwner?.summary?.agentId === "codex";
 			const readinessTimeoutRecoveryEvidence =
 				record.resultDelivery?.readinessTimeoutRecoveryAttemptedEvidenceSha256s;
 			const hasRecordedReadinessTimeout =
@@ -1476,6 +1496,11 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 						(record.resultDelivery?.retryPreflightNotBeforeEpochMs ?? 0) > Date.now()))
 			)
 				return;
+			try {
+				await assertOwnership(record, true);
+			} catch {
+				return;
+			}
 			const attemptId = randomUUID();
 			record = await update(workspaceId, executionId, (value) => {
 				const delivery = value.resultDelivery;
@@ -1668,7 +1693,7 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 			throw error;
 		}
-		const registered = await readTaskCommandExecutions(workspaceId);
+		const registered = await readTaskCommandExecutionsForObservation(workspaceId);
 		for (const executionId of entries) {
 			if (!/^[a-f0-9-]{36}$/u.test(executionId) || registered.some((record) => record.executionId === executionId))
 				continue;

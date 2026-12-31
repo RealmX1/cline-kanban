@@ -192,6 +192,7 @@ describe("applyAcpPromptTurnCompletion", () => {
 	it("treats a cancelled stop reason as interrupted rather than an error", () => {
 		const { context } = createContext();
 		const summary = applyAcpPromptTurnCompletion(context, "cancelled");
+		expect(summary.interruptionEvidence?.kind).toBe("interrupted");
 		expect(resolveSessionFacets(summary).liveness).toBe("interrupted");
 		expect(summary.reviewReason).toBeNull();
 	});
@@ -199,6 +200,7 @@ describe("applyAcpPromptTurnCompletion", () => {
 	it("marks a refusal as an error turn", () => {
 		const { context } = createContext();
 		const summary = applyAcpPromptTurnCompletion(context, "refusal");
+		expect(summary.interruptionEvidence?.kind).toBe("turn_failed");
 		expect(summary.reviewReason).toBe("error");
 		expect(resolveSessionFacets(summary).userTurnKind).toBe("error");
 	});
@@ -266,6 +268,14 @@ describe("applyAcpPromptTurnCompletion", () => {
 });
 
 describe("applyAcpConnectionClosed", () => {
+	it("后续非零退出不改写同轮先前报告的失败及其时刻", () => {
+		const { context } = createContext();
+		const failure = applyAcpPromptTurnCompletion(context, "refusal");
+		const exit = applyAcpConnectionClosed(context, { exitCode: 1, errorMessage: "connection lost" });
+		expect(exit.exitCode).toBe(1);
+		expect(exit.interruptionEvidence).toEqual(failure.interruptionEvidence);
+	});
+
 	it("clears the pid so a dead agent process reads as exited rather than live", () => {
 		const { context } = createContext();
 		const summary = applyAcpConnectionClosed(context, { exitCode: 0, errorMessage: null });
@@ -278,6 +288,7 @@ describe("applyAcpConnectionClosed", () => {
 		applyAcpConnectionClosed(context, { exitCode: 1, errorMessage: "boom: missing credentials" });
 		expect(emittedMessages.at(-1)?.content).toContain("boom: missing credentials");
 		expect(context.entry.summary.exitCode).toBe(1);
+		expect(context.entry.summary.interruptionEvidence?.kind).toBe("process_exit");
 		expect(context.entry.summary.reviewReason).toBe("error");
 	});
 

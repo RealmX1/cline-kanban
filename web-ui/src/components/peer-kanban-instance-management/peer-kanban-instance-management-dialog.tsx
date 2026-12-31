@@ -32,6 +32,8 @@ function DevicePanels({
 		data.hasRefreshedSinceOpen,
 		overview ? displayedPeers : data.peers,
 		data.lastRefreshedAtEpochMs,
+		true,
+		controller,
 	);
 	return (
 		<>
@@ -90,7 +92,16 @@ export function PeerKanbanInstanceManagementDialog({
 
 	return (
 		<>
-			<Dialog open={controller.isOpen} onOpenChange={controller.setIsOpen} size="wide" expandable>
+			<Dialog
+				onEscapeKeyDown={(event) => {
+					if (document.activeElement?.matches('[data-window] button[aria-expanded="true"]'))
+						event.preventDefault();
+				}}
+				open={controller.isOpen}
+				onOpenChange={controller.setIsOpen}
+				size="wide"
+				expandable
+			>
 				<DialogHeader
 					title={controller.activeTab === "overview" ? "跨实例互联" : "跨实例连接与权限管理"}
 					icon={<Network size={15} />}
@@ -141,7 +152,10 @@ export function PeerKanbanInstanceManagementDialog({
 								role="tab"
 								aria-selected={isSelected}
 								data-testid={`peer-management-tab-${tab.id}`}
-								onClick={() => controller.setActiveTab(tab.id)}
+								onClick={() => {
+									if (controller.focusTarget?.deviceUsageId) controller.clearFocusTarget();
+									controller.setActiveTab(tab.id);
+								}}
 								className={cn(
 									"inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
 									isSelected

@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import type * as NodeFs from "node:fs";
 import {
 	chmodSync,
 	existsSync,
@@ -25,6 +27,8 @@ vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
 
 import type { RuntimeBoardData } from "../../../src/core/api-contract";
 import type { TaskClosureRecord } from "../../../src/core/task-closure-contract";
+import type * as BatchClient from "../../../src/independent-task-creation/git-working-state-file-batch";
+import { processFileBatch } from "../../../src/independent-task-creation/git-working-state-file-worker.mjs";
 import { getRuntimeHomePath } from "../../../src/state/runtime-home-path";
 import { getWorkspaceDirectoryPath } from "../../../src/state/workspace-state";
 import {
@@ -38,6 +42,7 @@ import {
 } from "../../../src/task-closure/task-closure-archive";
 import {
 	beginTaskClosureAutomaticSideEffect,
+	classifyTaskClosureFailure,
 	getTaskClosureAutomaticRecoveryState,
 	isTaskClosureAutomaticRecoveryEligible,
 	recordTaskClosureAutomaticFailure,
@@ -46,6 +51,7 @@ import {
 	listTaskClosureOperations,
 	readTaskClosureHistory,
 	readTaskClosureOperation,
+	requestTaskClosureLifecycleCancellation,
 	type TaskClosureOperation,
 	taskClosureOperationDirectory,
 	taskClosureOperationsRoot,
@@ -66,6 +72,7 @@ import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-muta
 import { createClosurePreservationFixture } from "./task-closure-preservation-test-fixture";
 
 const archiveFlushHarness = vi.hoisted(() => ({
+	beforeBatch: vi.fn<(job: BatchClient.SnapshotFileBatch, signal?: AbortSignal) => void | Promise<void>>(),
 	flushedPaths: [] as string[],
 	failurePathSuffix: null as string | null,
 	skipSymlinkModeRestoration: false,
@@ -73,6 +80,40 @@ const archiveFlushHarness = vi.hoisted(() => ({
 	availableStorageBytes: null as number | null,
 	reclamationRemovalFailure: false,
 }));
+// vi.mock 不跨线程。仅需注入 fsync / 还原故障的批次在本测试线程执行同一处理器。
+vi.mock("../../../src/independent-task-creation/git-working-state-file-batch", async (importOriginal) => {
+	const actual = await importOriginal<typeof BatchClient>();
+	return {
+		runSnapshotFileBatch: async (job: BatchClient.SnapshotFileBatch, signal?: AbortSignal) => {
+			await archiveFlushHarness.beforeBatch(job, signal);
+			signal?.throwIfAborted();
+			if (
+				job.kind === "flush" ||
+				(job.kind === "restore" &&
+					(archiveFlushHarness.restorationWriteFailure || archiveFlushHarness.skipSymlinkModeRestoration))
+			)
+				return processFileBatch(job);
+			return actual.runSnapshotFileBatch(job, signal);
+		},
+	};
+});
+vi.mock("node:fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof NodeFs>();
+	return {
+		...actual,
+		writeFileSync: (...args: Parameters<typeof actual.writeFileSync>) => {
+			if (
+				archiveFlushHarness.restorationWriteFailure &&
+				String(args[0]).endsWith("reopening-archive-restoration-worktree/file.txt")
+			)
+				throw new Error("注入恢复写入中断");
+			return actual.writeFileSync(...args);
+		},
+		lchmodSync: (...args: Parameters<typeof actual.lchmodSync>) => {
+			if (!archiveFlushHarness.skipSymlinkModeRestoration) actual.lchmodSync(...args);
+		},
+	};
+});
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof NodeFsPromises>();
 	return {
@@ -93,17 +134,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 				? disk
 				: { ...disk, bavail: archiveFlushHarness.availableStorageBytes / Number(disk.bsize) };
 		},
-		writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
-			if (
-				archiveFlushHarness.restorationWriteFailure &&
-				String(args[0]).endsWith("reopening-archive-restoration-worktree/file.txt")
-			)
-				throw new Error("注入恢复写入中断");
-			return actual.writeFile(...args);
-		},
-		lchmod: async (...args: Parameters<typeof actual.lchmod>) => {
-			if (!archiveFlushHarness.skipSymlinkModeRestoration) await actual.lchmod(...args);
-		},
 		open: async (...args: Parameters<typeof actual.open>) => {
 			const handle = await actual.open(...args);
 			const sync = handle.sync.bind(handle);
@@ -119,6 +149,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	};
 });
 beforeEach(() => {
+	archiveFlushHarness.beforeBatch.mockReset();
 	archiveFlushHarness.flushedPaths.length = 0;
 	archiveFlushHarness.failurePathSuffix = null;
 	archiveFlushHarness.skipSymlinkModeRestoration = false;
@@ -144,6 +175,33 @@ function closureRecordForArchive(operation: TaskClosureOperation): TaskClosureRe
 }
 
 describe("结案归档的实际恢复验证", () => {
+	it("打包后来源文件漂移保留来源变化分类，允许按来源证据恢复", async () => {
+		const { operation, sourcePath } = await createClosurePreservationFixture();
+		archiveFlushHarness.beforeBatch.mockImplementation((job) => {
+			if (job.kind === "verify" && job.root === sourcePath)
+				writeFileSync(join(sourcePath, "file.txt"), "打包期间写入");
+		});
+		const result = await captureAndVerifyTaskClosureArchive(operation).catch((error: unknown) => error);
+		expect(classifyTaskClosureFailure(result)).toBe("source_working_state_changed");
+		expect(await recoverVerifiedTaskClosureArchiveManifest(operation)).toBeNull();
+	});
+
+	it.each(["flush", "verify"] as const)("在 %s 批次取消不登记持久化或还原故障", async (kind) => {
+		const { operation, sourcePath } = await createClosurePreservationFixture();
+		archiveFlushHarness.beforeBatch.mockImplementation(async (job, signal) => {
+			if (job.kind !== kind || job.root === sourcePath) return;
+			if (!signal) throw new Error("缺少生命周期信号");
+			await requestTaskClosureLifecycleCancellation(operation);
+			if (!signal.aborted) await once(signal, "abort", { signal: AbortSignal.timeout(5000) });
+		});
+		const result = await captureAndVerifyTaskClosureArchive(operation).catch((error: unknown) => error);
+		expect(result).toMatchObject({ code: "KANBAN_TASK_CLOSURE_LIFECYCLE_CANCELLED" });
+		await recordTaskClosureAutomaticFailure(operation, result);
+		expect(getTaskClosureAutomaticRecoveryState(operation).failureClassification).toBeNull();
+		expect(await recoverVerifiedTaskClosureArchiveManifest(operation)).toBeNull();
+		expect(existsSync(sourcePath)).toBe(true);
+	});
+
 	it("还原树有 index 而归档对应原件缺失时，不能将暂存成果当成可删除衍生物", async () => {
 		const { operation, sourcePath } = await createClosurePreservationFixture();
 		const manifest = await captureAndVerifyTaskClosureArchive(operation);
@@ -688,6 +746,9 @@ describe("结案归档的实际恢复验证", () => {
 		};
 		operation.archiveManifest = await captureAndVerifyTaskClosureArchive(operation);
 		expect(operation.archiveManifest.availability).toBe("verified_recoverable");
+		const selections = archiveFlushHarness.beforeBatch.mock.calls.filter(([job]) => job.kind === "selected");
+		expect(selections.length).toBeGreaterThan(0);
+		for (const [, signal] of selections) expect(signal).toBeInstanceOf(AbortSignal);
 		expect(git(["--no-optional-locks", "status", "--porcelain=v1"])).toBe(before);
 		expect((await deleteTaskWorktree({ repoPath: repo.repositoryPath, taskId: "abc12" })).removed).toBe(true);
 		repo.runGit(["reflog", "expire", "--expire=now", "--all"]);
@@ -711,8 +772,16 @@ describe("结案归档的实际恢复验证", () => {
 		await expect(restoreVerifiedTaskClosureArchive(operation, source.path)).rejects.toThrow("未被恢复来源覆盖");
 		expect(readFileSync(join(interruptedRestoration, "file.txt"), "utf8")).toBe("中断时尚未写完的内容");
 		writeFileSync(join(interruptedRestoration, "file.txt"), "uns");
+		archiveFlushHarness.beforeBatch.mockClear();
 		await restoreVerifiedTaskClosureArchive(operation, source.path);
 		expect(existsSync(interruptedRestoration)).toBe(false);
+		for (const root of [interruptedRestoration, source.path]) {
+			for (const kind of ["verify", "selected"])
+				expect(archiveFlushHarness.beforeBatch).toHaveBeenCalledWith(
+					expect.objectContaining({ kind, root }),
+					expect.any(AbortSignal),
+				);
+		}
 		expect(git(["--no-optional-locks", "status", "--porcelain=v1"])).toBe(before);
 		expect(git(["show", ":file.txt"])).toBe("staged\n");
 		expect(readFileSync(join(source.path, "file.txt"), "utf8")).toBe("unstaged\n");

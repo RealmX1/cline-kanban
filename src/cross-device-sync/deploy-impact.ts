@@ -156,7 +156,10 @@ export async function classifyDeployImpact(input: {
 			}
 			if (
 				currentPath === "src/core/peer-kanban-instance-access-contract.ts" &&
-				/^[+-]\s*supports\w+:\s*z\.boolean\(\)\.optional\(\)/u.test(line)
+				(/^[+-]\s*supports\w+:\s*z\.boolean\(\)\.optional\(\)/u.test(line) ||
+					/^[+-]\s*fileExchangeCapabilities:\s*peerKanbanInstanceFileExchangeCapabilitiesSchema\.optional\(\)/u.test(
+						line,
+					))
 			) {
 				categories.add("peer-protocol");
 				evidence.push(`peer-protocol: ${currentPath} 可选能力变化`);
@@ -554,5 +557,8 @@ export async function assertDeployPeerCompatibility(
 	if (!deployedOid || deployedOid === candidateOid || !(await readCrossDeviceSyncConfig(repoPath)).coordinationRemote)
 		return;
 	const plan = await planDeployBatch({ repoPath, fromOid: deployedOid, toOid: candidateOid });
-	for (const step of plan.steps) if (step.peerCompatibilityBlocker) throw new Error(step.peerCompatibilityBlocker);
+	const blockers = plan.steps.flatMap((step) =>
+		step.peerCompatibilityBlocker ? [step.peerCompatibilityBlocker] : [],
+	);
+	if (blockers.length) throw new Error(blockers.join("；"));
 }

@@ -16,6 +16,7 @@ import {
 	updateTaskCardFieldValuesInWorkspace,
 } from "@/runtime/task-card-action-query";
 import type {
+	InitialPromptRecovery,
 	RuntimeAgentTerminalGeometryForTaskSessionSpawn,
 	RuntimePermanentlyDeletedTaskCardSelection,
 	RuntimePostDeployVerificationDoneEntryClosureRequest,
@@ -85,7 +86,7 @@ function expectedBoardEffectsForSingleTaskCard(
 	return expectedBoardEffect ? new Map([[taskId, expectedBoardEffect]]) : undefined;
 }
 
-// --- 改字段：行内改名、取消自动动作、编辑器保存 ---
+// --- 改字段：行内改名、编辑器保存 ---
 // patch 三态语义见 runtimeTaskCardFieldValuePatchSchema：键缺省 = 保留服务端最新现值，null = 清除，值 = 改成它。
 // 合并在服务端 board 锁内对最新卡片进行，所以「只改标题」不会抹掉别人刚改的 prompt。
 // overlay 的乐观值由调用方给的 board 变换算出（与改动前浏览器 setBoard 用的是同一个纯函数）。
@@ -191,6 +192,7 @@ export async function moveTaskCardBetweenNonTrashColumnsThroughRuntime(input: {
 export async function startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime(input: {
 	skipTaskProjectAssignmentPreflight?: boolean;
 	discardPriorAgentConversationAndStartFresh?: true;
+	confirmInitialPromptRecovery?: InitialPromptRecovery;
 	overrideUnmetBacklogTaskStartConditions?: { operationId: string; reason: string };
 	workspaceId: string;
 	taskId: string;
@@ -267,6 +269,9 @@ export async function startTaskCardAgentSessionMovingItIntoInProgressThroughRunt
 			startTaskCardAgentSessionMovingItIntoInProgressInWorkspace(input.workspaceId, {
 				taskId: input.taskId,
 				overrideUnmetBacklogTaskStartConditions: input.overrideUnmetBacklogTaskStartConditions,
+				...(input.confirmInitialPromptRecovery
+					? { confirmInitialPromptRecovery: input.confirmInitialPromptRecovery }
+					: {}),
 				...(input.discardPriorAgentConversationAndStartFresh
 					? { discardPriorAgentConversationAndStartFresh: true as const }
 					: {}),
@@ -340,6 +345,9 @@ export async function moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThr
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs?: number;
 	taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
+	// 仅绑定浮窗提供未标注请求的稳定身份。PDV 后置表单填写的请求优先。
+	fallbackClosureRequestId?: string;
+	onClosureSubmission?: (requestId: string, comment?: TaskCommentToAppendWhenMovingIntoDone) => void;
 	currentProjectBoardForOptimisticOverlay?: BoardData;
 	boardMutationInitiator?: WebUiBoardMutationInitiator;
 	// 卡片受 Post-Deploy Verification 门禁时的结案原因 / 确认项；缺省 = 不受门禁或尚未问过原因（受门禁时服务端拒绝）。
@@ -359,6 +367,15 @@ export async function moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThr
 			return { taskCardActionCommandExecutionOutcome: "command_failed", commandFailureMessage: "已取消任务结案" };
 		if (chosen) taskCommentToAppendWhenMovingIntoDone = chosen;
 	}
+	const closure =
+		taskCommentToAppendWhenMovingIntoDone?.closure ??
+		(input.fallbackClosureRequestId
+			? {
+					closureRequestId: input.fallbackClosureRequestId,
+					details: { outcome: "closure_outcome_unspecified" as const, evidence: [], acceptedDeliverables: [] },
+					selectedArtifactRelativePaths: [],
+				}
+			: undefined);
 	return await executeTaskCardActionCommand({
 		workspaceId: input.workspaceId,
 		taskIds: [input.taskId],
@@ -367,12 +384,11 @@ export async function moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThr
 			input.taskId,
 			expectedTaskCardMoveIntoBoardColumn(input.currentProjectBoardForOptimisticOverlay, "trash", undefined),
 		),
-		sendCommand: () =>
-			moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeInWorkspace(input.workspaceId, {
+		sendCommand: () => {
+			if (closure) input.onClosureSubmission?.(closure.closureRequestId, taskCommentToAppendWhenMovingIntoDone);
+			return moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeInWorkspace(input.workspaceId, {
 				taskId: input.taskId,
-				...(taskCommentToAppendWhenMovingIntoDone?.closure
-					? { closure: taskCommentToAppendWhenMovingIntoDone.closure }
-					: {}),
+				...(closure ? { closure } : {}),
 				...(input.expectedTaskIncarnationCreatedAtEpochMs !== undefined
 					? { expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs }
 					: {}),
@@ -381,7 +397,8 @@ export async function moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThr
 				...(input.postDeployVerificationDoneEntryClosure
 					? { postDeployVerificationDoneEntryClosure: input.postDeployVerificationDoneEntryClosure }
 					: {}),
-			}),
+			});
+		},
 		readTaskCardSnapshotsAfterAction: (response) => [response.taskCardSnapshotAfterAction],
 	});
 }

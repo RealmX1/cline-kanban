@@ -280,25 +280,67 @@ describe("每一条落定路径都镜像进账本", () => {
 		expect((await readEntries())[0]?.deliveryState).toBe("queued");
 	});
 
-	it("托管实例已死 ⇒ 程序化条目直接落定（不盖等人确认的章），账本 runtime_restarted_before_confirmation", async () => {
+	it.each(["queued", "claimed_for_dispatch", "handed_to_transport"] as const)(
+		"托管实例退出时 %s 按交付边界恢复，人工条目仍须确认",
+		async (phase) => {
+			await seedLedgerPendingRecord();
+			await enqueueProgrammatic();
+			if (phase === "claimed_for_dispatch") {
+				await claimNextQueuedTaskPromptDeliveryRunForDispatch({
+					workspaceId: WORKSPACE_ID,
+					taskId: TASK_ID,
+					turnSequence: 1,
+					sessionIncarnationId: "first",
+					nowEpochMs: NOW + 1_000,
+				});
+			} else if (phase === "handed_to_transport") {
+				await claimAndHandOff();
+			}
+			await enqueueHuman("human-1");
+			const swept = await stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart({
+				workspaceId: WORKSPACE_ID,
+				runtimeProcessStartedAtEpochMs: NOW + 5_000,
+				sweepingRuntimeProcessInstanceId: "instance-after-restart",
+				liveRuntimeProcessInstanceIds: new Set(["instance-after-restart"]),
+				nowEpochMs: NOW + 6_000,
+			});
+			const handed = phase === "handed_to_transport";
+			expect(swept).toMatchObject({ stampedCount: 1, settledProgrammaticInjectionCount: handed ? 1 : 0 });
+			const [programmatic, human] = await readEntries();
+			expect(programmatic).toMatchObject({
+				deliveryState: handed ? "settled_failed" : "queued",
+				survivedRuntimeRestartAtEpochMs: null,
+				custodianRuntimeProcessInstanceId: "instance-after-restart",
+				expiresAt: DEADLINE,
+			});
+			expect(human).toMatchObject({ deliveryState: "queued", survivedRuntimeRestartAtEpochMs: NOW + 6_000 });
+			if (!handed) {
+				expect(programmatic?.claimedForSessionIncarnationId).toBeNull();
+				expect((await readLedgerRecord())?.terminal_delivery_status).toBe("accepted_pending_submit_confirmation");
+				return;
+			}
+			expect(await readLedgerRecord()).toMatchObject({
+				terminal_delivery_status: "delivery_failed",
+				submission_may_have_started: true,
+				terminal_delivery_failure_reason: "runtime_restarted_before_confirmation",
+			});
+		},
+	);
+
+	it("停机期间到原截止时间，重启时按过期落定", async () => {
 		await seedLedgerPendingRecord();
 		await enqueueProgrammatic();
-		await enqueueHuman("human-1");
-		const swept = await stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart({
+		await stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart({
 			workspaceId: WORKSPACE_ID,
-			runtimeProcessStartedAtEpochMs: NOW + 5_000,
-			sweepingRuntimeProcessInstanceId: "instance-after-restart",
-			liveRuntimeProcessInstanceIds: new Set(["instance-after-restart"]),
-			nowEpochMs: NOW + 6_000,
+			runtimeProcessStartedAtEpochMs: DEADLINE,
+			sweepingRuntimeProcessInstanceId: "next",
+			liveRuntimeProcessInstanceIds: new Set(["next"]),
+			nowEpochMs: DEADLINE,
 		});
-		expect(swept).toMatchObject({ stampedCount: 1, settledProgrammaticInjectionCount: 1 });
-		const [programmatic, human] = await readEntries();
-		expect(programmatic).toMatchObject({ deliveryState: "settled_failed", survivedRuntimeRestartAtEpochMs: null });
-		expect(human).toMatchObject({ deliveryState: "queued", survivedRuntimeRestartAtEpochMs: NOW + 6_000 });
-		expect(await readLedgerRecord()).toMatchObject({
-			terminal_delivery_status: "delivery_failed",
-			terminal_delivery_failure_reason: "runtime_restarted_before_confirmation",
-		});
+		expect((await readEntries())[0]?.deliveryState).toBe("expired");
+		expect((await readLedgerRecord())?.terminal_delivery_failure_reason).toBe(
+			"agent_never_became_idle_before_queued_delivery_deadline",
+		);
 	});
 
 	it("托管实例还活着（并存实例的清扫）⇒ 程序化条目原样不动", async () => {

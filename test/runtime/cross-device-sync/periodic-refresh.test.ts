@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME } from "../../../src/cross-device-sync/config";
 import { createCrossDevicePeriodicRefreshService } from "../../../src/cross-device-sync/periodic-refresh";
 import { refreshBaseBeforeTaskWorktreeCreation } from "../../../src/cross-device-sync/pre-creation-refresh";
+import * as git from "../../../src/workspace/git-utils";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
@@ -54,6 +55,7 @@ describe("cross-device-sync 定时拉取与建工作树前拉取", () => {
 				{ workspaceId: "w-enabled", repoPath: enabled.device.repositoryPath },
 				{ workspaceId: "w-enabled-duplicate", repoPath: enabled.device.repositoryPath },
 				{ workspaceId: "w-disabled", repoPath: disabled.device.repositoryPath },
+				{ workspaceId: "bad", repoPath: join(disabled.device.repositoryPath, "does-not-exist") },
 			],
 			warn: (message) => warnings.push(message),
 		});
@@ -65,10 +67,47 @@ describe("cross-device-sync 定时拉取与建工作树前拉取", () => {
 		expect(enabled.device.runGit(["rev-parse", "main"]).stdout.trim()).toBe(enabled.remoteTip);
 		expect(disabled.device.runGit(["rev-parse", "main"]).stdout.trim()).not.toBe(disabled.remoteTip);
 		expect(service.listLatestRecords()).toHaveLength(1);
+		expect(service.observeDeployFollow(Date.now())).toMatchObject({
+			complete: false,
+			records: [
+				{ workspaceId: "w-enabled", missing: [] },
+				{ workspaceId: "w-disabled", missing: [] },
+			],
+		});
+		enabled.device.runGit(["config", "kanban.crossDeviceSync.autoRefresh", "false"]);
+		await service.runOnce();
+		expect(service.observeDeployFollow(Date.now())).toMatchObject({
+			complete: false,
+			records: [
+				{ workspaceId: "w-enabled", missing: [] },
+				{ workspaceId: "w-disabled", missing: [] },
+			],
+		});
 		expect(warnings).toEqual([]);
 		await service.close();
 	});
 
+	it("git config 异常时只报告未知，不将默认配置当成主动关闭", async () => {
+		const { device } = createDeviceBehindPublicRemote("unreadable");
+		const run = git.runGit;
+		const probe = vi.spyOn(git, "runGit").mockImplementation(async (path, args, options) => {
+			if (args[0] === "config" && args.includes("--get-regexp"))
+				return { ok: false, stdout: "", stderr: "", output: "", error: "failed", exitCode: 128 };
+			return run(path, args, options);
+		});
+		const service = createCrossDevicePeriodicRefreshService({
+			listRepositories: async () => [{ workspaceId: "w", repoPath: device.repositoryPath }],
+			warn: vi.fn(),
+		});
+		try {
+			const records = await service.runOnce();
+			expect(records[0]?.error).toContain("无法读取跨设备同步配置");
+			expect(service.observeDeployFollow(Date.now()).records).toMatchObject([{ missing: null }]);
+		} finally {
+			probe.mockRestore();
+			await service.close();
+		}
+	});
 	it("跳过或需要补装依赖时告警，同一状况连续出现只告警一次", async () => {
 		const blocked = createDeviceBehindPublicRemote("blocked");
 		writeFileSync(join(blocked.device.repositoryPath, "README.md"), "local edit\n");

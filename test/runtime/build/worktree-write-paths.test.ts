@@ -199,10 +199,20 @@ describe("安装前逐层检查", () => {
 		symlinkSync(process.execPath, join(bin, "node"));
 		writeFileSync(join(bin, "npm"), "#!/bin/sh\necho called > invoked\nexit 1\n");
 		chmodSync(join(bin, "npm"), 0o755);
-		for (const name of ["dev-full", "worktree-write-paths", "check-worktree-write-paths"]) {
+		for (const name of [
+			"dev-full",
+			"worktree-write-paths",
+			"check-worktree-write-paths",
+			"use-dependencies",
+			"dependency-gate",
+		]) {
 			copyScript(root, `scripts/${name}.mjs`);
 		}
-		const options = { cwd: root, env: { PATH: bin }, encoding: "utf8" } as const;
+		const options = {
+			cwd: root,
+			env: { PATH: bin, KANBAN_TEST_RESOURCE_GATE_DIR: join(root, "gate") },
+			encoding: "utf8",
+		} as const;
 		link("packages/desktop/node_modules/outer");
 		const command = JSON.parse(readFileSync("package.json", "utf8")).scripts["install:all"];
 		const install = spawnSync("/bin/sh", ["-c", command], options);

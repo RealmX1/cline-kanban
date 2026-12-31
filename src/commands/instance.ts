@@ -234,10 +234,18 @@ export function registerInstanceCommand(program: Command) {
 	instance
 		.command("settings")
 		.description("修改本实例的跨实例设置，立即生效；用 show 核对对端入口的实际监听状态。")
+		.option(
+			"--accepts-delegations <true|false>",
+			"允许已配对且具备 operate 权限的实例使用本机 Claude 执行委派，默认关闭。",
+		)
 		.option("--accepts-new-tasks <true|false>", "是否允许来访实例在本实例上新建任务（与访问权限相互独立）。")
 		.option(
 			"--releases-tasks <true|false>",
 			"是否允许来访实例把本实例上的任务认领走（连同工作树、会话与执行权迁到对方；与访问权限相互独立，默认关）。",
+		)
+		.option(
+			"--accepts-file-transfers <true|false>",
+			"是否允许已配对实例向本实例受管只读 Inbox 推送文件（与访问权限相互独立，默认关）。",
 		)
 		.option(
 			"--ingress-host <host>",
@@ -254,7 +262,9 @@ export function registerInstanceCommand(program: Command) {
 		.action(
 			async (options: {
 				acceptsNewTasks?: string;
+				acceptsDelegations?: string;
 				releasesTasks?: string;
+				acceptsFileTransfers?: string;
 				ingressHost?: string;
 				ingressPort?: string;
 				ingressTls?: string;
@@ -297,6 +307,9 @@ export function registerInstanceCommand(program: Command) {
 						ingressListenerPatch = { ingressListenerTls: tls };
 					}
 					const patch = {
+						...(options.acceptsDelegations === undefined
+							? {}
+							: { acceptsDelegations: parseBooleanOption("--accepts-delegations", options.acceptsDelegations) }),
 						...(options.acceptsNewTasks === undefined
 							? {}
 							: {
@@ -309,6 +322,14 @@ export function registerInstanceCommand(program: Command) {
 							? {}
 							: {
 									releasesTasksToPeerInstances: parseBooleanOption("--releases-tasks", options.releasesTasks),
+								}),
+						...(options.acceptsFileTransfers === undefined
+							? {}
+							: {
+									acceptsPeerFileTransfers: parseBooleanOption(
+										"--accepts-file-transfers",
+										options.acceptsFileTransfers,
+									),
 								}),
 						...ingressListenerPatch,
 					};

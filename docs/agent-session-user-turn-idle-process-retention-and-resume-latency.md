@@ -6,7 +6,7 @@
 
 普通待命从 `currentAgentProcessUserTurnIdleRetentionStarted` 起算，默认一小时。扫描器每60秒读全局设置，再按持久 `retentionAnchorAt` 更新绝对期限，随后判断到期。缩短和延长都不需要重启；配置不可读或期限写入失败时记录原因并在后续扫描重试，不按未核实期限回收。
 
-启动后的首次扫描沿用持久锚点；runtime 脱离独立 PTY host 前也更新同一账本。交接无法核实时给 host 的孤儿期限为 null，等待 runtime 恢复后补证。运行中回合、存量后台工作及原生执行检查继续保护进程。park 的独立期限和卡片历史活动时间保持各自语义。
+启动后的首次扫描沿用持久锚点；runtime 脱离独立 PTY host 前也更新同一账本。交接无法核实时给 host 的孤儿期限为 null，等待 runtime 恢复后补证。运行中回合、存量后台工作及原生执行检查继续保护进程。Claude 触限后等待恢复的会话在 5.5 小时内跳过回收，期限不变，见 [`automatic-agent-failure-continuation.md`](automatic-agent-failure-continuation.md#claude-出错停下)。park 的独立期限和卡片历史活动时间保持各自语义。
 
 ## 自动恢复
 

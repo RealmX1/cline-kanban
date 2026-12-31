@@ -182,9 +182,14 @@ function toProjectSummaries(
 		acceptsNewTasksFromPeerInstances:
 			catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
 		releasesTasksToPeerInstances: catalog.owningInstanceAdvertisedAccess?.releasesTasksToPeerInstances ?? null,
+		acceptsPeerFileTransfers: catalog.owningInstanceAdvertisedAccess?.acceptsPeerFileTransfers ?? null,
 		peerProtocolVersionCompatible: catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
 		supportsTaskVisualizationRead: catalog.owningInstanceAdvertisedAccess?.supportsTaskVisualizationRead,
+		supportsTaskWorkspaceFiles: catalog.owningInstanceAdvertisedAccess?.supportsTaskWorkspaceFiles,
+		supportsTaskInterruptionDetails: catalog.owningInstanceAdvertisedAccess?.supportsTaskInterruptionDetails,
 		supportsTaskEvidenceSearch: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceSearch,
+		supportsTaskEvidenceFilter: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceFilter,
+		supportsTaskDeployment: catalog.owningInstanceAdvertisedAccess?.supportsTaskDeployment,
 		defaultAgentId: catalog.owningInstanceAdvertisedAccess?.defaultAgentId ?? null,
 		...(catalog.owningInstanceAdvertisedAccess?.installedAgentIds !== undefined
 			? { installedAgentIds: catalog.owningInstanceAdvertisedAccess.installedAgentIds }
@@ -479,6 +484,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 				acceptsNewTasksFromPeerInstances:
 					catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
 				releasesTasksToPeerInstances: catalog.owningInstanceAdvertisedAccess?.releasesTasksToPeerInstances ?? null,
+				acceptsPeerFileTransfers: catalog.owningInstanceAdvertisedAccess?.acceptsPeerFileTransfers ?? null,
 				peerProtocolVersionCompatible:
 					catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
 				lastObservedRoundTripLatencyMs: lastObservedLatencyMsByPeerId.get(peerId) ?? null,

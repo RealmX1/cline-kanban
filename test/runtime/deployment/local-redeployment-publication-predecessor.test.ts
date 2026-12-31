@@ -17,6 +17,7 @@ import {
 	LOCAL_DEPLOYMENT_IRREVERSIBLE_STAGES,
 	LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER,
 } from "../../../src/deployment/local-deployment-execution-contract";
+import * as identity from "../../../src/deployment/local-deployment-process-identity";
 import {
 	readLocalDeploymentTargetStageRecoveryBudget,
 	recordLocalDeploymentTargetStageFailure,
@@ -31,10 +32,12 @@ import {
 	publicationPredecessorChanged,
 } from "../../../src/deployment/local-redeployment-publication-predecessor";
 import { observeStandardLocalRedeploymentStageRecoveryEvidence } from "../../../src/deployment/local-redeployment-standard-execution";
+import * as preservation from "../../../src/deployment/local-redeployment-state-preservation";
 import {
 	assertNoDeploymentTrainConflict,
 	trainConflictFromPublicationError,
 } from "../../../src/deployment/local-redeployment-train-gate";
+import { createLocalRedeploymentValidationPlans } from "../../../src/deployment/local-redeployment-validation";
 import * as instanceIdentity from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { collectBrowserRecord, readBrowserUtterances } from "../../../src/user-intent-records/browser-records";
 import { recordsPaths } from "../../../src/user-intent-records/records-storage";
@@ -89,6 +92,7 @@ async function fixture() {
 		name: string,
 		previous?: { deploymentId: string; deployedSourceCommit: string },
 		source?: { path: string; tip: string },
+		runtimeBefore: typeof runtime | null = null,
 	) {
 		const directory = join(root, name);
 		const candidate = join(directory, "candidate-source-checkout");
@@ -130,8 +134,8 @@ async function fixture() {
 			redeploymentRequestSha256: requestSha256,
 			previousDeploymentId: previous?.deploymentId ?? null,
 			previousDeployedSourceCommit: previous?.deployedSourceCommit ?? null,
-			runtimeBefore: null,
-			runtimeStartingState: "verified_offline",
+			runtimeBefore,
+			runtimeStartingState: runtimeBefore ? "verified_online" : "verified_offline",
 			runtimeStartingStateEvidenceFilePath: join(directory, "baseline"),
 			candidateDistributionDirectoryPath: candidateDist,
 			candidateDistributionSha256: (await fingerprintLocalDeploymentDistribution(candidateDist))
@@ -194,12 +198,13 @@ async function failedPublication(
 	command: Parameters<LocalDeploymentCommandRunner>[0],
 	ctx: Parameters<LocalDeploymentCommandRunner>[1],
 	processId = 123,
+	pendingSince?: number,
 ) {
 	const blockingFailure = await classifyLocalRedeploymentStageFailure(directory, error, stage);
 	const { commandOutputDirectory, attemptNumber, executionId } = ctx;
 	const stdout = JSON.stringify({
 		ok: false,
-		status: "human_decision_required",
+		status: pendingSince ? "machine_evidence_pending" : "human_decision_required",
 		error: String(error),
 		blockingFailure,
 	});
@@ -211,7 +216,7 @@ async function failedPublication(
 		processId,
 		exitCode: 2,
 		signal: null,
-		startedAtEpochMs: Date.now(),
+		startedAtEpochMs: pendingSince ?? Date.now(),
 		finishedAtEpochMs: Date.now(),
 		attemptIdentity: { executionId, stage, attemptNumber, commandOutputDirectory },
 	});
@@ -1182,5 +1187,239 @@ describe("发布前列车冲突", () => {
 		});
 		expect(result.deploymentOutcome).toBe("machine_evidence_pending");
 		expect(await budget()).toEqual(before);
+	});
+});
+
+const runtime = {
+	processId: 100,
+	processStartTimeText: "start",
+	nativeIdentity: { systemBootIdentity: "boot", nativeProcessGenerationIdentity: "linux:123" },
+};
+
+async function refusedByEvidenceBudget(staleRequest = false) {
+	const context = await fixture();
+	const { root, create, live, dist, budget } = context;
+	await context.registerLive();
+	const failed = await create("refused", live.marker, undefined, runtime);
+	const next = await create("next", live.marker);
+	const { directory, request } = failed;
+	const original = join(directory, "source-validation");
+	const name = "source-validation-evidence-reuse-report.json";
+	const report = join(original, name);
+	const inspection = join(directory, "publication-validation-123abc");
+	const inner = join(directory, "standard-command-originals", `source-validation-${randomUUID()}`);
+	await Promise.all([original, inspection, inner].map((path) => mkdir(path)));
+	async function freeze(path: string, contents: string) {
+		const file = join(path, "frozen-redeployment-request.json");
+		const frozen = await preparation.readFrozenLocalRedeploymentRequest(path);
+		await writeFile(join(path, preparation.LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME), contents);
+		await json(file, { ...frozen, sourceValidationPreparerSha256: preparation.localRedeploymentSha256(contents) });
+		return preparation.readFrozenLocalRedeploymentRequest(path);
+	}
+	const frozen = await freeze(directory, "old");
+	const plan = createLocalRedeploymentValidationPlans(frozen, { fast: false }).source;
+	const planPath = join(directory, "frozen-source-validation-plan.json");
+	await json(planPath, plan);
+	const checks = plan.commands.map(({ name }) => ({
+		name,
+		decision: "reused_source_evidence",
+		evidencePath: join(original, name),
+		evidenceSha256: preparation.localRedeploymentSha256(name),
+	}));
+	for (const check of checks) await writeFile(check.evidencePath, check.name);
+	await json(report, {
+		candidateSourceCommit: request.candidateSourceCommit,
+		status: "passed",
+		frozenSourceValidationPreparerSha256: frozen.sourceValidationPreparerSha256,
+		sourceValidationCheckResults: checks,
+		sourceValidationEvidenceFilePaths: checks.map((c) => c.evidencePath),
+	});
+	// 隔离检查器只读测试原件，逐份重算摘要，返回与发布检查同形的观察。
+	await rm(join(root, "node"));
+	await symlink(process.execPath, join(root, "node"));
+	await freeze(
+		next.directory,
+		`
+		import {readFileSync,writeFileSync} from "node:fs";
+		import {createHash} from "node:crypto";
+		const hash = file => createHash("sha256").update(readFileSync(file)).digest("hex");
+		if(process.argv.at(-1)!=="--require-original-evidence") throw Error("缺少原件检查参数");
+		const report = process.argv.at(-3);
+		const output = process.argv[process.argv.indexOf("--output-directory")+1];
+		const previous = JSON.parse(readFileSync(report));
+		const checks = previous.sourceValidationCheckResults.map(c=>({...c,evidenceSha256:hash(c.evidencePath)}));
+		writeFileSync(output + "/${name}", JSON.stringify({
+			...previous,status:"inspection_complete",sourceValidationCheckResults:checks,
+			frozenSourceValidationPreparerSha256:hash(process.argv[1]),evidenceVerificationStatistics:{uniqueEvidenceBytes:1},
+			availableSourceValidationChecks:checks.flatMap(c=>(previous.missingSnapshot?[c.evidencePath]:[report,c.evidencePath]).map(boundEvidencePath=>({...c,boundEvidencePath,environmentCompatible:boundEvidencePath!==report,status:"passed"}))),
+		}));
+	`,
+	);
+	const digest = preparation.localRedeploymentSha256("live");
+	await json(join(directory, "previous-distribution-backup.json"), { previousEntrypointSha256: digest });
+	await json(join(directory, "publication-runtime-baseline.json"), {
+		state: "verified_online",
+		runtimeBefore: runtime,
+	});
+	const listener = vi.spyOn(preparation, "readSingleDeploymentRuntimeListener").mockResolvedValue(runtime.processId);
+	const generation = vi
+		.spyOn(identity, "readLocalDeploymentNativeProcessIdentity")
+		.mockResolvedValue(runtime.nativeIdentity);
+	const diagnostics = vi.spyOn(preservation, "queryLocalRedeploymentRuntime").mockResolvedValue({
+		runtimeProcessStatus: "running",
+		runtimeIdentity: request.runtimeIdentity,
+		runtimeProcessId: runtime.processId,
+		runtimeProcessStartTimeText: runtime.processStartTimeText,
+		runtimeLoadedEntrypointPath: join(dist, "cli.js"),
+		runtimeLoadedEntrypointSha256: digest,
+	});
+	const pid = exitedProcessId();
+	await failed.run(async (command, ctx) => {
+		if (ctx.stage !== stage || command[0] === "observe") return failed.success(command, ctx);
+		if (command[0] === "verify") return { exitCode: 1, stdout: "", stderr: "" };
+		const intent = {
+			requestSha256: frozen.requestSha256,
+			cwd: ctx.cwd,
+			startedAtEpochMs: Date.now(),
+			command: [
+				request.deploymentNodeBinaryPath,
+				...preparation.sourceValidationArguments(
+					directory,
+					frozen,
+					inspection,
+					checks.map((c) => c.evidencePath),
+				),
+				"--validation-plan",
+				planPath,
+				"--source-validation-evidence-file-path",
+				report,
+				"--inspect-only",
+			],
+		};
+		await json(join(inner, "intent.json"), intent);
+		await json(join(inner, "result.json"), { ...intent, exitCode: 2, finishedAtEpochMs: Date.now() });
+		const reason = { status: "machine_evidence_pending", reason: "证据摘要预算已用完，保留待补证状态" };
+		await json(join(inner, "stdout.txt"), { ok: false, ...reason });
+		await json(join(inspection, name), {
+			schemaVersion: 1,
+			kind: "local-deployment-source-validation-evidence-reuse",
+			candidateSourceCommit: request.candidateSourceCommit,
+			...reason,
+		});
+		if (staleRequest) {
+			await mkdir(join(directory, "machine-evidence-requests"));
+			await json(join(directory, "machine-evidence-requests", "previous.json"), {
+				kind: "verification_check",
+				checkKey: "previous",
+				stage: "state_preservation",
+			});
+		}
+		const error = new Error(`标准部署命令未成功：source-validation；原件 ${inner}`);
+		error.name = "LocalRedeploymentStandardCommandFailure";
+		return failedPublication(directory, error, command, ctx, pid, intent.startedAtEpochMs);
+	});
+	const snapshot = await budget();
+	if (!snapshot?.blockingFailure) throw new Error("缺少原失败");
+	return { ...context, failed, next, snapshot, inner, listener, checks, report, generation, diagnostics };
+}
+
+describe("发布复查耗尽证据预算", () => {
+	it("其他阶段遗留待证时，发布复查原件缺失也不能退回通用观察", async () => {
+		const { inner, next, snapshot, budget } = await refusedByEvidenceBudget(true);
+		expect(snapshot.blockingFailure?.classification).toBe("verification_evidence_pending");
+		expect((await next.observe()).recoveryEvidenceReady).toBe(true);
+		await rm(join(inner, "stdout.txt"));
+		expect(await observePublicationPredecessorRecovery(next.directory, snapshot)).toMatchObject({
+			recoveryEvidenceReady: false,
+		});
+		expect((await next.observe()).recoveryEvidenceReady).toBe(false);
+		expect(await budget()).toEqual(snapshot);
+	});
+	it("标准派发仅在重核通过后消费一次，后继原件列表不依赖当前的收据发现结果", async () => {
+		const { next, budget } = await refusedByEvidenceBudget();
+		const evidence = await next.observe();
+		const result = await next.run(async (cmd, ctx) =>
+			cmd[0] === "observe" ? { exitCode: 0, stdout: JSON.stringify(evidence), stderr: "" } : next.success(cmd, ctx),
+		);
+		expect(result.deploymentOutcome).toBe("succeeded");
+		expect((await budget())?.consumedRecoveryEvidence).toHaveLength(1);
+	});
+	it("跨执行重核五项且没有切版才放行，锁内拒绝原件变化和重复消费", async () => {
+		const { failed, next, create, live, snapshot, budget, checks } = await refusedByEvidenceBudget();
+		expect((await failed.observe()).recoveryEvidenceReady).toBe(false);
+		const evidence = await next.observe();
+		expect(evidence.recoveryEvidenceReady).toBe(true);
+		const other = await create("other", live.marker);
+		const reserve = (item: typeof next) =>
+			reserveLocalDeploymentTargetStageAttempt({
+				binding: item.manifest,
+				executionDirectory: item.directory,
+				stage,
+				attemptNumber: 1,
+				...evidence,
+				recoveryEvidenceSha256: evidence.evidenceSha256,
+				revalidateEvidence: async () =>
+					(await observePublicationPredecessorRecovery(item.directory, snapshot, item.manifest))
+						?.evidenceSha256 === evidence.evidenceSha256,
+			});
+		await writeFile(checks[4].evidencePath, "changed");
+		expect(await reserve(next)).toBe(false);
+		await rm(checks[4].evidencePath);
+		expect((await next.observe()).recoveryEvidenceReady).toBe(false);
+		expect(await budget()).toEqual(snapshot);
+		await writeFile(checks[4].evidencePath, checks[4].name);
+		expect(await reserve(next)).toBe(true);
+		expect(await reserve(other)).toBe(false);
+		expect((await budget())?.consumedRecoveryEvidence).toHaveLength(1);
+	});
+	it("提升命令已出现、现网进程、登记、产物或拒绝原因变化均拒绝", async () => {
+		const {
+			failed,
+			next,
+			listener,
+			live,
+			markerPath,
+			dist,
+			inner,
+			snapshot,
+			budget,
+			report,
+			generation,
+			diagnostics,
+		} = await refusedByEvidenceBudget();
+		const ready = async () => (await next.observe()).recoveryEvidenceReady;
+		expect(await ready()).toBe(true);
+		const promotion = join(failed.directory, "standard-command-originals", "promote-bound-candidate-1");
+		await mkdir(promotion);
+		expect(await ready()).toBe(false);
+		await rm(promotion, { recursive: true });
+		const commandPath = join(failed.directory, "stage-command-originals", stage, "attempt-1", "command-result.json");
+		const command = JSON.parse(await readFile(commandPath, "utf8"));
+		await json(commandPath, { ...command, processId: process.pid });
+		expect(await ready()).toBe(false);
+		await json(commandPath, command);
+		await json(markerPath, failed.marker);
+		expect(await ready()).toBe(false);
+		await json(markerPath, live.marker);
+		generation.mockResolvedValueOnce({ ...runtime.nativeIdentity, nativeProcessGenerationIdentity: "linux:456" });
+		expect(await ready()).toBe(false);
+		diagnostics.mockResolvedValueOnce({ runtimeProcessStatus: "unknown" });
+		expect(await ready()).toBe(false);
+		const original = JSON.parse(await readFile(report, "utf8"));
+		await json(report, { ...original, missingSnapshot: true });
+		expect(await ready()).toBe(false);
+		await json(report, original);
+		listener.mockResolvedValueOnce(runtime.processId + 1);
+		expect(await ready()).toBe(false);
+		await json(markerPath, { ...live.marker, packageVersion: "2" });
+		expect(await ready()).toBe(false);
+		await json(markerPath, live.marker);
+		await writeFile(join(dist, "cli.js"), "changed");
+		expect(await ready()).toBe(false);
+		await writeFile(join(dist, "cli.js"), "live");
+		expect(await ready()).toBe(true);
+		await json(join(inner, "stdout.txt"), { ok: false, status: "machine_evidence_pending", reason: "其他原因" });
+		expect(await ready()).toBe(false);
+		expect(await budget()).toEqual(snapshot);
 	});
 });

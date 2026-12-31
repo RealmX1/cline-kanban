@@ -7,6 +7,7 @@
 // 此处仅投影账本期限；TerminalSessionManager 在发布最终记录前复用在线原生执行门禁，再读本函数核对期限仍有效。
 
 import { readAgentSessionUserTurnIdleProcessRetentionDurationMinutes } from "../config/runtime-config";
+import { resolveUsageLimitSelfResumeProtectionEndsAtMs } from "../core/agent-turn-failure-reported-by-harness";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import { isReclamationDeadlineStillCurrentForSession } from "../core/session-activity";
 import {
@@ -30,7 +31,11 @@ export function resolveHostedSessionOrphanReclamationEligibleAtFromReclamationDe
 	) {
 		return null;
 	}
-	return liveDeadlineRecord.reclamationEligibleAt;
+	// host 只认期限、不认会话状态，所以「触限等待恢复期间不回收」在这里要折算成期限（在线时由调度器逐轮跳过）。
+	const { reclamationEligibleAt } = liveDeadlineRecord;
+	return reclamationEligibleAt === null
+		? null
+		: Math.max(reclamationEligibleAt, resolveUsageLimitSelfResumeProtectionEndsAtMs(summary) ?? 0);
 }
 
 // 读不到账本（文件损坏、workspace 目录已移除）时一律不回收。

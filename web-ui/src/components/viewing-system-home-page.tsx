@@ -1,5 +1,5 @@
 import { Plus } from "lucide-react";
-import { type ReactElement, type ReactNode, useEffect } from "react";
+import { type ReactElement, type ReactNode, useEffect, useLayoutEffect, useRef } from "react";
 import { BacklogTaskCardBatchStartSelectionBar } from "@/components/backlog-task-card-batch-start-selection";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import type { CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
@@ -20,6 +20,10 @@ import { useIsMobile } from "@/hooks/use-is-mobile";
 import type { ViewingSystemModel } from "@/hooks/use-viewing-system-model";
 import type { RuntimeAgentId } from "@/runtime/types";
 import { isViewingSystemSectionRendered } from "@/state/viewing-system-visible-section-rows";
+import {
+	readCrossProjectTaskSwitcherPanelViewContinuity,
+	writeCrossProjectTaskSwitcherPanelViewContinuity,
+} from "@/stores/cross-project-task-switcher-panel-view-continuity-store";
 
 interface ViewingSystemHomePageProps {
 	host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue;
@@ -122,6 +126,16 @@ function ViewingSystemHomePageSectionColumns({
 	// 同生命周期，否则分区从无到有时不还原记住的 scrollTop，清空时 hover 展开状态也留在 hook 里）。
 	const renderedSections = model.sections.filter(isViewingSystemSectionRendered);
 	const { beginDisplayOrderLock, endDisplayOrderLock } = model;
+	const columns = useRef<HTMLDivElement>(null);
+	const columnCount = renderedSections.length;
+	const restoringLeft = useRef<number | null>(null);
+	useLayoutEffect(() => {
+		const element = columns.current;
+		if (!element || !columnCount) return;
+		const left = readCrossProjectTaskSwitcherPanelViewContinuity().boardScrollLeftPx;
+		element.scrollLeft = left;
+		restoringLeft.current = element.scrollLeft < left ? element.scrollLeft : null;
+	}, [columnCount]);
 	// 首页常在指针还在列里时卸载（点行进 Focus View、打开 git history），收不到 pointerleave：卸载即释放，
 	// 否则顺序锁会一直留在 App 持有的模型里。
 	useEffect(() => () => endDisplayOrderLock("pointer_within_list"), [endDisplayOrderLock]);
@@ -134,6 +148,13 @@ function ViewingSystemHomePageSectionColumns({
 			<ViewingSystemHomePageHeader host={host} model={model} leadingHeaderAccessory={leadingHeaderAccessory} />
 			{/* 列不够宽时整排横向滚动，列本身不压到 260px 以下。指针停在列里时冻结按时间排序分区的显示顺序。 */}
 			<div
+				ref={columns}
+				onScroll={(event) => {
+					const left = event.currentTarget.scrollLeft;
+					if (restoringLeft.current === left) return;
+					restoringLeft.current = null;
+					writeCrossProjectTaskSwitcherPanelViewContinuity({ boardScrollLeftPx: left });
+				}}
 				className="flex flex-1 min-h-0 min-w-0 gap-1 overflow-x-auto px-0.5 pb-3"
 				onPointerEnter={() => beginDisplayOrderLock("pointer_within_list")}
 				onPointerLeave={() => endDisplayOrderLock("pointer_within_list")}

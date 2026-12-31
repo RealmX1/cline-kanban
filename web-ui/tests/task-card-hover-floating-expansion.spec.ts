@@ -44,6 +44,7 @@ test("共享快捷操作首次悬停同时显示上方名称与下方菜单，�
 	expect(pageErrors).toEqual([]);
 });
 
+const interruptionRaw = "x".repeat(250) + "\n本轮诊断信息（已脱敏）".repeat(60);
 async function mountHoverExpansionHarness(
 	page: Page,
 	host: "home" | "focus" | "single-home" | "single-focus",
@@ -51,6 +52,8 @@ async function mountHoverExpansionHarness(
 	includesGroupSpacingFixtures = false,
 	includesCompleteReviewCardActions = false,
 	taskIdsKeptExpandedInList: readonly string[] = [],
+	withInterruption = false,
+	otherProject = "",
 ) {
 	const pageErrors: string[] = [];
 	page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -71,6 +74,10 @@ async function mountHoverExpansionHarness(
 										taskCard: {
 											id: input.taskId,
 											title: "悬浮任务 0",
+											prompt: "测试任务",
+											baseRef: "main",
+											startInPlanMode: false,
+											updatedAt: input.expectedTaskIncarnationCreatedAtEpochMs,
 											createdAt: input.expectedTaskIncarnationCreatedAtEpochMs,
 											taskCommentEntries: [],
 										},
@@ -97,17 +104,32 @@ async function mountHoverExpansionHarness(
 											deletions: 45,
 										})),
 									}
-								: procedure.includes("DirectlyRelatedTaskPreview") ||
-										procedure.includes("directlyRelatedTaskPreview")
+								: procedure === "runtime.getTaskInterruptionDetails"
 									? {
-											entries: [],
-											totalTaskCount: 125,
-											mutedOnlyTaskCount: 0,
-											standaloneSessionCount: 0,
-											neighborhoodRevision: "empty",
-											nextCursor: null,
+											label: "异常退出",
+											explanation: "本轮进程异常退出。",
+											observedAtMs: 1_700_000_000_000,
+											exitCode: 9,
+											signal: "SIGKILL",
+											phase: "执行",
+											raw: interruptionRaw,
+											source: "会话记录",
+											truncated: true,
+											unavailableReason: null,
 										}
-									: { tasks: [] },
+									: procedure === "runtime.getTaskIncidentHistory"
+										? { ok: true, entries: [], totalCount: 0, nextBeforeSequence: null }
+										: procedure.includes("DirectlyRelatedTaskPreview") ||
+												procedure.includes("directlyRelatedTaskPreview")
+											? {
+													entries: [],
+													totalTaskCount: 125,
+													mutedOnlyTaskCount: 0,
+													standaloneSessionCount: 0,
+													neighborhoodRevision: "empty",
+													nextCursor: null,
+												}
+											: { tasks: [] },
 				},
 			})),
 		);
@@ -120,7 +142,7 @@ async function mountHoverExpansionHarness(
 		}),
 	);
 	await page.goto(
-		`/isolated-task-card-hover?host=${host}${includesGroupSpacingFixtures ? "&groupSpacing=1" : ""}${includesCompleteReviewCardActions ? "&completeReviewCardActions=1" : ""}${taskIdsKeptExpandedInList.length > 0 ? `&keptExpanded=${taskIdsKeptExpandedInList.join(",")}` : ""}`,
+		`/isolated-task-card-hover?host=${host}${otherProject ? `&otherProject=${otherProject}` : ""}${includesGroupSpacingFixtures ? "&groupSpacing=1" : ""}${includesCompleteReviewCardActions ? "&completeReviewCardActions=1" : ""}${taskIdsKeptExpandedInList.length > 0 ? `&keptExpanded=${taskIdsKeptExpandedInList.join(",")}` : ""}${withInterruption ? "&interruption=1" : ""}`,
 	);
 	await page.addScriptTag({
 		type: "module",
@@ -147,6 +169,121 @@ async function mountHoverExpansionHarness(
 function taskSectionIdOfHost(host: "home" | "focus" | "single-home" | "single-focus"): "remaining" | "review" {
 	return host.startsWith("single-") ? "review" : "remaining";
 }
+
+test("中断详情悬停不被整行展开打断，原文可滚动和复制，展开后键盘仍可查看", async ({ page }) => {
+	const { rows, scrollContainer, pageErrors } = await mountHoverExpansionHarness(
+		page,
+		"single-home",
+		0,
+		false,
+		false,
+		[],
+		true,
+	);
+	await page.evaluate(() => {
+		Object.defineProperty(navigator, "clipboard", {
+			value: {
+				writeText: async (text: string) => {
+					document.body.dataset.copied = text;
+				},
+			},
+		});
+	});
+	const row = rows.first();
+	const trigger = row.getByRole("button", { name: "异常退出", exact: true });
+	const panel = page.getByRole("dialog", { name: "中断详情" });
+	// 先在行内触发 350ms 的展开计时，再移到按钮上。
+	const rect = await row.boundingBox();
+	await page.mouse.move(rect!.x + 15, rect!.y + 10);
+	await trigger.hover();
+	await expect(panel).toContainText("本轮进程异常退出");
+	await panel.hover();
+	await page.waitForTimeout(450);
+	await expect(row).toHaveAttribute(expansionStateAttribute, "compact_row");
+	await expect(panel.locator("pre")).toHaveText(interruptionRaw);
+	expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+	const before = await scrollContainer.evaluate((element) => element.scrollTop);
+	await page.mouse.wheel(0, 50);
+	await expect.poll(() => panel.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+	expect(await scrollContainer.evaluate((element) => element.scrollTop)).toBe(before);
+	await panel.getByRole("button", { name: "复制原文" }).click();
+	expect(await page.evaluate(() => document.body.dataset.copied)).toBe(interruptionRaw);
+	await page.keyboard.press("Escape");
+	await expect(panel).toHaveCount(0);
+	await hoverRow(page, row);
+	await trigger.focus();
+	await page.keyboard.press("Enter");
+	await expect(panel).toContainText("SIGKILL");
+	await panel.getByRole("button", { name: "查看完整告警历史" }).click();
+	const history = page.getByRole("dialog", { name: "告警与失败记录" });
+	await expect(history).toContainText("这个任务还没有记录过告警或失败");
+	await page.keyboard.press("Escape");
+	await expect(history).toHaveCount(0);
+	await page.keyboard.press("Escape");
+	await expect(panel).toHaveCount(0);
+	await expect(page.getByLabel("动作结果")).toBeEmpty();
+	expect(pageErrors).toEqual([]);
+});
+
+test("悬停展开卡内移入中断详情可持续滚动，首次 Escape 只关浮层", async ({ page }) => {
+	const { rows, pageErrors } = await mountHoverExpansionHarness(page, "single-home", 0, false, false, [], true);
+	const row = rows.first();
+	await hoverRow(page, row);
+	const trigger = row.locator(floatingCardSelector).getByRole("button", { name: "异常退出", exact: true });
+	await trigger.hover();
+	const panel = page.getByRole("dialog", { name: "中断详情" });
+	await expect(panel).toContainText("本轮进程异常退出");
+	await panel.hover();
+	// 超过行离开后的 300ms 收起计时，纯鼠标操作不能依赖键盘焦点保住整行。
+	await page.waitForTimeout(450);
+	await expect(panel).toBeVisible();
+	await page.mouse.wheel(0, 40);
+	await expect.poll(() => panel.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+	await page.keyboard.press("Escape");
+	await expect(panel).toHaveCount(0);
+	await expect(row).toHaveAttribute(expansionStateAttribute, "expanded_in_place_by_hover");
+	// 此时指针仍停在已经卸载的 Portal 上，直接移到空白处也必须能收起。
+	await page.mouse.move(1, 1);
+	await expect(row).toHaveAttribute(expansionStateAttribute, "compact_row");
+	await expect(page.getByLabel("动作结果")).toBeEmpty();
+	expect(pageErrors).toEqual([]);
+});
+
+test("键盘从未固定的中断详情打开告警历史，指针离开后仍能阅读", async ({ page }) => {
+	const { rows, pageErrors } = await mountHoverExpansionHarness(page, "single-home", 0, false, false, [], true);
+	await rows.first().getByRole("button", { name: "异常退出", exact: true }).focus();
+	const panel = page.getByRole("dialog", { name: "中断详情" });
+	const trigger = panel.getByRole("button", { name: "查看完整告警历史" });
+	await trigger.focus();
+	await page.keyboard.press("Enter");
+	const history = page.getByRole("dialog", { name: "告警与失败记录" });
+	await expect(history).toContainText("这个任务还没有记录过告警或失败");
+	await history.hover();
+	await page.mouse.move(1, 1);
+	await page.waitForTimeout(350);
+	await expect(history).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(history).toHaveCount(0);
+	await expect(panel).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(panel).toHaveCount(0);
+	await expect(page.getByLabel("动作结果")).toBeEmpty();
+	expect(pageErrors).toEqual([]);
+});
+
+test.describe("触屏中断详情", () => {
+	test.use({ hasTouch: true, viewport: { width: 390, height: 760 } });
+	test("轻触查看和关闭原文均不打开任务", async ({ page }) => {
+		const { rows, pageErrors } = await mountHoverExpansionHarness(page, "single-focus", 0, false, false, [], true);
+		await rows.first().getByRole("button", { name: "异常退出" }).tap();
+		const panel = page.getByRole("dialog", { name: "中断详情" });
+		await expect(panel).toContainText("本轮进程异常退出");
+		await panel.getByRole("button", { name: "关闭详情" }).tap();
+		await expect(panel).toHaveCount(0);
+		await expect(page.getByLabel("动作结果")).toBeEmpty();
+		expect(pageErrors).toEqual([]);
+	});
+});
 
 async function measureList(scrollContainer: Locator) {
 	return scrollContainer.evaluate((root) => ({
@@ -890,3 +1027,48 @@ test.describe("触屏长按", () => {
 		expect(pageErrors).toEqual([]);
 	});
 });
+
+for (const workspace of ["project-a", "wsaaaaaaaaaa~project-a"]) {
+	test(`Focus View 跨项目首读期间标题更新，首个响应即展示悬停操作 ${workspace}`, async ({ page }) => {
+		const { rows, pageErrors } = await mountHoverExpansionHarness(
+			page,
+			"focus",
+			0,
+			false,
+			false,
+			[],
+			false,
+			workspace,
+		);
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const reads: string[] = [];
+		await page.route("**/api/trpc/taskCardAction.readTaskCardWithBoardColumn**", async (route) => {
+			reads.push(route.request().headers()["x-kanban-workspace-id"] ?? "");
+			await gate;
+			await route.fallback();
+		});
+		const row = rows.first();
+		await hoverRow(page, row);
+		await expect(row.getByText("Loading task…")).toBeVisible();
+		await page
+			.getByRole("button", { name: "模拟卡片内容增长" })
+			.evaluate((button) => (button as HTMLButtonElement).click());
+		await expect(row).toContainText("已更新");
+		expect(reads).toEqual([workspace]);
+		release();
+		await expect(row.getByText("Loading task…")).toHaveCount(0);
+		const toolbar = await taskCardActionToolbar(row);
+		await expect(toolbar.getByRole("button", { name: "View original prompt", exact: true })).toBeVisible();
+		await expect(toolbar.getByRole("button", { name: "Move task to validation", exact: true })).toBeVisible();
+		await toolbar.getByRole("button", { name: "Keep expanded in list", exact: true }).click();
+		await expect(row).toHaveAttribute(expansionStateAttribute, "kept_expanded_in_list");
+		await (await taskCardActionToolbar(row))
+			.getByRole("button", { name: "Collapse to compact row", exact: true })
+			.click();
+		await expect(row).toHaveAttribute(expansionStateAttribute, "compact_row");
+		expect(pageErrors).toEqual([]);
+	});
+}

@@ -22,6 +22,7 @@ import {
 } from "../core/api-validation";
 import { resolveCreationStartupSettings } from "../core/creation-startup-settings";
 import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
+import { isRetiredAutoReviewCompletion, RETIRED_AUTO_REVIEW_DONE_MESSAGE } from "../core/retired-auto-review";
 import { resolveSessionFacets } from "../core/session-activity";
 import { addTaskToColumn } from "../core/task-board-mutations";
 import { resolveTaskCreateBaseRef } from "../core/task-create-base-ref-resolution";
@@ -35,7 +36,7 @@ import {
 import type { KanbanActorResolutionLookups } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { recordFactObservedByActiveKanbanRuntimeWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
-import { createTaskWorkspaceGitStatusQueryCache } from "../server/task-workspace-git-status-query-cache";
+import { readTaskWorkspaceGitStatusesThroughSharedQueryCache } from "../server/task-workspace-git-status-query-cache";
 import { discardAntigravityForkPromptsForDeletedTasks } from "../state/antigravity-pending-fork-prompt";
 import {
 	collectTaskIdsRemovedFromBoard,
@@ -100,11 +101,8 @@ import {
 import { deleteAllTaskTurnCheckpointRefs } from "../workspace/turn-checkpoints";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router";
 import { applyKanbanCliTaskBoardMutation } from "./kanban-cli-task-board-mutation-api";
+import { protectNativeChatSnapshot } from "./native-chat-access";
 import { persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart } from "./web-ui-new-backlog-task-card-persistence-before-agent-session-start-api";
-
-const readTaskWorkspaceGitStatusesThroughSharedQueryCache = createTaskWorkspaceGitStatusQueryCache({
-	loadWorkspaceBoardById,
-});
 
 // 「写之前的 board」与随后的差集清理是一条**纯兜底**的旁路：它存在的意义是让 CLI / 未来的服务端写入
 // 路径也别留下孤儿草稿。所以这两步的任何失败都必须就地咽掉——一次草稿清理绝不该有能力让用户的看板
@@ -734,9 +732,15 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				ok: true,
 			};
 		},
-		saveState: async (workspaceScope, requestInput, kanbanRequestOriginActorEvidence) => {
+		saveState: async (workspaceScope, requestInput, kanbanRequestOriginActorEvidence, localBrowser = false) => {
 			// 发起方标注只进关系账本，不随 board 落盘。
 			const { boardMutationInitiatorAnnotationsForTaskMutationEventCapture, ...input } = requestInput;
+			if (
+				boardMutationInitiatorAnnotationsForTaskMutationEventCapture?.some((entry) =>
+					isRetiredAutoReviewCompletion(entry.boardMutationInitiator),
+				)
+			)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: RETIRED_AUTO_REVIEW_DONE_MESSAGE });
 			// 在 board 锁之外先解析行动者：带页面 nonce 的请求先解析为「来自页面、缺标注」，漏斗再按标注逐条细化；
 			// 带 CLI 声明头的整份 PUT 按声明解析（标注一律不采信）；两者都没有的是裸 tRPC 调用方。
 			const taskMutationIntentWithResolvedActor = {
@@ -749,7 +753,8 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 					boardMutationInitiatorAnnotationsForTaskMutationEventCapture ?? [],
 			};
 			try {
-				for (const summary of deps.listProjectRuntimeSessionSummaries(workspaceScope.workspaceId)) {
+				const live = deps.listProjectRuntimeSessionSummaries(workspaceScope.workspaceId);
+				for (const summary of live) {
 					input.sessions[summary.taskId] = summary;
 				}
 				// 浏览器删除一张卡片不走任何「删除 procedure」——它就是一次整份 board PUT，那张卡只是不在了。
@@ -774,6 +779,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 					workspaceScope.workspacePath,
 					{ ...taskMutationIntentWithResolvedActor, taskCreationRecordsByTaskId },
 					input,
+					(persisted, incoming) => protectNativeChatSnapshot(persisted, incoming, live, localBrowser),
 				);
 				if (response.ignoredLegacyColumnWrite) {
 					const { ignoredLegacyColumnWrite: _ignored, ...state } = response;

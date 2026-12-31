@@ -1,12 +1,16 @@
 // 把一条草稿消息交给所属实例，并按投递标识查询它的真实结果。只翻译现有接口的答复，不保存状态。
+
 import type { TaskMessageDraftKey } from "@runtime-contract";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
 	fetchTaskPromptDeliveryHistory,
 	fetchTaskPromptDeliveryQueue,
 	mutateTaskPromptDeliveryQueue,
 } from "@/runtime/queued-task-prompt-delivery-query";
 import {
+	describeAgentTurnFailureDeliveryHold,
 	describeQueuedTaskPromptDispatchBlockReason,
+	describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt,
 	isQueuedTaskPromptDeliveryPossiblyDelivered,
 } from "@/runtime/queued-task-prompt-delivery-status-wording";
 import { readTrpcErrorHttpStatus } from "@/runtime/task-message-draft-query";
@@ -17,6 +21,7 @@ import {
 	isQueuedTaskPromptDeliveryProjectionStoreOwnedByWorkspace,
 	observeQueuedTaskPromptDeliveryProjectionWrites,
 } from "@/stores/queued-task-prompt-delivery-projection-store";
+import type { VoiceSource } from "@/voice/source";
 
 // 唤醒被回收的会话要等 agent 进程起来，比普通请求慢得多。
 const SEND_REQUEST_TIMEOUT_MS = 90_000;
@@ -29,6 +34,7 @@ const MAXIMUM_HISTORY_PAGES = 5;
 const CLOCK_DIFFERENCE_ALLOWANCE_MS = 60 * 60_000;
 
 export interface TaskMessageDeliveryRequest {
+	voiceInput?: VoiceSource;
 	key: TaskMessageDraftKey;
 	deliveryRequestId: string;
 	text: string;
@@ -130,7 +136,10 @@ export function classifyTaskMessageDeliveryProjection(
 			return {
 				status: "in_progress",
 				description:
-					describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason) ?? "已排队，即将发出",
+					describeAgentTurnFailureDeliveryHold(projection.agentTurnFailureDeliveryHold) ??
+					describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason) ??
+					describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt(projection) ??
+					"已排队，即将发出",
 			};
 		default:
 			return { status: "in_progress", description: "已交给会话，等 agent 确认收到" };
@@ -153,8 +162,17 @@ async function sendImmediately(request: TaskMessageDeliveryRequest): Promise<Tas
 	try {
 		const response = await getRuntimeTrpcClient(key.workspaceId).runtime.sendTaskChatMessage.mutate(
 			{
-				taskId: key.conversationSessionId,
+				taskId: key.taskId,
 				targetTaskConversationSessionId: key.conversationSessionId,
+				...(request.voiceInput && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(key.workspaceId)
+					? {
+							deliveryOrigin: {
+								messageType: "human_message" as const,
+								sourceLabel: "语音",
+								voiceInput: request.voiceInput,
+							},
+						}
+					: {}),
 				text,
 				deliveryRequestId,
 			},
@@ -204,6 +222,7 @@ async function enqueueAfterAgentTurn(request: TaskMessageDeliveryRequest): Promi
 				kind: "enqueue_prompt_for_delivery_after_current_turn",
 				taskId: key.conversationSessionId,
 				queueEntryId: deliveryRequestId,
+				...(request.voiceInput ? { voiceInput: request.voiceInput } : {}),
 				text,
 				workspaceTaskId: key.taskId,
 			},

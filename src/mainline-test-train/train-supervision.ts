@@ -87,6 +87,7 @@ function expired(run: z.infer<typeof flight>, now: number) {
 	return now - run.heartbeat > 15 * minute || now - run.progress > budgets[run.phase] * minute;
 }
 
+export { expired as isTrainFlightStalled };
 function outage(state: State, now: number) {
 	if (
 		state.active.some((run) => !run.retired && expired(run, now)) ||

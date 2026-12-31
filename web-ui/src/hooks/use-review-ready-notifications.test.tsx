@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PageActive } from "@/hooks/use-page-activity";
 import { useReviewReadyNotifications } from "@/hooks/use-review-ready-notifications";
 import type { RuntimeStateStreamTaskReadyForReviewMessage } from "@/runtime/types";
 
@@ -259,6 +260,26 @@ describe("就绪通知跨项目投递（单标签页管全部项目）", () => {
 				Reflect.deleteProperty(navigator, "serviceWorker");
 			}
 		}
+	});
+
+	it("文档聚焦但用户正在看驾驶舱时当前项目仍提醒，回来后同一事件不重放", async () => {
+		vi.spyOn(document, "hasFocus").mockReturnValue(true);
+		vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+		const event = readyEvent("workspace-a", "book");
+		const render = (active: boolean, events: RuntimeStateStreamTaskReadyForReviewMessage[]) =>
+			act(async () =>
+				root.render(
+					<PageActive.Provider value={active}>
+						<NotificationHarness events={events} isDocumentVisible />
+					</PageActive.Provider>,
+				),
+			);
+		await render(true, []);
+		await render(false, [event]);
+		await render(true, [event]);
+		await render(false, [event]);
+		expect(deliveryMocks.claimDelivery).toHaveBeenCalledTimes(1);
+		expect(browserNotification).toHaveBeenCalledTimes(1);
 	});
 
 	it("标签页正前台看着 A 项目时，A 项目自己的任务完成仍按前台可见让位（不弹）", async () => {

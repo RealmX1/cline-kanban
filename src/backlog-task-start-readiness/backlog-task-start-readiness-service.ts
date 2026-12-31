@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { alignEpochMsFloorToAntigravitySecondPrecision } from "../agent-session-history/antigravity-native-transcript";
-import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
+import { isStructuredConversationSession } from "../core/agent-catalog";
 import type {
 	RuntimeAgentConversationPromptSubmissionAcceptance,
 	RuntimeBoardCard,
@@ -16,6 +16,7 @@ import {
 } from "../core/backlog-task-start-readiness-contract";
 import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { buildBacklogTaskReadinessSystemPrompt } from "../model-provider-access/auxiliary-ai-system-prompts";
 import {
 	readAuxiliaryAiPurposeConfiguration,
 	resolveAuxiliaryAiBinding,
@@ -137,7 +138,7 @@ async function readReadinessModelAvailability() {
 		return {
 			fingerprint: backlogTaskStartReadinessFingerprint([
 				route,
-				systemPrompt,
+				buildBacklogTaskReadinessSystemPrompt(systemPrompt),
 				providers,
 				recovery?.cooldownUntilEpochMs === 0 ? recovery.lastFailure?.occurredAtEpochMs : null,
 			]),
@@ -788,8 +789,7 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 	if (record.launchedWithoutInitialPrompt === true) {
 		if ((record.agentProcessLaunchConfirmedAtEpochMs ?? -Infinity) >= launchTimestamp) return true;
 		if (!sameGenerationSession || sameGenerationSession.startedAt == null) return false;
-		const transport = resolveRuntimeAgentSessionTransportFromSummary(sameGenerationSession);
-		if (transport !== "acp_stdio_subprocess") return true;
+		if (!isStructuredConversationSession(sameGenerationSession)) return true;
 		const nativeIdentity = sameGenerationSession.agentNativeConversationSessionIdentity;
 		return (
 			sameGenerationSession.pid !== null ||

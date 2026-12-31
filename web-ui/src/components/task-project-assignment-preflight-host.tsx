@@ -4,6 +4,7 @@ import { Dialog, DialogBody, DialogFooter, DialogHeader } from "@/components/ui/
 import {
 	getPendingTaskProjectAssignmentDecisions,
 	subscribeToTaskProjectAssignmentDecisions,
+	type TaskProjectAssignmentDecisionRequest,
 } from "@/state/task-project-assignment-preflight";
 
 export function TaskProjectAssignmentPreflightHost() {
@@ -12,9 +13,25 @@ export function TaskProjectAssignmentPreflightHost() {
 		getPendingTaskProjectAssignmentDecisions,
 		getPendingTaskProjectAssignmentDecisions,
 	)[0];
+	return <TaskProjectAssignmentDecisionDialog request={request} />;
+}
+export function TaskProjectAssignmentDecisionDialog({
+	request,
+	focusContainer,
+}: {
+	request: TaskProjectAssignmentDecisionRequest | null | undefined;
+	focusContainer?: boolean;
+}) {
 	return (
 		<Dialog
 			open={!!request}
+			onOpenAutoFocus={(event) => {
+				// 用 Enter 唤起旧窗时，不能把同一个按键交给首个“返回编辑”按钮。
+				if (focusContainer && event.target instanceof HTMLElement) {
+					event.preventDefault();
+					event.target.focus({ preventScroll: true });
+				}
+			}}
 			onOpenChange={(open) => {
 				if (!open) request?.resolve("cancel");
 			}}

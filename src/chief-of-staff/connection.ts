@@ -51,8 +51,10 @@ export class ConversationConnection {
 			signal?.addEventListener("abort", finish, { once: true });
 		});
 	}
-	async send(input: ConversationInput, session: string, check: () => Promise<boolean>) {
+	async send(input: ConversationInput, session: string, check: () => Promise<boolean>, openedFromInstanceId?: string) {
 		if (this.closed) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
+		if (input.voiceInput && !safeForPreview(input.voiceInput.original))
+			throw new TRPCError({ code: "BAD_REQUEST", message: "识别原文未通过内容检查，请清空语音草稿后手动输入。" });
 		if (!safeForPreview(input.text) || !safeForPreview(JSON.stringify(input.itemRef ?? input.conflictRef ?? null)))
 			throw new TRPCError({ code: "BAD_REQUEST", message: "这条消息不适合发往体验会话" });
 		// 已受理操作重查时，不要求来源至今仍然存在。正文、目标和撰写证据仍逐一比对。
@@ -65,7 +67,7 @@ export class ConversationConnection {
 		)
 			throw new TRPCError({ code: "CONFLICT", message: "引用已失效，请重新选择要讨论的版本" });
 		try {
-			await this.service.submit(input, session);
+			await this.service.submit(input, session, openedFromInstanceId);
 			return await this.snapshot(input.inputId);
 		} catch (error) {
 			if (error instanceof ConversationError) throw new TRPCError({ code: "CONFLICT", message: error.message });

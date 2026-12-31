@@ -49,6 +49,7 @@ export function RelatedTaskPreviewFullTaskCard({
 			broadcastEntry?.turnOwner,
 			broadcastEntry?.liveness,
 			broadcastEntry?.userTurnKind,
+			broadcastEntry?.interruption,
 			broadcastEntry?.taskConversationSessionActivityObservations,
 			completedCommandCount,
 		]),
@@ -185,6 +186,14 @@ export function RelatedTaskPreviewFullTaskCard({
 						})}
 						onClick={onOpen}
 						renderRole="task_card_copy_in_related_task_preview"
+						// 只读快照显式返回 null 才能确认所属运行时的 PTY 和 ACP 均未认领该主会话。
+						// 旧端字段缺失、重读时保留的旧快照或更新的运行中广播均不能给出这个结论。
+						relatedPreviewHasNoLiveSummary={
+							snapshot.taskSessionSummaryLiveInRuntimeProcessMemory === null &&
+							!load.isLoading &&
+							!load.error &&
+							broadcastEntry?.turnOwner !== "agent"
+						}
 						taskCardOwnedByOtherProjectWorkspaceId={workspaceId}
 						relatedTaskPreviewWorktreeGitMetadataSnapshot={
 							canReadGitMetadata && identityBoundGitSnapshot?.identityKey === identityKey

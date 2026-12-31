@@ -1,12 +1,12 @@
-import { DismissableLayer } from "@radix-ui/react-dismissable-layer";
-import { FocusScope } from "@radix-ui/react-focus-scope";
 import type { CockpitItem } from "@runtime-contract";
-import { ArrowLeft, ArrowUpRight, CheckCircle2, ChevronDown } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CockpitConversation, type ConversationReference } from "@/chief-of-staff/cockpit-conversation";
+import { ArrowUpRight, CheckCircle2, ChevronDown } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AgentWindow, type AgentWindowProps } from "@/chief-of-staff/agent-window";
+import type { ConversationReference } from "@/chief-of-staff/cockpit-conversation";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/components/ui/cn";
 import { CockpitActions } from "./actions";
+import { localHref } from "./evidence";
+import type { DetailItem } from "./inbox";
 import { accessLost, type OnChange, readCockpit } from "./request";
 
 type Subject = Omit<ConversationReference, "inputId">;
@@ -63,7 +63,7 @@ function hrefFor({ itemRef: r, conflictRef: c }: Subject) {
 }
 
 type View = {
-	selected: CockpitItem | null;
+	selected: DetailItem | null;
 	online: boolean;
 	generation: string;
 	openDetail: (href: string, inputId: string) => void;
@@ -271,102 +271,52 @@ export function ConversationCard({
 }
 
 export function ConversationDock({
-	wide,
 	part,
-	open,
-	close,
-	restoreInputId,
 	...view
-}: View & {
-	wide: boolean;
-	part: string | null;
-	open: boolean;
-	close: () => void;
-	restoreInputId: string | null;
-}) {
+}: View & Omit<AgentWindowProps, "subject" | "renderReference"> & { part: string | null }) {
 	const [expanded, setExpanded] = useState<string>();
-	const dismiss = useRef<HTMLButtonElement>(null);
-	const modal = open && !wide;
-	const [started, setStarted] = useState(wide);
-	useEffect(() => {
-		if (open || wide) setStarted(true);
-	}, [open, wide]);
-	useLayoutEffect(() => {
-		if (modal && !document.getElementById("cockpit-chat")?.contains(document.activeElement)) dismiss.current?.focus();
-	}, [modal, restoreInputId]);
+	const peer =
+		!view.trial.view && view.trial.status === "ready" && !view.hostProblem && view.host?.supportsConversation
+			? view.host
+			: undefined;
+	const sameOwner = view.selected?.owner === peer?.id;
 	return (
-		<FocusScope
-			asChild
-			trapped={modal}
-			loop={modal}
-			onMountAutoFocus={(e) => e.preventDefault()}
-			onUnmountAutoFocus={(e) => e.preventDefault()}
-		>
-			<DismissableLayer
-				role={wide ? "complementary" : "dialog"}
-				aria-label="助理对话"
-				aria-modal={modal || undefined}
-				id="cockpit-chat"
-				onEscapeKeyDown={(e) => {
-					if (
-						modal &&
-						!e.isComposing &&
-						e.keyCode !== 229 &&
-						!e.defaultPrevented &&
-						document.activeElement === document.body
-					) {
-						e.preventDefault();
-						close();
-					}
-				}}
-				onKeyDown={(e) => {
-					if (
-						modal &&
-						e.key === "Escape" &&
-						!e.defaultPrevented &&
-						!e.nativeEvent.isComposing &&
-						e.keyCode !== 229
-					) {
-						e.preventDefault();
-						close();
-					}
-				}}
-				className={cn(
-					"min-h-0 min-w-0 flex-col bg-surface-1",
-					wide ? "flex w-[32%] max-w-[28rem] shrink-0" : modal ? "fixed inset-0 z-40 flex h-dvh" : "hidden",
-				)}
-			>
-				{modal && (
-					<div className="flex shrink-0 border-b border-border px-2">
-						<Button
-							ref={dismiss}
-							variant="ghost"
-							className="min-h-11"
-							onClick={close}
-							icon={<ArrowLeft size={16} />}
-						>
-							返回驾驶舱
-						</Button>
-					</div>
-				)}
-				<div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-					{(started || wide || open) && (
-						<CockpitConversation
-							subject={view.online ? subjectOf(view.selected, part) : null}
-							restoreInputId={restoreInputId}
-							renderReference={(reference) => (
-								<ConversationCard
-									key={JSON.stringify(reference)}
-									{...view}
-									reference={reference}
-									expanded={expanded === reference.inputId}
-									expand={(value) => setExpanded(value ? reference.inputId : undefined)}
-								/>
-							)}
-						/>
-					)}
-				</div>
-			</DismissableLayer>
-		</FocusScope>
+		<AgentWindow
+			key={peer?.id ?? "local"}
+			wide={view.wide}
+			area={view.area}
+			onClearanceChange={view.onClearanceChange}
+			host={view.host}
+			hostProblem={view.hostProblem}
+			open={view.open}
+			trigger={view.trigger}
+			close={view.close}
+			show={view.show}
+			trial={view.trial}
+			peer={peer}
+			foreignItem={!!peer && !!view.selected && !sameOwner}
+			subject={view.online && sameOwner ? subjectOf(view.selected, part) : null}
+			restoreInputId={view.restoreInputId}
+			renderReference={(reference) =>
+				peer ? (
+					<button
+						type="button"
+						className="py-2 text-sm text-status-blue underline"
+						onClick={() => view.openDetail(localHref(hrefFor(reference), peer.id), reference.inputId)}
+					>
+						查看 {peer.label} 的引用{reference.conflictRef ? "矛盾" : "事项"}
+					</button>
+				) : (
+					<ConversationCard
+						key={JSON.stringify(reference)}
+						{...view}
+						selected={sameOwner ? view.selected : null}
+						reference={reference}
+						expanded={expanded === reference.inputId}
+						expand={(value) => setExpanded(value ? reference.inputId : undefined)}
+					/>
+				)
+			}
+		/>
 	);
 }

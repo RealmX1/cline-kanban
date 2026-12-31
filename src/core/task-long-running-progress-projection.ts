@@ -1,3 +1,4 @@
+import { usesStructuredConversationService } from "./agent-catalog";
 import { resolveAgentCurrentWorkPhaseGoalForDisplay } from "./agent-current-work-phase-goal";
 import { resolveAgentWorkProgressEntriesForDisplay } from "./agent-work-progress";
 import type { RuntimeTaskSessionSummary } from "./api-contract";
@@ -493,7 +494,7 @@ export function resolveNativePlanSnapshotForDisplay(
 	const invalidatedAt = summary?.agentCurrentWorkPhaseGoalInvalidatedAt ?? -1;
 
 	const currentAgentSupportsNativePlan =
-		sessionTransport === "acp_stdio_subprocess" || agentId === "claude" || agentId === "codex";
+		usesStructuredConversationService(sessionTransport) || agentId === "claude" || agentId === "codex";
 
 	const snapshot =
 		options && "overrideSnapshot" in options
@@ -515,17 +516,18 @@ export function resolveNativePlanSnapshotForDisplay(
 		};
 	}
 
+	const structuredPlanLabel = sessionTransport === "codex_app_server_subprocess" ? "Codex 原生计划" : "ACP 原生计划";
 	const protocolLabel =
 		snapshot?.source === "acp_structured_plan"
-			? "ACP 原生计划"
+			? structuredPlanLabel
 			: snapshot?.source === "claude_native_task_list"
 				? "Claude 任务列表"
 				: snapshot?.source === "claude_todo_write_tool"
 					? "Claude TodoWrite"
 					: snapshot?.source === "codex_rollout_update_plan"
 						? "Codex update_plan"
-						: sessionTransport === "acp_stdio_subprocess"
-							? "ACP 原生计划"
+						: usesStructuredConversationService(sessionTransport)
+							? structuredPlanLabel
 							: agentId === "claude"
 								? "Claude 任务/Todo"
 								: "Codex 计划协议";
@@ -572,7 +574,7 @@ export function resolveNativePlanSnapshotForDisplay(
 		protocolLabel,
 		unsupportedReason:
 			options?.codexRolloutUnavailableReason ??
-			(agentId === "codex" && sessionTransport !== "acp_stdio_subprocess"
+			(agentId === "codex" && !usesStructuredConversationService(sessionTransport)
 				? "当前 Codex 会话在已读取窗口内未见 update_plan 记录（PTY 通道仅在调用该工具并落盘 rollout 时可见）。"
 				: null),
 		isHistorical: false,

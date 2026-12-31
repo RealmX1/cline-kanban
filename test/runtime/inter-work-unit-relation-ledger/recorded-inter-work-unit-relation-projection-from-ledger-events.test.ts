@@ -365,6 +365,9 @@ describe("recorded inter-work-unit relation projection", () => {
 		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, { changedTaskCardFieldName: "prompt" });
 		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, { changedTaskCardFieldName: "title" });
 		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, { changedTaskCardFieldName: "baseRef" });
+		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, {
+			changedTaskCardFieldName: "initialSessionTransport",
+		});
 		// 置顶不在白名单：只进日志。
 		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, {
 			changedTaskCardFieldName: "pinnedToTaskPinboardAt",
@@ -405,8 +408,8 @@ describe("recorded inter-work-unit relation projection", () => {
 				relationKind: "interaction_execution_configuration_changed_by",
 				subject: "c0001",
 				anchor: "p0001",
-				occurrenceCountByTaskMutationEventKind: { task_card_field_value_changed: 1 },
-				attributes: { changedExecutionConfigurationFieldNames: ["baseRef"] },
+				occurrenceCountByTaskMutationEventKind: { task_card_field_value_changed: 2 },
+				attributes: { changedExecutionConfigurationFieldNames: ["baseRef", "initialSessionTransport"] },
 				primary: false,
 			},
 			{

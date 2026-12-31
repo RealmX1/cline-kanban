@@ -5,6 +5,11 @@ import {
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
 	type PeerKanbanInstanceReachabilityFailureReasonCode,
 } from "../core/peer-kanban-instance-access-contract";
+import {
+	encodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue,
+	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
+} from "../core/peer-kanban-instance-forwarded-request-origin-actor";
+import { PEER_COCKPIT_BROWSER_HEADER } from "../core/peer-kanban-instance-ingress-procedure-classification";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 import { notePeerKanbanInstanceAccessTokenRejected } from "./peer-kanban-instance-access-token-rejection-observation";
 import {
@@ -45,7 +50,7 @@ export function buildPeerKanbanInstanceIngressAuthorizationHeaderValue(accessTok
 
 export function createPeerKanbanInstanceIngressTrpcClient(
 	endpoint: PeerKanbanInstanceIngressEndpoint,
-	options: { workspaceId?: string | null; requestTimeoutMs?: number } = {},
+	options: { workspaceId?: string | null; requestTimeoutMs?: number; cockpitBrowserSession?: string } = {},
 ): TRPCClient<RuntimeAppRouter> {
 	const requestTimeoutMs = options.requestTimeoutMs ?? PEER_KANBAN_INSTANCE_INGRESS_DEFAULT_REQUEST_TIMEOUT_MS;
 	const ingressFetch = createPeerKanbanInstanceIngressFetch({
@@ -60,6 +65,16 @@ export function createPeerKanbanInstanceIngressTrpcClient(
 					[PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME]: String(
 						PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 					),
+					...(options.cockpitBrowserSession
+						? {
+								[PEER_COCKPIT_BROWSER_HEADER]: options.cockpitBrowserSession,
+								[KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME]:
+									encodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue({
+										kanbanActorKind:
+											"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+									}) ?? "",
+							}
+						: {}),
 					...(options.workspaceId ? { "x-kanban-workspace-id": options.workspaceId } : {}),
 				}),
 				fetch: async (url, init) => {

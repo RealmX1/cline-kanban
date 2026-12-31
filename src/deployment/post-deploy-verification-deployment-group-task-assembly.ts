@@ -18,33 +18,16 @@ import type { TaskDeploymentAttributionComputation } from "./task-deployment-att
 //  - authored 验证定义按 item id 合并：已有的项刷新定义字段（label / guidance / script / cleanup，支持 reconcile 重注册），
 //    旧勾选与运行结果仍能证明新定义时保留 checked / run，否则清回未核对（见 doesAuthoredRedefinitionInvalidatePriorCheckEvidence）；
 //    新注册的项追加；
-//  - 通用「在已部署 build 上手工验证」只在任务没有任何具体验证项时作兜底：一旦有 authored 项，未勾的兜底项就去掉。
+//  - 空清单保留为空，合并时只移除旧版本自动添加且尚未勾选的占位项。
 //  - record 无锁组装的延续副本，在建组的 state 锁内按旧副本的当前状态重新落定（见 reconcileCarriedForwardDeploymentGroupTaskAgainstPreviousCopyWithinStateLock）。
 
-// 无具体验证项时 seed 的通用手工验证项 id（稳定值，勾选状态跨 reconcile / 跨部署保留）。
-// 历史数据里它的 source 是 "commit"（不是真的由提交生成）：不改 source 枚举（旧 binary 回滚时会把未知枚举判成损坏），
-// 改为按这个 id 识别，允许移除。
+// 历史占位项按固定 id 与来源识别，用户填写的同名项原样保留。
 export const GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_ID = "manual-smoke-test-on-deployed-build";
-const GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_LABEL = "在已部署 build 上手工验证";
 
 export function isGenericManualSmokeTestOnDeployedBuildChecklistItem(
-	item: Pick<RuntimePostDeployVerificationChecklistItem, "id">,
+	item: Pick<RuntimePostDeployVerificationChecklistItem, "id" | "source">,
 ): boolean {
-	return item.id === GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_ID;
-}
-
-function buildGenericManualSmokeTestOnDeployedBuildChecklistItem(): RuntimePostDeployVerificationChecklistItem {
-	return {
-		id: GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_ID,
-		label: GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_LABEL,
-		checked: false,
-		source: "commit",
-		kind: "guided_manual",
-		guidance: null,
-		script: null,
-		run: null,
-		cleanup: null,
-	};
+	return item.source === "commit" && item.id === GENERIC_MANUAL_SMOKE_TEST_ON_DEPLOYED_BUILD_CHECKLIST_ITEM_ID;
 }
 
 /** 2026-10-11 起任务条目新增字段的默认值（旧数据解析出的也是这些值）。测试夹具与各构造点共用。 */
@@ -105,7 +88,7 @@ function doesAuthoredRedefinitionInvalidatePriorCheckEvidence(
 /**
  * 把 authored 项合并进 checklist（就地修改）：同 id 刷新定义字段；旧勾选与运行结果仍能证明新定义时保留，
  * 否则清回未核对（checked=false、run=null），保住「自动项 checked ⇔ 最近一次运行 passed」与「勾选对应当前断言」；新 id 追加。
- * 有 authored 项后去掉未勾的通用兜底项；checklist 为空时补回兜底项。返回新追加的 authored 项数。
+ * 清除未勾的历史占位项，即使没有新定义也不补项。返回新追加的 authored 项数。
  */
 export function mergeAuthoredChecklistItemsAndReconcileGenericManualSmokeTestItem(
 	checklist: RuntimePostDeployVerificationChecklistItem[],
@@ -132,17 +115,9 @@ export function mergeAuthoredChecklistItemsAndReconcileGenericManualSmokeTestIte
 		checklist.push(structuredClone(authoredItem));
 		appendedAuthoredItemCount += 1;
 	}
-	const hasAuthoredItem = checklist.some((item) => item.id.startsWith(AUTHORED_VERIFICATION_ITEM_ID_PREFIX));
-	if (hasAuthoredItem) {
-		const genericSmokeItemIndex = checklist.findIndex(
-			(item) => isGenericManualSmokeTestOnDeployedBuildChecklistItem(item) && !item.checked,
-		);
-		if (genericSmokeItemIndex >= 0) {
-			checklist.splice(genericSmokeItemIndex, 1);
-		}
-	}
-	if (checklist.length === 0) {
-		checklist.push(buildGenericManualSmokeTestOnDeployedBuildChecklistItem());
+	for (let index = checklist.length - 1; index >= 0; index--) {
+		const item = checklist[index];
+		if (!item.checked && isGenericManualSmokeTestOnDeployedBuildChecklistItem(item)) checklist.splice(index, 1);
 	}
 	return appendedAuthoredItemCount;
 }

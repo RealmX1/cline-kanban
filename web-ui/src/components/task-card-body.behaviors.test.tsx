@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { act, useState } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { notifyError } from "@/components/app-toaster";
@@ -33,7 +33,8 @@ vi.mock("@/components/app-toaster", () => ({ notifyError: vi.fn(), showAppToast:
 
 vi.mock("@/stores/workspace-metadata-store", () => ({
 	useTaskWorkspaceSnapshotValue: () => mockWorkspaceSnapshot,
-	useTaskWorkspaceInfoValue: () => mockTaskWorkspaceInfo,
+	useTaskWorkspaceInfoValue: (taskId: string | null, baseRef?: string) =>
+		!taskId || (baseRef && mockTaskWorkspaceInfo?.baseRef !== baseRef) ? null : mockTaskWorkspaceInfo,
 }));
 
 vi.mock("@/utils/task-prompt", async () => {
@@ -51,8 +52,6 @@ function createCard(overrides?: Partial<BoardCard>): BoardCard {
 		title: "Review API changes",
 		prompt: "Review API changes",
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit" as const,
 		baseRef: "main",
 		createdAt: 1,
 		updatedAt: 1,
@@ -88,29 +87,6 @@ function setControlledTextareaValue(textarea: HTMLTextAreaElement, value: string
 	const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
 	setter?.call(textarea, value);
 	textarea.dispatchEvent(new Event("input", { bubbles: true }));
-}
-
-function Harness(): React.ReactElement {
-	const [card, setCard] = useState(
-		createCard({
-			autoReviewEnabled: true,
-			autoReviewMode: "pr",
-		}),
-	);
-
-	return (
-		<TaskCardBody
-			renderRole={CARD_ROLE}
-			card={card}
-			columnId="backlog"
-			onCancelAutomaticAction={() => {
-				setCard((currentCard) => ({
-					...currentCard,
-					autoReviewEnabled: false,
-				}));
-			}}
-		/>
-	);
 }
 
 // agent 角标改为纯图标 + accessible name（aria-label）+ hover tooltip：完整「agent · 模型」
@@ -172,25 +148,21 @@ describe("TaskCardBody 卡体行为", () => {
 		}
 	});
 
-	it("shows a mode-specific cancel button and hides it after canceling auto review", async () => {
+	it("旧卡不展示取消自动操作按钮", async () => {
 		await act(async () => {
-			root.render(<Harness />);
+			root.render(
+				<TaskCardBody
+					renderRole={CARD_ROLE}
+					card={{ ...createCard(), ...{ autoReviewEnabled: true, autoReviewMode: "pr" } }}
+					columnId="backlog"
+				/>,
+			);
 		});
 
 		const cancelButton = Array.from(container.querySelectorAll("button")).find(
 			(button) => button.textContent?.trim() === "Cancel Auto-PR",
 		);
-		expect(cancelButton).toBeDefined();
-
-		await act(async () => {
-			cancelButton?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-			cancelButton?.click();
-		});
-
-		const nextCancelButton = Array.from(container.querySelectorAll("button")).find((button) =>
-			button.textContent?.includes("Cancel Auto-"),
-		);
-		expect(nextCancelButton).toBeUndefined();
+		expect(cancelButton).toBeUndefined();
 	});
 
 	it("offers an in-place retry only when an In Progress task has no session", async () => {
@@ -1391,6 +1363,84 @@ describe("TaskCardBody 卡体行为", () => {
 			);
 		});
 		expect(container.querySelector("[data-task-directory]")).toBeNull();
+	});
+
+	it.each([
+		"focused_task_card_copy_in_cross_project_task_switcher",
+		"focused_task_card_copy_in_mobile_detail_header",
+	] as const)("聚焦时旧推流不覆盖较新的轮询分支关系，后续真实减少仍显示：%s", async (role) => {
+		const snapshot = (behind: number, observedAt: number): ReviewTaskWorkspaceSnapshot => ({
+			taskId: "task-1",
+			path: "/isolated/worktrees/task-1",
+			branch: null,
+			isDetached: true,
+			headCommit: "1234567890abcdef",
+			baseCommit: "fedcba0987654321",
+			declaredBaseRef: "main",
+			effectiveBaseRef: "main",
+			commitsAheadOfBaseRef: 0,
+			commitsBehindBaseRef: behind,
+			workspaceGitStatusObservationSource: "live_worktree",
+			workspaceGitStatusObservedAt: observedAt,
+			changedFiles: 2,
+			additions: 5,
+			deletions: 1,
+		});
+		const renderCard = async (renderRole: TaskCardBodyRenderRole, baseRef = "main") => {
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<TaskCardBody
+							taskCardWorkspaceIdForCrossProjectGitMetadataPolling="project-a"
+							card={createCard({ baseRef })}
+							columnId="review"
+							renderRole={renderRole}
+						/>
+					</TooltipProvider>,
+				),
+			);
+			return container.querySelector("[data-task-card-base-branch-relation-group] [title]")?.getAttribute("title");
+		};
+
+		mockPolledWorkspaceSnapshot = snapshot(7, 2000);
+		expect(await renderCard("expanded_card_copy_in_cross_project_task_switcher_row")).toContain(
+			"7 commits behind main",
+		);
+		mockWorkspaceSnapshot = { ...snapshot(2, 1000), changedFiles: 4 };
+		expect(await renderCard(role)).toContain("7 commits behind main");
+		expect(container.querySelector("[data-task-directory]")?.textContent).toContain("4 files");
+		const failedProbe: ReviewTaskWorkspaceSnapshot = {
+			...snapshot(2, 1000),
+			workspaceGitStatusObservationSource: "unavailable",
+			workspaceGitStatusObservedAt: null,
+			commitsAheadOfBaseRef: null,
+			commitsBehindBaseRef: null,
+			changedFiles: null,
+			additions: null,
+			deletions: null,
+		};
+		mockWorkspaceSnapshot = failedProbe;
+		expect(await renderCard(role)).toContain("7 commits behind main");
+		expect(container.querySelector("[data-task-directory]")?.textContent).toContain("2 files");
+		mockWorkspaceSnapshot = snapshot(7, 2000);
+		expect(await renderCard(role)).toContain("7 commits behind main");
+		mockWorkspaceSnapshot = snapshot(1, 3000);
+		expect(await renderCard(role)).toContain("1 commit behind main");
+		mockTaskWorkspaceInfo = {
+			taskId: "task-1",
+			path: mockWorkspaceSnapshot.path,
+			baseRef: "main",
+			exists: false,
+			branch: null,
+			isDetached: false,
+			headCommit: null,
+		};
+		mockPolledWorkspaceSnapshot = snapshot(8, 4000);
+		expect(await renderCard(role)).toContain("1 commit behind main");
+		mockWorkspaceSnapshot = failedProbe;
+		expect(await renderCard(role, "release")).toBeUndefined();
+		mockWorkspaceSnapshot = undefined;
+		expect(await renderCard(role, "release")).toBeUndefined();
 	});
 
 	it("目录行展示与 base 分支的双向分歧，且不再展示 HEAD 短 SHA", async () => {

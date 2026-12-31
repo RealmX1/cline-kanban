@@ -4,12 +4,14 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	describeAgentTurnFailureDeliveryHold,
 	describeInFlightDeliveryCancelResult,
 	describeQueuedTaskPromptDeliveryLateConfirmation,
 	describeQueuedTaskPromptDeliveryMatchedHumanDelivery,
 	describeQueuedTaskPromptDeliveryStatusChip,
 	describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation,
 	describeQueuedTaskPromptDispatchBlockReason,
+	describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt,
 	isQueuedTaskPromptDeliveryInFlight,
 	summarizeQueuedTaskPromptDeliveryCountIndicator,
 } from "@/runtime/queued-task-prompt-delivery-status-wording";
@@ -69,6 +71,33 @@ describe("queued-task-prompt-delivery-status-wording", () => {
 			expect(describeQueuedTaskPromptDispatchBlockReason(reason), reason).toBeTruthy();
 		}
 		expect(describeQueuedTaskPromptDispatchBlockReason(null)).toBeNull();
+	});
+
+	it("本轮已投递过、又没有别的阻塞时才说在等下一轮，并提醒先取消再另发", () => {
+		const waiting = { waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true } as const;
+		const wording = describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt({
+			...waiting,
+			dispatchBlockReason: null,
+		});
+		expect(wording).toContain("再完成一轮后按顺序继续发送");
+		expect(wording).toContain("先取消这条");
+		expect(
+			describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt({
+				...waiting,
+				dispatchBlockReason: "agent_still_generating",
+			}),
+		).toBeNull();
+		expect(describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt({ dispatchBlockReason: null })).toBeNull();
+	});
+
+	it("触限与登录、账单错误各说明为什么扣着、怎样才会发", () => {
+		const limited = describeAgentTurnFailureDeliveryHold({ failureType: "rate_limit" });
+		expect(limited).toContain("用量限额");
+		expect(limited).toContain("恢复后自动发送，最多扣 5.5 小时");
+		expect(describeAgentTurnFailureDeliveryHold({ failureType: "authentication_failed" })).toContain(
+			"登录或账单错误",
+		);
+		expect(describeAgentTurnFailureDeliveryHold(undefined)).toBeNull();
 	});
 
 	it("每种状态均有文案，并区分发送与等待提交确认", () => {

@@ -93,7 +93,11 @@ describe.skipIf(process.platform === "win32")("运行时绑定 CLI 入口", () =
 					executableStorageDirectoryPath: join(directoryPath, "executables"),
 				}),
 			],
-			{ cwd: runtimeDirectoryPath, env: { HOME: directoryPath, PATH: "/usr/bin:/bin" }, encoding: "utf8" },
+			{
+				cwd: runtimeDirectoryPath,
+				env: { HOME: directoryPath, PATH: "/usr/bin:/bin", NODE_OPTIONS: process.env.NODE_OPTIONS },
+				encoding: "utf8",
+			},
 		);
 		expect(binding.status, binding.stderr).toBe(0);
 		const result = spawnSync(binding.stdout, ["业务 ' $", ""], {

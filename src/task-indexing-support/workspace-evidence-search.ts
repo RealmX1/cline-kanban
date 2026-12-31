@@ -13,7 +13,7 @@ import {
 	isNeverStartedPlaceholderTaskSessionSummary,
 	resolveSessionFacets,
 } from "../core/session-activity";
-import type { EvidenceQuery, WorkspaceEvidence } from "../core/task-evidence-search-contract";
+import { type EvidenceQuery, matchesTaskFilter, type WorkspaceEvidence } from "../core/task-evidence-search-contract";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { listWorkspaceIndexEntries, readRegisteredWorkspaceBoardAndSessionsReadOnly } from "../state/workspace-state";
@@ -35,11 +35,22 @@ interface VerifiedSource {
 	conditionalTurn: boolean | null;
 }
 interface WorkspaceCache {
+	key: string;
 	index: TaskEvidenceIndex;
 	sources: Map<string, VerifiedSource>;
 	serialize: ReturnType<typeof pLimit>;
 	idle?: NodeJS.Timeout;
 	requests: number;
+	idleUntil: number;
+	keepUntil: number;
+	deferred: Set<string>;
+}
+const INDEX_PENDING = "索引尚未完成，重试可继续";
+const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
+const MAX_RETAINED_PROJECTS = 2;
+export interface EvidenceSearchContext {
+	readDecisions: ReturnType<typeof createDecisionReader>;
+	retain: boolean;
 }
 async function signature(files: string[], started = Number.POSITIVE_INFINITY) {
 	const revisions = await Promise.all(
@@ -97,7 +108,7 @@ async function refreshSession(
 	signal?.throwIfAborted();
 	if (page.availability === "unavailable") return page.unavailabilityReason ?? "source_unavailable";
 	if (cached && previous && page.deltaMode === "unchanged" && page.availability === "available")
-		return cached.complete;
+		return { complete: cached.complete, reused: true };
 	// 增量可能补答上一页的问题或改变末答分类，按会话重投影。reset_required 已带最新首页。
 	if (page.deltaMode === "incremental_append") page = await read(null);
 	const revision = page.snapshotHeadCursor;
@@ -116,7 +127,7 @@ async function refreshSession(
 			bounded = true;
 			break;
 		}
-		if (Date.now() >= deadline) return "索引尚未完成，重试可继续";
+		if (Date.now() >= deadline) return INDEX_PENDING;
 		page = await read(page.nextCursor);
 	}
 	const messages = pages.reverse().flat();
@@ -137,7 +148,7 @@ async function refreshSession(
 			: null;
 		sources.set(owner, { files: paths, signature: verified, complete: !bounded, conditionalTurn });
 	}
-	return complete && !bounded;
+	return { complete: complete && !bounded, reused: false };
 }
 
 async function searchWorkspace(
@@ -159,13 +170,16 @@ async function searchWorkspace(
 	if (kind === "uninitialized") {
 		for (const key of index.revisions.keys()) index.remove(key);
 		sources.clear();
+		cache.deferred.clear();
 		return { hits: [], cards: 0, sessions: 0, indexed: 0, gaps: [] };
 	}
 	const project = (await listWorkspaceIndexEntries()).find((p) => p.workspaceId === workspaceId);
 	if (!board || !project) throw new Error("项目看板不可读");
 	const scope = { workspaceId, workspacePath: project.repoPath };
 	for (const s of live(workspaceId)) if (s.startedAt !== null || !sessions[s.taskId]) sessions[s.taskId] = s;
-	const cards = board.columns.flatMap((column) => column.cards).filter((c) => !isTaskCardMovedOutToPeerInstance(c));
+	const allCards = board.columns.flatMap((column) => column.cards).filter((c) => !isTaskCardMovedOutToPeerInstance(c));
+	const cards = allCards.filter((card) => matchesTaskFilter(card.id, query.taskFilter));
+	const current = new Set<string>();
 	const jobs: SessionJob[] = [];
 	const allowed = new Set<string>();
 	const gaps = new Set<string>();
@@ -187,37 +201,47 @@ async function searchWorkspace(
 		owned.push(summary);
 		byCard.set(id, owned);
 	}
-	for (const card of cards) {
+	for (const card of allCards) {
 		signal?.throwIfAborted();
-		titles.set(card.id, safeSlice(safeText(card.title ?? ""), 0, 120));
 		const owned = byCard.get(card.id) ?? [];
-		const texts = [card.id, card.title, card.taskDescription, card.prompt].filter((t): t is string => Boolean(t));
-		const progress = owned.flatMap((s) => resolveAgentWorkProgressEntriesForDisplay(s));
 		const key = JSON.stringify([card.id, card.createdAt]);
-		const hash = createHash("sha256")
-			.update(JSON.stringify([texts, progress, card.updatedAt]))
-			.digest("hex");
-		if (index.revisions.get(key) !== hash) {
-			// 标题、正文与进展可能分别携带主题和读数，拆成独立段落之前联合检查。
-			const fields = [
-				...texts.map((text) => ({ kind: "overview" as const, messageId: null, timestamp: card.updatedAt, text })),
-				...progress.map((entry) => ({
-					kind: "overview" as const,
-					messageId: entry.progressEntryId,
-					timestamp: entry.updatedAt,
-					text: entry.progressText,
-				})),
-			];
-			const safe = retainSafeFields(fields.map((field) => field.text));
-			index.replace(
-				key,
-				card,
-				null,
-				fields.filter((_, i) => Boolean(safe[i])),
-				hash,
-			);
+		// 全量清理已删除或换代的来源，但只读所选卡的会话，其他缓存不参与本次检索。
+		current.add(key);
+		const selected = matchesTaskFilter(card.id, query.taskFilter);
+		if (selected) {
+			titles.set(card.id, safeSlice(safeText(card.title ?? ""), 0, 120));
+			const texts = [card.id, card.title, card.taskDescription, card.prompt].filter((t): t is string => Boolean(t));
+			const progress = owned.flatMap((s) => resolveAgentWorkProgressEntriesForDisplay(s));
+			const hash = createHash("sha256")
+				.update(JSON.stringify([texts, progress, card.updatedAt]))
+				.digest("hex");
+			if (index.revisions.get(key) !== hash) {
+				// 标题、正文与进展可能分别携带主题和读数，拆成独立段落之前联合检查。
+				const fields = [
+					...texts.map((text) => ({
+						kind: "overview" as const,
+						messageId: null,
+						timestamp: card.updatedAt,
+						text,
+					})),
+					...progress.map((entry) => ({
+						kind: "overview" as const,
+						messageId: entry.progressEntryId,
+						timestamp: entry.updatedAt,
+						text: entry.progressText,
+					})),
+				];
+				const safe = retainSafeFields(fields.map((field) => field.text));
+				index.replace(
+					key,
+					card,
+					null,
+					fields.filter((_, i) => Boolean(safe[i])),
+					hash,
+				);
+			}
+			allowed.add(key);
 		}
-		allowed.add(key);
 		for (const summary of owned) {
 			const owner = createHash("sha256")
 				.update(
@@ -233,6 +257,8 @@ async function searchWorkspace(
 					]),
 				)
 				.digest("hex");
+			current.add(owner);
+			if (!selected) continue;
 			const facets = resolveSessionFacets(summary);
 			jobs.push({
 				owner,
@@ -242,7 +268,6 @@ async function searchWorkspace(
 			});
 		}
 	}
-	const current = new Set([...allowed, ...jobs.map((j) => j.owner)]);
 	for (const key of index.revisions.keys())
 		if (!current.has(key)) {
 			index.remove(key);
@@ -261,21 +286,39 @@ async function searchWorkspace(
 			});
 		}),
 	);
-	jobs.sort(
+	let reusedSessions = allowed.size - cards.length;
+	let pendingSessions = 0;
+	for (const owner of cache.deferred) if (!current.has(owner) || allowed.has(owner)) cache.deferred.delete(owner);
+	const deferredOrder = new Map(Array.from(cache.deferred, (owner, i) => [owner, i + 1]));
+	const remaining = jobs.filter((job) => !allowed.has(job.owner));
+	remaining.sort(
 		(a, b) =>
-			Number(sources.has(b.owner)) - Number(sources.has(a.owner)) || b.summary.updatedAt - a.summary.updatedAt,
+			(deferredOrder.get(a.owner) ?? 0) - (deferredOrder.get(b.owner) ?? 0) ||
+			Number(sources.has(b.owner)) - Number(sources.has(a.owner)) ||
+			b.summary.updatedAt - a.summary.updatedAt,
 	);
-	for (const job of jobs) {
+	for (const [i, job] of remaining.entries()) {
 		signal?.throwIfAborted();
-		if (allowed.has(job.owner)) continue;
 		if (isClosed() || Date.now() >= deadline) {
-			gaps.add("索引尚未完成，重试可继续");
+			gaps.add(INDEX_PENDING);
+			pendingSessions = remaining.length - i;
 			break;
 		}
 		try {
 			const result = await refreshSession(cache, scope, job, sessions, query.includeToolOutput, deadline, signal);
+			cache.deferred.delete(job.owner);
+			if (result === INDEX_PENDING) {
+				// 不保存半读原文。超时的来源移到队尾，多个慢会话也不会轮流抢占队首。
+				cache.deferred.add(job.owner);
+				pendingSessions = remaining.length - i;
+				gaps.add(INDEX_PENDING);
+				break;
+			}
 			if (typeof result === "string") report(result);
-			else include(job.owner, result);
+			else {
+				include(job.owner, result.complete);
+				if (result.reused) reusedSessions++;
+			}
 		} catch {
 			signal?.throwIfAborted();
 			report("会话读取失败");
@@ -288,30 +331,76 @@ async function searchWorkspace(
 		cards: cards.length,
 		sessions: jobs.length,
 		indexed,
+		reusedSessions,
+		pendingSessions,
 		gaps: [...gaps],
 		notices: jobs.some((j) => j.summary.agentId === "codex") ? ["Codex 转录可能缺少计划与工具审批记录"] : undefined,
 		hits: index.find(query, allowed).map((hit) => ({ ...hit, title: titles.get(hit.taskId) ?? "" })),
 	};
-	return await mergeWorkspaceDecisions(workspaceId, cards, sessions, query, result, deadline, readDecisions);
+	if (!cards.length) return result;
+	return await mergeWorkspaceDecisions(workspaceId, allCards, sessions, query, result, deadline, readDecisions);
 }
 
 export function createWorkspaceEvidenceSearch(live: (workspaceId: string) => RuntimeTaskSessionSummary[]) {
-	// 每个项目/工具模式单独串行，SQLite 匿名临时库随运行时关闭。多项目轮查不会互相驱逐。
+	// 默认索引 15 分钟、含工具输出 5 分钟。额外保留少数近期单项目查询，批量查询不占用额外名额。
 	const caches = new Map<string, WorkspaceCache>();
+	const retained = new Map<WorkspaceCache, number>();
 	let closed = false;
+	function scheduleExpiry(cache: WorkspaceCache) {
+		if (closed || cache.requests) return;
+		clearTimeout(cache.idle);
+		cache.idle = setTimeout(
+			() => {
+				if (cache.requests || closed || caches.get(cache.key) !== cache) return;
+				retained.delete(cache);
+				caches.delete(cache.key);
+				cache.index.close();
+			},
+			Math.max(0, Math.max(cache.idleUntil, cache.keepUntil) - Date.now()),
+		);
+		cache.idle.unref();
+	}
+
+	function adjustRetention(cache: WorkspaceCache) {
+		if (!cache.keepUntil) return;
+		let bytes = Number.POSITIVE_INFINITY;
+		try {
+			bytes = cache.index.sizeBytes;
+		} catch {
+			// 读取空间统计失败时只使用普通空闲期。
+		}
+		if (bytes > MAX_RETAINED_BYTES || !Number.isFinite(bytes) || cache.keepUntil <= Date.now()) {
+			retained.delete(cache);
+			cache.keepUntil = 0;
+			return;
+		}
+		retained.set(cache, bytes);
+		let total = [...retained.values()].reduce((sum, value) => sum + value, 0);
+		for (const [other, size] of retained) {
+			if (retained.size <= MAX_RETAINED_PROJECTS && total <= MAX_RETAINED_BYTES) break;
+			retained.delete(other);
+			other.keepUntil = 0;
+			total -= size;
+			scheduleExpiry(other);
+		}
+	}
 	const search = (
 		workspaceId: string,
 		query: EvidenceQuery,
 		deadline = Date.now() + 45_000,
 		signal?: AbortSignal,
-		readDecisions?: ReturnType<typeof createDecisionReader>,
+		context?: EvidenceSearchContext,
 	): Promise<WorkspaceEvidence> => {
 		if (closed) return Promise.reject(new Error("会话证据检索已关闭"));
 		const key = JSON.stringify([workspaceId, query.includeToolOutput]);
 		const cache: WorkspaceCache = caches.get(key) ?? {
+			key,
+			idleUntil: 0,
+			keepUntil: 0,
 			requests: 0,
 			index: new TaskEvidenceIndex(true),
 			sources: new Map<string, VerifiedSource>(),
+			deferred: new Set<string>(),
 			serialize: pLimit(1),
 		};
 		caches.set(key, cache);
@@ -320,7 +409,7 @@ export function createWorkspaceEvidenceSearch(live: (workspaceId: string) => Run
 		return cache
 			.serialize(async () => {
 				if (closed) throw new Error("会话证据检索已关闭");
-				return await searchWorkspace(
+				const result = await searchWorkspace(
 					cache,
 					live,
 					workspaceId,
@@ -328,27 +417,33 @@ export function createWorkspaceEvidenceSearch(live: (workspaceId: string) => Run
 					Math.min(deadline, Date.now() + 45_000),
 					() => closed,
 					signal,
-					readDecisions,
+					context?.readDecisions,
 				);
+				if (
+					context?.retain &&
+					!query.includeToolOutput &&
+					!query.taskFilter &&
+					result.indexed > 0 &&
+					!closed &&
+					!signal?.aborted
+				) {
+					retained.delete(cache);
+					cache.keepUntil = Date.now() + 2 * 60 * 60_000;
+				}
+				return result;
 			})
 			.finally(() => {
 				cache.requests--;
 				if (closed || cache.requests) return;
-				// 只回收空闲连接，避免工作区轮查时相互驱逐。
-				cache.idle = setTimeout(
-					() => {
-						if (cache.requests || closed || caches.get(key) !== cache) return;
-						caches.delete(key);
-						cache.index.close();
-					},
-					query.includeToolOutput ? 5 * 60_000 : 15 * 60_000,
-				);
-				cache.idle.unref();
+				cache.idleUntil = Date.now() + (query.includeToolOutput ? 5 : 15) * 60_000;
+				adjustRetention(cache);
+				scheduleExpiry(cache);
 			});
 	};
 	let closing: Promise<void> | undefined;
 	search.close = () => {
 		closed = true;
+		retained.clear();
 		for (const cache of caches.values()) clearTimeout(cache.idle);
 		closing ??= Promise.all([...caches.values()].map((cache) => cache.serialize(() => cache.index.close()))).then(
 			() => caches.clear(),

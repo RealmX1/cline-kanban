@@ -3,6 +3,7 @@ import {
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
 } from "@runtime-agent-conversation-activity-observation";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveSessionFacets } from "@runtime-session-activity";
 import {
 	AlertCircle,
@@ -25,6 +26,7 @@ import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getAgentVisual } from "@/components/agent-visual";
 import { ConversationSessionNameEditor } from "@/components/conversation-session-name-editor";
+import { ExternalSessionsPanel } from "@/components/external-sessions";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { TruncatedIdentifierChipWithCopyOnClick } from "@/components/shared/truncated-identifier-chip-with-copy-on-click";
 import { describeSingleTaskConversationSessionTimeMetadata } from "@/components/task-conversation-session-activity-description";
@@ -34,6 +36,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
 import { buildProjectTaskDeepLinkUrl } from "@/hooks/app-utils";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { useSharedCoarseClockTimestampMs } from "@/hooks/use-shared-coarse-clock";
 import type { RuntimeAgentDefinition, RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import {
@@ -231,7 +234,8 @@ function getSessionStatusLabel(summary: RuntimeTaskSessionSummary): string {
 		return facets.liveness === "retrying" ? "Retrying" : "Answering";
 	}
 	if (facets.turnOwner === "user") {
-		return facets.liveness === "failed" ? "Failed" : "Ready";
+		if (facets.liveness === "failed") return "Failed";
+		return facets.userTurnKind === "error" ? "Error" : "Ready";
 	}
 	return "Idle";
 }
@@ -251,7 +255,7 @@ function SessionStatusBadge({ summary }: { summary: RuntimeTaskSessionSummary })
 				className="shrink-0 animate-spin text-status-orange motion-reduce:animate-none"
 				aria-hidden="true"
 			/>
-		) : label === "Failed" ? (
+		) : label === "Failed" || label === "Error" ? (
 			<AlertCircle size={10} className="shrink-0 text-status-red" aria-hidden="true" />
 		) : label === "Ready" ? (
 			<CheckCircle2 size={10} className="shrink-0 text-status-green" aria-hidden="true" />
@@ -378,6 +382,7 @@ export function TaskConversationSessionsPanel({
 			return nextReadReceipts;
 		});
 	}, []);
+	const pageActive = usePageActive();
 	const mainSessionTurnNumber = getMainSessionTurnNumber(mainSessionSummary);
 	const sideConversationSessions = useMemo(
 		() =>
@@ -388,12 +393,13 @@ export function TaskConversationSessionsPanel({
 	);
 
 	useEffect(() => {
+		if (!pageActive) return;
 		const selectedSummary = taskSessions[selectedTaskConversationSessionId];
 		if (!selectedSummary) {
 			return;
 		}
 		markSessionUserHandoffAsRead(selectedSummary);
-	}, [selectedTaskConversationSessionId, taskSessions, markSessionUserHandoffAsRead]);
+	}, [pageActive, selectedTaskConversationSessionId, taskSessions, markSessionUserHandoffAsRead]);
 
 	useEffect(() => {
 		const synchronizeReadReceiptsAcrossTabs = (event: StorageEvent) => {
@@ -442,6 +448,15 @@ export function TaskConversationSessionsPanel({
 				{headerEndActions}
 			</div>
 			<div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+				{workspaceId && taskCard && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId) && (
+					<ExternalSessionsPanel
+						readOnly={isTaskAgentExecutionDisabled}
+						key={displayedTaskIdentity}
+						workspaceId={workspaceId}
+						taskId={taskCard.id}
+						incarnation={taskCard.createdAt}
+					/>
+				)}
 				{workspaceId && taskCard?.independentTaskCreationProvenance && (
 					<a
 						className="mb-2 block break-words px-2 text-xs text-accent underline"

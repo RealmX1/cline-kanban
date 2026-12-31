@@ -55,6 +55,7 @@ function createControllerDouble(
 		dismissSettledQueuedPromptDelivery: vi.fn(async () => {}),
 		retrySettledFailedQueuedPromptDelivery: vi.fn(async () => {}),
 		reconfirmQueuedPromptDeliveriesAfterRuntimeRestart: vi.fn(async () => true),
+		releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure: vi.fn(async () => {}),
 		fetchFullText: vi.fn(() => new Promise<string | null>(() => {})),
 		fetchDebugReference: vi.fn(async (entry) => ({ text: `调试引用 ${entry.queueEntryId}`, notice: null })),
 	};
@@ -715,6 +716,37 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 			buttonsWithLabel(container, "保留")[0]?.click();
 		});
 		expect(controller.reconfirmQueuedPromptDeliveriesAfterRuntimeRestart).toHaveBeenCalledWith(["q1"]);
+	});
+
+	it("触限期间扣着的条目都说明原因；「现在发送」只在队首，因为后面的条目越不过它", () => {
+		const held = {
+			dispatchBlockReason: "agent_still_generating" as const,
+			agentTurnFailureDeliveryHold: { failureType: "rate_limit" },
+		};
+		const controller = createControllerDouble([projection("q1", held), projection("q2", held)]);
+		render(controller);
+		expect(container.textContent?.match(/agent 触发用量限额/gu)).toHaveLength(2);
+		const releaseButtons = buttonsWithLabel(container, "现在发送");
+		expect(releaseButtons).toHaveLength(1);
+		expect(controller.releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure).not.toHaveBeenCalled();
+		act(() => {
+			releaseButtons[0]?.click();
+		});
+		expect(controller.releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure).toHaveBeenCalledWith("q1");
+	});
+
+	it("会话没有阻塞但本轮已投递过一条时，说明在等下一轮和着急怎么办", () => {
+		render(
+			createControllerDouble([
+				projection("q1", {
+					dispatchBlockReason: null,
+					waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true,
+				}),
+			]),
+		);
+		expect(container.textContent).toContain("等 agent 再完成一轮后按顺序继续发送");
+		// 不先取消就另发一遍，同一内容会送达两次。
+		expect(container.textContent).toContain("先取消这条再直接发给 agent");
 	});
 
 	it("终态条目归到 Recent，失败的给 Requeue 并显示失败说明", () => {

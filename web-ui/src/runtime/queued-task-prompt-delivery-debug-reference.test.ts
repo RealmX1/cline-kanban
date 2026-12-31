@@ -97,6 +97,27 @@ describe("Prompt Queue 调试引用", () => {
 		expect(reference.text).not.toContain("~/.cline");
 	});
 
+	it("等下一轮的说明以最新快照为准，读不到快照才用界面上那份", () => {
+		const waiting = {
+			...projection,
+			dispatchBlockReason: null,
+			waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true,
+		} as const;
+		const response = makeResponse();
+		const build = (shown: typeof projection, latest: typeof projection | null) =>
+			buildQueuedTaskPromptDeliveryDebugReference({
+				...baseInput,
+				projection: shown,
+				queueReadResponse: latest
+					? { ...response, projectedEntriesByTaskId: { [projection.taskId]: [latest] } }
+					: null,
+			}).text;
+		const field = "waitsForNextAgentTurnAfterEarlierDeliveryAttempt";
+		expect(build(projection, waiting)).toContain(field);
+		expect(build(waiting, projection)).not.toContain(field);
+		expect(build(waiting, null)).toContain(field);
+	});
+
 	it("程序化条目复制可用的 dispatch 和 ledger key，账本所属任务不与目标会话混淆", () => {
 		const entry = makeEntry({
 			dispatchIdempotencyKey: "dispatch-key-for-current-attempt",

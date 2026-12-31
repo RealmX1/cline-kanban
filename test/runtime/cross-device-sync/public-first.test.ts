@@ -971,6 +971,42 @@ describe("Remote-first v1", () => {
 			preexistingOnBase: false,
 		});
 	}, 30000);
+	it("两条检查路径允许测试运行时生成占位值，仍一起报告测试源码中的存量高危和新增凭据", async () => {
+		const { a } = await setup();
+		const file = "test/mock-auth.test.ts";
+		const generated = 'const fixture = "x".repeat(24);\nconst header = "Bearer " + fixture;\n';
+		const hard = `sk-${"x".repeat(24)}`;
+		const existing = `const mockKey = "${hard}";\n`;
+		const base = commit(a, file, existing);
+		const stage = (content: string) => {
+			writeFileSync(join(a.repositoryPath, file), content);
+			a.runGit(["add", file]);
+		};
+		stage(generated);
+		await expect(inspectStagedPublication(a.repositoryPath, { base })).resolves.toMatchObject({ checkedFiles: 1 });
+		const safe = commit(a, file, generated);
+		await expect(inspectPublication(a.repositoryPath, base, safe)).resolves.toEqual([safe]);
+
+		const placeholder = "simulatedCredentialValue";
+		const unsafe = `${existing}${generated}const fakeHeader = "Bearer ${placeholder}";\n`;
+		const assertBlocked = async (check: Promise<unknown>, field: string) => {
+			const error = await check.catch((cause: unknown) => cause);
+			if (!(error instanceof PublicationCheckError)) throw new Error("测试文件中的凭据未拦截");
+			expect(error.diagnostics).toMatchObject([
+				{ field, path: file, line: 1, ruleId: "private_key_or_token_prefix", preexistingOnBase: true },
+				{ field, path: file, line: 4, ruleId: "credential_assignment_or_bearer", preexistingOnBase: false },
+			]);
+			expect(error.message).toContain("基线已有");
+			expect(error.message).toContain("测试运行时");
+			const output = error.message + JSON.stringify(error.diagnostics);
+			expect(output).not.toContain(hard);
+			expect(output).not.toContain(placeholder);
+		};
+		stage(unsafe);
+		await assertBlocked(inspectStagedPublication(a.repositoryPath, { base }), "staged_blob");
+		const candidate = commit(a, file, unsafe);
+		await assertBlocked(inspectPublication(a.repositoryPath, base, candidate), "blob");
+	}, 30000);
 	// 各种写法的完整清单在 publication-content-reuse.test.ts，这里只核对两条真实检查路径。
 	it.each([
 		["字符串续行", "const password", ' = "demo\\\n', '";', "credential_assignment_or_bearer"],

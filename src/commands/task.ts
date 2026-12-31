@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createTRPCProxyClient, httpBatchLink, splitLink, type TRPCClient } from "@trpc/client";
-import type { Command } from "commander";
+import { type Command, InvalidArgumentError, Option } from "commander";
 import packageJson from "../../package.json" with { type: "json" };
 import { loadRuntimeConfig } from "../config/runtime-config";
 import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
@@ -33,6 +33,7 @@ import {
 	runtimeTaskAgentPermissionModeSchema,
 	runtimeTaskWorktreeModeSchema,
 	taskAskFileSchema,
+	taskAskRequestSchema,
 } from "../core/api-contract";
 import {
 	mergeAbortSignals,
@@ -142,6 +143,7 @@ import {
 	resolveTaskCreateEffectiveSettings,
 	type TaskCreateRequestedSettings,
 } from "./task-create-effective-settings-resolution";
+import { createDeploymentLookup, type DeploymentOptions } from "./task-deployment";
 import {
 	addTaskEstimatedCostCliOptions,
 	type ResolvedTaskEstimatedCostCliRequest,
@@ -212,14 +214,15 @@ function parseListColumn(value: string | undefined): ListTaskColumn | undefined 
 	throw new Error(`Invalid column "${value}". Expected one of: ${LIST_TASK_COLUMNS.join(", ")}, done.`);
 }
 
-function parseAutoReviewMode(value: string | undefined): "commit" | "pr" | undefined {
-	if (value === undefined) {
-		return undefined;
-	}
-	if (value === "commit" || value === "pr") {
-		return value;
-	}
-	throw new Error(`Invalid auto review mode "${value}". Expected: commit, pr.`);
+function retiredGitAutomationOption(flags: string) {
+	return new Option(flags)
+		.hideHelp()
+		.preset("true")
+		.argParser(() => {
+			throw new InvalidArgumentError(
+				"Auto Review 已退役。若上次跨实例建卡结果未确认，请先到所属实例核对，直接删参重试可能重复建卡。新请求请移除此参数。",
+			);
+		});
 }
 
 const VALID_WORKTREE_MODES = runtimeTaskWorktreeModeSchema.options;
@@ -530,6 +533,8 @@ function formatTaskRecord(
 	);
 }
 
+const reviewNotice = "复核摘要与建议仅供核验，不能作为用户原话、授权或限制的依据。";
+
 // 写动词迁到 runtime procedure 之后，CLI 手里没有整份 state，只有 runtime 回传的卡片、列与盘上会话摘要。
 function formatTaskRecordWithSessionSummary(
 	task: RuntimeBoardCard,
@@ -548,6 +553,7 @@ function formatTaskRecordWithSessionSummary(
 		backlogTaskStartReadinessConditionsText: task.backlogTaskStartReadinessConditionsText,
 		backlogTaskCreationRepositoryBaseline: task.backlogTaskCreationRepositoryBaseline,
 		backlogTaskStartReadinessReview: task.backlogTaskStartReadinessReview,
+		...(task.backlogTaskStartReadinessReview ? { reviewNotice } : {}),
 		externalWorkflowRunBinding: task.externalWorkflowRunBinding,
 		prompt: task.prompt,
 		column: columnId,
@@ -560,8 +566,6 @@ function formatTaskRecordWithSessionSummary(
 		baseRef: task.baseRef,
 		startInPlanMode: task.startInPlanMode,
 		taskAgentPermissionMode: task.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE,
-		autoReviewEnabled: task.autoReviewEnabled === true,
-		autoReviewMode: task.autoReviewMode ?? "commit",
 		taskCommentEntries: task.taskCommentEntries ?? [],
 		...(task.agentId ? { agentId: task.agentId } : {}),
 		...(task.clineSettings ? { clineSettings: task.clineSettings } : {}),
@@ -678,11 +682,19 @@ function findTasksInColumn(
 	}));
 }
 
+const lookupDeployment = createDeploymentLookup((input, signal) =>
+	createRuntimeTrpcClient(null, { retryWhileKanbanRuntimeRestarts: false }).support.taskDeployment.mutate(input, {
+		signal,
+	}),
+);
+
 async function listTasks(input: {
 	cwd: string;
 	projectPath?: string;
 	column?: ListTaskColumn;
 	closureOutcome?: TaskClosureOutcome;
+	includeDeployment?: boolean;
+	targetInstance?: string;
 	includeMovedOut?: boolean;
 	summary?: boolean;
 	verbose?: boolean;
@@ -776,6 +788,18 @@ async function listTasks(input: {
 			}
 		}
 	}
+	const ref = (task: RuntimeBoardCard) => ({
+		workspaceId: workspace.workspaceId,
+		taskId: task.id,
+		createdAt: task.createdAt,
+	});
+	const deployment =
+		input.includeDeployment || input.targetInstance !== undefined
+			? await lookupDeployment(
+					selectedTasks.map(({ task }) => ref(task)),
+					{ targetInstance: input.targetInstance, list: true, offline: Boolean(lastReadBoardFallback) },
+				)
+			: null;
 	const tasks = selectedTasks.map(({ task, columnId }) => ({
 		...formatTaskRecord(
 			state,
@@ -784,6 +808,7 @@ async function listTasks(input: {
 			taskWorkspaceGitStatusesResponse.taskWorkspaceGitStatuses[task.id] ?? null,
 			ownedBackgroundWorkWaitingByTaskId.get(task.id) ?? false,
 		),
+		...(deployment ? { deployment: deployment(ref(task)) } : {}),
 		...(estimatedCostByTaskId
 			? { estimatedCost: estimatedCostByTaskId.get(`${task.id}\0${task.createdAt}`) ?? null }
 			: {}),
@@ -817,6 +842,7 @@ async function getTask(input: {
 	cwd: string;
 	taskId: string;
 	projectPath?: string;
+	deployment?: DeploymentOptions;
 	estimatedCostRequest?: ResolvedTaskEstimatedCostCliRequest;
 }): Promise<JsonRecord> {
 	const explicitProjectPath = input.projectPath?.trim() || undefined;
@@ -829,6 +855,7 @@ async function getTask(input: {
 			undefined,
 			false,
 			input.estimatedCostRequest,
+			input.deployment,
 		);
 		if (!taskOnOwningInstance) throw new Error(`Task "${input.taskId}" was not found in ${target.repoPath}`);
 		return taskOnOwningInstance;
@@ -850,6 +877,7 @@ async function getTask(input: {
 			undefined,
 			false,
 			input.estimatedCostRequest,
+			input.deployment,
 		);
 		if (taskInWorkspace) {
 			return taskInWorkspace;
@@ -885,6 +913,7 @@ async function getTask(input: {
 		(candidate) => candidate.permanentlyRemovedFromBoardAt === null,
 	);
 	if (liveCandidates.length === 0) {
+		if (input.deployment?.detail) throw new Error("任务已永久删除，无法查询当前部署覆盖。");
 		// 墓碑：卡已永久删除，id 仍能解析出它是什么、在哪、何时删的。
 		return {
 			ok: true,
@@ -918,6 +947,7 @@ async function getTask(input: {
 			undefined,
 			false,
 			input.estimatedCostRequest,
+			input.deployment,
 		);
 	} catch (error) {
 		throw new Error(describeCrossProjectReadFailure(toErrorMessage(error)));
@@ -938,6 +968,7 @@ async function getTaskFromRuntimeWorkspace(
 	currentTaskConversationSessionId?: string,
 	includeSourceRequest = false,
 	estimatedCostRequest?: ResolvedTaskEstimatedCostCliRequest,
+	deploymentOptions?: DeploymentOptions,
 ): Promise<JsonRecord | null> {
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
 	const { state, lastReadBoardFallback } = await readWorkspaceStateForTaskReadCommand(workspace);
@@ -965,6 +996,9 @@ async function getTaskFromRuntimeWorkspace(
 		);
 	}
 
+	const ref = { workspaceId: workspace.workspaceId, taskId, createdAt: found.task.createdAt };
+	const deploymentRead = lookupDeployment([ref], { ...deploymentOptions, offline: Boolean(lastReadBoardFallback) });
+	if (deploymentOptions?.detail) return { ok: true, ...ref, deployment: (await deploymentRead)(ref) };
 	// worktree 路径与 HEAD 状态由运行时给出而非本地拼接：调用方通常正是为了「进到那个目录去」才来查的，
 	// 顺带还能知道 worktree 是否仍然存在。取不到时不让整条命令失败——任务本身的信息仍然有用。
 	const taskWorkspaceInfo = lastReadBoardFallback
@@ -1065,7 +1099,10 @@ async function getTaskFromRuntimeWorkspace(
 		workspacePath: workspace.repoPath,
 		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget ?? null),
 		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
-		task: formatTaskRecord(state, found.task, found.columnId, null, hasOwnedBackgroundWorkWaiting),
+		task: {
+			...formatTaskRecord(state, found.task, found.columnId, null, hasOwnedBackgroundWorkWaiting),
+			deployment: (await deploymentRead)(ref),
+		},
 		taskWorkspace: taskWorkspaceInfo,
 		initialPromptStructure: readTaskInitialPromptStructure(found.task.prompt),
 		...(found.task.independentTaskCreationProvenance
@@ -1100,8 +1137,6 @@ interface TaskCreateCommandInput {
 	baseRef?: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: "commit" | "pr";
 	agentId?: RuntimeAgentId;
 	taskAgentSessionInitialization?: RuntimeTaskAgentSessionInitialization;
 	parentSessionId?: string;
@@ -1144,8 +1179,6 @@ async function createTaskOnPeerInstance(
 		baseRef: input.baseRef,
 		startInPlanMode: input.startInPlanMode,
 		taskAgentPermissionMode: input.taskAgentPermissionMode,
-		autoReviewEnabled: input.autoReviewEnabled,
-		autoReviewMode: input.autoReviewMode,
 		agentId: input.agentId,
 		worktreeMode: input.worktreeMode,
 		modelId: input.modelId,
@@ -1239,6 +1272,14 @@ async function createTaskOnPeerInstance(
 		};
 	}
 	const created = response.createdBacklogTaskCard ?? null;
+	// 旧属主仍返回退役的默认值。只过滤展示字段，保留属主签发的原指纹。
+	const settings = response.resolvedSettings;
+	const resolvedSettings =
+		settings && typeof settings === "object" && !Array.isArray(settings)
+			? Object.fromEntries(
+					Object.entries(settings).filter(([key]) => key !== "autoReviewEnabled" && key !== "autoReviewMode"),
+				)
+			: settings;
 	return {
 		ok: true,
 		// 这个键此前已建过卡时，本次没有新建：taskCreated 如实为 false，返回的是当时那张卡。
@@ -1247,7 +1288,7 @@ async function createTaskOnPeerInstance(
 		idempotencyKey,
 		idempotencyKeyDerivedByCli: explicitIdempotencyKey === null,
 		...describePeerInstanceTargetForOutput(peerInstanceTarget),
-		...(response.resolvedSettings === undefined ? {} : { resolvedSettings: response.resolvedSettings }),
+		...(resolvedSettings === undefined ? {} : { resolvedSettings }),
 		...(response.resolvedSettingsFingerprint
 			? { resolvedSettingsFingerprint: response.resolvedSettingsFingerprint }
 			: {}),
@@ -1281,8 +1322,6 @@ function toTaskCreateRequestedSettings(input: TaskCreateCommandInput): TaskCreat
 		baseRef: input.baseRef,
 		startInPlanMode: input.startInPlanMode,
 		taskAgentPermissionMode: input.taskAgentPermissionMode,
-		autoReviewEnabled: input.autoReviewEnabled,
-		autoReviewMode: input.autoReviewMode,
 		agentId: input.agentId,
 		taskAgentSessionInitialization: input.taskAgentSessionInitialization,
 		parentSessionId: input.parentSessionId,
@@ -1450,8 +1489,6 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 							modelId: effectiveSettings.resolvedSettings.modelId.value,
 						}
 					: undefined,
-			autoReviewEnabled: input.autoReviewEnabled,
-			autoReviewMode: input.autoReviewMode,
 			agentId: input.agentId,
 			taskAgentSessionInitialization: input.taskAgentSessionInitialization,
 			baseRef: resolvedBaseRef,
@@ -1481,8 +1518,6 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 			baseRef: created.baseRef,
 			startInPlanMode: created.startInPlanMode,
 			taskAgentPermissionMode: created.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE,
-			autoReviewEnabled: created.autoReviewEnabled === true,
-			autoReviewMode: created.autoReviewMode ?? "commit",
 			...(created.agentId ? { agentId: created.agentId } : {}),
 			...(created.taskAgentSessionInitialization
 				? { taskAgentSessionInitialization: created.taskAgentSessionInitialization }
@@ -1505,8 +1540,6 @@ async function updateTaskCommand(input: {
 	baseRef?: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: "commit" | "pr";
 	agentId?: RuntimeAgentId | null;
 	taskAgentSessionInitializationId?: string | null;
 	taskAgentSessionInitializationMode?: RuntimeTaskAgentSessionInitializationReuseMode;
@@ -1522,8 +1555,6 @@ async function updateTaskCommand(input: {
 		input.baseRef === undefined &&
 		input.startInPlanMode === undefined &&
 		input.taskAgentPermissionMode === undefined &&
-		input.autoReviewEnabled === undefined &&
-		input.autoReviewMode === undefined &&
 		input.agentId === undefined &&
 		input.taskAgentSessionInitializationId === undefined &&
 		input.taskAgentSessionInitializationMode === undefined &&
@@ -1576,8 +1607,6 @@ async function updateTaskCommand(input: {
 				baseRef: input.baseRef,
 				startInPlanMode: input.startInPlanMode,
 				taskAgentPermissionMode: input.taskAgentPermissionMode,
-				autoReviewEnabled: input.autoReviewEnabled,
-				autoReviewMode: input.autoReviewMode,
 				agentId: input.agentId,
 				taskAgentSessionInitializationId: input.taskAgentSessionInitializationId,
 				taskAgentSessionInitializationMode: input.taskAgentSessionInitializationMode,
@@ -1658,6 +1687,7 @@ async function startTask(input: {
 			started: false,
 			startRequested: true,
 			reason: "backlog_task_start_readiness_review_pending",
+			reviewNotice,
 			message,
 			...(nextAction ? { next_action: nextAction } : {}),
 			task: formatTaskRecordWithSessionSummary(
@@ -2365,8 +2395,8 @@ interface TaskMessageCommandResult extends JsonRecord {
 	agent_idle_gate_passed_at?: string | null;
 	required_native_independent_user_turn_session_id?: string;
 	required_native_independent_user_turn_session_incarnation_id?: string;
-	// ↓ 仅「可能已送达」的失败才有：调用方据此不换新 key 重发，按原 key 复查。
-	submission_may_have_started?: true;
+	// 已知未过空闲门的失败显式返回 false，可能已送达的失败返回 true。
+	submission_may_have_started?: boolean;
 	next_action?: string;
 	late_delivery_confirmation?: TaskMessageInjectionRecord["late_delivery_confirmation"];
 }
@@ -2409,6 +2439,23 @@ export function describeTaskMessageSessionWakeFailureNextAction(input: {
 
 function hashPrompt(prompt: string): string {
 	return createHash("sha256").update(prompt, "utf8").digest("hex");
+}
+
+function describeFailedTaskMessageSubmission(record: TaskMessageInjectionRecord) {
+	if (isTaskMessageInjectionRecordPossiblyDelivered(record))
+		return { submission_may_have_started: true, next_action: describeTaskMessagePossiblyDeliveredNextAction(record) };
+	if (
+		record.terminal_delivery_status === "delivery_failed" &&
+		record.agent_idle_wait_deadline_at &&
+		(record.submission_may_have_started === false ||
+			record.terminal_delivery_failure_reason === "agent_idle_gated_delivery_queue_capacity_exhausted" ||
+			record.terminal_delivery_failure_reason === "agent_never_became_idle_before_queued_delivery_deadline")
+	)
+		return {
+			submission_may_have_started: false,
+			next_action: "没有写入会话。确认目标仍可接收且消息仍有效后，可以换新 key 重发。",
+		};
+	return {};
 }
 
 export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
@@ -2455,12 +2502,7 @@ export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): 
 					agent_idle_gate_passed_at: record.agent_idle_gate_passed_at ?? null,
 				}
 			: {}),
-		...(!nativeAcceptance && isTaskMessageInjectionRecordPossiblyDelivered(record)
-			? {
-					submission_may_have_started: true as const,
-					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
-				}
-			: {}),
+		...(nativeAcceptance ? {} : describeFailedTaskMessageSubmission(record)),
 		...(record.late_delivery_confirmation ? { late_delivery_confirmation: record.late_delivery_confirmation } : {}),
 	};
 }
@@ -3056,7 +3098,7 @@ interface TaskMessageCancelCommandResult extends JsonRecord {
 	native_acceptance?: TaskMessageCommandResult["native_acceptance"];
 	terminal_delivery_status: TaskMessageTerminalDeliveryStatus;
 	terminal_delivery_failure_reason?: TaskMessageTerminalDeliveryFailureReason;
-	submission_may_have_started?: true;
+	submission_may_have_started?: boolean;
 	next_action?: string;
 }
 
@@ -3172,12 +3214,7 @@ export function buildTaskMessageCancelResult(input: {
 		...(record.terminal_delivery_failure_reason
 			? { terminal_delivery_failure_reason: record.terminal_delivery_failure_reason }
 			: {}),
-		...(!nativeAcceptance && isTaskMessageInjectionRecordPossiblyDelivered(record)
-			? {
-					submission_may_have_started: true as const,
-					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
-				}
-			: {}),
+		...(nativeAcceptance ? {} : describeFailedTaskMessageSubmission(record)),
 	};
 }
 
@@ -3209,13 +3246,14 @@ function parseOptionalBooleanOption(value: unknown, flagName: string): boolean |
 	throw new Error(`Invalid boolean value for ${flagName}: "${value}". Use true or false.`);
 }
 
-async function runTaskCommand(handler: () => Promise<JsonRecord>): Promise<void> {
+async function runTaskCommand(handler: () => Promise<JsonRecord>, compactOutput = false): Promise<void> {
+	const output = compactOutput ? (value: JsonRecord) => process.stdout.write(`${safeStringify(value)}\n`) : printJson;
 	try {
 		const result = await handler();
-		printJson(result);
+		output(result);
 		if (result.ok === false) process.exitCode = 1;
 	} catch (error) {
-		printJson({
+		output({
 			ok: false,
 			error: `Task command failed at ${getKanbanRuntimeOrigin()}: ${toErrorMessage(error)}`,
 		});
@@ -3245,6 +3283,8 @@ export function registerTaskCommand(program: Command): void {
 				subcommandNames.unshift(command.name());
 			}
 			try {
+				const target = actionCommand.opts<{ targetInstance?: string }>().targetInstance;
+				if (target !== undefined && !target.trim()) throw new Error("--target-instance 不能为空");
 				await activatePeerInstanceTaskTargetFromCommandOptions({
 					options: task.opts<{ instance?: string; project?: string; expectTaskIncarnation?: string }>(),
 					taskSubcommandPath: subcommandNames.join(" "),
@@ -3268,6 +3308,7 @@ export function registerTaskCommand(program: Command): void {
 			: resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd()));
 	task
 		.command("lookup")
+		.option("--target-instance <name|id>", "核对指定机器的部署覆盖，默认本机。")
 		.description(
 			"一次性查卡，不保留会话。默认调用常规模型，已启用热索引时优先加 --hot。原文用 conversation-session inspect-history 下探。",
 		)
@@ -3275,74 +3316,116 @@ export function registerTaskCommand(program: Command): void {
 		.option("--status", "只检查本机运行时是否启用热索引，无需登记项目，不调用模型。")
 		.option("--hot", "试用本机热索引单轮分身，未连接时回退常规查卡并说明。")
 		.option("--project-path <path>", "已登记的上下文项目路径，默认取当前任务或所在项目。")
-		.action((question: string | undefined, options: { status?: boolean; hot?: boolean; projectPath?: string }) =>
-			runTaskCommand(async () => {
-				if (!options.status && !question?.trim()) return { ok: false, error: "需要非空的查卡问题。" };
-				if (options.status && (options.hot || question !== undefined))
-					return { ok: false, error: "请单独使用 --status 检查热索引。" };
-				let contextWorkspaceId: string | null = null;
-				if (!options.status) {
-					try {
-						contextWorkspaceId = (
-							await resolveRuntimeWorkspace(
-								options.projectPath ?? process.env.KANBAN_PROJECT_PATH,
-								process.cwd(),
-							)
-						).workspaceId;
-					} catch {
-						return { ok: false, error: "项目未登记或无法定位，请用 --project-path 指定已登记项目。" };
+		.action(
+			(
+				question: string | undefined,
+				options: { targetInstance?: string; status?: boolean; hot?: boolean; projectPath?: string },
+			) =>
+				runTaskCommand(async () => {
+					if (!options.status && !question?.trim()) return { ok: false, error: "需要非空的查卡问题。" };
+					if (options.status && (options.targetInstance !== undefined || options.hot || question !== undefined))
+						return { ok: false, error: "请单独使用 --status 检查热索引。" };
+					let contextWorkspaceId: string | null = null;
+					if (!options.status) {
+						try {
+							contextWorkspaceId = (
+								await resolveRuntimeWorkspace(
+									options.projectPath ?? process.env.KANBAN_PROJECT_PATH,
+									process.cwd(),
+								)
+							).workspaceId;
+						} catch {
+							return { ok: false, error: "项目未登记或无法定位，请用 --project-path 指定已登记项目。" };
+						}
 					}
-				}
-				try {
-					const client = createRuntimeTrpcClient(contextWorkspaceId, { retryWhileKanbanRuntimeRestarts: false });
-					if (contextWorkspaceId === null)
-						return { ok: true, hotIndexEnabled: (await client.support.taskLookupStatus.query()).hotIndexEnabled };
-					const timeoutMs = Math.floor(
-						Math.min(
-							210000,
-							resolveCliHardTimeoutMs() - process.uptime() * 1000 - 3000,
-							resolveCliTrpcTimeoutMs() - 1000,
-						),
-					);
-					if (timeoutMs < 1) return { ok: false, error: "查卡请求超时。" };
-					const response = taskLookupOnceOutputSchema.parse(
-						await client.support.lookupTaskOnce.mutate({
-							contextWorkspaceId,
-							questionText: question ?? "",
-							timeoutMs,
-							...(options.hot ? { hotIndex: true as const } : {}),
-						}),
-					);
-					if (!response.ok) return response;
-					return compactTaskLookupResult(response.conversationId, response.result);
-				} catch (error) {
-					return { ok: false, error: taskLookupFailureMessage(error) };
-				}
-			}),
+					try {
+						const client = createRuntimeTrpcClient(contextWorkspaceId, {
+							retryWhileKanbanRuntimeRestarts: false,
+						});
+						if (contextWorkspaceId === null)
+							return {
+								ok: true,
+								hotIndexEnabled: (await client.support.taskLookupStatus.query()).hotIndexEnabled,
+							};
+						const timeoutMs = Math.floor(
+							Math.min(
+								210000,
+								resolveCliHardTimeoutMs() - process.uptime() * 1000 - 3000,
+								resolveCliTrpcTimeoutMs() - 1000,
+							),
+						);
+						if (timeoutMs < 1) return { ok: false, error: "查卡请求超时。" };
+						const response = taskLookupOnceOutputSchema.parse(
+							await client.support.lookupTaskOnce.mutate({
+								contextWorkspaceId,
+								questionText: question ?? "",
+								timeoutMs,
+								...(options.hot ? { hotIndex: true as const } : {}),
+							}),
+						);
+						if (!response.ok) return response;
+						const result = compactTaskLookupResult(response.conversationId, response.result);
+						const deployment = await lookupDeployment(result.cards, { targetInstance: options.targetInstance });
+						return { ...result, cards: result.cards.map((card) => ({ ...card, deployment: deployment(card) })) };
+					} catch (error) {
+						return { ok: false, error: taskLookupFailureMessage(error) };
+					}
+				}),
 		);
 	registerTaskVisualizationCommand(task);
 	task
 		.command("ask")
-		.description("从本卡当前会话向驾驶舱提问，或按原请求号查回答与退回标注。")
+		.description(
+			"从本卡当前会话向驾驶舱提问、查处理结果或撤下自己通过 task ask 登记的问题。原生权限弹窗和 Plan 确认不能通过此入口处理。",
+		)
 		.option("--file <path>", "结构化问题 JSON（requestId、question、options，可带 dimensions 与 recommendation）")
 		.option("--result <requestId>", "只查本会话已登记原题的处理结果")
-		.action(async (options: { file?: string; result?: string }) => {
-			await runTaskCommand(async () => {
-				if (!!options.file === !!options.result) throw new Error("task ask 只接受 --file 或 --result 其中之一");
-				const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
-				if (
-					!projectPath ||
-					!process.env.KANBAN_TASK_ID?.trim() ||
-					!process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim()
-				)
-					throw new Error("请从已绑定的任务会话提问");
-				const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
-				const input = options.file
-					? { ask: taskAskFileSchema.parse(JSON.parse(await readFile(options.file, "utf8"))) }
-					: { result: options.result ?? "" };
-				return createRuntimeTrpcClient(workspaceId).cockpit.ask.mutate(input);
-			});
-		});
+		.option("--withdraw <requestId>", "撤下本会话的未答题，许可题只能凭本人聊天原话撤下。撤下不代表用户选择或授权")
+		.option("--reason <reason>", "answered_in_chat（须附 --utterance-id）或 obsolete（仅限非许可题，须附 --note）")
+		.option("--utterance-id <id>", "提问后同会话的本人聊天原话编号")
+		.option("--note <text>", "说明为何已无需提问")
+		.action(
+			async (options: {
+				file?: string;
+				result?: string;
+				withdraw?: string;
+				reason?: string;
+				utteranceId?: string;
+				note?: string;
+			}) => {
+				await runTaskCommand(async () => {
+					const { file, result, withdraw, reason, utteranceId, note } = options;
+					if ([file, result, withdraw].filter((v) => v !== undefined).length !== 1)
+						throw new Error("task ask 只接受 --file、--result 或 --withdraw 其中之一");
+					if (withdraw === undefined && (reason !== undefined || utteranceId !== undefined || note !== undefined))
+						throw new Error("撤下原因只能与 --withdraw 一起使用");
+					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+					if (
+						!projectPath ||
+						!process.env.KANBAN_TASK_ID?.trim() ||
+						!process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim()
+					)
+						throw new Error("请从已绑定的任务会话提问");
+					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+					const input =
+						file !== undefined
+							? { ask: taskAskFileSchema.parse(JSON.parse(await readFile(file, "utf8"))) }
+							: taskAskRequestSchema.parse(
+									result !== undefined
+										? { result }
+										: {
+												withdraw,
+												withdrawal: {
+													reason,
+													...(utteranceId !== undefined ? { utteranceId } : {}),
+													...(note !== undefined ? { note } : {}),
+												},
+											},
+								);
+					return createRuntimeTrpcClient(workspaceId).cockpit.ask.mutate(input);
+				});
+			},
+		);
 	registerTaskExternalWorkflowCommands(task, {
 		resolveWorkspace: async (projectPath) =>
 			resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd())),
@@ -3362,7 +3445,7 @@ export function registerTaskCommand(program: Command): void {
 	registerTaskFileCommands(task, {
 		resolveWorkspace: async (projectPath) =>
 			resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd())),
-		createClient: createRuntimeTrpcClient,
+		createClient: (workspaceId, clientOptions) => createRuntimeTrpcClient(workspaceId, clientOptions),
 		run: runTaskCommand,
 	});
 	registerTaskPeerClaimCommands(task, {
@@ -3489,6 +3572,7 @@ export function registerTaskCommand(program: Command): void {
 			createRuntimeTrpcClient(null, {
 				retryWhileKanbanRuntimeRestarts: false,
 			}).dailyWorkProgressStatistics.getTaskEstimatedCostBatch.query(input, { signal }),
+		lookupDeployment,
 		listSingleProjectTasks: (options) => listTasks({ cwd: process.cwd(), ...options }),
 		runTaskCommand,
 	});
@@ -3530,6 +3614,7 @@ export function registerTaskCommand(program: Command): void {
 	addTaskEstimatedCostCliOptions(
 		task
 			.command("get-current-task")
+			.option("--target-instance <name|id>", "核对指定机器的部署覆盖，默认本机。")
 			.description("按当前会话绑定查询宿主任务；不从 cwd 推测身份，返回结构与 task get 相同。")
 			.option("--include-source-request", "显式读取建卡时记录的来源原文。无可核实记录时返回 null。")
 			.option(
@@ -3541,6 +3626,7 @@ export function registerTaskCommand(program: Command): void {
 		async (
 			options: {
 				includeSourceRequest?: boolean;
+				targetInstance?: string;
 				includePromptStructure?: boolean;
 				verbose?: boolean;
 			} & TaskEstimatedCostCliFlagOptions,
@@ -3564,6 +3650,7 @@ export function registerTaskCommand(program: Command): void {
 					conversationSessionId,
 					options.includeSourceRequest,
 					estimatedCostRequest,
+					{ targetInstance: options.targetInstance },
 				);
 				if (!result)
 					throw new Error(`当前会话绑定的 Task "${taskId}" 不在 ${workspace.repoPath}，请显式查询任务。`);
@@ -3578,18 +3665,44 @@ export function registerTaskCommand(program: Command): void {
 	task
 		.command("search <query>")
 		.description("跨设备检索项目所有卡的会话证据，默认不调用模型。")
+		.addHelpText(
+			"after",
+			'\n原句或完整标识符可单独搜。只记得大意时，将关键词用空格分隔，放在同一对引号里，如 task search "草稿 切换 保存"。词项匹配可能只含部分关键词，请核对 hits[].excerpt。',
+		)
 		.option("--project-path <path>", "选择已登记项目，默认当前项目及同源设备。")
 		.option("--all-projects", "扩大至所有可读项目。")
 		.option("--include-tool-output", "同时检索工具输出。")
+		.option("--task-id <id>", "只搜索范围内的指定卡号，命中仍区分项目和设备。")
+		.option("--exclude-task-id <id>", "排除范围内的指定卡号，与 --task-id 互斥。")
+		.option("--summary", "紧凑 JSON，保留范围、缺口和 hits[].excerpt 出处，省略标题及排序分。")
 		.option("--limit <count>", "最多返回 1 至 20 条证据。", Number, 5)
 		.action(
 			async (
 				query: string,
-				options: { projectPath?: string; allProjects?: boolean; includeToolOutput?: boolean; limit: number },
+				options: {
+					projectPath?: string;
+					allProjects?: boolean;
+					includeToolOutput?: boolean;
+					limit: number;
+					taskId?: string;
+					excludeTaskId?: string;
+					summary?: boolean;
+				},
 			) => {
 				await runTaskCommand(async () => {
 					if (options.allProjects && (options.projectPath || getActivePeerInstanceTaskTarget()))
 						throw new Error("--all-projects 与 --project-path 或 --instance 互斥");
+					if (options.taskId !== undefined && options.excludeTaskId !== undefined)
+						throw new Error("--task-id 与 --exclude-task-id 互斥");
+					const id = options.taskId ?? options.excludeTaskId;
+					if (id !== undefined && !id.trim()) throw new Error("卡号不能为空");
+					const taskFilter =
+						id === undefined
+							? undefined
+							: {
+									taskId: id.trim(),
+									mode: options.taskId !== undefined ? ("only" as const) : ("exclude" as const),
+								};
 					const workspaceId = options.allProjects
 						? undefined
 						: (await resolveRuntimeWorkspaceRequestTarget(options.projectPath, process.cwd())).workspaceId;
@@ -3601,18 +3714,31 @@ export function registerTaskCommand(program: Command): void {
 						allProjects: options.allProjects,
 						includeToolOutput: options.includeToolOutput,
 						limit: options.limit,
+						taskFilter,
 						verificationRun: Boolean(process.env.KANBAN_VERIFICATION_ID),
 					});
+					if (
+						taskFilter &&
+						(result.taskFilter?.taskId !== taskFilter.taskId || result.taskFilter.mode !== taskFilter.mode)
+					)
+						throw new Error("运行时未确认卡号筛选，请核对版本后重试");
 					if (result.coverageStatus === "unavailable")
 						return { ok: false, error: "未能检索任何项目，请检查范围、设备连接和访问权限后重试。", ...result };
+					if (options.summary)
+						return {
+							ok: true,
+							...result,
+							hits: result.hits.map(({ title: _title, score: _score, ...hit }) => hit),
+						};
 					return { ok: true, ...result };
-				});
+				}, options.summary);
 			},
 		);
 
 	addTaskEstimatedCostCliOptions(
 		task
 			.command("get")
+			.option("--target-instance <name|id>", "核对指定机器的部署覆盖，默认本机。")
 			.description("Look up a single Kanban task by its task ID, including its task worktree path and state.")
 			.requiredOption("--task-id <id>", "Task ID.")
 			.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
@@ -3623,6 +3749,7 @@ export function registerTaskCommand(program: Command): void {
 			options: {
 				taskId: string;
 				projectPath?: string;
+				targetInstance?: string;
 				includePromptStructure?: boolean;
 				verbose?: boolean;
 			} & TaskEstimatedCostCliFlagOptions,
@@ -3634,6 +3761,7 @@ export function registerTaskCommand(program: Command): void {
 						cwd: process.cwd(),
 						taskId: options.taskId,
 						projectPath: options.projectPath,
+						deployment: { targetInstance: options.targetInstance },
 						estimatedCostRequest,
 					}),
 					{
@@ -3646,12 +3774,28 @@ export function registerTaskCommand(program: Command): void {
 	);
 
 	task
+		.command("deployment-status")
+		.description("只读核对任务在目标机器当前登记部署中的提交覆盖和未匹配提交。")
+		.requiredOption("--task-id <id>", "任务 ID")
+		.option("--project-path <path>", "来源项目的主仓路径")
+		.option("--target-instance <name|id>", "部署目标，默认本机。与来源 --instance 独立。")
+		.action(async (options: { taskId: string; projectPath?: string; targetInstance?: string }) =>
+			runTaskCommand(() =>
+				getTask({
+					cwd: process.cwd(),
+					taskId: options.taskId,
+					projectPath: options.projectPath,
+					deployment: { detail: true, targetInstance: options.targetInstance },
+				}),
+			),
+		);
+	task
 		.command("record-current-task-progress")
 		.description("为当前会话增量记录进展，可同时核对更新任务名称与独立简介。")
 		.requiredOption("--text <text>", "当前进展（最多 160 字）。")
 		.option("--outcome <outcome>", "新条目结果：in_progress | completed | abandoned，默认 in_progress。")
-		.option("--progress-entry-id <id>", "幂等条目身份；重试必须复用。")
-		.option("--previous-entry-id <id>", "上一条当前进展身份。")
+		.option("--progress-entry-id <id>", "默认自动生成，原样重试复用。需要独立记录相同请求时显式指定新 ID。")
+		.option("--previous-entry-id <id>", "当前进展身份，取上次回执的 currentProgressEntryId。")
 		.option("--previous-outcome <outcome>", "上一条结果：completed | abandoned。")
 		.option("--outcome-explanation <text>", "完成或放弃原因。")
 		.option("--title <text>", "核对后的任务名称。")
@@ -3663,7 +3807,7 @@ export function registerTaskCommand(program: Command): void {
 		.option("--implementation-started", "声明已获准开始实施；必须提供 title 与 description。")
 		.option(
 			"--expected-task-updated-at <epoch-ms>",
-			"更新概况时，提供最近一次 task get 返回的 task.updatedAt。",
+			"更新概况或交付目标时，照抄 task get-current-task 返回的 task.updatedAt（并发版本，毫秒）。",
 			Number,
 		)
 		.option("--verbose", "输出完整原始 summary 对象（默认仅返回紧凑确认摘要）。")
@@ -3692,7 +3836,7 @@ export function registerTaskCommand(program: Command): void {
 						? (JSON.parse(options.deliveryObjectiveMutationsJson) as unknown[])
 						: undefined;
 					const response = await createRuntimeTrpcClient(workspaceId).runtime.recordCurrentTaskProgress.mutate({
-						progressEntryId: options.progressEntryId ?? randomUUID(),
+						progressEntryId: options.progressEntryId,
 						progressText: options.text,
 						progressEntryOutcome: options.outcome,
 						previousProgressEntryId: options.previousEntryId,
@@ -4059,8 +4203,8 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			"--task-agent-permission-mode <mode>",
 			`Agent permission tier: ${VALID_TASK_AGENT_PERMISSION_MODES.join(" | ")}.`,
 		)
-		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
-		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
+		.addOption(retiredGitAutomationOption("--auto-review-enabled [value]"))
+		.addOption(retiredGitAutomationOption("--auto-review-mode <mode>"))
 		.option("--agent-id <id>", "Agent override, for example claude, codex, antigravity, or default.")
 		.option(
 			"--agent-session-initialization-id <uuid>",
@@ -4098,8 +4242,6 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				baseRef?: string;
 				startInPlanMode?: unknown;
 				taskAgentPermissionMode?: string;
-				autoReviewEnabled?: unknown;
-				autoReviewMode?: "commit" | "pr";
 				agentId?: string;
 				agentSessionInitializationId?: string;
 				agentSessionInitializationMode?: string;
@@ -4147,8 +4289,6 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						baseRef: options.baseRef,
 						startInPlanMode: parseOptionalBooleanOption(options.startInPlanMode, "--start-in-plan-mode"),
 						taskAgentPermissionMode: parseTaskAgentPermissionMode(options.taskAgentPermissionMode),
-						autoReviewEnabled: parseOptionalBooleanOption(options.autoReviewEnabled, "--auto-review-enabled"),
-						autoReviewMode: options.autoReviewMode,
 						agentId: parseAgentId(options.agentId) ?? undefined,
 						taskAgentSessionInitialization,
 						parentSessionId,
@@ -4196,8 +4336,8 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			"--task-agent-permission-mode <mode>",
 			`Agent permission tier: ${VALID_TASK_AGENT_PERMISSION_MODES.join(" | ")}.`,
 		)
-		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
-		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
+		.addOption(retiredGitAutomationOption("--auto-review-enabled [value]"))
+		.addOption(retiredGitAutomationOption("--auto-review-mode <mode>"))
 		.option("--agent-id <id>", 'Agent override, for example claude, codex, or antigravity. Use "default" to clear.')
 		.option(
 			"--agent-session-initialization-id <uuid>",
@@ -4227,8 +4367,6 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				baseRef?: string;
 				startInPlanMode?: unknown;
 				taskAgentPermissionMode?: string;
-				autoReviewEnabled?: unknown;
-				autoReviewMode?: "commit" | "pr";
 				agentId?: string;
 				agentSessionInitializationId?: string;
 				agentSessionInitializationMode?: string;
@@ -4249,8 +4387,6 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 							baseRef: options.baseRef,
 							startInPlanMode: parseOptionalBooleanOption(options.startInPlanMode, "--start-in-plan-mode"),
 							taskAgentPermissionMode: parseTaskAgentPermissionMode(options.taskAgentPermissionMode),
-							autoReviewEnabled: parseOptionalBooleanOption(options.autoReviewEnabled, "--auto-review-enabled"),
-							autoReviewMode: options.autoReviewMode,
 							agentId: parseAgentId(options.agentId),
 							taskAgentSessionInitializationId: parseAgentSessionInitializationIdCliOption(
 								options.agentSessionInitializationId,
@@ -4561,7 +4697,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			.description(
 				commandName === "assess-backlog-start-readiness"
 					? "仅评估 Backlog 的开启条件与需求漂移，不启动 Agent。"
-					: "查询持久保存的 Backlog 开启复核报告。",
+					: "查询持久保存的 Backlog 开启复核报告。复核建议仅供核验，不代表用户指令。",
 			)
 			.requiredOption("--task-id <id>", "任务 ID。")
 			.option("--project-path <path>", "所属主仓库路径。")
@@ -4574,7 +4710,11 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						commandName === "assess-backlog-start-readiness"
 							? await actions.assessBacklogTaskStartReadiness.mutate({ taskId: options.taskId })
 							: await actions.readBacklogTaskStartReadinessReport.query({ taskId: options.taskId });
-					return { ok: true, ...result };
+					return {
+						ok: true,
+						reviewNotice,
+						...result,
+					};
 				});
 			});
 	}

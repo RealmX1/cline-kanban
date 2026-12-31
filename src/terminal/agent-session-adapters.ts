@@ -3,7 +3,13 @@ import { access, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { probeClaudeConversationPlanModeStateBeforeResume } from "../agent-session-history/persisted-agent-transcript-plan-mode-still-open-probe";
+import { alignEpochMsFloorToAntigravitySecondPrecision } from "../agent-session-history/antigravity-native-transcript";
+import {
+	type AntigravityConversationPlanModeStateBeforeResume,
+	type AntigravityTranscriptPlanModeObservation,
+	probeAntigravityConversationPlanModeStateBeforeResume,
+	probeClaudeConversationPlanModeStateBeforeResume,
+} from "../agent-session-history/persisted-agent-transcript-plan-mode-still-open-probe";
 import { resolveManagedCodexNativeConfigurationArguments } from "../codex-conversation-storage/codex-conversation-storage-home";
 import { formatCodexConfigurationOverrideTomlValue } from "../codex-conversation-storage/codex-native-configuration-override-toml-value";
 import { resolvePreferredCodexBinary } from "../codex-conversation-storage/resolve-preferred-codex-binary";
@@ -12,6 +18,7 @@ import type { SessionSystemPromptSnapshot } from "../core/agent-system-prompt-co
 import { systemPromptHarnessSchema } from "../core/agent-system-prompt-contract";
 import type {
 	RuntimeAgentId,
+	RuntimeAntigravityObservedCycleMode,
 	RuntimeHookEvent,
 	RuntimeObservedAgentNativeConversationSessionResumeAddressing,
 	RuntimePriorAgentConversationResumption,
@@ -55,7 +62,6 @@ import {
 	appendAntigravityManagedArgumentsBeforeDoubleDash,
 	buildMergedAntigravitySettingsObject,
 	collectAntigravityTrustedWorkspacesFromSettingsObjects,
-	hasExplicitAntigravityConversationSelectionForRestart,
 	readExplicitAntigravityConversationSelection,
 	validateAndMergeAntigravityStartupArguments,
 } from "./antigravity-additional-startup-arguments";
@@ -66,7 +72,11 @@ import {
 	resolveAntigravityAutoCompactOverrideEnv,
 } from "./antigravity-auto-compact-override-env";
 import { forkAntigravityNativeConversationSession } from "./antigravity-native-session-fork";
-import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
+import {
+	ANTIGRAVITY_TITLE_CALLBACK_SCRIPT,
+	type AntigravityObservedCycleModeValue,
+	isAntigravityConversationId,
+} from "./antigravity-terminal-status";
 import { resolveAntigravityTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
 import {
 	CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV_KEY,
@@ -259,6 +269,11 @@ export interface PreparedAgentLaunch {
 	antigravitySeededConversationPurpose?: "initialization" | "fork";
 	// Antigravity 原生复刻在 spawn 前已落盘的独立子会话 ID；供 session-manager 在 spawn 时立即盖章身份。
 	antigravityForkedChildConversationId?: string;
+	// Antigravity 本次启动最终是否处于 Plan Mode（供 session-manager 防止旧版 agy 启动期省略 cycle_mode 误覆写）。
+	antigravityLaunchedInPlanMode?: boolean;
+	// Antigravity 本次重启是否经单次补传参数显式指定了模式（--mode 或本次重启 --settings.agentMode），
+	// 回传归一化后的目标 cycleMode，供 session-manager 在同会话重启落盘时立即锚定最新模式，避免未收到新帧即退回旧转录或旧观测。
+	antigravityExplicitCycleModeOverrideOnLaunch?: AntigravityObservedCycleModeValue;
 	// 当启动参数覆盖了实际打开的工作目录（如 Codex `-C`/`--cd`、Cursor `--workspace`）时，回传最终生效目录，
 	// 供 session-manager 以同一目录重新对齐 Workspace Trust 判定。
 	effectiveWorkingDirectoryPath?: string;
@@ -1591,6 +1606,10 @@ const claudeAdapter: AgentSessionAdapter = {
 						},
 					],
 					Stop: [{ hooks: [{ type: "command", command: buildHookCommand("to_review", { source: "claude" }) }] }],
+					// 触限、5xx、断网、登录或账单错误让回合结束时不发 Stop，只发它（stdin 的 `error` 是错误类型）。
+					StopFailure: [
+						{ hooks: [{ type: "command", command: buildHookCommand("to_review", { source: "claude" }) }] },
+					],
 					SubagentStart: [
 						{ hooks: [{ type: "command", command: buildHookCommand("activity", { source: "claude" }) }] },
 					],
@@ -1650,6 +1669,12 @@ const claudeAdapter: AgentSessionAdapter = {
 						{
 							matcher: "permission_prompt",
 							hooks: [{ type: "command", command: buildHookCommand("to_review", { source: "claude" }) }],
+						},
+						{
+							// 等到限额恢复后 Claude 自己继续：此时的 UserPromptSubmit 在转录里不是真人输入，永远等不到接受
+							// 确认，只有这条通知能明确说明新的一轮已经开始。
+							matcher: "quota_auto_resume_fired",
+							hooks: [{ type: "command", command: buildHookCommand("to_in_progress", { source: "claude" }) }],
 						},
 						{
 							matcher: "*",
@@ -2118,13 +2143,47 @@ const cursorAdapter: AgentSessionAdapter = {
 	},
 };
 
+export function resolveAntigravityResumedPlanModeState(input: {
+	targetConversationId: string;
+	liveObservedCycleMode: RuntimeAntigravityObservedCycleMode | null | undefined;
+	transcriptObservation: AntigravityTranscriptPlanModeObservation | null | undefined;
+}): AntigravityConversationPlanModeStateBeforeResume | null {
+	const liveCandidate = input.liveObservedCycleMode;
+	const live =
+		liveCandidate &&
+		liveCandidate.nativeSessionId === input.targetConversationId &&
+		Number.isFinite(liveCandidate.observedAtMs) &&
+		liveCandidate.observedAtMs > 0
+			? liveCandidate
+			: null;
+	const transcript = input.transcriptObservation ?? null;
+	if (live && transcript) {
+		const liveSecondFloorMs = alignEpochMsFloorToAntigravitySecondPrecision(live.observedAtMs);
+		if (
+			transcript.lastDefinitiveUserInputObservedAtMs !== null &&
+			transcript.lastDefinitiveUserInputObservedAtMs > liveSecondFloorMs
+		) {
+			return transcript.state;
+		}
+		return live.cycleMode === "plan" ? "plan_mode_still_open" : "plan_mode_not_open";
+	}
+	if (live) {
+		return live.cycleMode === "plan" ? "plan_mode_still_open" : "plan_mode_not_open";
+	}
+	if (transcript) {
+		return transcript.state;
+	}
+	return null;
+}
+
 const antigravityAdapter: AgentSessionAdapter = {
 	async prepare(input) {
 		const additionalArguments = input.additionalAgentStartupArgumentsForThisRestart ?? [];
-		const explicitAdditionalSelection = hasExplicitAntigravityConversationSelectionForRestart(
+		const explicitAdditionalConversationSelection = readExplicitAntigravityConversationSelection(
 			additionalArguments,
 			input.cwd,
 		);
+		const explicitAdditionalSelection = explicitAdditionalConversationSelection !== null;
 		const resumeId = explicitAdditionalSelection
 			? undefined
 			: resolveObservedAgentNativeConversationSessionResumeAddressing(input)?.sourceSessionId;
@@ -2189,16 +2248,52 @@ const antigravityAdapter: AgentSessionAdapter = {
 			workingDirectoryPath: input.cwd,
 		});
 		const permissionMode = resolveLaunchPermissionMode(input);
-		// Native accept-edits lets global command allow rules bypass prompting.
-		const mode =
-			(!resumeId && !continuesWithoutNewPrompt && !explicitAdditionalSelection && input.startInPlanMode) ||
-			Boolean(carryForwardSeededStartup?.startInPlanMode)
-				? "plan"
-				: "default";
 		const homeDirectory =
 			(process.platform === "win32"
 				? (input.env?.USERPROFILE ?? process.env.USERPROFILE)
 				: (input.env?.HOME ?? process.env.HOME)) || homedir();
+		const targetResumedConversationId = explicitAdditionalSelection
+			? explicitAdditionalConversationSelection.nativeSessionId
+			: (resumeId ?? null);
+		const shouldProbeResumedPlanMode =
+			Boolean(targetResumedConversationId) &&
+			!carryForwardSeededStartup &&
+			!mergedArguments.hasExplicitMode &&
+			!mergedArguments.hasExplicitAgentModeInAdditionalSettings;
+		let resumedPlanModeState: AntigravityConversationPlanModeStateBeforeResume | null = null;
+		if (shouldProbeResumedPlanMode && targetResumedConversationId) {
+			const priorIdentity = input.priorTaskSessionSummary?.agentNativeConversationSessionIdentity;
+			const recordedTranscriptPath =
+				priorIdentity?.sourceAgentId === "antigravity" &&
+				priorIdentity.nativeSessionId === targetResumedConversationId
+					? priorIdentity.transcriptPath
+					: null;
+			const transcriptObservation = await probeAntigravityConversationPlanModeStateBeforeResume({
+				conversationId: targetResumedConversationId,
+				recordedTranscriptPath,
+				homeDirectoryPath: homeDirectory,
+			}).catch(() => null);
+			resumedPlanModeState = resolveAntigravityResumedPlanModeState({
+				targetConversationId: targetResumedConversationId,
+				liveObservedCycleMode: input.priorTaskSessionSummary?.antigravityObservedCycleMode,
+				transcriptObservation,
+			});
+		}
+		const preservesHandoverForkInitialPlanMode =
+			resumedPlanModeState === null &&
+			!explicitAdditionalSelection &&
+			Boolean(input.startInPlanMode) &&
+			Boolean(input.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover) &&
+			!mergedArguments.hasExplicitMode &&
+			!mergedArguments.hasExplicitAgentModeInAdditionalSettings;
+		// Native accept-edits lets global command allow rules bypass prompting.
+		const mode =
+			(!resumeId && !continuesWithoutNewPrompt && !explicitAdditionalSelection && input.startInPlanMode) ||
+			Boolean(carryForwardSeededStartup?.startInPlanMode) ||
+			resumedPlanModeState === "plan_mode_still_open" ||
+			preservesHandoverForkInitialPlanMode
+				? "plan"
+				: "default";
 		const worktreeTrustedWorkspaces = await resolveAntigravityTrustedWorkspacesForSession({
 			cwd: input.cwd,
 			homeDirectoryPath: homeDirectory,
@@ -2238,6 +2333,31 @@ const antigravityAdapter: AgentSessionAdapter = {
 		const managedPrefixArgs = ["--settings", JSON.stringify(settings)];
 		const injectedPlanModeFlag = mode === "plan" && !mergedArguments.hasExplicitMode;
 		if (injectedPlanModeFlag) managedPrefixArgs.push("--mode=plan");
+		const effectiveAgentMode =
+			mergedArguments.explicitModeValue !== null
+				? mergedArguments.explicitModeValue.trim().toLowerCase()
+				: injectedPlanModeFlag
+					? "plan"
+					: typeof settings.agentMode === "string"
+						? settings.agentMode.trim().toLowerCase()
+						: "";
+		const isEffectivePlanMode = effectiveAgentMode === "plan";
+		const hasExplicitModeOverrideInAdditionalArguments =
+			mergedArguments.hasExplicitModeInAdditional || mergedArguments.hasExplicitAgentModeInAdditionalSettings;
+		const explicitCycleModeOverrideOnLaunch: AntigravityObservedCycleModeValue | undefined =
+			hasExplicitModeOverrideInAdditionalArguments
+				? effectiveAgentMode === "" || effectiveAgentMode === "default"
+					? "default"
+					: effectiveAgentMode === "plan" || effectiveAgentMode === "accept-edits" || effectiveAgentMode === "auto"
+						? effectiveAgentMode
+						: "other"
+				: undefined;
+		const antigravityLaunchModeFields = {
+			...(isEffectivePlanMode ? { antigravityLaunchedInPlanMode: true } : {}),
+			...(explicitCycleModeOverrideOnLaunch !== undefined
+				? { antigravityExplicitCycleModeOverrideOnLaunch: explicitCycleModeOverrideOnLaunch }
+				: {}),
+		};
 		if (
 			permissionMode === "bypass_all_permission_prompts" &&
 			mergedArguments.explicitDangerouslySkipPermissionsState === null
@@ -2253,7 +2373,12 @@ const antigravityAdapter: AgentSessionAdapter = {
 		};
 		const baseArgs = [...managedPrefixArgs, ...mergedArguments.passthroughArgs];
 		if (explicitAdditionalSelection) {
-			return { args: baseArgs, env: antigravityLaunchEnv, resumesPriorAgentConversation: true };
+			return {
+				args: baseArgs,
+				env: antigravityLaunchEnv,
+				resumesPriorAgentConversation: true,
+				...antigravityLaunchModeFields,
+			};
 		}
 		if (resumeId) {
 			const resumedArgs = appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, ["--conversation", resumeId]);
@@ -2266,12 +2391,14 @@ const antigravityAdapter: AgentSessionAdapter = {
 					resumesPriorAgentConversation: true,
 					antigravitySeededConversationId: resumeId,
 					antigravitySeededConversationPurpose: carryForwardSeededStartup.purpose,
+					...antigravityLaunchModeFields,
 				};
 			}
 			return {
 				args: resumedArgs,
 				env: antigravityLaunchEnv,
 				resumesPriorAgentConversation: true,
+				...antigravityLaunchModeFields,
 			};
 		}
 		const { prompt, startsWithLeadingSlashCommand } = buildAntigravityStartupPromptWithLeadingSlashPreserved(input);
@@ -2301,6 +2428,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 					antigravitySeededConversationId: forked.childNativeSessionId,
 					antigravitySeededConversationPurpose: "fork",
 					antigravityForkedChildConversationId: forked.childNativeSessionId,
+					...antigravityLaunchModeFields,
 				};
 			}
 			return {
@@ -2313,6 +2441,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 				antigravitySeededConversationId: forked.childNativeSessionId,
 				antigravitySeededConversationPurpose: "fork",
 				antigravityForkedChildConversationId: forked.childNativeSessionId,
+				...antigravityLaunchModeFields,
 			};
 		}
 		if (initialization) {
@@ -2329,6 +2458,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 					resumesPriorAgentConversation: true,
 					antigravitySeededConversationId: initialization.sourceSessionId,
 					antigravitySeededConversationPurpose: "initialization",
+					...antigravityLaunchModeFields,
 				};
 			}
 			return {
@@ -2340,6 +2470,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 				resumesPriorAgentConversation: true,
 				antigravitySeededConversationId: initialization.sourceSessionId,
 				antigravitySeededConversationPurpose: "initialization",
+				...antigravityLaunchModeFields,
 			};
 		}
 		if (mergedArguments.hasExplicitInteractivePrompt) {
@@ -2350,6 +2481,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 				...(mergedArguments.hasExplicitConversationSelectionInMerged
 					? { resumesPriorAgentConversation: true }
 					: {}),
+				...antigravityLaunchModeFields,
 			};
 		}
 		// Keep argv under OS command-line limits, including quoting overhead on Windows.
@@ -2358,15 +2490,6 @@ const antigravityAdapter: AgentSessionAdapter = {
 		// even when the prompt itself starts with `/plan ` or `/<skill>`. Deliver plan-mode
 		// and leading-slash startup prompts via deferred TUI bracketed paste so `agy`
 		// expands them natively.
-		const effectiveAgentMode =
-			mergedArguments.explicitModeValue !== null
-				? mergedArguments.explicitModeValue.trim().toLowerCase()
-				: injectedPlanModeFlag
-					? "plan"
-					: typeof settings.agentMode === "string"
-						? settings.agentMode.trim().toLowerCase()
-						: "";
-		const isEffectivePlanMode = effectiveAgentMode === "plan";
 		if (
 			prompt &&
 			(isEffectivePlanMode || startsWithLeadingSlashCommand || Buffer.byteLength(prompt, "utf8") > 12 * 1024)
@@ -2379,6 +2502,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 				...(mergedArguments.hasExplicitConversationSelectionInMerged
 					? { resumesPriorAgentConversation: true }
 					: {}),
+				...antigravityLaunchModeFields,
 			};
 		}
 		const finalArgs = prompt
@@ -2389,6 +2513,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 			env: antigravityLaunchEnv,
 			startupPromptTextAsHandedToAgent: prompt,
 			...(mergedArguments.hasExplicitConversationSelectionInMerged ? { resumesPriorAgentConversation: true } : {}),
+			...antigravityLaunchModeFields,
 		};
 	},
 };

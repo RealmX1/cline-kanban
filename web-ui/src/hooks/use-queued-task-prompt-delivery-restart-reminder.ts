@@ -1,3 +1,4 @@
+import { usePageActive } from "@/hooks/use-page-activity";
 // kanban 重启后聚焦任务时的「重启前排的，确认一下还要不要」提醒。
 //
 // 用户原话：重启之后聚焦一个任务时，队列应当还在；此时让它柔和地闪 5 秒边框，提醒我确认这些排队的 prompt
@@ -77,8 +78,9 @@ export function useQueuedTaskPromptDeliveryRestartReminder(input: {
 		[projections, reminderRetryGeneration],
 	);
 
+	const pageActive = usePageActive();
 	useEffect(() => {
-		if (!enabled || unconfirmedQueueEntryIdsKey === "") {
+		if (!pageActive || !enabled || unconfirmedQueueEntryIdsKey === "") {
 			return;
 		}
 		const queueEntryIds = unconfirmedQueueEntryIdsKey.split("\n");
@@ -146,6 +148,7 @@ export function useQueuedTaskPromptDeliveryRestartReminder(input: {
 		// 一模一样（还是那几条），只靠 key 这个 effect 不会重跑，条目就永远停在「待确认」却再也不提醒。
 	}, [
 		taskId,
+		pageActive,
 		unconfirmedQueueEntryIdsKey,
 		reminderRetryGeneration,
 		reconfirmQueuedPromptDeliveriesAfterRuntimeRestart,

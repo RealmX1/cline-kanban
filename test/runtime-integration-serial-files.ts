@@ -47,6 +47,7 @@ export const RUNTIME_INTEGRATION_SERIAL_FILES: readonly string[] = [
 	"test/integration/global-markdown-drafts-packaged-browser.integration.test.ts",
 	"test/integration/task-message-draft-packaged-browser.integration.test.ts",
 	"test/integration/high-load-runtime-workload-profile.integration.test.ts",
+	"test/integration/local-workspace-first-frame-load.integration.test.ts",
 	"test/integration/independent-redeployment-supervisor-adoption.integration.test.ts",
 	"test/integration/independent-task-creation-real-browser.integration.test.ts",
 	"test/integration/isolated-test-owned-pty-host-lifetime.integration.test.ts",

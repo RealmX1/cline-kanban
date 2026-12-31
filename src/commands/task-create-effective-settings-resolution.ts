@@ -18,7 +18,6 @@ import type {
 	RuntimeGitRepositoryInfo,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskAgentSessionInitialization,
-	RuntimeTaskAutoReviewMode,
 	RuntimeTaskWorktreeMode,
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
@@ -72,8 +71,6 @@ export interface TaskCreateRequestedSettings {
 	baseRef?: string | undefined;
 	startInPlanMode?: boolean | undefined;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode | undefined;
-	autoReviewEnabled?: boolean | undefined;
-	autoReviewMode?: RuntimeTaskAutoReviewMode | undefined;
 	agentId?: RuntimeAgentId | undefined;
 	taskAgentSessionInitialization?: RuntimeTaskAgentSessionInitialization | undefined;
 	parentSessionId?: string | undefined;
@@ -94,8 +91,6 @@ export interface TaskCreateResolvedSettings extends RuntimeCreationResolvedSetti
 	ompAgentSessionTransportForNewTasks: TaskCreateResolvedSetting<
 		RuntimeConfigState["ompAgentSessionTransportForNewTasks"]
 	>;
-	autoReviewEnabled: TaskCreateResolvedSetting<boolean>;
-	autoReviewMode: TaskCreateResolvedSetting<RuntimeTaskAutoReviewMode>;
 	prepFilePath: TaskCreateResolvedSetting<string | null>;
 }
 
@@ -289,14 +284,6 @@ export async function resolveTaskCreateEffectiveSettings(
 		ompAgentSessionTransportForNewTasks: {
 			value: runtimeConfig.ompAgentSessionTransportForNewTasks,
 			source: "workspace_config_default",
-		},
-		autoReviewEnabled: {
-			value: requested.autoReviewEnabled === true,
-			source: requested.autoReviewEnabled === undefined ? "built_in_default" : "explicit_flag",
-		},
-		autoReviewMode: {
-			value: requested.autoReviewMode === "pr" ? "pr" : "commit",
-			source: requested.autoReviewMode === undefined ? "built_in_default" : "explicit_flag",
 		},
 		prepFilePath: {
 			value: requested.prepFilePath ?? null,

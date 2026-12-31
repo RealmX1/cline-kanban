@@ -367,11 +367,18 @@ export type AgentSessionPtyHostHostToHostedSessionCliClientMessage =
 export interface QueryAgentSessionPtyHostReadOnlyStatusRequestMessage {
 	type: "query_agent_session_pty_host_readonly_status_request";
 	requestId: string;
+	includeMacOSLoginSession?: boolean;
+}
+
+export interface MacOSLoginSession {
+	manager: "Aqua" | "Background" | "other" | "unknown";
+	loginKeychain: "settings_readable" | "interaction_not_allowed" | "unknown";
 }
 
 export interface QueryAgentSessionPtyHostReadOnlyStatusResponseMessage {
 	type: "query_agent_session_pty_host_readonly_status_response";
 	requestId: string;
+	macOSLoginSession?: MacOSLoginSession;
 	hostProcessId: number;
 	hostStartedAtEpochMs: number;
 	hostProcessInstanceId: string;

@@ -4,7 +4,10 @@ import type { RuntimePostDeployVerificationDoneEntryClosureRequest } from "@/run
 import { moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThroughRuntime } from "@/state/task-card-action-commands-for-any-workspace";
 import type { TaskCommentToAppendWhenMovingIntoDone } from "@/types/task-card-move-into-done-request";
 
+import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
+
 export interface BoundFloatingFormTaskClosureCompletionReceipt {
+	fallbackClosureRequestId?: string;
 	moveCompleted: boolean;
 	moveSubmissionAttempted?: boolean;
 	taskCommentToAppendWhenMovingIntoDoneForRetry?: TaskCommentToAppendWhenMovingIntoDone;
@@ -27,6 +30,7 @@ export async function completeTaskClosureFromBoundFloatingForm(input: {
 	verification: UsePostDeployVerificationResult;
 	completionDeploymentId?: string;
 	receipt: BoundFloatingFormTaskClosureCompletionReceipt;
+	onClosureSubmission?: (requestId: string) => void;
 }) {
 	const { receipt, verification } = input;
 	receipt.taskCommentToAppendWhenMovingIntoDoneForRetry =
@@ -54,8 +58,15 @@ export async function completeTaskClosureFromBoundFloatingForm(input: {
 			};
 		}
 		receipt.moveSubmissionAttempted = true;
+		if (!receipt.taskCommentToAppendWhenMovingIntoDoneForRetry?.closure && input.onClosureSubmission)
+			receipt.fallbackClosureRequestId ??= createRandomUuidV4WithInsecureContextFallback();
 		const result = await moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThroughRuntime({
 			...input,
+			fallbackClosureRequestId: receipt.fallbackClosureRequestId,
+			onClosureSubmission: (requestId, comment) => {
+				if (comment) receipt.taskCommentToAppendWhenMovingIntoDoneForRetry = comment;
+				input.onClosureSubmission?.(requestId);
+			},
 			taskCommentToAppendWhenMovingIntoDone: receipt.taskCommentToAppendWhenMovingIntoDoneForRetry,
 			postDeployVerificationDoneEntryClosure: receipt.postDeployVerificationDoneEntryClosureForRetry,
 			boardMutationInitiator: input.completionDeploymentId

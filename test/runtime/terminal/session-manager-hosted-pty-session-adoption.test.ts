@@ -1055,6 +1055,110 @@ describe("TerminalSessionManager planned handover restart", () => {
 		}
 	});
 
+	it("preserves Antigravity cycleMode transitions across hot adoption catch-up (including Shift+Tab during restart)", async () => {
+		const taskId = "agy-catchup-cycle-mode";
+		const pid = 4549;
+		const convId = "cccccccc-3333-4333-8333-cccccccccccc";
+		prepareAgentLaunchMock.mockResolvedValueOnce({
+			args: [],
+			env: {},
+			antigravityLaunchedInPlanMode: true,
+		});
+		const previous = await startHostedTaskSessionInPreviousRuntime({
+			taskId,
+			pid,
+			prompt: "",
+			agentId: "antigravity",
+		});
+		const manager = new TerminalSessionManager();
+		try {
+			const incarnation = previous.previousRuntimeManager.getSummary(taskId)?.runtimeSessionIncarnationId;
+			// 停机前尚未收到 mode=plan（模拟刚启动即热重启），追赶中先收到 mode=plan 再收到用户 Shift+Tab 切出的 mode=default
+			const detachedAtMs = previous.previousRuntimeManager.getSummary(taskId)?.updatedAt ?? Date.now();
+			await previous.previousRuntimeManager.detachHostedPtySessionsForRuntimeHandover({
+				readHostedSessionOrphanReclamationEligibleAtEpochMs: () => null,
+			});
+			// 模拟停机窗口 T0+3s 发送消息、T0+6s Shift+Tab、T0+10s 接管：observedAtMs 不得倒拨到停机前的 T0
+			const adoptNowMs = detachedAtMs + 10_000;
+			const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(adoptNowMs);
+			try {
+				const { candidate } = createFakeAdoptionCandidate({
+					taskId,
+					pid,
+					terminalSessionAdoptionRecord: previous.readLatestPublishedAdoptionRecord(),
+					catchUpOutputTexts: [
+						`\u001b]0;kanban-agy ${incarnation} idle ${convId} bg=0,0,0 mode=plan\u0007`,
+						`\u001b]0;kanban-agy ${incarnation} idle ${convId} bg=0,0,0 mode=default\u0007`,
+					],
+				});
+				manager.hydrateFromRecord({}, new Set([taskId]));
+				const [outcome] = await manager.adoptHostedTerminalPtySessionsAfterRuntimeRestart([candidate]);
+				expect(outcome?.adoptionOutcome).toBe("adopted_running_session");
+				expect(manager.getSummary(taskId)?.antigravityObservedCycleMode).toEqual({
+					nativeSessionId: convId,
+					cycleMode: "default",
+					observedAtMs: adoptNowMs,
+				});
+			} finally {
+				dateNowSpy.mockRestore();
+			}
+		} finally {
+			previous.previousRuntimeManager.dispose();
+			manager.dispose();
+		}
+	});
+
+	it("does not stitch an ID-less catch-up frame's cycleMode onto a prior conversation and preserves historical observedAtMs on unchanged catch-up", async () => {
+		const taskId = "agy-catchup-idless-and-timestamp";
+		const pid = 4550;
+		const convId = "eeeeeeee-5555-4555-8555-eeeeeeeeeeee";
+		const previous = await startHostedTaskSessionInPreviousRuntime({
+			taskId,
+			pid,
+			prompt: "",
+			agentId: "antigravity",
+		});
+		const manager = new TerminalSessionManager();
+		try {
+			const incarnation = previous.previousRuntimeManager.getSummary(taskId)?.runtimeSessionIncarnationId;
+			previous.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle ${convId} bg=0,0,0 mode=plan\u0007`);
+			const historicalObservedAtMs =
+				previous.previousRuntimeManager.getSummary(taskId)?.antigravityObservedCycleMode?.observedAtMs;
+			expect(typeof historicalObservedAtMs).toBe("number");
+			await previous.previousRuntimeManager.detachHostedPtySessionsForRuntimeHandover({
+				readHostedSessionOrphanReclamationEligibleAtEpochMs: () => null,
+			});
+			// 推进时间模拟长时间停机后才热接管，追赶缓冲包含 idle <convId> mode=plan + 无 ID 过渡帧 initializing - mode=default
+			const futureNow = (historicalObservedAtMs ?? Date.now()) + 3_600_000;
+			const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(futureNow);
+			try {
+				const { candidate } = createFakeAdoptionCandidate({
+					taskId,
+					pid,
+					terminalSessionAdoptionRecord: previous.readLatestPublishedAdoptionRecord(),
+					catchUpOutputTexts: [
+						`\u001b]0;kanban-agy ${incarnation} idle ${convId} bg=0,0,0 mode=plan\u0007`,
+						`\u001b]0;kanban-agy ${incarnation} initializing - bg=0,0,0 mode=default\u0007`,
+					],
+				});
+				manager.hydrateFromRecord({}, new Set([taskId]));
+				const [outcome] = await manager.adoptHostedTerminalPtySessionsAfterRuntimeRestart([candidate]);
+				expect(outcome?.adoptionOutcome).toBe("adopted_running_session");
+				// 无 ID 帧的 mode=default 不得被拼到 convId 上，且未变动的追赶不得用 futureNow 刷写历史 observedAtMs
+				expect(manager.getSummary(taskId)?.antigravityObservedCycleMode).toEqual({
+					nativeSessionId: convId,
+					cycleMode: "plan",
+					observedAtMs: historicalObservedAtMs,
+				});
+			} finally {
+				dateNowSpy.mockRestore();
+			}
+		} finally {
+			previous.previousRuntimeManager.dispose();
+			manager.dispose();
+		}
+	});
+
 	it.each(["checkpoint", "catch-up", "catch-up with initialization"])(
 		"submits a pending Antigravity startup prompt after handover from %s",
 		async (readinessSource) => {
@@ -1554,6 +1658,49 @@ describe("chooseTaskSessionSummaryForHostedSessionAdoption", () => {
 			kind: "chosen",
 			summarySource: "synthesized_from_host_reported_pid",
 			summary: { pid: 9292, liveness: "live", turnOwner: "agent", startedAt: 1_700_000_000_000 },
+		});
+	});
+
+	it("keeps the newer Antigravity antigravityObservedCycleMode between adoption record and sessions.json for the same incarnation", async () => {
+		const convId = "dddddddd-4444-4444-8444-dddddddddddd";
+		const baseSummary = await captureRunningClaudeSummary(9293);
+		const agyHostSummary: RuntimeTaskSessionSummary = {
+			...baseSummary,
+			agentId: "antigravity",
+			updatedAt: baseSummary.updatedAt + 2_000,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: convId,
+				transcriptPath: null,
+				observedAt: 1_000,
+			},
+			antigravityObservedCycleMode: {
+				nativeSessionId: convId,
+				cycleMode: "plan",
+				observedAtMs: 1_500,
+			},
+		};
+		const agyPersistedSummary: RuntimeTaskSessionSummary = {
+			...agyHostSummary,
+			updatedAt: baseSummary.updatedAt + 1_000,
+			antigravityObservedCycleMode: {
+				nativeSessionId: convId,
+				cycleMode: "default",
+				observedAtMs: 2_500,
+			},
+		};
+
+		const choice = chooseBetweenHostAndPersistedSummary(agyHostSummary, agyPersistedSummary);
+		expect(choice).toMatchObject({
+			kind: "chosen",
+			summarySource: "adoption_record",
+			summary: {
+				antigravityObservedCycleMode: {
+					nativeSessionId: convId,
+					cycleMode: "default",
+					observedAtMs: 2_500,
+				},
+			},
 		});
 	});
 });

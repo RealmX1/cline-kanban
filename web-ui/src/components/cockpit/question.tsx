@@ -1,6 +1,8 @@
 import type { RuntimePendingUserDecisionQuestionAnswerDraft as Answer, CockpitItem } from "@runtime-contract";
 import { CornerDownLeft, MessageSquarePlus, Minus, PencilLine, Plus } from "lucide-react";
 import { useId, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 
@@ -10,6 +12,36 @@ type Edit = (update: (current: Answer) => Answer) => void;
 const inputClass =
 	"w-full min-w-0 rounded-md border border-border-bright bg-surface-0 px-3 py-2 text-base outline-accent placeholder:text-text-tertiary";
 const noComparison = "提问方没有给出利弊";
+
+/** 只拆显示副本。行内标记和链接保留在同一句，序号、版本与缩写不当句末。 */
+export function splitHeadline(text: string) {
+	const source = text.trim();
+	const line = source.split(/\r?\n/u, 1)[0] ?? "";
+	const tokens =
+		/https?:\/\/[^\s。！？]+|`+[^`]*`+|\*\*.*?\*\*|__.*?__|\*[^*]+\*|_[^_]+_|\[[^\]]*\]\([^)]+\)|[。！？!?]+[”」’"'）)]*|\.(?=\s|$)/gu;
+	let title = line;
+	for (const token of line.matchAll(tokens)) {
+		const value = token[0];
+		if (value.startsWith("[") || value.startsWith("http")) continue;
+		const end = token.index + value.length;
+		if (value === "." && /(?:^\d+|\b[vV]\d+|\b(?:Mr|Mrs|Dr|etc)|(?:[a-z]\.)+[a-z])\.$/u.test(line.slice(0, end)))
+			continue;
+		if (value === "." || /[。！？!?.][”」’"'）)]*[*_]*$/u.test(value)) {
+			title = line.slice(0, end);
+			break;
+		}
+	}
+	return { title, body: source.slice(title.length).trim() };
+}
+
+export function QuestionText({ text }: { text: string }) {
+	const inline = text.replace(/^(\d+)([.)])(?=\s)/u, "$1\\$2").replace(/^([-*+])(?=\s)/u, "\\$1");
+	return (
+		<ReactMarkdown allowedElements={["strong", "em", "code", "br", "span"]} unwrapDisallowed>
+			{inline}
+		</ReactMarkdown>
+	);
+}
 
 export function QuestionOptions({
 	question: q,
@@ -27,6 +59,9 @@ export function QuestionOptions({
 	disabled?: boolean;
 }) {
 	const name = useId();
+	const same = q.questionMarkdown === headline;
+	const { title, body } = splitHeadline(q.questionMarkdown);
+	const detail = same ? "" : q.headerMarkdown ? q.questionMarkdown : body;
 	const [comment, setComment] = useState<string | null>(null);
 	const [write, setWrite] = useState(q.options.length === 0 || !!answer?.freeformText);
 	const selected = answer?.selectedOptionIds ?? [];
@@ -117,19 +152,14 @@ export function QuestionOptions({
 	};
 	return (
 		<fieldset disabled={disabled} className="@container min-w-0 space-y-2 [overflow-wrap:anywhere]">
-			<legend
-				className={cn(
-					"whitespace-pre-wrap font-semibold",
-					q.questionMarkdown === headline && !q.headerMarkdown && "sr-only",
-				)}
-			>
-				{q.headerMarkdown ?? q.questionMarkdown}
+			<legend className={cn("whitespace-pre-wrap font-semibold", same && !q.headerMarkdown && "sr-only")}>
+				<QuestionText text={q.headerMarkdown ?? title} />
 			</legend>
-			{q.headerMarkdown && q.questionMarkdown !== headline && <p>{q.questionMarkdown}</p>}
+			{detail && <AgentConversationMarkdownContent content={detail} promptPreview />}
 			{recommended && (
 				<p className="text-sm leading-relaxed text-text-secondary">
 					<strong className="text-text-primary">提问方建议选{recommended.label}。</strong>
-					{q.recommendation?.reason}
+					{q.recommendation?.reason && <QuestionText text={q.recommendation.reason} />}
 				</p>
 			)}
 			{q.options.length > 0 && (
@@ -275,12 +305,15 @@ export function QuestionNote({
 	item,
 	disabled,
 	send,
+	value,
+	setValue,
 }: {
 	item: CockpitItem;
 	disabled: boolean;
 	send: (decisionQuestionId: string, text: string) => void;
+	value: string;
+	setValue: (value: string) => void;
 }) {
-	const [value, setValue] = useState("");
 	const [target, setTarget] = useState(item.orderedQuestions[0]?.decisionQuestionId);
 	const composing = useRef(false);
 	const text = value.trim();
@@ -293,7 +326,7 @@ export function QuestionNote({
 				if (!composing.current && text && !disabled) send(target, text);
 			}}
 		>
-			<PencilLine size={14} className="shrink-0" />
+			<PencilLine size={14} className="shrink-0 [@media(max-height:833px)]:@max-[424px]:hidden" />
 			{item.orderedQuestions.length > 1 ? (
 				<select
 					className="min-w-0 max-w-20 bg-surface-0"
@@ -337,7 +370,7 @@ export function QuestionNote({
 				className={cn("inline-flex h-full items-center gap-1 whitespace-nowrap", !!text && "text-status-blue")}
 			>
 				<CornerDownLeft size={13} />
-				退回
+				<span className="[@media(max-height:833px)]:@max-[424px]:sr-only">退回</span>
 			</button>
 		</form>
 	);

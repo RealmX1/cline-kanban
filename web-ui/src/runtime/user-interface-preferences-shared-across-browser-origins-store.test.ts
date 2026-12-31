@@ -124,7 +124,9 @@ describe("跨浏览器 origin 共享的界面偏好 store", () => {
 			saveRuntimeConfigMock.mockImplementation(
 				() => new Promise<RuntimeConfigResponse>((resolve) => completeSaves.push(resolve)),
 			);
-			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({ newTaskAutoReviewMode: "pr" });
+			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({
+				taskCreateDialogPrimaryStartAction: "start_and_open",
+			});
 			await vi.waitFor(() => expect(completeSaves).toHaveLength(1));
 			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({
 				taskProjectAssignmentAutomaticAnalysisEnabled: true,
@@ -195,17 +197,9 @@ describe("跨浏览器 origin 共享的界面偏好 store", () => {
 	});
 
 	describe("本地镜像沿用升级前的编码——否则读不出用户已经攒下的那份", () => {
-		it("布尔按 String(value) 存，与 useBooleanLocalStorageValue 一致", () => {
-			localStorage.setItem("kanban.task-auto-review-enabled", "true");
-			expect(readEffectiveUserInterfacePreferenceValue("newTaskAutoReviewEnabled")).toBe(true);
-
-			localStorage.setItem("kanban.task-auto-review-enabled", "false");
-			expect(readEffectiveUserInterfacePreferenceValue("newTaskAutoReviewEnabled")).toBe(false);
-		});
-
 		it("枚举存裸串，与 useRawLocalStorageValue 一致", () => {
-			localStorage.setItem("kanban.task-auto-review-mode", "pr");
-			expect(readEffectiveUserInterfacePreferenceValue("newTaskAutoReviewMode")).toBe("pr");
+			localStorage.setItem("kanban.task-create-primary-start-action", "start_and_open");
+			expect(readEffectiveUserInterfacePreferenceValue("taskCreateDialogPrimaryStartAction")).toBe("start_and_open");
 		});
 
 		it("终端 agent 模型记忆存的是 { selections: {...} } 包装，不是裸字典", () => {
@@ -228,8 +222,8 @@ describe("跨浏览器 origin 共享的界面偏好 store", () => {
 		});
 
 		it("坏值读成 null 而不是抛，界面照常起来", () => {
-			localStorage.setItem("kanban.task-auto-review-mode", "not-a-mode");
-			expect(readEffectiveUserInterfacePreferenceValue("newTaskAutoReviewMode")).toBeNull();
+			localStorage.setItem("kanban.task-create-primary-start-action", "not-a-mode");
+			expect(readEffectiveUserInterfacePreferenceValue("taskCreateDialogPrimaryStartAction")).toBeNull();
 		});
 	});
 
@@ -253,11 +247,11 @@ describe("跨浏览器 origin 共享的界面偏好 store", () => {
 
 		it("服务端该字段为 null 时仍回落本地镜像", async () => {
 			localStorage.setItem("kanban.preferred-open-target", "zed");
-			preferencesHeldByFakeServer.newTaskAutoReviewEnabled = true;
+			preferencesHeldByFakeServer.newPeerSessionStartInPlanMode = true;
 
 			startLoadingUserInterfacePreferencesSharedAcrossBrowserOrigins();
 			await vi.waitFor(() =>
-				expect(readEffectiveUserInterfacePreferenceValue("newTaskAutoReviewEnabled")).toBe(true),
+				expect(readEffectiveUserInterfacePreferenceValue("newPeerSessionStartInPlanMode")).toBe(true),
 			);
 			expect(readEffectiveUserInterfacePreferenceValue("workspaceOpenTargetPreferredApplicationId")).toBe("zed");
 		});
@@ -282,24 +276,26 @@ describe("跨浏览器 origin 共享的界面偏好 store", () => {
 		it("服务端写失败也不丢用户这次的选择——镜像还在，下次加载会重新播种", async () => {
 			saveRuntimeConfigMock.mockRejectedValue(new Error("offline"));
 
-			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({ newTaskAutoReviewMode: "pr" });
+			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({
+				taskCreateDialogPrimaryStartAction: "start_and_open",
+			});
 			await vi.waitFor(() => expect(saveRuntimeConfigMock).toHaveBeenCalled());
 
-			expect(localStorage.getItem("kanban.task-auto-review-mode")).toBe("pr");
-			expect(readEffectiveUserInterfacePreferenceValue("newTaskAutoReviewMode")).toBe("pr");
+			expect(localStorage.getItem("kanban.task-create-primary-start-action")).toBe("start_and_open");
+			expect(readEffectiveUserInterfacePreferenceValue("taskCreateDialogPrimaryStartAction")).toBe("start_and_open");
 		});
 
 		it("走全局作用域（workspaceId = null）——这些偏好落在全局 config.json 里，与当前项目无关", () => {
-			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({ newTaskAutoReviewEnabled: true });
+			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({ newPeerSessionStartInPlanMode: true });
 
 			expect(saveRuntimeConfigMock).toHaveBeenCalledWith(null, {
-				userInterfacePreferencesSharedAcrossBrowserOrigins: { newTaskAutoReviewEnabled: true },
+				userInterfacePreferencesSharedAcrossBrowserOrigins: { newPeerSessionStartInPlanMode: true },
 			});
 		});
 	});
 
 	describe("加载时的合并迁移", () => {
-		it("服务端一条都没有时把本地那份播种上去", async () => {
+		it("只播种有效偏好，忽略旧自动评审开关", async () => {
 			localStorage.setItem("kanban.preferred-open-target", "zed");
 			localStorage.setItem("kanban.task-auto-review-enabled", "true");
 
@@ -308,7 +304,6 @@ describe("跨浏览器 origin 共享的界面偏好 store", () => {
 			await vi.waitFor(() => expect(saveRuntimeConfigMock).toHaveBeenCalled());
 			expect(saveRuntimeConfigMock).toHaveBeenCalledWith(null, {
 				userInterfacePreferencesSharedAcrossBrowserOrigins: {
-					newTaskAutoReviewEnabled: true,
 					workspaceOpenTargetPreferredApplicationId: "zed",
 				},
 			});
@@ -406,8 +401,6 @@ describe("跨浏览器 origin 共享的界面偏好 store", () => {
 
 	it("整份读取给出迁移决策要的全部字段，字典缺省为空对象", () => {
 		expect(readAllUserInterfacePreferenceValuesFromBrowserLocalStorage()).toEqual({
-			newTaskAutoReviewEnabled: null,
-			newTaskAutoReviewMode: null,
 			taskCreateDialogPrimaryStartAction: null,
 			workspaceOpenTargetPreferredApplicationId: null,
 			taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: {},

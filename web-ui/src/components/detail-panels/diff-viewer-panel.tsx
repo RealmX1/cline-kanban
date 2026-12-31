@@ -1,5 +1,4 @@
 import { Binary, ChevronDown, ChevronRight, Command, CornerDownLeft, MessageSquare, X } from "lucide-react";
-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import { FileChangeStatusIcon } from "@/components/detail-panels/file-tree-panel";
@@ -17,6 +16,7 @@ import {
 } from "@/components/shared/diff-renderer";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { RuntimeWorkspaceFileChange } from "@/runtime/types";
 import { buildFileTree } from "@/utils/file-tree";
 import { isBinaryFilePath } from "@/utils/is-binary-file-path";
@@ -772,6 +772,7 @@ export function DiffViewerPanel({
 		onCommentsChange(new Map());
 	}, [onCommentsChange]);
 
+	const pageActive = usePageActive();
 	const hasAnyComments = comments.size > 0;
 	const nonEmptyCount = nonEmptyComments.length;
 
@@ -785,7 +786,7 @@ export function DiffViewerPanel({
 			handleAddComments();
 		},
 		{
-			enabled: Boolean(onAddToTerminal),
+			enabled: pageActive && Boolean(onAddToTerminal),
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
 			ignoreEventWhen: (event) => event.defaultPrevented,
@@ -804,7 +805,7 @@ export function DiffViewerPanel({
 			handleSendComments();
 		},
 		{
-			enabled: Boolean(onSendToTerminal),
+			enabled: pageActive && Boolean(onSendToTerminal),
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
 			ignoreEventWhen: (event) => event.defaultPrevented,

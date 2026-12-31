@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
-
 import { isBoardOrFocusedTaskProjectScopeToggleKeyboardEvent } from "@/components/top-bar-project-switcher/board-or-focused-task-project-scope-toggle-hotkey-descriptor";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { CardSelection } from "@/types";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { isMacPlatform } from "@/utils/platform";
@@ -59,6 +59,7 @@ export function useAppHotkeys({
 }: UseAppHotkeysInput): void {
 	// ⌘B 收起 / 展开当前页面左栏，⌘⌥B 收起 / 展开 Focus View 工作台侧栏。⌘⇧B（启动全部 Backlog）已随阶段批量动作
 	// 退役，不再拦截（AI 用 `kanban task start`，人用 Backlog 多选发起）。
+	const pageActive = usePageActive();
 	const handleSidebarToggleKeydown = useCallback(
 		(event: KeyboardEvent) => {
 			if (
@@ -79,7 +80,7 @@ export function useAppHotkeys({
 		},
 		[handleToggleCurrentPageLeftSidebar, handleToggleFocusViewWorkbenchSidebar],
 	);
-	useDocumentEvent("keydown", handleSidebarToggleKeydown, true);
+	useDocumentEvent("keydown", pageActive ? handleSidebarToggleKeydown : null, true);
 	const handleBoardOrFocusedTaskProjectScopeToggleKeydown = useCallback(
 		(event: KeyboardEvent) => {
 			if (
@@ -102,7 +103,7 @@ export function useAppHotkeys({
 	);
 	useDocumentEvent(
 		"keydown",
-		handleToggleBetweenBoardScopeAndFocusedTaskProjectScope === null
+		!pageActive || handleToggleBetweenBoardScopeAndFocusedTaskProjectScope === null
 			? null
 			: handleBoardOrFocusedTaskProjectScopeToggleKeydown,
 		true,
@@ -120,6 +121,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[handleToggleDetailTerminal, handleToggleHomeTerminal, selectedCard],
@@ -141,6 +143,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[
@@ -160,26 +163,28 @@ export function useAppHotkeys({
 			}
 			handleOpenCreateTask();
 		},
-		{ preventDefault: true },
+		{ enabled: pageActive, preventDefault: true },
 		[canUseCreateTaskShortcut, handleOpenCreateTask],
 	);
 
+	// mod 同时匹配 Ctrl 和 Meta，且库在回调前就会 preventDefault。Mac 上把 Ctrl+K 留给行尾删除。
 	useHotkeys(
-		"mod+k",
+		isMacPlatform ? "meta+k" : "mod+k",
 		(event) => {
-			// 事件落在其它 dialog（非 Spotlight）内时放行给该 dialog，不劫持 mod+k。
+			// 其它对话框内不切换 Spotlight。
 			if (isEventInsideDialog(event.target) && !isEventInsideTaskSpotlightSearchDialog(event.target)) {
 				return;
 			}
 			if (!canUseTaskSpotlightSearch) {
 				return;
 			}
-			// 弹层内再按 mod+k = toggle 关闭；其它位置 = 打开。
+			// 弹层内再次按快捷键关闭，其它位置打开。
 			handleToggleTaskSpotlightSearch();
 		},
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[canUseTaskSpotlightSearch, handleToggleTaskSpotlightSearch],
@@ -193,6 +198,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[handleToggleGitHistory],
@@ -206,6 +212,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[handleOpenSettings],
@@ -223,6 +230,7 @@ export function useAppHotkeys({
 		{
 			enableOnFormTags: true,
 			enableOnContentEditable: true,
+			enabled: pageActive,
 			preventDefault: true,
 		},
 		[handleCloseGitHistory, isHomeGitHistoryOpen, selectedCard],

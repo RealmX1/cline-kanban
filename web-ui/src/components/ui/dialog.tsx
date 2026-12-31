@@ -12,8 +12,8 @@ import {
 	useRef,
 	useState,
 } from "react";
-
 import { cn } from "@/components/ui/cn";
+import { usePageActive, usePagePortal } from "@/hooks/use-page-activity";
 
 /* ------------------------------------------------------------------ */
 /* Dialog                                                              */
@@ -61,6 +61,8 @@ export function Dialog({
 	onPointerDownOutside?: ComponentPropsWithoutRef<typeof RadixDialog.Content>["onPointerDownOutside"];
 	onInteractOutside?: ComponentPropsWithoutRef<typeof RadixDialog.Content>["onInteractOutside"];
 }): React.ReactElement {
+	const active = usePageActive();
+	const portal = usePagePortal();
 	const returnFocus = useRef<HTMLElement | null>(null);
 	const [expanded, setExpanded] = useState(false);
 	if (!open && expanded) setExpanded(false);
@@ -76,9 +78,9 @@ export function Dialog({
 		</button>
 	) : null;
 	return (
-		<RadixDialog.Root open={open} onOpenChange={onOpenChange}>
+		<RadixDialog.Root open={active && open} onOpenChange={onOpenChange}>
 			{trigger && <RadixDialog.Trigger asChild>{trigger}</RadixDialog.Trigger>}
-			<RadixDialog.Portal>
+			<RadixDialog.Portal container={portal}>
 				<RadixDialog.Overlay
 					className="fixed inset-0 z-50 bg-black/60 touch-none"
 					style={{ animation: "kb-overlay-show 150ms ease" }}
@@ -197,9 +199,11 @@ export function AlertDialog({
 	onCloseAutoFocus?: (event: Event) => void;
 	children: ReactNode;
 }): React.ReactElement {
+	const active = usePageActive();
+	const portal = usePagePortal();
 	return (
-		<RadixAlertDialog.Root open={open} onOpenChange={onOpenChange}>
-			<RadixAlertDialog.Portal>
+		<RadixAlertDialog.Root open={active && open} onOpenChange={onOpenChange}>
+			<RadixAlertDialog.Portal container={portal}>
 				<RadixAlertDialog.Overlay
 					className="fixed inset-0 z-50 bg-black/60 touch-none"
 					style={{ animation: "kb-overlay-show 150ms ease" }}

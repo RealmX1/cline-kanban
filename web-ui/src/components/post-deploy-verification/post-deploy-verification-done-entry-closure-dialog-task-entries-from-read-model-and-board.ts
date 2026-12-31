@@ -37,6 +37,7 @@ export function buildPostDeployVerificationDoneEntryClosureDialogTaskEntriesFrom
 			taskIncarnationCreatedAtEpochMs: selection.card.createdAt,
 			taskTitle: resolveTaskTitleForPostDeployVerificationPanel(input.board, taskId),
 			boardColumnIdOfTaskCardBeforeMoveIntoDone: selection.column.id,
+			hasEmptyChecklist: !postDeployVerificationTask?.checklist.length,
 			uncheckedChecklistItemsRequiringClosureReason,
 			runtimeReportedUncheckedChecklistItemsInvisibleToLocalReadModel:
 				(input.taskIdsRejectedByRuntimeForMissingClosureReasons?.has(taskId) ?? false) &&

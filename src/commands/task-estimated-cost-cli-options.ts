@@ -37,7 +37,7 @@ export function addTaskEstimatedCostCliOptions(command: Command): Command {
 	return command
 		.option(
 			"--include-estimated-cost",
-			"显式包含任务下直接管理会话的公开 API 等效估算成本（默认对 Agent 隐藏，即使 --verbose 也不返回）。",
+			"显式包含任务的公开 API 等效估算成本：顶层金额只含直接管理会话，Agent 自发子代理（仅统计 Claude、Antigravity、Kimi）单列在 agentSpawnedSubagentUsage，两者相加才是任务合计（默认对 Agent 隐藏，即使 --verbose 也不返回）。",
 		)
 		.option(
 			"--estimated-cost-window-minutes <minutes>",
@@ -62,7 +62,7 @@ export function attachEstimatedCostToAllProjectsQueryResult(
 	result: AllProjectsTaskGroupQueryResult,
 	batchResponse: RuntimeTaskEstimatedCostBatchResponse | null,
 	unavailableReason?: string,
-): Record<string, unknown> {
+) {
 	const summaryByKey = new Map<string, RuntimeTaskEstimatedCostSummary>();
 	for (const item of batchResponse?.items ?? []) {
 		summaryByKey.set(`${item.workspaceId}\0${item.taskId}\0${item.taskIncarnationCreatedAtEpochMs}`, item);

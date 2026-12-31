@@ -7,6 +7,7 @@ import {
 	CircleArrowDown,
 	ClipboardCheck,
 	Command,
+	FolderOpen,
 	GitBranch,
 	GitCompareArrows,
 	Info,
@@ -248,7 +249,7 @@ export function TopBar({
 	workspaceId,
 	onToggleSidebar,
 	projectSwitcher,
-	visitedTaskNavigationControl,
+	taskNavigationControls,
 	onOpenTaskSpotlightSearch,
 	onToggleTaskLookupWorkbench,
 	isTaskLookupWorkbenchOpen = false,
@@ -272,6 +273,7 @@ export function TopBar({
 	isGitHistoryOpen,
 	onToggleFindings,
 	isFindingsOpen,
+	onOpenTaskFiles,
 	onToggleTaskChangesSidebar,
 	isTaskChangesSidebarOpen,
 	onToggleBetweenBoardScopeAllProjectsAndSingleProjectScope,
@@ -301,6 +303,7 @@ export function TopBar({
 	dailyWorkProgressSummaryControl,
 	notificationCenter,
 	peerInstanceStatusControl,
+	devicePaceControl,
 	postDeployVerificationPendingCount,
 	onOpenPostDeployVerification,
 }: {
@@ -310,7 +313,7 @@ export function TopBar({
 	// 刻意不受 `hideProjectDependentActions` 影响——切换中、项目不可用、任务详情页里它都必须可用，
 	// 因为任务详情页会把左侧 ProjectNavigationPanel 整个卸载，这里是那时唯一的换项目入口。
 	projectSwitcher?: TopBarProjectSwitcherState;
-	visitedTaskNavigationControl?: React.ReactNode;
+	taskNavigationControls?: React.ReactNode;
 	// 打开任务 Spotlight 搜索。不传就不渲染入口（无项目态）。与项目切换器同理，刻意不受
 	// `hideProjectDependentActions` 影响——跨项目搜索在任务详情页里同样有效。
 	onOpenTaskSpotlightSearch?: () => void;
@@ -336,6 +339,7 @@ export function TopBar({
 	isGitHistoryOpen?: boolean;
 	onToggleFindings?: () => void;
 	isFindingsOpen?: boolean;
+	onOpenTaskFiles?: () => void;
 	onToggleTaskChangesSidebar?: () => void;
 	isTaskChangesSidebarOpen?: boolean;
 	// 与 ⌘⇧E 同一个处理器：All projects ⇄ 焦点任务所属的项目（看板页没有焦点任务时是当前项目）。
@@ -369,6 +373,7 @@ export function TopBar({
 	notificationCenter?: React.ReactNode;
 	// 跨实例互联状态指示器与总览：未展开前仅消费既有 projects 推流。
 	peerInstanceStatusControl?: React.ReactNode;
+	devicePaceControl?: React.ReactNode;
 	// null/undefined 表示尚未加载或没有部署记录；number（含 0）保留当前及历史部署的唯一入口。
 	postDeployVerificationPendingCount?: number | null;
 	onOpenPostDeployVerification?: () => void;
@@ -384,7 +389,7 @@ export function TopBar({
 	const ActionStrip = isMobile ? Fragment : TopBarActionStrip;
 	const workspaceActions = (
 		<>
-			{!isMobile ? visitedTaskNavigationControl : null}
+			{!isMobile ? taskNavigationControls : null}
 			{!isMobile && <CockpitEntry />}
 
 			{onOpenTaskSpotlightSearch ? (
@@ -519,14 +524,20 @@ export function TopBar({
 				{isMobile ? navigation : null}
 
 				<ActionStrip {...(isMobile ? {} : { navigation })}>
-					{!isMobile ? <div className="flex shrink-0 items-center gap-1.5">{workspaceActions}</div> : null}
+					{!isMobile && devicePaceControl}
+					{!isMobile ? (
+						<div className="flex shrink-0 items-center gap-1.5 border-x border-border px-2">
+							{workspaceActions}
+						</div>
+					) : null}
 					<div
 						className={cn(
 							"flex flex-nowrap items-center pr-0.5 shrink-0",
-							isMobile ? "h-11 ml-auto min-w-0 max-w-full overflow-x-auto" : "h-10",
+							isMobile ? "h-11 ml-auto min-w-0 max-w-full overflow-x-auto" : "ml-auto h-10",
 						)}
 					>
-						{isMobile ? visitedTaskNavigationControl : null}
+						{isMobile ? taskNavigationControls : null}
+						{isMobile && devicePaceControl}
 						<GlobalMarkdownDraftEntry isMobile={isMobile} />
 						{!hideProjectDependentActions && onRunShortcut ? (
 							<TopBarProjectShortcuts
@@ -601,6 +612,17 @@ export function TopBar({
 							</>
 						) : null}
 
+						{onOpenTaskFiles && !isMobile ? (
+							<Tooltip side="bottom" content="任务文件">
+								<Button
+									variant="ghost"
+									size="sm"
+									icon={<FolderOpen size={16} />}
+									aria-label="打开任务文件"
+									onClick={onOpenTaskFiles}
+								/>
+							</Tooltip>
+						) : null}
 						{onToggleTaskChangesSidebar ? (
 							<Tooltip side="bottom" content={isTaskChangesSidebarOpen ? "Show sessions" : "Show changes"}>
 								<Button

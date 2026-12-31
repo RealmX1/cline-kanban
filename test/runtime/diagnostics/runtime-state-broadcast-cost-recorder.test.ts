@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	createRuntimeStateBroadcastCostRecorder,
@@ -32,6 +33,25 @@ afterEach(() => {
 });
 
 describe("广播成本窗口记录", () => {
+	it("按窗口汇总进程内的前后台 Git 等待时长，不记录命令载荷", () => {
+		const { recorder, samples } = createRecorderFixture();
+		const context = channel("cline-kanban.workspace-context-git-probe-concurrency-wait");
+		const metadata = channel("cline-kanban.workspace-metadata-git-probe-concurrency-wait");
+		context.publish({ waitDurationMs: 4, payload: "synthetic-private" });
+		context.publish({ waitDurationMs: 2 });
+		metadata.publish({ waitDurationMs: 120 });
+		metadata.publish({ waitDurationMs: Number.NaN });
+		recorder.flushWindow();
+		expect(samples[0].processGitQueueWait).toEqual({
+			context: { count: 2, totalDurationMs: 6, maximumDurationMs: 4 },
+			metadata: { count: 1, totalDurationMs: 120, maximumDurationMs: 120 },
+		});
+		expect(JSON.stringify(samples)).not.toContain("synthetic-private");
+		recorder.close();
+		expect(samples[1].processGitQueueWait.context.count).toBe(0);
+		expect(samples[1].processGitQueueWait.metadata.count).toBe(0);
+	});
+
 	it("同次调用的构建、序列化、比较及多客户端发送可对账，业务正文不进入记录", async () => {
 		const { recorder, samples, advance } = createRecorderFixture();
 		const operation = recorder.beginOperation("projects_updated");

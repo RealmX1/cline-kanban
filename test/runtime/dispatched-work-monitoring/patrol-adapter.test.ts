@@ -263,6 +263,68 @@ it("交接后只看当前主会话的 Stop，记录读不到时保持任务观�
 	}
 });
 
+it("触限后留在原会话里等恢复算「会自己恢复」；排队消息暂扣按错误类型与上限判断，不看会话是否还在", async () => {
+	const temp = createTempDir("monitor-usage-limit-");
+	try {
+		io.directory.mockReturnValue(temp.path);
+		io.workspaces.mockResolvedValue([{ workspaceId: WORKSPACE, repoPath: temp.path }]);
+		io.board.mockResolvedValue({
+			board: { columns: [{ id: "in_progress", cards: [{ id: "card", createdAt: NOW - HOUR }] }] },
+			sessions: {},
+		});
+		io.outbox.mockResolvedValue({ coverage: "ok", items: [] });
+		io.head.mockResolvedValue({ ok: true, stdout: "" });
+		io.stops.mockResolvedValue({ explicitlyStoppedSessionIds: [] });
+		for (const [fields, automaticRecoveryPending, holdsQueuedMessagesAfterFailure] of [
+			[{}, true, true],
+			[{ liveness: "exited", pid: null }, false, true],
+			[{ observedAtMs: NOW - 6 * HOUR }, false, false],
+			[{ failureType: "server_error" }, false, false],
+			[{ failureType: "authentication_failed" }, false, true],
+		] as const) {
+			const {
+				failureType = "rate_limit",
+				observedAtMs = NOW - 2 * HOUR,
+				...sessionFields
+			} = {
+				...(fields as { failureType?: string; observedAtMs?: number }),
+			};
+			const summary = runtimeTaskSessionSummarySchema.parse({
+				taskId: "card",
+				agentId: "claude",
+				workspacePath: temp.path,
+				startedAt: NOW - 7 * HOUR,
+				updatedAt: NOW,
+				lastOutputAt: NOW,
+				pid: 42,
+				exitCode: null,
+				reviewReason: "hook",
+				turnOwner: "user",
+				liveness: "live",
+				userTurnKind: "error",
+				agentTurnFailureReportedByHarness: {
+					failureType,
+					observedAtMs,
+					runtimeSessionIncarnationId: null,
+					turnSequence: 1,
+				},
+				...sessionFields,
+			});
+			const observe = createKanbanMonitoringObserver({
+				listLiveSessionSummaries: () => [summary],
+				getWorkspacePathById: () => temp.path,
+				now: () => NOW,
+			});
+			expect((await observe(NOW + MINUTE)).tasks[0]?.session).toMatchObject({
+				automaticRecoveryPending,
+				holdsQueuedMessagesAfterFailure,
+			});
+		}
+	} finally {
+		temp.cleanup();
+	}
+});
+
 it("PTY host 补记根进程已空闲回收即可识别，等待超时和回收失败除外", async () => {
 	const temp = createTempDir("monitor-reclamation-");
 	try {
@@ -482,6 +544,25 @@ describe("对端巡查", () => {
 		for (const call of [io.handshake, io.projects, io.git, io.progress, io.session]) {
 			expect(call.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
 		}
+	});
+	it("对端的 Claude 触限后在等自己恢复：只保留归属，不占巡查名额", async () => {
+		io.session.mockImplementation(async ({ taskId, taskConversationSessionId }) => ({
+			summary: {
+				taskId: taskConversationSessionId,
+				runtimeSessionIncarnationId: "peer-generation",
+				agentTurnFailureReportedByHarness: {
+					failureType: "rate_limit",
+					observedAtMs: Date.now() - MINUTE,
+					runtimeSessionIncarnationId: "peer-generation",
+					turnSequence: 1,
+				},
+			},
+			taskConversationSessionExplicitlyStopped: taskId === "stopped",
+			history,
+		}));
+		const result = await request();
+		expect(result.cards).toEqual([]);
+		expect(result.active).toContain(JSON.stringify([`${id}~${WORKSPACE}`, "waiting", createdAt, "waiting-main"]));
 	});
 	it("断网、归属错配和配对目录不可读各自降级，恢复后重读", async () => {
 		io.peers.mockRejectedValueOnce(new Error("missing"));

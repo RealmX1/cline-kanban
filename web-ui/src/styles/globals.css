@@ -1174,6 +1174,8 @@ body,
 @media (max-width: 768px) {
 	input,
 	textarea,
+	[data-prompt-highlight],
+	[data-prompt-live],
 	select {
 		font-size: 16px !important;
 	}

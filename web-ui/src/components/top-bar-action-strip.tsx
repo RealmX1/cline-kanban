@@ -21,6 +21,26 @@ export function TopBarActionStrip({ navigation, children }: { navigation?: React
 		const row = content.current;
 		if (!parent || !scroller || !row || !leading) return;
 		const measure = () => {
+			// 以各组固有宽度判断双列能否容纳，排除右侧自动外边距和翻页按钮。
+			const column = row.querySelector<HTMLElement>("[data-short-column]");
+			if (column) {
+				const css = getComputedStyle(row);
+				const groups = Array.from(row.children);
+				const occupied =
+					leading.getBoundingClientRect().width +
+					groups.reduce((n, el) => n + el.getBoundingClientRect().width, 0) +
+					(parseFloat(css.paddingLeft) || 0) +
+					(parseFloat(css.paddingRight) || 0) +
+					(groups.length - 1) * (parseFloat(css.columnGap) || 0);
+				const extra =
+					getComputedStyle(column).position === "absolute"
+						? column.getBoundingClientRect().width +
+							(parseFloat(getComputedStyle(column.parentElement ?? column).columnGap) || 0)
+						: 0;
+				const visible =
+					occupied + extra + (row.hasAttribute("data-dual") ? 0 : 2) <= parent.getBoundingClientRect().width;
+				if (row.hasAttribute("data-dual") !== visible) row.toggleAttribute("data-dual", visible);
+			} else row.removeAttribute("data-dual");
 			const overflow = leading.offsetWidth + row.scrollWidth > parent.clientWidth + 1;
 			// 预留两个翻页按钮和至少一个常用操作的宽度，侧栏改变时不重新挂载导航。
 			setCompact(parent.clientWidth - leading.offsetWidth < 200);
@@ -36,8 +56,18 @@ export function TopBarActionStrip({ navigation, children }: { navigation?: React
 		observer?.observe(leading);
 		observer?.observe(scroller);
 		observer?.observe(row);
+		const observeGroups = () => {
+			for (const child of row.children) observer?.observe(child);
+		};
+		observeGroups();
+		const changes = new MutationObserver(() => {
+			observeGroups();
+			measure();
+		});
+		changes.observe(row, { childList: true });
 		scroller.addEventListener("scroll", measure);
 		return () => {
+			changes.disconnect();
 			observer?.disconnect();
 			scroller.removeEventListener("scroll", measure);
 		};
@@ -58,7 +88,7 @@ export function TopBarActionStrip({ navigation, children }: { navigation?: React
 			/>
 		) : null;
 	return (
-		<div ref={frame} className="flex h-full min-w-0 flex-1 items-center">
+		<div ref={frame} className="@container/topbar flex h-full min-w-0 flex-1 items-center">
 			{arrow(true)}
 			<div
 				ref={track}
@@ -82,7 +112,7 @@ export function TopBarActionStrip({ navigation, children }: { navigation?: React
 						data-top-bar-scroll={compact ? undefined : ""}
 						className={compact ? "shrink-0" : scrollArea}
 					>
-						<div ref={content} className="flex h-[39px] w-max min-w-full items-center justify-between gap-2 px-1">
+						<div ref={content} className="group/strip flex h-[39px] w-max min-w-full items-center gap-2 px-1">
 							{children}
 						</div>
 					</div>

@@ -4,13 +4,16 @@ import {
 } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
 import { TRPCClientError } from "@trpc/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import {
 	reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime,
 	readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests,
 	resetKanbanWebUiPageLoadRequestOriginNonceStoreForTests,
 } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
+import { fetchTerminalAgentModelSelectionOptions } from "@/runtime/runtime-config-query";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import { readRelationModelingEditorDraft } from "@/runtime/work-unit-relation-modeling-query";
+import { fetchWorkspaceState } from "@/runtime/workspace-state-query";
+import { browserPerformanceSnapshot } from "./browser-performance";
 
 // 一个假的 runtime：签发 nonce 的 procedure 永远成功（可按需让它失败），其它 procedure 只认「当前有效」的 nonce——
 // 带了别的 nonce 就以 PRECONDITION_FAILED + 固定消息拒绝（等价于 runtime 重启后旧 nonce 全部失效）。
@@ -108,6 +111,24 @@ describe("runtime tRPC client page-load nonce", () => {
 		vi.unstubAllGlobals();
 		resetKanbanWebUiPageLoadRequestOriginNonceStoreForTests();
 	});
+	it.each(["local", "bbbbbbbbbbbb~project"])("建卡模型探测不与 %s 的必要查询合批", async (workspaceId) => {
+		const local = workspaceId === "local";
+		await Promise.all([
+			fetchTerminalAgentModelSelectionOptions(workspaceId, "codex", true),
+			local ? readRelationModelingEditorDraft(workspaceId, "draft") : fetchWorkspaceState(workspaceId),
+		]);
+		const paths = fakeRuntime.fetchMock.mock.calls.map(
+			([input]) => new URL(String(input), "http://kanban.test").pathname,
+		);
+		expect(paths.sort()).toEqual([
+			"/api/trpc/runtime.getTerminalAgentModelSelectionOptions",
+			local ? "/api/trpc/workUnit.readRelationModelingEditorDraft" : "/api/trpc/workspace.getState",
+		]);
+		for (const request of fakeRuntime.observedRequests) {
+			expect(request.headers["x-kanban-workspace-id"]).toBe(workspaceId);
+		}
+	});
+
 	it.each(["text/plain", "text/html", "application/json"])(
 		"%s 的 502 保留 HTTP 状态且不暴露响应正文",
 		async (contentType) => {
@@ -171,7 +192,9 @@ describe("runtime tRPC client page-load nonce", () => {
 		// runtime 重启：旧 nonce 不再被认。
 		fakeRuntime.state.nonceAcceptedByRuntime = "nonce-issued-by-a-previous-runtime-incarnation";
 
+		const before = browserPerformanceSnapshot().operations["workspace.getState"]?.count ?? 0;
 		const result = await getRuntimeTrpcClient("workspace-restarted-runtime").workspace.getState.query();
+		expect(browserPerformanceSnapshot().operations["workspace.getState"]?.count).toBe(before + 1);
 
 		expect(result).toEqual({ procedurePath: "workspace.getState" });
 		const getStateRequests = requestsTo(fakeRuntime.observedRequests, "workspace.getState");

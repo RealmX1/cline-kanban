@@ -10,6 +10,7 @@ import {
 	readCodexContextWindowAutoCompactSetting,
 	toGlobalRuntimeConfigState,
 } from "../config/runtime-config";
+import { getRuntimeAgentRetirementError } from "../core/agent-catalog";
 import type {
 	RuntimeAgentId,
 	RuntimeAllProjectsTaskGroupQueryRequest,
@@ -41,6 +42,7 @@ import {
 } from "../core/in-progress-task-detail-projection";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { getDefaultProjectVisualIdentity, type ProjectVisualIdentity } from "../core/project-visual-identity";
+import { runtimeAgentIdSchema } from "../core/runtime-agent-id-schema";
 import {
 	isNeverStartedPlaceholderTaskSessionSummary,
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
@@ -50,6 +52,7 @@ import type { TaskCommandExecutionRecord } from "../core/task-command-execution-
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { PublicMainConfirmations } from "../cross-device-sync/publication-approval";
 import { recentPublicMainNotices } from "../cross-device-sync/publication-notices";
+import type { RuntimeStateBroadcastCostOperation } from "../diagnostics/runtime-state-broadcast-cost-recorder";
 import { recordUserTerminalInputSubmissionObservedForSessionWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { deriveProjectDisplayNameFromRepoPath } from "../projects/project-display-name";
 import {
@@ -62,6 +65,7 @@ import { projectVisualIdentityStore } from "../state/project-visual-identity-sto
 import { resolveRegisteredWorkspaceInvocationContext } from "../state/registered-workspace-invocation-context";
 import { readTaskLastOpenedByUserAtByTaskId } from "../state/task-last-opened-by-user-record-store";
 import {
+	createWorkspaceSnapshotReadCache,
 	getPersistedWorkspaceBoardFilePathById,
 	getWorkspaceStateSnapshotReadFingerprintById,
 	listWorkspaceIndexEntries,
@@ -189,6 +193,16 @@ export function backfillMissingSessionAgentIdsFromDurableSources(
 		}
 		if (summary.agentId !== null) {
 			continue;
+		}
+		// 旧摘要可能只留下原生身份。涉及退役边界时，不能把卡片的新选择当成这段会话的执行身份。
+		const nativeSource = summary.agentNativeConversationSessionIdentity?.sourceAgentId;
+		if (nativeSource) {
+			const nativeAgent = runtimeAgentIdSchema.safeParse(nativeSource).data;
+			const selected = card?.mostRecentlyLaunchedAgentSessionAgentId ?? card?.agentId;
+			if (nativeAgent && (getRuntimeAgentRetirementError(nativeAgent) || getRuntimeAgentRetirementError(selected))) {
+				summary.agentId = nativeAgent;
+				continue;
+			}
 		}
 		summary.agentId =
 			// 源 3（最优先）：runtime 在上一次会话**启动成功那一刻**记下的观测值，说的正是「这条丢了 agentId
@@ -320,7 +334,11 @@ export interface WorkspaceRegistry {
 		repoPath: string;
 		taskCounts: RuntimeProjectTaskCounts;
 	}) => RuntimeProjectSummary;
-	buildWorkspaceStateSnapshot: (workspaceId: string, workspacePath: string) => Promise<RuntimeWorkspaceStateResponse>;
+	buildWorkspaceStateSnapshot: (
+		workspaceId: string,
+		workspacePath: string,
+		operation?: RuntimeStateBroadcastCostOperation,
+	) => Promise<RuntimeWorkspaceStateResponse>;
 	refreshMainlineTestTrainWarnings?: () => Promise<number>;
 	buildProjectsPayload: (preferredCurrentProjectId: string | null) => Promise<{
 		currentProjectId: string | null;
@@ -458,6 +476,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		{ repoPath: string; inspection: Promise<RuntimeProjectAvailability> }
 	>();
 	const terminalManagersByWorkspaceId = new Map<string, TerminalSessionManager>();
+	const snapshotCache = createWorkspaceSnapshotReadCache();
 	const projectSummaryBoardReadCache = createParsedPersistedJsonFileReadCache<RuntimeBoardData>();
 	const completeProjectSummaryBoardReadCache = createParsedPersistedJsonFileReadCache<RuntimeBoardData>();
 	const persistedTaskSessionFactsCacheForUnloadedProjects = createPersistedTaskSessionFactsCacheForUnloadedProjects();
@@ -570,7 +589,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 			const hostedTerminalPtySessionAdoptionCandidates =
 				deps.takeHostedTerminalPtySessionAdoptionCandidatesForWorkspace?.(workspaceId) ?? [];
 			try {
-				const existingWorkspace = await loadWorkspaceState(repoPath, { autoCreateIfMissing: false });
+				const existingWorkspace = await loadWorkspaceState(repoPath, { autoCreateIfMissing: false, snapshotCache });
 				// 接回托管会话、恢复自动续跑之前先让执行围栏就位。
 				await ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard(
 					workspaceId,
@@ -629,6 +648,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 			terminalManagerLoadPromises.delete(workspaceId);
 		}
 		projectTaskCountsByWorkspaceId.delete(workspaceId);
+		snapshotCache.forget(getPersistedWorkspaceBoardFilePathById(workspaceId));
 		projectSummaryBoardReadCache.forget(getPersistedWorkspaceBoardFilePathById(workspaceId));
 		completeProjectSummaryBoardReadCache.forget(getPersistedWorkspaceBoardFilePathById(workspaceId));
 		runtimeProjectAvailabilityByWorkspaceId.delete(workspaceId);
@@ -839,9 +859,17 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 	const buildWorkspaceStateSnapshot = async (
 		workspaceId: string,
 		workspacePath: string,
+		operation?: RuntimeStateBroadcastCostOperation,
 	): Promise<RuntimeWorkspaceStateResponse> => {
-		const response = await loadWorkspaceState(workspacePath, { autoCreateIfMissing: false });
-		const terminalManager = await ensureTerminalManagerForWorkspace(workspaceId, workspacePath);
+		const response = await loadWorkspaceState(workspacePath, {
+			autoCreateIfMissing: false,
+			snapshotCache,
+			operation,
+		});
+		const recover = () => ensureTerminalManagerForWorkspace(workspaceId, workspacePath);
+		const terminalManager = await (operation
+			? operation.measureAsynchronousStage("session_recovery", recover)
+			: recover());
 		for (const summary of terminalManager.listSummaries()) {
 			// 活体 summary 通常比盘上那条新，但有一种例外必须挡住：前端一聚焦某张卡，`ensureEntry` 就会
 			// 就地造出一条全 null 的占位 summary。让它盖掉盘上记着 agentId / startedAt 的记录，等于把

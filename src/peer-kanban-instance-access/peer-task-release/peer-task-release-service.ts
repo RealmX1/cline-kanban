@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -134,6 +135,36 @@ import {
 	writePeerTaskReleaseMaterialBuffer,
 } from "./peer-task-release-material-store";
 
+const localChatBlocker = {
+	code: "git_working_state_not_transferable",
+	detailCode: "local_native_chat_binding",
+	message: "Codex 原生对话的线程和登录绑定仅保存在本机，当前不能跨设备认领。",
+} satisfies PeerTaskReleaseBlocker;
+
+// 已冻结的原件不能改写，活动看板又已忽略旧开关。旧接收端可能已下载材料，恢复与最终确认都要核对原件。
+async function frozenCardRejection(record: PeerTaskReleaseRecord): Promise<string | null> {
+	if (record.phase !== "frozen") return null;
+	const blob = record.manifest?.blobs.find((item) => item.kind === "task_card_snapshot");
+	const unreadable = "无法核对冻结的卡片快照，无法继续迁出。请重新认领。";
+	if (!blob) return unreadable;
+	try {
+		const info = await resolvePeerTaskReleaseMaterialBlobFileInfo({ claimId: record.claimId, sha256: blob.sha256 });
+		if (!info || info.byteLength !== blob.byteLength) return unreadable;
+		const bytes = await readFile(info.filePath);
+		if (createHash("sha256").update(bytes).digest("hex") !== blob.sha256) return unreadable;
+		const snapshot: { card: Pick<RuntimeBoardCard, "autoReviewEnabled" | "initialSessionTransport"> } = JSON.parse(
+			bytes.toString("utf8"),
+		);
+		if (snapshot.card.initialSessionTransport === "codex_app_server_subprocess") return localChatBlocker.message;
+		return snapshot.card.autoReviewEnabled === true
+			? "冻结的卡片仍开启了已退役的自动评审，无法继续迁出。请重新认领。"
+			: null;
+	} catch {
+		// 无法核实旧开关时仍须通过既有中止流程解除来源围栏。
+		return unreadable;
+	}
+}
+
 // 所属实例 A 的迁出服务：受理来访实例 B 的认领请求，设围栏、停会话、冻结材料，核对 B 的回读证据后写 released。
 // 调用只有 B→A 一个方向，A 只被动应答；B 的认领作业驱动全程。不变式见 docs/peer-kanban-instance-task-claim.md：
 // - I1：从 requested 起 A 卡被围栏（卡片字段 + 同步登记），启动、输入、工作树改动一律拒绝；
@@ -229,6 +260,19 @@ function collectTaskConversationSessionIds(
 	return ids;
 }
 
+// 迁出材料不包含本机绑定。未启动的卡、已停机的会话和旧主会话都要保护。
+function hasLocalChatBinding(card: RuntimeBoardCard, summaries: RuntimeTaskSessionSummary[]): boolean {
+	if (card.initialSessionTransport === "codex_app_server_subprocess") return true;
+	const ids = collectTaskConversationSessionIds(card, summaries);
+	return summaries.some(
+		(summary) =>
+			ids.has(summary.taskId) &&
+			(summary.sessionTransport === "codex_app_server_subprocess" ||
+				summary.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ===
+					"codex_app_server_subprocess"),
+	);
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.());
 
 export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDependencies) {
@@ -237,7 +281,10 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 	const freezePollIntervalMs = deps.freezePollIntervalMs ?? DEFAULT_FREEZE_POLL_INTERVAL_MS;
 	const harnessRegistry = deps.harnessPortabilityRegistry ?? getDefaultHarnessPortabilityAdapterRegistry();
 	// 租约只在内存里：A 重启后所有未结束记录从重启时刻重新计时，只会延长、不会提前过期。
-	const leaseByReleaseKey = new Map<string, { workspaceId: string; deadlineEpochMs: number }>();
+	const leaseByReleaseKey = new Map<
+		string,
+		{ workspaceId: string; deadlineEpochMs: number; checkedCardSha256?: string }
+	>();
 	const freezeJobsByReleaseKey = new Map<string, Promise<void>>();
 	let leaseSweeper: NodeJS.Timeout | null = null;
 	let closed = false;
@@ -245,9 +292,13 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 	const intentFor = (kind: string) =>
 		buildTaskMutationIntentForKanbanRuntimeSystemComponent(kind, KANBAN_RUNTIME_SYSTEM_COMPONENT_NAME);
 
-	const touchLease = (workspaceId: string, record: PeerTaskReleaseRecord) => {
+	const touchLease = (workspaceId: string, record: PeerTaskReleaseRecord, checkedCardSha256?: string) => {
 		if (isPeerTaskReleaseRecordOpen(record))
-			leaseByReleaseKey.set(record.releaseKey, { workspaceId, deadlineEpochMs: now() + leaseDurationMs });
+			leaseByReleaseKey.set(record.releaseKey, {
+				workspaceId,
+				deadlineEpochMs: now() + leaseDurationMs,
+				checkedCardSha256: checkedCardSha256 ?? leaseByReleaseKey.get(record.releaseKey)?.checkedCardSha256,
+			});
 		else leaseByReleaseKey.delete(record.releaseKey);
 	};
 
@@ -393,6 +444,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		if (!found || (expectedIncarnation !== null && found.card.createdAt !== expectedIncarnation))
 			return [{ code: "task_not_found_or_incarnation_changed", message: "任务不存在或已换代。" }];
 		const { card, columnId } = found;
+		if (hasLocalChatBinding(card, sessionSummaries)) return [localChatBlocker];
 		const blockers: PeerTaskReleaseBlocker[] = [];
 		const isDoneReadOnlyArchive = columnId === "trash" && options.doneReadOnlyArchiveTransferAllowed === true;
 		if (columnId === "trash" && !isDoneReadOnlyArchive)
@@ -778,8 +830,12 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				await abortOpenRelease(scope, releaseKey, "freeze_failed", "任务已不在看板上或已换代。");
 				return;
 			}
+			const live = deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId);
+			if (hasLocalChatBinding(found.card, [...Object.values(persisted.sessions), ...live])) {
+				await abortOpenRelease(scope, releaseKey, "blocked_at_freeze", localChatBlocker.message);
+				return;
+			}
 			if (record.busyStrategy === "wait_until_ready") {
-				const live = deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId);
 				const sessionIds = collectTaskConversationSessionIds(found.card, live);
 				const busy = live.filter(
 					(summary) =>
@@ -1993,10 +2049,10 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		return { releases };
 	};
 
-	const readMaterialBlob = async (
+	const assertMaterialReadable = async (
 		scope: PeerTaskReleaseWorkspaceScope,
 		origin: PeerKanbanInstanceRequestOrigin,
-		input: { claimId: string; blobSha256: string; offset: number; length: number },
+		input: { claimId: string; blobSha256: string },
 	) => {
 		const record = await findRecord(
 			scope.workspaceId,
@@ -2006,7 +2062,24 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			throw new PeerTaskReleaseRequestRejectedError("这次认领没有可读取的材料。");
 		if (!record.manifest.blobs.some((blob) => blob.sha256 === input.blobSha256))
 			throw new PeerTaskReleaseRequestRejectedError("材料清单里没有这个对象。");
-		touchLease(scope.workspaceId, record);
+		// 首次下载可能早于启动恢复。只在该租约内复用已核对的快照摘要，避免每个分块都重读整卡。
+		const card = record.manifest.blobs.find((item) => item.kind === "task_card_snapshot");
+		if (
+			record.phase === "frozen" &&
+			(!card || leaseByReleaseKey.get(record.releaseKey)?.checkedCardSha256 !== card.sha256)
+		) {
+			const rejection = await frozenCardRejection(record);
+			if (rejection) throw new PeerTaskReleaseRequestRejectedError(rejection);
+		}
+		touchLease(scope.workspaceId, record, card?.sha256);
+	};
+
+	const readMaterialBlob = async (
+		scope: PeerTaskReleaseWorkspaceScope,
+		origin: PeerKanbanInstanceRequestOrigin,
+		input: { claimId: string; blobSha256: string; offset: number; length: number },
+	) => {
+		await assertMaterialReadable(scope, origin, input);
 		const chunk = await readPeerTaskReleaseMaterialChunk({
 			claimId: input.claimId,
 			sha256: input.blobSha256,
@@ -2022,15 +2095,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		origin: PeerKanbanInstanceRequestOrigin,
 		input: { claimId: string; blobSha256: string },
 	): Promise<{ filePath: string; byteLength: number }> => {
-		const record = await findRecord(
-			scope.workspaceId,
-			buildPeerTaskReleaseKey(origin.peerKanbanInstanceAccessGrantId, input.claimId),
-		);
-		if (!record?.manifest || (record.phase !== "frozen" && record.phase !== "released"))
-			throw new PeerTaskReleaseRequestRejectedError("这次认领没有可读取的材料。");
-		if (!record.manifest.blobs.some((blob) => blob.sha256 === input.blobSha256))
-			throw new PeerTaskReleaseRequestRejectedError("材料清单里没有这个对象。");
-		touchLease(scope.workspaceId, record);
+		await assertMaterialReadable(scope, origin, input);
 		const fileInfo = await resolvePeerTaskReleaseMaterialBlobFileInfo({
 			claimId: input.claimId,
 			sha256: input.blobSha256,
@@ -2161,6 +2226,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 							abortedRecordForCleanup: null,
 						},
 					};
+				const rejection = await frozenCardRejection(latest);
+				if (rejection) return abortLatestInLock(rejection);
 				// 来源停写证据：在锁内重算本机工作树，必须仍与冻结时一致。
 				const board = await loadWorkspaceBoardById(scope.workspaceId);
 				const found = findCardWithColumn(board, latest.sourceTask.taskId);
@@ -2438,6 +2505,17 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				const liveSessionSummaries = deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId);
 				const persistedSessionSummaries = Object.values(persisted.sessions);
 				const allSessionSummaries = [...persistedSessionSummaries, ...liveSessionSummaries];
+				if (hasLocalChatBinding(found.card, allSessionSummaries)) {
+					return {
+						document: null,
+						result: {
+							outcome: "diverged",
+							divergenceReason: localChatBlocker.detailCode,
+							message: localChatBlocker.message,
+							status: null,
+						},
+					};
+				}
 				const sessionIds = collectTaskConversationSessionIds(found.card, allSessionSummaries);
 				const shellAndConversationSessionIds = new Set(sessionIds);
 				shellAndConversationSessionIds.add(buildTaskCardDetailUserShellTerminalSessionTaskId(found.card.id));
@@ -3167,6 +3245,11 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				try {
 					if (isPeerTaskReleaseRecordOpen(record) && !liveGrantIds.has(record.grantId)) {
 						await abortOpenRelease(scope, record.releaseKey, "grant_revoked", "访问授权已撤销。");
+						continue;
+					}
+					const rejection = await frozenCardRejection(record);
+					if (rejection) {
+						await abortOpenRelease(scope, record.releaseKey, "source_changed_after_freeze", rejection);
 						continue;
 					}
 					await reconcileCardWithRecord(scope, record);

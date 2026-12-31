@@ -122,13 +122,14 @@ afterEach(() => {
 });
 
 describe("Antigravity title 回调脚本、后台计数解析与接管字段读侧兼容", () => {
-	it("输出非敏感的 bg=<tasks>,<subagents>,<pendingInputs> 计数且不泄漏账号/路径/正文", () => {
+	it("输出非敏感的 bg=<tasks>,<subagents>,<pendingInputs> 与 mode=<cycleMode> 且不泄漏账号/路径/正文", () => {
 		const output = runTitleCallbackScript({
 			product: "antigravity",
 			agent_state: "idle",
 			conversation_id: CONVERSATION_ID,
 			email: "secret-user@example.com",
 			cwd: "/Users/secret/private-repo",
+			cycle_mode: "plan",
 			task_count: 2,
 			pending_input_count: 3,
 			subagents: [
@@ -137,21 +138,31 @@ describe("Antigravity title 回调脚本、后台计数解析与接管字段读�
 				{ name: "secret-subagent-3", role: "Active Worker", status: "running" },
 			],
 		});
-		expect(output).toBe(`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=2,2,3`);
+		expect(output).toBe(`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=2,2,3 mode=plan`);
 		expect(output).not.toContain("secret");
 
-		// 缺省/非法值归零；tool_confirmation_pending 保留 permission 态同时保留后台计数
+		// 缺省/非法值归零；tool_confirmation_pending 保留 permission 态同时保留后台计数与 cycle_mode 白名单归一化
 		expect(
 			runTitleCallbackScript({
 				product: "antigravity",
 				agent_state: "idle",
 				tool_confirmation_pending: true,
 				conversation_id: CONVERSATION_ID,
+				cycle_mode: "accept-edits",
 				task_count: 1,
 				pending_input_count: -4,
 				subagents: [{ status: "completed" }, null],
 			}),
-		).toBe(`kanban-agy ${INCARNATION_ID} permission ${CONVERSATION_ID} bg=1,0,0`);
+		).toBe(`kanban-agy ${INCARNATION_ID} permission ${CONVERSATION_ID} bg=1,0,0 mode=accept-edits`);
+
+		expect(
+			runTitleCallbackScript({
+				product: "antigravity",
+				agent_state: "idle",
+				conversation_id: CONVERSATION_ID,
+				cycle_mode: "auto",
+			}),
+		).toBe(`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=0,0,0 mode=auto`);
 
 		expect(
 			runTitleCallbackScript({
@@ -159,10 +170,20 @@ describe("Antigravity title 回调脚本、后台计数解析与接管字段读�
 				agent_state: "idle",
 				conversation_id: "",
 			}),
-		).toBe(`kanban-agy ${INCARNATION_ID} idle - bg=0,0,0`);
+		).toBe(`kanban-agy ${INCARNATION_ID} idle - bg=0,0,0 mode=default`);
+
+		// 未知 cycle_mode 一律收敛为 other，绝不把任意文本透出到终端标题
+		const unknownModeOutput = runTitleCallbackScript({
+			product: "antigravity",
+			agent_state: "idle",
+			conversation_id: CONVERSATION_ID,
+			cycle_mode: "secret-custom-mode",
+		});
+		expect(unknownModeOutput).toBe(`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=0,0,0 mode=other`);
+		expect(unknownModeOutput).not.toContain("secret");
 	});
 
-	it("readAntigravityTerminalStatus 兼容旧 4 段与新 5 段协议并正确判定事件与空白会话绑定", () => {
+	it("readAntigravityTerminalStatus 兼容旧 4/5 段与新 6 段协议并正确判定事件、模式与空白会话绑定", () => {
 		// 旧 4 段兼容
 		expect(
 			readAntigravityTerminalStatus(`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID}`, INCARNATION_ID),
@@ -170,26 +191,45 @@ describe("Antigravity title 回调脚本、后台计数解析与接管字段读�
 			nativeSessionId: CONVERSATION_ID,
 			terminalState: "idle",
 			backgroundWork: null,
+			cycleMode: null,
 			event: { type: "agent.terminal-status-user-turn", reviewReason: "hook" },
 		});
 
-		// 新 5 段：无后台工作 → 正常交棒
+		// 5 段兼容：无后台工作 → 正常交棒，cycleMode 为 null
 		expect(
 			readAntigravityTerminalStatus(`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=0,0,0`, INCARNATION_ID),
 		).toEqual({
 			nativeSessionId: CONVERSATION_ID,
 			terminalState: "idle",
 			backgroundWork: { runningTaskCount: 0, runningSubagentCount: 0, pendingInputCount: 0 },
+			cycleMode: null,
 			event: { type: "agent.terminal-status-user-turn", reviewReason: "hook" },
 		});
 
-		// 新 5 段：idle + 运行中后台任务/子代理/待输入 → 保持 agent 回合，不误翻 review
+		// 新 6 段：白名单 cycleMode 原样解析
+		for (const mode of ["default", "plan", "accept-edits", "auto", "other"] as const) {
+			expect(
+				readAntigravityTerminalStatus(
+					`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=0,0,0 mode=${mode}`,
+					INCARNATION_ID,
+				),
+			).toEqual({
+				nativeSessionId: CONVERSATION_ID,
+				terminalState: "idle",
+				backgroundWork: { runningTaskCount: 0, runningSubagentCount: 0, pendingInputCount: 0 },
+				cycleMode: mode,
+				event: { type: "agent.terminal-status-user-turn", reviewReason: "hook" },
+			});
+		}
+
+		// 新 5/6 段：idle + 运行中后台任务/子代理/待输入 → 保持 agent 回合，不误翻 review
 		for (const token of ["bg=1,0,0", "bg=0,1,0", "bg=0,0,1"]) {
 			const parsed = readAntigravityTerminalStatus(
-				`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} ${token}`,
+				`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} ${token} mode=plan`,
 				INCARNATION_ID,
 			);
 			expect(parsed?.event).toEqual({ type: "hook.to_in_progress" });
+			expect(parsed?.cycleMode).toBe("plan");
 			expect(hasActiveAntigravityNativeBackgroundWork(parsed?.backgroundWork)).toBe(true);
 		}
 
@@ -198,19 +238,21 @@ describe("Antigravity title 回调脚本、后台计数解析与接管字段读�
 			nativeSessionId: undefined,
 			terminalState: "idle",
 			backgroundWork: { runningTaskCount: 1, runningSubagentCount: 0, pendingInputCount: 0 },
+			cycleMode: null,
 			event: { type: "hook.to_in_progress" },
 		});
 
 		// 模态待答（permission/authenticating/reviewing/error）即使带后台任务也必须显露待答状态
 		expect(
 			readAntigravityTerminalStatus(
-				`kanban-agy ${INCARNATION_ID} permission ${CONVERSATION_ID} bg=1,1,0`,
+				`kanban-agy ${INCARNATION_ID} permission ${CONVERSATION_ID} bg=1,1,0 mode=plan`,
 				INCARNATION_ID,
 			),
 		).toEqual({
 			nativeSessionId: CONVERSATION_ID,
 			terminalState: "permission",
 			backgroundWork: { runningTaskCount: 1, runningSubagentCount: 1, pendingInputCount: 0 },
+			cycleMode: "plan",
 			event: {
 				type: "agent.terminal-status-user-turn",
 				reviewReason: "attention",
@@ -218,7 +260,7 @@ describe("Antigravity title 回调脚本、后台计数解析与接管字段读�
 			},
 		});
 
-		// 畸形 bg 字段、多余字段、不匹配 incarnation 一律拒绝
+		// 畸形 bg 字段、畸形 mode 字段、多余字段、不匹配 incarnation 一律拒绝
 		expect(
 			readAntigravityTerminalStatus(`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=1,2`, INCARNATION_ID),
 		).toBeNull();
@@ -231,6 +273,18 @@ describe("Antigravity title 回调脚本、后台计数解析与接管字段读�
 		expect(
 			readAntigravityTerminalStatus(
 				`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=0,0,0 extra`,
+				INCARNATION_ID,
+			),
+		).toBeNull();
+		expect(
+			readAntigravityTerminalStatus(
+				`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=0,0,0 mode=bogus`,
+				INCARNATION_ID,
+			),
+		).toBeNull();
+		expect(
+			readAntigravityTerminalStatus(
+				`kanban-agy ${INCARNATION_ID} idle ${CONVERSATION_ID} bg=0,0,0 mode=plan extra`,
 				INCARNATION_ID,
 			),
 		).toBeNull();

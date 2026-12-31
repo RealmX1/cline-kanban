@@ -47,6 +47,7 @@ export const notificationIntelligenceSettingsSchema = z.object({
 });
 export type NotificationIntelligenceSettings = z.infer<typeof notificationIntelligenceSettingsSchema>;
 export const kanbanModelProviderProfileStatusSchema = kanbanModelProviderProfileSchema.extend({
+	localModelId: z.string().optional(),
 	credentialConfigured: z.boolean(),
 	credentialStatusMessage: z.string().nullable(),
 	/** 已生效凭据的脱敏尾号：`…a1b2`；长度 < 8 时只给 `••••`；无凭据为 null。明文绝不下发。 */
@@ -60,6 +61,8 @@ export const kanbanModelProviderProfileStatusSchema = kanbanModelProviderProfile
 });
 export type KanbanModelProviderProfileStatus = z.infer<typeof kanbanModelProviderProfileStatusSchema>;
 export const notificationIntelligenceSettingsResponseSchema = z.object({
+	hasSyncDevice: z.boolean().optional(),
+	revision: z.string().optional(),
 	settings: notificationIntelligenceSettingsSchema,
 	providers: z.array(kanbanModelProviderProfileStatusSchema),
 	auxiliaryAi: auxiliaryAiSettingsSchema.optional(),
@@ -68,10 +71,13 @@ export const notificationIntelligenceSettingsResponseSchema = z.object({
 	defaultSystemPrompts: z.record(auxiliaryAiPurposeSchema, z.string()).optional(),
 });
 export const saveNotificationIntelligenceSettingsRequestSchema = notificationIntelligenceSettingsSchema.extend({
+	revision: z.string().optional(),
 	auxiliaryAi: auxiliaryAiSettingsSchema.optional(),
 });
 export const saveKanbanModelProviderProfileRequestSchema = z
 	.object({
+		revision: z.string().optional(),
+		localOnly: z.boolean().optional(),
 		profile: kanbanModelProviderProfileSchema,
 		apiKey: z.string().trim().min(1).max(8192).optional(),
 		deleteSavedCredential: z.boolean().optional(),
@@ -82,6 +88,7 @@ export const saveKanbanModelProviderProfileRequestSchema = z
 	});
 export const saveKanbanModelProviderProfileResponseSchema = z.object({
 	ok: z.literal(true),
+	revision: z.string().optional(),
 	provider: kanbanModelProviderProfileStatusSchema,
 	sharedRoute: auxiliaryAiRouteSchema.optional(),
 });

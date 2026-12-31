@@ -8,7 +8,6 @@ import type {
 	RuntimeBoardData,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskAgentSessionInitialization,
-	RuntimeTaskAutoReviewMode,
 	RuntimeTaskCommentEntry,
 	RuntimeTaskConversationMode,
 	RuntimeTaskImage,
@@ -20,6 +19,7 @@ import {
 	resolveTaskDescriptionLastUpdatedAt,
 	sortBacklogColumnCardsByTaskDescriptionLastUpdatedAtDescending,
 } from "./backlog-task-description-last-updated-ordering";
+import { withoutRetiredAutoReview } from "./retired-auto-review";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "./task-agent-permission-mode";
 import { createUniqueTaskId } from "./task-id";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "./task-peer-instance-ownership-transfer-execution-gate";
@@ -44,8 +44,6 @@ export interface RuntimeCreateTaskInput {
 	prompt: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: RuntimeTaskAutoReviewMode;
 	images?: RuntimeTaskImage[];
 	taskCommentEntries?: RuntimeTaskCommentEntry[];
 	agentId?: RuntimeAgentId;
@@ -55,6 +53,8 @@ export interface RuntimeCreateTaskInput {
 	// 「工作区默认是 omp」建出来的卡漏掉固化值。仅用于固化判据，不写回卡片的 agentId——
 	// 不选 agent 的卡片本来就跟随工作区默认 agent，那份语义不变。
 	workspaceDefaultAgentIdForNewTasks?: RuntimeAgentId;
+	// 仅由新卡显式选择，不参与存量会话切换。
+	initialSessionTransport?: RuntimeBoardCard["initialSessionTransport"];
 	// 建卡时把「全局新任务默认通道」固化到卡上（只对可切换 agent 有意义，见
 	// resolveAgentSessionTransportPinnedAtTaskCreation）。调用方传的是全局默认值本身，
 	// 由域函数决定要不要落到卡上——省得每个建卡入口各判一次「这个 agent 能不能切」。
@@ -78,8 +78,6 @@ export interface RuntimeUpdateTaskInput {
 	prompt: string;
 	startInPlanMode?: boolean;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode | null;
-	autoReviewEnabled?: boolean;
-	autoReviewMode?: RuntimeTaskAutoReviewMode;
 	images?: RuntimeTaskImage[];
 	taskCommentEntries?: RuntimeTaskCommentEntry[] | null;
 	agentId?: RuntimeAgentId | null;
@@ -95,13 +93,6 @@ export interface RuntimeUpdateTaskInput {
 	parentSessionId?: string | null;
 	worktreeMode?: RuntimeTaskWorktreeMode | null;
 	prepFilePath?: string | null;
-}
-
-function normalizeTaskAutoReviewMode(value: RuntimeTaskAutoReviewMode | null | undefined): RuntimeTaskAutoReviewMode {
-	if (value === "pr") {
-		return value;
-	}
-	return "commit";
 }
 
 // Copy image metadata so board tasks do not retain caller-owned array or object references.
@@ -296,7 +287,7 @@ export function addTaskToColumn(
 	const parentSessionId = input.parentSessionId?.trim();
 	const prepFilePath = input.prepFilePath?.trim();
 	// 建卡快照：与 startInPlanMode / taskAgentPermissionMode 同一范式——固化「此刻」的全局默认，
-	// 之后改全局默认不追溯本卡。调用方没传全局默认时（老调用点 / 测试）落到 catalog 默认。
+	// 之后改全局默认不追溯本卡。调用方没传全局默认时使用同一套新任务默认值。
 	const ompAgentSessionTransport = resolveAgentSessionTransportPinnedAtTaskCreation({
 		agentIdTheNewTaskWillRunWith: input.agentId ?? input.workspaceDefaultAgentIdForNewTasks,
 		globalDefaultSessionTransportForNewTasks: input.ompAgentSessionTransportForNewTasks,
@@ -315,11 +306,12 @@ export function addTaskToColumn(
 		prompt,
 		startInPlanMode: input.startInPlanMode ?? true,
 		taskAgentPermissionMode: input.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE,
-		autoReviewEnabled: Boolean(input.autoReviewEnabled),
-		autoReviewMode: normalizeTaskAutoReviewMode(input.autoReviewMode),
 		images: cloneTaskImages(input.images),
 		taskCommentEntries: cloneTaskCommentEntries(input.taskCommentEntries),
 		...(input.agentId ? { agentId: input.agentId } : {}),
+		...(input.initialSessionTransport && (input.agentId ?? input.workspaceDefaultAgentIdForNewTasks) === "codex"
+			? { initialSessionTransport: input.initialSessionTransport }
+			: {}),
 		...(ompAgentSessionTransport !== undefined ? { ompAgentSessionTransport } : {}),
 		// 缺省不落盘：字段缺失即 operational（蓝图 §A.1「legacy 卡片零迁移」）。
 		...(input.taskConversationMode !== undefined ? { taskConversationMode: input.taskConversationMode } : {}),
@@ -512,7 +504,7 @@ export function moveTaskToColumn(
 		};
 	}
 	const movedTask: RuntimeBoardCard = {
-		...task,
+		...withoutRetiredAutoReview(task),
 		updatedAt: now,
 	};
 	// 列顶 = 最近移入：与浏览器程序化移列的 insertAtTop、以及建卡置顶同一语义。曾经只有 trash 置顶、
@@ -593,6 +585,18 @@ export function reorderTaskWithinBoardColumn(
 		task: found.task,
 		boardColumnId: found.columnId,
 	};
+}
+
+/** 建卡选项只适用于新起的 Codex 主会话。未启动卡改用其他 Agent 或绑定历史后，清除旧选择。 */
+export function initialSessionTransportAfterEdit(
+	card: Pick<RuntimeBoardCard, "initialSessionTransport" | "mostRecentlyLaunchedAgentSessionAgentId">,
+	columnId: RuntimeBoardColumnId,
+	agentId: RuntimeAgentId | undefined,
+	sessionInitialization: RuntimeTaskAgentSessionInitialization | undefined,
+	parentSessionId: string | undefined,
+): RuntimeBoardCard["initialSessionTransport"] {
+	if (columnId !== "backlog" || card.mostRecentlyLaunchedAgentSessionAgentId) return card.initialSessionTransport;
+	return agentId === "codex" && !sessionInitialization && !parentSessionId ? card.initialSessionTransport : undefined;
 }
 
 export function updateTask(
@@ -702,7 +706,7 @@ export function updateTask(
 			const nextTitle =
 				resolveTaskTitle(input.title, prompt || nextTaskDescription || "") || card.title || "独立任务";
 			const nextTask: RuntimeBoardCard = {
-				...card,
+				...withoutRetiredAutoReview(card),
 				externalWorkflowRunBinding: input.externalWorkflowRunBinding ?? card.externalWorkflowRunBinding,
 				codexReasoningEffortOverride:
 					input.codexReasoningEffortOverride === undefined
@@ -738,8 +742,6 @@ export function updateTask(
 					input.taskAgentPermissionMode === undefined
 						? card.taskAgentPermissionMode
 						: (input.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE),
-				autoReviewEnabled: Boolean(input.autoReviewEnabled),
-				autoReviewMode: normalizeTaskAutoReviewMode(input.autoReviewMode),
 				images: nextImages,
 				taskCommentEntries:
 					input.taskCommentEntries === undefined
@@ -747,7 +749,14 @@ export function updateTask(
 						: input.taskCommentEntries === null
 							? undefined
 							: cloneTaskCommentEntries(input.taskCommentEntries),
-				agentId: input.agentId === undefined ? card.agentId : (input.agentId ?? undefined),
+				agentId: previewNextAgentId,
+				initialSessionTransport: initialSessionTransportAfterEdit(
+					card,
+					column.id,
+					previewNextAgentId,
+					nextTaskAgentSessionInitialization,
+					nextParentSessionId,
+				),
 				// 与 taskAgentPermissionMode 同一三态语义：undefined 原样保留（**含「字段缺失」本身**，
 				// 那是「回落到全局默认」的表达），null 显式清除固化值，其余按传入值钉住。
 				ompAgentSessionTransport:
@@ -806,7 +815,7 @@ export interface RuntimeApplyMostRecentlyLaunchedAgentSessionAgentIdResult {
 // 把「这张卡最近一次真正启动成功的会话用的是哪个 agent」记到卡片上。
 //
 // 刻意不复用 updateTask：那个入口是**用户编辑意图**的载体，要求 prompt / baseRef 非空，且
-// title / startInPlanMode / autoReview* 不是三态字段——漏传即复位（见 runtime-api.ts 里
+// title / startInPlanMode 不是三态字段——漏传即复位（见 runtime-api.ts 里
 // persistResolvedTerminalAgentSessionModelOverrideSettingsOntoCard 的同款警告）。为写一个
 // runtime 观测值而去回填七个用户字段，是纯粹白送的踩雷面。
 //

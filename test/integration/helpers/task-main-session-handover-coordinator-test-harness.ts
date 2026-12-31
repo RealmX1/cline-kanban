@@ -232,6 +232,7 @@ async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspaceFixtu
 	const beforeLoadingScopedRuntimeConfig = vi.fn(async () => {});
 	const broadcastState = vi.fn(async () => {});
 	const recoveryEvents = new EventEmitter();
+	const recoveryWarnings = new WeakMap<ReturnType<typeof createTaskMainSessionHandoverCoordinator>, string>();
 	const hasConfirmedTurnCompletion = vi.fn<
 		RecoverableHookReviewLifecycleEventDeliveries["hasConfirmedTurnCompletion"]
 	>(async () => false);
@@ -304,7 +305,9 @@ async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspaceFixtu
 				recoveryEvents.emit("persisted", coordinator);
 				return broadcastState();
 			},
-			warn: vi.fn(),
+			warn: (message) => {
+				recoveryWarnings.set(coordinator, message);
+			},
 		});
 		coordinators.push(coordinator);
 		return coordinator;
@@ -323,8 +326,13 @@ async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspaceFixtu
 		create,
 		// 只用于预期重启后有写入的场景。先等协调器自行读取索引并落盘，再加入正在进行的
 		// sweep，避免在索引就绪前空跑、轮询状态，或在异步写回结束前推进恢复时钟。
-		async startAndWaitForRecovery(coordinator: ReturnType<typeof create>) {
-			const persisted = once(recoveryEvents, "persisted", { signal: AbortSignal.timeout(10_000) });
+		async startAndWaitForRecovery(coordinator: ReturnType<typeof create>, timeoutMs = 10_000) {
+			const persisted = once(recoveryEvents, "persisted", { signal: AbortSignal.timeout(timeoutMs) }).catch(
+				(cause) => {
+					const warning = recoveryWarnings.get(coordinator) ?? "没有收到恢复告警";
+					throw new Error(`等待交接恢复首次写回超时（${timeoutMs}ms）：${warning}`, { cause });
+				},
+			);
 			coordinator.start();
 			const [writer] = await persisted;
 			if (writer !== coordinator) throw new Error("另一个交接协调器在恢复期间仍在写入");

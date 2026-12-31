@@ -16,9 +16,14 @@ import {
 } from "../backlog-task-start-readiness/backlog-task-start-readiness-operation-store";
 import { resolveRecordedCodexConversationHome } from "../codex-conversation-storage/codex-conversation-storage-home";
 import { operateCodexConversationStorage } from "../codex-conversation-storage/codex-conversation-storage-runtime-operation";
-import { assertRuntimeAgentIsNotRetired, CLINE_AGENT_RETIRED_EXECUTION_ERROR } from "../core/agent-catalog";
+import {
+	assertRuntimeAgentIsNotRetired,
+	CLINE_AGENT_RETIRED_EXECUTION_ERROR,
+	getRuntimeAgentRetirementError,
+} from "../core/agent-catalog";
 import {
 	advanceAgentWorkProgress,
+	findCurrentAgentWorkProgress,
 	preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot,
 } from "../core/agent-work-progress";
 import {
@@ -29,7 +34,9 @@ import {
 	type RuntimeTaskLongRunningProgressSnapshotResponse,
 	runtimeAutomaticAgentFailureContinuationActionRequestSchema,
 } from "../core/api-contract";
+import { isIncompatibleGitAction, LEGACY_GIT_ACTION_MESSAGE } from "../core/retired-auto-review";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
+import { runtimeAgentIdSchema } from "../core/runtime-agent-id-schema";
 import { buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch } from "../core/task-card-field-patch-resolution";
 import {
 	isExtractedTaskConversationSessionContext,
@@ -93,6 +100,7 @@ import { readCreationAgentDefaultModel } from "../terminal/creation-agent-defaul
 import { NonRetryableAgentSessionLaunchPreparationError } from "../terminal/non-retryable-agent-session-launch-preparation-error";
 import { PtyAgentProcessConfirmedNotSpawnedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
 import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
+import { resolveProgressRequest } from "./agent-work-progress-request";
 import type { createWorkUnitRelationReadApi } from "./work-unit-relation-read-api";
 // Coordinates the runtime-side TRPC handlers used by the browser.
 // This is the main backend entrypoint for sessions, settings, git, and
@@ -132,8 +140,9 @@ import {
 	getRuntimeAgentSessionTransport,
 	isRuntimeAgentLaunchSupported,
 	isRuntimeAgentSessionDrivenByAcpProtocol,
-	isRuntimeAgentSessionSummaryDrivenByAcpProtocol,
+	isStructuredConversationSession,
 	resolveRuntimeAgentSessionTransportFromSummary,
+	usesStructuredConversationService,
 } from "../core/agent-catalog";
 import {
 	canAgentSessionTransportBeSwitched,
@@ -227,6 +236,7 @@ import {
 	getTaskColumnId,
 	updateTask,
 } from "../core/task-board-mutations";
+import { resolveTaskInterruption, unclaimedAgentTurnInterruption } from "../core/task-interruption";
 import {
 	doesConversationSessionBelongToTask,
 	projectConversationSessionMetadataForMainSessionBinding,
@@ -239,6 +249,7 @@ import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from 
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
 import type { TaskSessionStartOrigin } from "../diagnostics/pty-session-spawn-attribution-probe";
 import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
+import { readTaskInterruptionDetails } from "../diagnostics/task-interruption-details";
 import {
 	measureTaskSessionStartupPhase,
 	recordTaskSessionStartDiagnostic,
@@ -384,6 +395,11 @@ async function restoreConsumedDeferredRestorationNotifications(
 			} reason=${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
+}
+
+function observedChatAgent(summary: RuntimeTaskSessionSummary | undefined) {
+	const source = summary?.agentNativeConversationSessionIdentity?.sourceAgentId;
+	return summary?.agentId ?? (source ? runtimeAgentIdSchema.safeParse(source).data : undefined);
 }
 
 // 老看板卡片没有 taskAgentPermissionMode。缺失时按「当时的全局 agentAutonomousModeEnabled」
@@ -655,15 +671,13 @@ async function persistResolvedTerminalAgentSessionModelOverrideSettingsOntoCard(
 					return { board: state.board, value: false, save: false };
 				}
 				// updateTask 里只有 terminalAgentModelOverrideSettings 之外的三态字段会「缺省即保留」；
-				// title / prompt / baseRef / startInPlanMode / autoReview* 不是三态，漏传就会被复位，
+				// title / prompt / baseRef / startInPlanMode 不是三态，漏传就会被复位，
 				// 故这几个必须从卡片原值显式回填。
 				const updated = updateTask(state.board, options.taskId, {
 					title: card.title,
 					prompt: card.prompt,
 					baseRef: card.baseRef,
 					startInPlanMode: card.startInPlanMode,
-					autoReviewEnabled: card.autoReviewEnabled === true,
-					autoReviewMode: card.autoReviewMode ?? "commit",
 					terminalAgentModelOverrideSettings: resolvedTerminalAgentModelOverrideSettings,
 				});
 				if (!updated.updated) {
@@ -736,7 +750,7 @@ async function persistMostRecentlyLaunchedAgentSessionAgentIdOntoCard(options: {
 	}
 }
 
-export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrpcContext["runtimeApi"] {
+export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 	const sessionOperations = createTaskConversationSessionOperationStore();
 	const debugResetTargetPaths = [join(homedir(), ".cline", "kanban"), join(homedir(), ".cline", "worktrees")] as const;
 
@@ -926,7 +940,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
 		const effectiveAgentId =
 			terminalManager.getSummary(taskId)?.agentId ?? card.agentId ?? scopedRuntimeConfig.selectedAgentId;
-		if (isRuntimeAgentSessionDrivenByAcpProtocol(effectiveAgentId)) {
+		if (card.initialSessionTransport || isRuntimeAgentSessionDrivenByAcpProtocol(effectiveAgentId)) {
 			return false;
 		}
 		const resolvedConfig =
@@ -1097,7 +1111,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							!terminal.hasLiveTaskSession(input.taskConversationSessionId) &&
 							isNeverStartedPlaceholderWithoutRuntimeIdentity(existingTerminalSummary) &&
 							!isNeverStartedPlaceholderWithoutRuntimeIdentity(updatedPersistedSummary) &&
-							updatedPersistedSummary.sessionTransport !== "acp_stdio_subprocess"
+							!usesStructuredConversationService(updatedPersistedSummary.sessionTransport)
 						) {
 							terminal.hydrateFromRecord({ [updatedPersistedSummary.taskId]: updatedPersistedSummary });
 						}
@@ -1447,7 +1461,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					let wakeError: unknown = null;
 					let wakeStartFailureMessage: string | null = null;
 					try {
-						if (resolveRuntimeAgentSessionTransportFromSummary(summary) === "acp_stdio_subprocess") {
+						if (usesStructuredConversationService(resolveRuntimeAgentSessionTransportFromSummary(summary))) {
 							const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 							woken = await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
 								taskId,
@@ -1460,7 +1474,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									workspaceScope,
 									summary,
 								);
-								if (resumeRequest?.requestedAgentSessionTransport === "acp_stdio_subprocess") {
+								if (usesStructuredConversationService(resumeRequest?.requestedAgentSessionTransport)) {
 									const response = await runtimeApi.startTaskSession(
 										workspaceScope,
 										withReclaimedTaskSessionDeliveryWakeCause(resumeRequest, wakeCause),
@@ -1715,12 +1729,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						code: "FORBIDDEN",
 						message: "旁支会话只能维护自己的进展，任务概况与交付目标由主会话维护。",
 					});
-				const fingerprint = createHash("sha256")
-					.update(JSON.stringify([input, nativeId, conversationId]))
-					.digest("hex");
+				const { request, fingerprint } = resolveProgressRequest(input, card, summary);
+				const progressEntryId = request.progressEntryId;
 				let entries: ReturnType<typeof advanceAgentWorkProgress>;
 				try {
-					entries = advanceAgentWorkProgress(summary, input, fingerprint, Date.now());
+					entries = advanceAgentWorkProgress(summary, request, fingerprint, Date.now());
 				} catch (error) {
 					throw new TRPCError({
 						code: "CONFLICT",
@@ -1728,7 +1741,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					});
 				}
 				if (entries === summary.agentWorkProgressEntries)
-					return { board: state.board, value: summary, save: false };
+					return { board: state.board, value: { summary, progressEntryId, replayed: true }, save: false };
 				const hasCardUpdate =
 					input.taskTitle !== undefined ||
 					input.taskDescription !== undefined ||
@@ -1736,7 +1749,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				if (hasCardUpdate && input.expectedTaskCardUpdatedAt !== card.updatedAt)
 					throw new TRPCError({
 						code: "CONFLICT",
-						message: "任务概况已被其他操作更新；请读取最新值，保留后来的修改后再更新。",
+						message:
+							"任务概况已被其他操作更新，请用 task get-current-task 读取最新 task.updatedAt，保留后来的修改后再提交。",
 					});
 				let nextPhases: RuntimeTaskDeliveryObjectivePhase[] | undefined;
 				if (input.deliveryObjectiveMutations?.length) {
@@ -1797,16 +1811,24 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					};
 				}
 				const next = { ...summary, agentWorkProgressEntries: entries };
-				return { board, sessions: { ...state.sessions, [conversationId]: next }, value: next };
+				return {
+					board,
+					sessions: { ...state.sessions, [conversationId]: next },
+					value: { summary: next, progressEntryId, replayed: false },
+				};
 			});
-			const entries = result.value.agentWorkProgressEntries ?? [];
+			const entries = result.value.summary.agentWorkProgressEntries ?? [];
 			const summary = acp.getSummary(conversationId)
 				? acp.applyCurrentWorkProgress(conversationId, entries)
 				: terminal.applyCurrentWorkProgress(conversationId, entries);
 			if (result.saved) await deps.broadcastRuntimeWorkspaceStateUpdated?.(scope.workspaceId, scope.workspacePath);
 			return {
 				ok: true,
-				summary: summary ?? result.value,
+				summary: summary ?? result.value.summary,
+				progressEntryId: result.value.progressEntryId,
+				replayed: result.value.replayed,
+				currentProgressEntryId:
+					findCurrentAgentWorkProgress(summary ?? result.value.summary)?.progressEntryId ?? null,
 				taskMetadataReviewReminder:
 					"若已批准目标、范围或方案有变化，请按需同步 Task Name 与独立 Description；不因换阶段机械改名。",
 			};
@@ -2290,7 +2312,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								]);
 								const managerSummary = isTransportSwitchAuthorization
 									? (acpService.getSummary(targetSessionId) ?? terminalManager.getSummary(targetSessionId))
-									: resolveRuntimeAgentSessionTransportFromSummary(target) === "acp_stdio_subprocess"
+									: usesStructuredConversationService(resolveRuntimeAgentSessionTransportFromSummary(target))
 										? acpService.getSummary(targetSessionId)
 										: terminalManager.getSummary(targetSessionId);
 								const managerIdentityMatches =
@@ -2798,14 +2820,33 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					}
 				}
 
-				// 本次要走哪条通话通道。omp 有 TUI / ACP 两条，解析优先级是
-				// 「请求显式指定（切换 procedure）→ 卡片建卡时固化值 → 全局新任务默认 → catalog 默认」。
-				// 只有可切换的 agent 才为此读一次看板（board.json 读盘不该被塞进每一次启动的热路径）。
+				// 新建时选择的 Codex 对话不允许在续跑或侧会话中切换。
 				enterStartPhase("resolve_agent_session_transport");
-				const cardPinnedOmpAgentSessionTransport = canAgentSessionTransportBeSwitched(effectiveAgentId)
-					? (findWorkspaceBoardCard(await loadWorkspaceBoardById(workspaceScope.workspaceId), workspaceTaskId)
-							?.ompAgentSessionTransport ?? null)
-					: null;
+				const nativeChat =
+					owningCard?.initialSessionTransport === "codex_app_server_subprocess" && body.taskId === workspaceTaskId;
+				if (
+					nativeChat &&
+					(effectiveAgentId !== "codex" ||
+						isTaskCollaborator ||
+						isByTheWaySession ||
+						mainSessionHandoverStart ||
+						owningCard?.taskAgentSessionInitialization ||
+						(body.requestedAgentSessionTransport &&
+							body.requestedAgentSessionTransport !== owningCard?.initialSessionTransport))
+				) {
+					throw new Error("原生对话仅支持新建的本机 Codex 主会话及原线程恢复。");
+				}
+				// 老 OMP 卡可能还没有固化值。续跑沿用实际通道，避免新任务默认值迁移正在使用的终端。
+				const previousOmpSession =
+					effectiveAgentId === "omp" &&
+					isResumingExistingConversation &&
+					(body.taskId !== workspaceTaskId || !owningCard?.ompAgentSessionTransport)
+						? resolvePreferredTaskSessionSummary(
+								(await deps.getScopedAcpTaskSessionService(workspaceScope)).getSummary(body.taskId),
+								terminalManager.getSummary(body.taskId),
+								(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[body.taskId],
+							)
+						: undefined;
 				const resolvedAgentSessionTransport = resolveAgentSessionTransportForLaunch({
 					agentId: effectiveAgentId,
 					explicitlyRequestedSessionTransport:
@@ -2815,9 +2856,23 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							: undefined) ??
 						taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ??
 						null,
-					cardPinnedSessionTransport: isTaskCollaborator ? null : cardPinnedOmpAgentSessionTransport,
-					globalDefaultSessionTransportForNewTasks: scopedRuntimeConfig.ompAgentSessionTransportForNewTasks,
+					cardPinnedSessionTransport: nativeChat
+						? owningCard?.initialSessionTransport
+						: ((body.taskId === workspaceTaskId ? owningCard?.ompAgentSessionTransport : undefined) ??
+							(previousOmpSession?.agentId === "omp"
+								? resolveRuntimeAgentSessionTransportFromSummary(previousOmpSession)
+								: effectiveAgentId === "omp" && isResumingExistingConversation
+									? "pty_terminal"
+									: undefined)),
+					globalDefaultSessionTransportForNewTasks:
+						effectiveAgentId === "omp" ? scopedRuntimeConfig.ompAgentSessionTransportForNewTasks : undefined,
 				});
+				if (
+					nativeChat !==
+						(resolvedAgentSessionTransport.effectiveSessionTransport === "codex_app_server_subprocess") ||
+					(!nativeChat && body.requestedAgentSessionTransport === "codex_app_server_subprocess")
+				)
+					throw new Error("原生对话与建卡通道不一致，未启动。");
 				if (!taskConversationSessionMetadata)
 					taskConversationSessionMetadata = {
 						workspaceTaskId,
@@ -2892,12 +2947,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						: undefined;
 				await revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
 				// ACP 会话（omp 切到 ACP 时）走独立的协议服务。
-				if (resolvedAgentSessionTransport.effectiveSessionTransport === "acp_stdio_subprocess") {
+				if (usesStructuredConversationService(resolvedAgentSessionTransport.effectiveSessionTransport)) {
 					enterStartPhase("start_acp_runtime_session");
 					const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 					const hydratedTerminalTaskSessionSummary = terminalManager.getSummary(body.taskId);
 					const persistedMainSessionHandoverSummary =
-						taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover &&
+						(nativeChat || taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover) &&
 						!hydratedTerminalTaskSessionSummary?.agentNativeConversationSessionIdentity
 							? (await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[body.taskId]
 							: undefined;
@@ -2927,6 +2982,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						}));
 					await revalidateMainContextForkSourceBeforeLaunch?.();
 					const acpSummary = await acpTaskSessionService.startTaskSession({
+						...(nativeChat ? { taskCreatedAt: owningCard?.createdAt } : {}),
 						taskId: body.taskId,
 						beforeAgentProcessLaunch: validateBeforeAgentProcessLaunch,
 						workspaceTaskId,
@@ -3355,7 +3411,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							})
 						: resolveAgentSessionTransportForLaunch({
 								agentId: effectiveAgentId,
-								cardPinnedSessionTransport: card.ompAgentSessionTransport,
+								cardPinnedSessionTransport:
+									body.taskId === card.id
+										? (card.initialSessionTransport ??
+											card.ompAgentSessionTransport ??
+											(card.mostRecentlyLaunchedAgentSessionAgentId === "omp" ? "pty_terminal" : undefined))
+										: undefined,
 								globalDefaultSessionTransportForNewTasks:
 									scopedRuntimeConfig.ompAgentSessionTransportForNewTasks,
 							}).effectiveSessionTransport);
@@ -3426,6 +3487,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					//   readOnlyQuestionSession），丢了就等于重启一次侧问会话它就能写文件了。
 					// 且这份重建请求会覆盖 entry.restartRequest，残缺一次就会被此后的崩溃自动重启永久继承。
 					workspaceTaskId,
+					// 主会话重启采用卡片的最新模式，侧会话与交接中已固定的接任会话保留自己的模式。
+					taskConversationMode:
+						body.taskId !== resolveMainTaskConversationSessionId(card) ||
+						(isTaskMainSessionHandoverSuspendingAutomaticActions(card) &&
+							handover?.existingTargetSessionBinding?.taskConversationSessionId === body.taskId)
+							? currentSummary?.taskConversationMode
+							: (card.taskConversationMode ?? "operational"),
 					...(currentSummary?.taskConversationSessionMetadata
 						? { taskConversationSessionMetadata: currentSummary.taskConversationSessionMetadata }
 						: {}),
@@ -3713,7 +3781,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}
 			}
 			const reconciliationAcpService = decisions.some(
-				(decision) => decision.sessionTransport === "acp_stdio_subprocess" && !isHomeAgentUserDecision(decision),
+				(decision) =>
+					usesStructuredConversationService(decision.sessionTransport) && !isHomeAgentUserDecision(decision),
 			)
 				? await deps.getScopedAcpTaskSessionService(workspaceScope)
 				: null;
@@ -3803,6 +3872,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					)
 					.map((decision) => ({
 						decisionId: decision.decisionId,
+						nativeConversationSessionId: decision.nativeConversationSessionId,
 						taskId: decision.taskId,
 						agentId: decision.agentId,
 						decisionKind: decision.decisionKind,
@@ -3845,7 +3915,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			});
 			if (isHomeAgentUserDecision(record))
 				return { ok: false, delivered: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
-			return { ok: record !== null, delivered: record?.answerDeliveryState === "delivered" };
+			return {
+				ok: record !== null,
+				delivered: record?.answerDeliveryState === "delivered",
+				answerDeliveryState: record?.answerDeliveryState,
+				lastAnswerDeliveryFailureReason: record?.lastAnswerDeliveryFailureReason,
+			};
 		},
 		confirmAgentRaisedPendingUserDecisionAnswerHandled: async (workspaceScope, input) => {
 			const manager = await deps.getScopedTerminalManager(workspaceScope);
@@ -3893,10 +3968,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				if (isHomeAgentUserDecision(beforeAnswerDecision))
 					return { ok: false, delivered: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 				const answerManager = await deps.getScopedTerminalManager(workspaceScope);
-				const answerAcpService =
-					beforeAnswerDecision?.sessionTransport === "acp_stdio_subprocess"
-						? await deps.getScopedAcpTaskSessionService(workspaceScope)
-						: null;
+				const answerAcpService = usesStructuredConversationService(beforeAnswerDecision?.sessionTransport)
+					? await deps.getScopedAcpTaskSessionService(workspaceScope)
+					: null;
 				if (beforeAnswerDecision?.agentId === "codex") {
 					const summary = answerManager.getSummary(beforeAnswerDecision.taskId);
 					const identity = summary?.agentNativeConversationSessionIdentity;
@@ -3993,7 +4067,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						throw new Error("会话归属已变或无法核实");
 				};
 				await checkTarget();
-				return await createAgentRaisedPendingUserDecisionAnswerDelivery({
+				const result = await createAgentRaisedPendingUserDecisionAnswerDelivery({
 					submission,
 					checkTarget,
 					getSummary: (taskId) => answerAcpService?.getSummary(taskId) ?? answerManager.getSummary(taskId),
@@ -4006,7 +4080,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						// ACP 的 connection 已被摘除、终端的 entry.active 已置空、Cline 会话已 stop 且
 						// 活体被写成 interrupted（sendTaskSessionInput 恰恰拒绝 interrupted）。
 						// 故这里必须真的把运行时拉回来——这正是计划 §7.4 第 2 步。
-						if (sessionTransport === "acp_stdio_subprocess") {
+						if (usesStructuredConversationService(sessionTransport)) {
 							const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 							if (await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(taskId))
 								return true;
@@ -4071,7 +4145,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									submissionMayHaveStarted: false,
 								};
 							}
-							if (sessionTransport === "acp_stdio_subprocess") {
+							if (usesStructuredConversationService(sessionTransport)) {
 								const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 								// ACP 的同步 summary 只代表已发出；等待有界的协议接受回执，不等待整轮结束。
 								return await new Promise<InjectionLedgerTerminalDeliveryReceipt>((resolveReceipt) => {
@@ -4160,11 +4234,16 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 													throw new Error("无法确认原问题所属的 Codex 对话，答案已保存但未投递。");
 												// 等账本读完再读转录，覆盖问答 hook 尚未入账的原生记录。
 												const recovered = await recoverCodexUserQuestionsFromKnownConversation({
+													questionHooks: { taskId, records },
 													sessionId: identity.nativeSessionId,
 													transcriptPath: identity.transcriptPath,
 													homeDirectoryPath:
 														currentTerminalSummary?.codexConversationStorageHomeDirectoryPath,
 												});
+												if (recovered.execQuestionUnverified)
+													throw new Error(
+														"无法唯一核实 Codex 嵌套提问或其作答状态，请检查终端后手动处理。",
+													);
 												if (recovered.coverage !== "complete")
 													throw new Error("旧问答记录尚未完整读取，答案已保存；请稍后重试投递。");
 												const nativeQuestion = recovered.exchanges.find(
@@ -4359,7 +4438,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									status: "delivery_failed",
 									reason: "cancelled_before_delivery",
 									submissionMayHaveStarted: false,
-									failureNote: String(error),
+									failureNote: error instanceof Error ? error.message : String(error),
 								};
 							}
 							if (shouldDismissQuestionSelector) {
@@ -4455,7 +4534,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 										outcome.reason !== "cancelled_before_delivery" &&
 										!isTerminalInputBoxContention(outcome.reason)),
 								...(terminalWriteValidationFailure
-									? { failureNote: String(terminalWriteValidationFailure) }
+									? { failureNote: (terminalWriteValidationFailure as Error).message }
 									: {}),
 							};
 						};
@@ -4519,6 +4598,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					freeformText: body.freeformText,
 					...(body.orderedQuestionAnswers ? { orderedQuestionAnswers: body.orderedQuestionAnswers } : {}),
 				});
+				if (!result.ok || result.delivered) return result;
+				const recorded = resolveAgentRaisedPendingUserDecisionThroughDuplicateSupersession(
+					await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId),
+					body.decisionId,
+				);
+				return {
+					...result,
+					delivered: recorded?.answerDeliveryState === "delivered",
+					answerDeliveryState: recorded?.answerDeliveryState,
+					lastAnswerDeliveryFailureReason: recorded?.lastAnswerDeliveryFailureReason,
+				};
 			} catch (error) {
 				return { ok: false, delivered: false, error: error instanceof Error ? error.message : String(error) };
 			}
@@ -4745,11 +4835,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				const body = parseTaskParkAwaitingDispatchedBackgroundWorkRequest(input);
 				assertNotHomeAgentSession(body.taskId);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-				const taskSessionIsDrivenByAcpProtocol = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(
+				const usesConversationService = isStructuredConversationSession(
 					acpTaskSessionService.getSummary(body.taskId),
 				);
 				const parkOptions = { label: body.label };
-				const result = taskSessionIsDrivenByAcpProtocol
+				const result = usesConversationService
 					? acpTaskSessionService.parkTaskSessionAwaitingDispatchedBackgroundWork(body.taskId, parkOptions)
 					: (await deps.getScopedTerminalManager(workspaceScope)).parkTaskSessionAwaitingDispatchedBackgroundWork(
 							body.taskId,
@@ -4769,10 +4859,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				const body = parseTaskUnparkAwaitingDispatchedBackgroundWorkRequest(input);
 				assertNotHomeAgentSession(body.taskId);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-				const taskSessionIsDrivenByAcpProtocol = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(
+				const usesConversationService = isStructuredConversationSession(
 					acpTaskSessionService.getSummary(body.taskId),
 				);
-				const summary = taskSessionIsDrivenByAcpProtocol
+				const summary = usesConversationService
 					? acpTaskSessionService.unparkTaskSession(body.taskId)
 					: (await deps.getScopedTerminalManager(workspaceScope)).unparkTaskSession(body.taskId);
 				return { ok: Boolean(summary), summary };
@@ -4785,10 +4875,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			try {
 				const body = parseTaskIsParkedAwaitingDispatchedBackgroundWorkRequest(input);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-				const taskSessionIsDrivenByAcpProtocol = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(
+				const usesConversationService = isStructuredConversationSession(
 					acpTaskSessionService.getSummary(body.taskId),
 				);
-				const state = taskSessionIsDrivenByAcpProtocol
+				const state = usesConversationService
 					? acpTaskSessionService.getAwaitingDispatchedBackgroundWork(body.taskId)
 					: (await deps.getScopedTerminalManager(workspaceScope)).getAwaitingDispatchedBackgroundWork(body.taskId);
 				return { ok: true, parked: state.parked, label: state.label, sinceMs: state.sinceMs };
@@ -4915,7 +5005,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				initial.card &&
 				initial.summary &&
 				doesConversationSessionBelongToTask(initial.summary, input.workspaceTaskId) &&
-				isRuntimeAgentSessionSummaryDrivenByAcpProtocol(initial.summary)
+				isStructuredConversationSession(initial.summary)
 					? (await deps.getScopedAcpTaskSessionService(workspaceScope)).listMessages(
 							input.taskConversationSessionId,
 						)
@@ -4998,8 +5088,69 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				// 判据必须是「ACP 账本里有这条会话、且它盖的是 ACP 通道章」：omp 的 TUI 与 ACP 两条通道
 				// 共用 agentId="omp"，只看账本里有没有 entry 会让一条切回 TUI 的会话继续读 ACP 的旧消息表。
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-				if (isRuntimeAgentSessionSummaryDrivenByAcpProtocol(acpTaskSessionService.getSummary(body.taskId))) {
-					return { ok: true, messages: acpTaskSessionService.listMessages(body.taskId) };
+				if (isStructuredConversationSession(acpTaskSessionService.getSummary(body.taskId))) {
+					const projection = acpTaskSessionService.getChatProjection?.(body.taskId);
+					return {
+						ok: true,
+						messages: acpTaskSessionService.listMessages(body.taskId),
+						...(projection
+							? {
+									projection,
+									capabilities: {
+										runningTurnInput: "after_agent_turn" as const,
+										exactRewind: "unavailable" as const,
+										runtimeRestartRecovery: "resume_history_after_confirmed_exit" as const,
+										freeTextQuestionForms: true,
+									},
+								}
+							: {}),
+					};
+				}
+				// 冷读只从已核验的原生历史恢复显示，不启动宿主或重新开放旧审批。
+				const persisted = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+				const previous = persisted.sessions[body.taskId];
+				if (
+					previous?.sessionTransport === "codex_app_server_subprocess" ||
+					findWorkspaceBoardCard(persisted.board, body.taskId)?.initialSessionTransport
+				) {
+					if (!previous?.agentNativeConversationSessionIdentity) return { ok: true, messages: [] };
+					const history = await runtimeApi.getTaskConversationHistoryPage(workspaceScope, {
+						workspaceTaskId: body.taskId,
+						taskConversationSessionId: body.taskId,
+						transcriptReadConsistency: "stable_snapshot",
+					});
+					const generation = previous.runtimeSessionIncarnationId ?? "cold";
+					const cursor = {
+						workspaceTaskId: body.taskId,
+						conversationSessionId: body.taskId,
+						generation,
+						sequence:
+							history.messages.length +
+							(history.nextCursor || history.availability === "partially_available" ? 1 : 0),
+					};
+					const current = acpTaskSessionService.getChatProjection?.(body.taskId);
+					if (current)
+						return { ok: true, messages: acpTaskSessionService.listMessages(body.taskId), projection: current };
+					if (history.availability === "unavailable")
+						return { ok: false, messages: [], error: "原生对话历史尚未核验，请稍后重新核验。" };
+					const messages = [...history.messages];
+					if (history.nextCursor || history.availability === "partially_available") {
+						messages.unshift({
+							id: `history-notice-${generation}`,
+							role: "system",
+							content: "当前只显示最近可用的记录，较早内容请在对话历史中查看。",
+							createdAt: messages[0]?.createdAt ?? 0,
+						});
+					}
+					return {
+						ok: true,
+						projection: cursor,
+						messages: messages.map((message, index) => ({
+							...message,
+							projection: { ...cursor, sequence: index + 1 },
+							meta: message.meta ? { ...message.meta, userDecision: null } : undefined,
+						})),
+					};
 				}
 				return { ok: false, messages: [], error: "结构化会话消息不可用；Cline agent 已退役。" };
 			} catch (error) {
@@ -5035,12 +5186,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				const body = parseTaskAgentUserDecisionResolveRequest(input);
 				assertNotHomeAgentSession(body.taskId);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-				const resolved = acpTaskSessionService.resolveUserDecision(body.taskId, body.decisionId, {
+				const resolved = await acpTaskSessionService.answerUserDecision(body.taskId, body.decisionId, {
+					answers: body.answers,
 					outcome: body.outcome,
 					optionId: body.optionId ?? null,
 				});
 				if (!resolved) {
-					return { ok: false, error: "This request is no longer waiting for a decision." };
+					return { ok: false, error: "请求已失效、已由其他窗口处理或答案不完整。" };
 				}
 				return { ok: true };
 			} catch (error) {
@@ -5118,6 +5270,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					ok: false,
 					summary: null,
 					error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+					terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+				};
+			if (isIncompatibleGitAction(input))
+				return {
+					ok: false,
+					summary: null,
+					error: LEGACY_GIT_ACTION_MESSAGE,
 					terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
 				};
 			if (isRetiredRvfAutomaticMessageSource(input.source))
@@ -5296,15 +5455,41 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			};
 			let programmaticMessageSessionWakeHandled = false;
 			try {
+				const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
+				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
+				const readCurrentSummary = () =>
+					resolvePreferredTaskSessionSummary(
+						acpService.getSummary(input.taskId),
+						terminalManager.getSummary?.(input.taskId),
+					);
+				const previousSummary = readCurrentSummary();
+				// 先核实际目标会话。冷启动时内存可能只有占位摘要，不能用卡上新选择唤醒旧身份。
+				const mainCard =
+					addressedCard && resolveMainTaskConversationSessionId(addressedCard) === input.taskId
+						? addressedCard
+						: findWorkspaceBoardCard(board, input.taskId);
+				const retirementError = getRuntimeAgentRetirementError(
+					observedChatAgent(previousSummary) ??
+						observedChatAgent(
+							(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[input.taskId],
+						) ??
+						mainCard?.mostRecentlyLaunchedAgentSessionAgentId ??
+						mainCard?.agentId,
+				);
+				if (retirementError) {
+					taskChatSendResponse = {
+						ok: false,
+						summary: null,
+						error: retirementError,
+						terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+					};
+					return taskChatSendResponse;
+				}
 				if (
 					input.source == null ||
 					(addressedCard?.mainTaskConversationSessionId &&
 						!isTaskMainSessionHandoverSuspendingAutomaticActions(addressedCard))
 				) {
-					const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-					const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
-					const previousSummary =
-						acpService.getSummary(input.taskId) ?? terminalManager.getSummary?.(input.taskId);
 					const metadata = previousSummary?.taskConversationSessionMetadata;
 					const settings = metadata?.taskConversationSessionLaunchSettings;
 					if (
@@ -5323,7 +5508,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							// 真人消息：人刚做出动作，沿用答案投递的成因（可清熔断计数）；显式 Stop 的接任由这条消息恢复。
 							const resumedFromMemory =
 								!explicitlyResumesStoppedHandover &&
-								(settings.sessionTransport === "acp_stdio_subprocess"
+								(usesStructuredConversationService(settings.sessionTransport)
 									? await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
 											input.taskId,
 										)
@@ -5359,24 +5544,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				// 即时程序化消息发往被看板空闲回收的会话（典型是普通主会话）：先唤醒再投递，而不是因为
 				// 没有活会话直接失败。资格判定与队列唤醒同一入口。
 				if (input.source != null && !programmaticMessageSessionWakeHandled) {
-					const [acpService, terminalManager] = await Promise.all([
-						deps.getScopedAcpTaskSessionService(workspaceScope),
-						deps.getScopedTerminalManager(workspaceScope),
-					]);
-					const currentSummary =
-						acpService.getSummary(input.taskId) ?? terminalManager.getSummary?.(input.taskId) ?? null;
+					const currentSummary = readCurrentSummary();
 					if (currentSummary && resolveSessionFacets(currentSummary).liveness !== "live")
 						await wakeTaskSessionForProgrammaticMessage("clean_inactivity_reclamation");
 				}
 				// 真人消息先唤醒普通主会话。唤醒失败时仍须检查同一标识是否已送达。
 				let humanMessageSessionWakeFailure: string | null = null;
 				if (input.source == null) {
-					const [acpService, terminalManager] = await Promise.all([
-						deps.getScopedAcpTaskSessionService(workspaceScope),
-						deps.getScopedTerminalManager(workspaceScope),
-					]);
-					const currentSummary =
-						acpService.getSummary(input.taskId) ?? terminalManager.getSummary?.(input.taskId) ?? null;
+					const currentSummary = readCurrentSummary();
 					const hostTaskId = currentSummary?.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId;
 					if (
 						(!currentSummary || resolveSessionFacets(currentSummary).liveness !== "live") &&
@@ -5439,6 +5614,70 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					kanbanRequestOriginActorEvidence,
 				});
 			}
+		},
+		getTaskInterruptionDetails: async (scope, input) => {
+			// 悬停不能触发会话恢复。仅看已加载实例和同一次持久快照，不以调用方给的会话 ID 寻址。
+			const readCurrentInterruption = async () => {
+				const { board, sessions } = await loadPersistedWorkspaceStateById(scope.workspaceId);
+				const card = findWorkspaceBoardCard(board, input.taskId);
+				if (!card || card.createdAt !== input.createdAt) return null;
+				const id = resolveMainTaskConversationSessionId(card);
+				if (id !== input.conversationSessionId) return null;
+				const live = resolvePreferredTaskSessionSummary(
+					deps.peekScopedAcpTaskSessionService?.(scope)?.getSummary(id),
+					deps.peekScopedTerminalManager?.(scope)?.getSummary(id),
+				);
+				const summary = resolveTaskChatMessageTargetConversationSessionSummary(
+					card,
+					sessions,
+					id,
+					() => live ?? null,
+				);
+				if (!summary) return null;
+				const { removedTaskSessionIdsOwnedByOtherWorkspaces } = removeTaskSessionSummariesOwnedByOtherWorkspaces({
+					workspaceId: scope.workspaceId,
+					workspaceRepositoryPath: scope.workspacePath,
+					taskWorktreesHomePath: getTaskWorktreesHomePath(),
+					sessions: { [id]: summary },
+				});
+				if (removedTaskSessionIdsOwnedByOtherWorkspaces.length > 0) return null;
+				const current =
+					live ??
+					reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(summary, {
+						logsReconciliation: false,
+					});
+				const interruption =
+					!live && resolveSessionFacets(summary).turnOwner === "agent"
+						? unclaimedAgentTurnInterruption(summary)
+						: resolveTaskInterruption(current);
+				if (
+					!interruption ||
+					(input.observedAtMs !== undefined && input.observedAtMs !== interruption.observedAtMs) ||
+					interruption.runtimeSessionIncarnationId !== input.runtimeSessionIncarnationId ||
+					interruption.turnSequence !== input.turnSequence
+				)
+					return null;
+				return { summary: current, interruption };
+			};
+			const conflict = () => new TRPCError({ code: "CONFLICT", message: "任务或中断状态已变化，请刷新后重试。" });
+			const current = await readCurrentInterruption();
+			if (!current) throw conflict();
+			const result = await readTaskInterruptionDetails(
+				scope.workspaceId,
+				input,
+				current.summary,
+				current.interruption,
+			);
+			// 查档期间可能换主会话、复用短 ID 或续跑，过时的原文不能交给新一轮。
+			const latest = await readCurrentInterruption();
+			if (
+				!latest ||
+				latest.interruption.kind !== current.interruption.kind ||
+				latest.interruption.observedAtMs !== current.interruption.observedAtMs ||
+				latest.interruption.exitCode !== current.interruption.exitCode
+			)
+				throw conflict();
+			return result;
 		},
 		// 任务告警与失败档案：只读分页。档案读不出时如实报错，不伪装成「没有告警」。
 		getTaskIncidentHistory: async (workspaceScope, input) => {
@@ -6240,8 +6479,6 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									baseRef: currentCard.baseRef,
 									startInPlanMode: currentCard.startInPlanMode,
 									taskAgentPermissionMode: currentCard.taskAgentPermissionMode,
-									autoReviewEnabled: currentCard.autoReviewEnabled === true,
-									autoReviewMode: currentCard.autoReviewMode ?? "commit",
 									ompAgentSessionTransport: body.targetSessionTransport,
 								});
 								if (!updated.updated) {
@@ -6369,5 +6606,5 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			async () => await startShellSessionWithoutClosureLock(scope, input),
 			(error) => ({ ok: false, summary: null, shellBinary: null, error }),
 		);
-	return runtimeApi;
+	return Object.assign(runtimeApi, { buildTaskConversationSessionDurableResumeRequest });
 }

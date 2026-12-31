@@ -19,6 +19,10 @@ import {
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
 } from "../core/agent-conversation-activity-observation";
+import {
+	isAgentWaitingToSelfResumeAfterUsageLimit,
+	resolveAgentTurnFailureDeliveryHold,
+} from "../core/agent-turn-failure-reported-by-harness";
 import type {
 	RuntimeBoardCard,
 	RuntimeCrossProjectTaskSwitcherEntry,
@@ -132,6 +136,7 @@ export const EXPECTED_MODEL_GIT_CONFIG_SECTION_PATTERN = "^kanban\\.dispatched[w
 const PENDING_PUBLICATION_REF_PREFIX = "refs/kanban-pending/";
 
 export interface KanbanObservationAdapterDependencies {
+	observeDeployFollow?: (now: number) => MonitoringObservation["deployFollow"];
 	/** 运行时内存里这个项目的全部会话摘要（终端与 ACP 两路合并）；项目未加载时返回空数组。 */
 	listLiveSessionSummaries: (workspaceId: string) => RuntimeTaskSessionSummary[];
 	getWorkspacePathById: (workspaceId: string) => string | null;
@@ -929,7 +934,15 @@ export function createKanbanMonitoringObserver(
 			endedSinceAt,
 			automaticRecoveryPending:
 				facets.liveness === "retrying" ||
-				isAutomaticAgentFailureContinuationWaiting(summary.automaticAgentFailureContinuation),
+				isAutomaticAgentFailureContinuationWaiting(summary.automaticAgentFailureContinuation) ||
+				(facets.liveness === "live" && isAgentWaitingToSelfResumeAfterUsageLimit(summary, input.observedAt)),
+			holdsQueuedMessagesAfterFailure:
+				resolveAgentTurnFailureDeliveryHold({
+					summary,
+					releasedByUserAtEpochMs: null,
+					usageLimitResetsAtMs: null,
+					nowEpochMs: input.observedAt,
+				}) !== null,
 			explicitlyStopped,
 			parkedOnExecutionIds: isParkedAwaitingDispatchedBackgroundWork(summary)
 				? (summary.awaitingDispatchedBackgroundWork?.owningCommandExecutionIds ?? [])
@@ -1285,6 +1298,7 @@ export function createKanbanMonitoringObserver(
 			tasks,
 			deliveries,
 			executions,
+			deployFollow: deps.observeDeployFollow?.(observedAt),
 			pendingPublications,
 			expectedModels,
 			gaps,
@@ -1456,7 +1470,12 @@ async function readPeerWaitingCard(
 	)
 		throw new Error("对端归属、时效或停止状态无法核实");
 	if (session.taskConversationSessionExplicitlyStopped || p.liveStatus.liveness === "none") return null;
-	if (!waitingForPatrol(p.liveStatus)) return "active";
+	// 与本机巡查同口径：触限后 Claude 自己在等恢复，不算没人管。卡片条目不带失败记录，要到这里读到会话摘要才判断得了。
+	if (
+		!waitingForPatrol(p.liveStatus) ||
+		(p.liveStatus.liveness === "live" && isAgentWaitingToSelfResumeAfterUsageLimit(session.summary, Date.now()))
+	)
+		return "active";
 	const progress = p.turnProgress.currentTurnEntries.at(-1) ?? p.turnProgress.earlierEntries.at(-1);
 	return {
 		workspaceId: qualifiedId,

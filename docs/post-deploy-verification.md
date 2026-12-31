@@ -51,13 +51,16 @@
 - 补算归属：尚未计算的，以及第三区里每 10 分钟重算一次的；
 - 合并晚于建组注册的 authored 定义（每轮只读一次定义文件）；
 - 同一 verificationId 重注册（reconcile 模式）时刷新已有项的定义；旧勾选与脚本结果只在仍能证明新定义时保留：kind 变了、自动项的 `script` 变了、引导项的 `steps` / `expectedObservation` 变了，都清回未核对（record 延续进新组时同一规则）；
-- 有 authored 项后去掉未勾的通用兜底项「在已部署 build 上手工验证」。该兜底项也可以手动删除，但不能删掉最后一项。
+- 建组和合并清单时不再添加通用手工验证项。按固定 ID 和来源移除旧版未勾的占位项「在已部署 build 上手工验证」，保留已勾的占位项、同名自定义项和具体断言。
 
-## 结案：通过 vs 带原因结案
+空清单不计入待核对数和历史核对进度，驾驶舱不生成核验条目。卡片仍可延续到新部署、添加自定义项和接收晚登记的定义。结案前可以把唯一的自定义项删回空清单。结案后清单只读。清单为空不会触发自动结案。移入 Done 前会刷新清单，补登记的未勾项同样受门禁约束。
+
+## 结案记录
 
 `src/deployment/post-deploy-verification-closure-application.ts` 是结案的唯一写法。
 
-- **全部勾选**：结局 `all_checklist_items_checked`，写 `verifiedAt`，账本事件 `post_deploy_verification_passed_observed`（「PDV 通过」）。
+- **无核对项**。空清单移入 Done 无需原因，结局为 `no_checklist_items`。只记录结案时间，不写 `verifiedAt`，不发通过或带原因结案事件。为兼容旧版回滚，磁盘上的在途授权和结案记录沿用原有的未验证结案枚举，原因列表为空。运行时读取空清单时将这种组合还原为「无核对项」。CLI 的 `verification-summary` 用 `closedWithoutChecklistItemsCount` 单列这类结案。
+- **非空且全部勾选**。结局 `all_checklist_items_checked`，写 `verifiedAt`，账本事件 `post_deploy_verification_passed_observed`（「PDV 通过」）。
 - **有未勾项**：每个未勾项都必须带原因，结局 `closed_into_done_with_unchecked_items_reasoned`，**不写 `verifiedAt`**，账本事件为 `post_deploy_verification_closed_into_done_with_unchecked_items_reasoned_observed`。它不是「通过」，门条件 4 不认它。
 
 原因码（`runtimePostDeployVerificationUncheckedChecklistItemClosureReasonCodeSchema`）：
@@ -97,11 +100,11 @@ PDV 面板里显式的「带原因移入 Done」和批量带原因结案仍直�
 
 **主路径**：`taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree`。看板按钮、拖拽、Focus View、详情底栏、PDV 面板、跨项目切换面板、`kanban task done`、`kanban deployment verification-*` 都走这条路，执行顺序如下：
 
-1. **授权**：全勾，或请求的 `postDeployVerificationDoneEntryClosure` 覆盖全部未勾项，就放行并写下在途授权。否则抛 `PRECONDITION_FAILED`，message 以 `POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS:` 开头；浏览器普通 Done 入口据此刷新并进入核对阶段，已有结案流程由其调用方处理拒绝。任务此刻带着 CLI 在途完成记录（`kanban deployment verification-*` 移列前写下）时，授权的完成路径记为 `kanban_cli_post_deploy_verification_completion_verb`、`--force` 标记取自该记录，由服务端推导，不靠客户端自报。
+1. **授权**：清单为空、全勾，或请求的 `postDeployVerificationDoneEntryClosure` 覆盖全部未勾项，就放行并写下在途授权。否则抛 `PRECONDITION_FAILED`，message 以 `POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS:` 开头；浏览器普通 Done 入口据此刷新并进入核对阶段，已有结案流程由其调用方处理拒绝。任务此刻带着 CLI 在途完成记录（`kanban deployment verification-*` 移列前写下）时，授权的完成路径记为 `kanban_cli_post_deploy_verification_completion_verb`、`--force` 标记取自该记录，由服务端推导，不靠客户端自报。
 2. **移列**。失败则撤销授权。
 3. **结案**：写结案记录、记账本、写待观察记录、清理资产。结案写盘失败不回滚移列，runtime 对账在 30 秒宽限后按在途授权补完。
 
-**结案按当时的 checklist 重新核验**：授权写下后 checklist 仍可能被勾选、取消、增项或被脚本重跑改写。所以结案（含对账补完）在状态锁内重新判定：全勾就是通过；否则授权里的原因覆盖全部当前未勾项，就带原因结案；两样都不成立时不冒充通过，也不替用户编原因，按「未经结案进 Done」标 `moved_out_manually` 并告警。CLI 在途完成记录同样处理，否则卡已在 Done、记录永远清不掉。
+**结案按当时的 checklist 重新核验**：授权写下后 checklist 仍可能被勾选、取消、增项或被脚本重跑改写。所以结案（含对账补完）在状态锁内重新判定：空清单记为无核对项，非空全勾才记为通过。授权里的原因覆盖全部当前未勾项时，带原因结案。若仍有未说明原因的未勾项，不冒充通过，也不替用户编原因，按「未经结案进 Done」标 `moved_out_manually` 并告警。CLI 在途完成记录同样处理，否则卡已在 Done、记录永远清不掉。
 
 **兜底**：整板保存（浏览器 `saveState`，包括没刷新的旧 bundle）不经过主路径。`src/state/workspace-board-save-state-post-deploy-verification-done-entry-guard-port.ts` 会把受门禁、这次新进 Done、又没有已核验在途授权的卡改回原列，并告警。已核验在途授权指未过期的门禁在途授权，或未过期的 CLI 在途完成记录。普通待确认 token 不算：清单未全勾、原因还没给时也会发它。这里只能改回原列，不能整板拒绝，否则之后的每次整板保存都会失败。
 

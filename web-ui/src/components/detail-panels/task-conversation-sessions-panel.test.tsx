@@ -1,3 +1,5 @@
+import { PageActive } from "@/hooks/use-page-activity";
+
 const openSideSessionCreationWorkbenchMock = vi.hoisted(() => vi.fn());
 vi.mock("@/state/side-session-creation-workbench-store", () => ({
 	refreshSideSessionCreationWorkbenchContext: vi.fn(),
@@ -189,21 +191,24 @@ describe("TaskConversationSessionsPanel", () => {
 		taskSessions: Record<string, RuntimeTaskSessionSummary>,
 		selectedTaskConversationSessionId = mainSessionSummary.taskId,
 		workspaceId?: string,
+		pageActive = true,
 	): Promise<void> {
 		await act(async () => {
 			root.render(
-				<TaskConversationSessionsPanel
-					workspaceId={workspaceId}
-					workspaceTaskId="task-1"
-					mainSessionSummary={mainSessionSummary}
-					mainSessionUserMessagePreview="主任务"
-					mainSessionOriginalPromptCard={ORIGINAL_PROMPT_CARD}
-					effectiveAgentId="codex"
-					taskSessions={taskSessions}
-					selectedTaskConversationSessionId={selectedTaskConversationSessionId}
-					onSelectTaskConversationSession={() => {}}
-					onCreateTaskConversationSession={async () => ({ ok: true })}
-				/>,
+				<PageActive.Provider value={pageActive}>
+					<TaskConversationSessionsPanel
+						workspaceId={workspaceId}
+						workspaceTaskId="task-1"
+						mainSessionSummary={mainSessionSummary}
+						mainSessionUserMessagePreview="主任务"
+						mainSessionOriginalPromptCard={ORIGINAL_PROMPT_CARD}
+						effectiveAgentId="codex"
+						taskSessions={taskSessions}
+						selectedTaskConversationSessionId={selectedTaskConversationSessionId}
+						onSelectTaskConversationSession={() => {}}
+						onCreateTaskConversationSession={async () => ({ ok: true })}
+					/>
+				</PageActive.Provider>,
 			);
 		});
 	}
@@ -341,6 +346,31 @@ describe("TaskConversationSessionsPanel", () => {
 			});
 		},
 	);
+
+	it("上一轮因错误停下的会话标为 Error，不冒充 Ready", async () => {
+		await renderSessionsPanelForUnreadAnswerAssertion(
+			createSideSessionWithCompletedAnswer({ userTurnKind: "error" }),
+		);
+		expect(container.textContent).toContain("Error");
+		expect(container.querySelector("svg.text-status-red")).not.toBeNull();
+		await renderSessionsPanelForUnreadAnswerAssertion(createSideSessionWithCompletedAnswer());
+		expect(container.textContent).not.toContain("Error");
+		expect(container.querySelector("svg.text-status-red")).toBeNull();
+		expect(container.textContent).toContain("Ready");
+	});
+
+	it("在驾驶舱期间不消除选中会话的新交棒，返回看板才标为已读", async () => {
+		const main = createSessionSummary("task-1");
+		const side = createSideSessionWithCompletedAnswer();
+		const show = (active: boolean) =>
+			renderSessionsPanelWithSessionSummaries(main, { "task-1": main, "side-1": side }, "side-1", undefined, active);
+		await show(false);
+		const receipts = () =>
+			JSON.parse(localStorage.getItem(LocalStorageKey.TaskConversationSessionReadReceipts) ?? "{}");
+		expect(receipts()["side-1"]).toBeUndefined();
+		await show(true);
+		expect(receipts()["side-1"]).toBe(20);
+	});
 
 	it("已读后真正的新交棒会再次提示，即使摘要更新时间保持不变", async () => {
 		const sideSessionSummary = createSideSessionWithCompletedAnswer({ updatedAt: 100 });

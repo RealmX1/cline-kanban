@@ -85,10 +85,14 @@ function safeLockErrorMessage(error: unknown): string {
 	return String(error);
 }
 
+// 只接受加载模块前由测试代码安装的绑定。生产进程不能根据 HOME、VITEST 等环境变量切换锁域。
+const testLockDirectory = (globalThis as Record<symbol, string | undefined>)[
+	Symbol.for("cline-kanban.test-kernel-write-lock-directory")
+];
+
 // 数据库文件不能删除或原子替换；它的 inode 在 workspace 删除、重建后仍代表同一把内核锁。
 export function getFilesystemKernelWriteLockDirectoryPath(): string {
-	// 归属操作系统账号，不能随调用进程 HOME 改变，否则共享目标会被拆成两把锁。
-	return join(userInfo().homedir, ".cline", "kanban", "filesystem-kernel-write-locks");
+	return testLockDirectory ?? join(userInfo().homedir, ".cline", "kanban", "filesystem-kernel-write-locks");
 }
 
 async function canonicalizeLockPath(path: string, rejectDanglingSymlinks = false): Promise<string> {
@@ -265,6 +269,14 @@ async function synchronizeFilesystemPath(path: string, filesystemPathKind: "file
 
 export class LockedFileSystem {
 	#isolatedTestLockRoot?: string;
+	// KANBAN-VERIFICATION-SCOPED:81b5827d-0759-41c6-966c-659fb9478e9d-BEGIN
+	#atomicWriteBytes = 0;
+
+	/** 实际写入临时文件的 UTF-8 字节，不含相同内容跳过的写入或文件系统元数据。 */
+	get cumulativeAtomicWriteBytes(): number {
+		return this.#atomicWriteBytes;
+	}
+	// KANBAN-VERIFICATION-SCOPED:81b5827d-0759-41c6-966c-659fb9478e9d-END
 
 	static async forIsolatedTestDirectory(directoryPath: string): Promise<LockedFileSystem> {
 		if (!directoryPath || !isAbsolute(directoryPath)) throw new Error("测试文件锁必须绑定已创建的绝对目录。");
@@ -387,7 +399,10 @@ export class LockedFileSystem {
 			const tempPath = `${path}.tmp.${process.pid}.${Date.now()}.${randomUUID()}`;
 			try {
 				await writeFile(tempPath, content, { encoding: "utf8", mode: options.fileMode });
-				recordDailyWorkProgressFileWrite(content);
+				const bytes = Buffer.byteLength(content);
+				// KANBAN-VERIFICATION-SCOPED:81b5827d-0759-41c6-966c-659fb9478e9d
+				this.#atomicWriteBytes += bytes;
+				recordDailyWorkProgressFileWrite(bytes);
 				// writeFile 的创建权限会被 umask 过滤，rename 前必须恢复显式权限。
 				if (options.fileMode !== undefined) await chmod(tempPath, options.fileMode);
 				if (options.executable) await chmod(tempPath, 0o755);

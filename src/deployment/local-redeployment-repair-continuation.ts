@@ -2,6 +2,7 @@ import { lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { z } from "zod";
 import { verifyPackagedBrowserAcceptanceReceiptIntegrity } from "../core/packaged-browser-acceptance-receipt-contract";
+import { followAuthorizationSource } from "../cross-device-sync/deploy-follow-state";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
 	type MainlineTrainRunRecord,
@@ -273,14 +274,43 @@ async function readRepairEvidence(
 	)
 		throw mismatch;
 	const receipts = await verifyFailedStages(checkout, run);
+	const failures = run.stages.filter((item) => item.status === "failed");
+	const rootFailure = failures.length === 1 && failures[0].stage === "root-tests" && failures[0].receiptPath;
+	let confirmedRootFailure = false;
+	if (rootFailure) {
+		const receipt = sharedValidationReceiptSchema.parse(await readLocalRedeploymentJson(rootFailure));
+		confirmedRootFailure =
+			Date.parse(run.startedAtIso) <= Date.parse(receipt.startedAtIso) &&
+			Date.parse(receipt.startedAtIso) <= Date.parse(receipt.concludedAtIso) &&
+			Date.parse(receipt.concludedAtIso) <= Date.parse(run.concludedAtIso);
+	}
 	return {
 		status: "quality_validation_failed" as const,
+		rootFailure: confirmedRootFailure
+			? {
+					suite: "root-tests" as const,
+					treeOid: run.targetTreeOid,
+					finishedAtEpochMs: Date.parse(run.concludedAtIso),
+				}
+			: null,
 		failedTrainErrorReference: reference,
 		// triage 可在预约后补写，只绑定验证本身。
 		digest: localRedeploymentSha256(
 			JSON.stringify({ train, original, result, run: { ...run, triageReportPath: null }, receipts }),
 		),
 	};
+}
+
+/** 独立授权只接续自动跟进的实际失败的根测试。仍由调用方核验退出、后继整树和新授权。 */
+export async function readFailedAutomaticTrain(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	reference: string,
+) {
+	if (frozen.request.authorization.sourceReference !== followAuthorizationSource) return null;
+	const report = await readRepairEvidence(directory, frozen, { reservedErrorReference: reference });
+	if (!report.rootFailure || !Number.isFinite(report.rootFailure.finishedAtEpochMs)) return null;
+	return { ...report.rootFailure, digest: report.digest };
 }
 
 function isPostSourceRedeploymentQualityFailure(error: string): boolean {

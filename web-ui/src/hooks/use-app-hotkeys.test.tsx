@@ -37,6 +37,7 @@ describe("useAppHotkeys", () => {
 		document.body.appendChild(container);
 		root = createRoot(container);
 		mockUseHotkeys.mockReset();
+		scopeToggleHotkeyTestEnvironment.isMacPlatform = true;
 	});
 
 	afterEach(() => {
@@ -216,7 +217,13 @@ describe("useAppHotkeys", () => {
 		expect(handleOpenCreateTask).not.toHaveBeenCalled();
 	});
 
-	it("toggles the task spotlight search on Mod+K when enabled", async () => {
+	it.each([
+		{ isMacPlatform: true, shortcut: "meta+k", enabled: true },
+		{ isMacPlatform: true, shortcut: "meta+k", enabled: false },
+		{ isMacPlatform: false, shortcut: "mod+k", enabled: true },
+		{ isMacPlatform: false, shortcut: "mod+k", enabled: false },
+	])("Spotlight $shortcut (enabled=$enabled)", async ({ isMacPlatform, shortcut, enabled }) => {
+		scopeToggleHotkeyTestEnvironment.isMacPlatform = isMacPlatform;
 		const handleToggleTaskSpotlightSearch = vi.fn();
 
 		await act(async () => {
@@ -227,7 +234,7 @@ describe("useAppHotkeys", () => {
 					isHomeTerminalOpen={false}
 					isHomeGitHistoryOpen={false}
 					canUseCreateTaskShortcut
-					canUseTaskSpotlightSearch
+					canUseTaskSpotlightSearch={enabled}
 					handleToggleDetailTerminal={() => {}}
 					handleToggleHomeTerminal={() => {}}
 					handleToggleExpandDetailTerminal={() => {}}
@@ -242,7 +249,10 @@ describe("useAppHotkeys", () => {
 			);
 		});
 
-		const spotlightCall = mockUseHotkeys.mock.calls.find(([shortcut]) => shortcut === "mod+k");
+		if (isMacPlatform) {
+			expect(mockUseHotkeys.mock.calls.some(([keys]) => keys === "mod+k" || keys === "ctrl+k")).toBe(false);
+		}
+		const spotlightCall = mockUseHotkeys.mock.calls.find(([keys]) => keys === shortcut);
 		if (!spotlightCall || typeof spotlightCall[1] !== "function") {
 			throw new Error("Expected task spotlight search shortcut to be registered.");
 		}
@@ -252,53 +262,10 @@ describe("useAppHotkeys", () => {
 			spotlightHandler(new KeyboardEvent("keydown", { cancelable: true }));
 		});
 
-		expect(handleToggleTaskSpotlightSearch).toHaveBeenCalledTimes(1);
-	});
-
-	it("does not toggle the task spotlight search on Mod+K when disabled", async () => {
-		const handleToggleTaskSpotlightSearch = vi.fn();
-
-		await act(async () => {
-			root.render(
-				<HookHarness
-					selectedCard={null}
-					isDetailTerminalOpen={false}
-					isHomeTerminalOpen={false}
-					isHomeGitHistoryOpen={false}
-					canUseCreateTaskShortcut
-					canUseTaskSpotlightSearch={false}
-					handleToggleDetailTerminal={() => {}}
-					handleToggleHomeTerminal={() => {}}
-					handleToggleExpandDetailTerminal={() => {}}
-					handleToggleExpandHomeTerminal={() => {}}
-					handleOpenCreateTask={() => {}}
-					handleToggleTaskSpotlightSearch={handleToggleTaskSpotlightSearch}
-					handleOpenSettings={() => {}}
-					handleToggleGitHistory={() => {}}
-					handleCloseGitHistory={() => {}}
-					handleToggleBetweenBoardScopeAndFocusedTaskProjectScope={null}
-				/>,
-			);
-		});
-
-		const spotlightCall = mockUseHotkeys.mock.calls.find(([shortcut]) => shortcut === "mod+k");
-		if (!spotlightCall || typeof spotlightCall[1] !== "function") {
-			throw new Error("Expected task spotlight search shortcut to be registered.");
-		}
-
-		act(() => {
-			const spotlightHandler = spotlightCall[1] as (event: KeyboardEvent) => void;
-			spotlightHandler(new KeyboardEvent("keydown", { cancelable: true }));
-		});
-
-		expect(handleToggleTaskSpotlightSearch).not.toHaveBeenCalled();
+		expect(handleToggleTaskSpotlightSearch).toHaveBeenCalledTimes(enabled ? 1 : 0);
 	});
 
 	describe("范围切换快捷键", () => {
-		beforeEach(() => {
-			scopeToggleHotkeyTestEnvironment.isMacPlatform = true;
-		});
-
 		async function renderScopeToggleHandler(handler: (() => void) | null): Promise<void> {
 			await act(async () => {
 				root.render(

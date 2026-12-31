@@ -9,6 +9,7 @@ import {
 	useNonModalFloatingFormWindowHost,
 	useNonModalFloatingFormWindowSession,
 } from "@/components/non-modal-floating-form-window-host-provider";
+import { PromptMarkdownField } from "@/components/prompt-markdown-field";
 import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -67,39 +68,79 @@ function PromptText({ label, text }: { label: string; text: string | null }) {
 	return (
 		<details className="rounded border border-border bg-surface-0">
 			<summary className="cursor-pointer px-3 py-2 text-sm text-text-primary">{label}</summary>
-			<pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words px-3 pb-3 text-xs">{text}</pre>
+			<pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words px-3 pb-3 text-sm leading-relaxed">
+				{text}
+			</pre>
 		</details>
 	);
 }
 
-function PromptEvidence({
-	label,
-	evidence,
-}: {
-	label: string;
-	evidence: SystemPromptEditorData["nativeBaseEvidence"] | undefined;
-}) {
-	const status = evidence?.status ?? "unrecorded";
-	const statusText = statuses[status];
-	const badgeClassName = statusBadgeStyles[status];
-	const header = (
-		<span className="inline-flex flex-wrap items-center gap-1.5">
-			<span className="font-medium text-text-primary">{label}</span>
-			<span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${badgeClassName}`}>{statusText}</span>
-			{evidence?.source && <span className="text-xs text-text-secondary">· {evidence.source}</span>}
-		</span>
-	);
-	if (evidence?.text == null)
-		return (
-			<div className="flex flex-wrap items-center gap-2 rounded border border-border/70 bg-surface-0/70 px-3 py-2 text-xs">
-				{header}
-			</div>
-		);
+function LaunchEvidence({ data }: { data: SystemPromptEditorData }) {
+	const launch = data.recordedLaunch;
+	type Evidence = SystemPromptEditorData["nativeBaseEvidence"];
+	type Source = { label: string; evidence?: Evidence };
+	const groups: { text: string | null; sources: Source[] }[] = [];
+	function record(label: string, text: string | null, evidence?: Evidence) {
+		if (text === null && !evidence) return;
+		const same = text !== null && groups.find((group) => group.text === text);
+		const source = { label, evidence };
+		if (same) same.sources.push(source);
+		else groups.push({ text, sources: [source] });
+	}
+	record("原生基础提示词", data.nativeBaseEvidence.text, data.nativeBaseEvidence);
+	const append = launch?.append ?? ({ status: "unrecorded", source: null, text: null } as const);
+	record(launch?.explicitAppendOverride ? "追加渠道 · 显式配置覆盖" : "追加渠道", append.text, append);
+	if (launch) {
+		if (launch.nativeAppend) record("原生追加", launch.nativeAppend.text, launch.nativeAppend);
+		record("启动时的 Kanban 指导", launch.kanbanGuidance);
+		for (const part of launch.generatedGuidance) record(part.title, part.text);
+		record("额外追加", launch.extraAppend);
+	}
 	return (
-		<details className="rounded border border-border bg-surface-0">
-			<summary className="cursor-pointer px-3 py-2 text-sm text-text-primary">{header}</summary>
-			<pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words px-3 pb-3 text-xs">{evidence.text}</pre>
-		</details>
+		<>
+			<p className="text-xs leading-relaxed text-text-secondary">
+				看板追加内容由启动指导、会话说明和额外追加组成。投递与来源见渠道记录。
+			</p>
+			{groups.map(({ text, sources }) => {
+				const key = sources.map((source) => source.label).join("/");
+				const title = (
+					<span
+						key={key}
+						className="inline-flex max-w-[calc(100%-1.25rem)] flex-wrap items-center gap-1.5 align-middle"
+					>
+						{sources.map(({ label, evidence }) => (
+							<span key={label} className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+								<span className="text-sm font-medium text-text-primary">{label}</span>
+								{evidence && (
+									<>
+										<span className={cn("rounded px-1.5 py-0.5 text-xs", statusBadgeStyles[evidence.status])}>
+											{statuses[evidence.status]}
+										</span>
+										{evidence.source && (
+											<span className="break-all text-xs text-text-secondary">· {evidence.source}</span>
+										)}
+									</>
+								)}
+							</span>
+						))}
+						{sources.length > 1 && <span className="text-xs text-text-tertiary">同一正文</span>}
+					</span>
+				);
+
+				return text === null ? (
+					<div key={key} className="px-3 py-1">
+						{title}
+					</div>
+				) : (
+					<details key={key} className="rounded border border-border bg-surface-0">
+						<summary className="cursor-pointer px-3 py-2">{title}</summary>
+						<pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words px-3 pb-3 text-sm leading-relaxed">
+							{text}
+						</pre>
+					</details>
+				);
+			})}
+		</>
 	);
 }
 
@@ -238,14 +279,14 @@ function PromptLayerEditor({
 				)}
 				{supportsEditing && (
 					<>
-						<textarea
+						<PromptMarkdownField
+							aria-label={layerLabels[layer]}
 							id={editorId}
-							className="block min-h-40 w-full resize-y rounded border border-border bg-surface-0 p-2 font-mono text-sm text-text-primary"
+							className="block h-80 min-h-40 w-full resize-y rounded border border-border bg-surface-0 p-2 font-mono text-sm text-text-primary"
 							value={draft ?? defaultText}
-							onChange={(event) => update(event.currentTarget.value)}
+							onValueChange={update}
 							disabled={working}
 							maxLength={120_000}
-							spellCheck={false}
 						/>
 						{defaultText && (
 							<p className="break-words text-xs text-text-secondary">
@@ -455,15 +496,7 @@ function SystemPromptHarnessEditor({
 							只读
 						</span>
 					</div>
-					<PromptEvidence label="基础提示词" evidence={data.nativeBaseEvidence} />
-					<PromptEvidence label="追加渠道" evidence={data.recordedLaunch?.append} />
-					{data.recordedLaunch?.nativeAppend && (
-						<PromptEvidence label="原生追加" evidence={data.recordedLaunch.nativeAppend} />
-					)}
-					<PromptText label="启动时的 Kanban 指导" text={data.recordedLaunch?.kanbanGuidance ?? null} />
-					{data.recordedLaunch?.generatedGuidance.map(({ title, text }) => (
-						<PromptText key={title} label={title} text={text} />
-					))}
+					<LaunchEvidence data={data} />
 				</section>
 			)}
 			<section aria-label="提示词配置" className="space-y-3 rounded-md border border-border bg-surface-1 p-3">
@@ -569,7 +602,7 @@ function SystemPromptDialogForm({ open, onOpenChange, workspaceId, initialHarnes
 		radioButtonRefs.current[nextHarness]?.focus();
 	};
 	return (
-		<NonModalFormDialog open={open} onOpenChange={onOpenChange} contentClassName="!max-w-[740px]">
+		<NonModalFormDialog open={open} onOpenChange={onOpenChange} contentClassName="!max-w-[72rem]">
 			<DialogHeader title="系统提示词" icon={<FileSliders size={16} />} />
 			<DialogBody>
 				<div

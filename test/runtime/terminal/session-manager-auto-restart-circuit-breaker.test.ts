@@ -214,6 +214,71 @@ describe("auto-restart circuit breaker", () => {
 		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		["Error: account/read failed: workspace routing discovery timed out", 1, "routing_timeout"],
+		["Kanban 原生控制宿主失败：原生实时查询超时：thread/resume", 1, "resume_timeout"],
+		["No conversation found with session ID: abc", 1, "session_missing"],
+		["请解释 Error: workspace routing discovery timed out", 1, "startup_exit"],
+		["Error: connection timed out\r\n新的输出", 1, "startup_exit"],
+		["Error: connection timed out", 143, "process_exit"],
+	] as const)("没有监听者的启动退出只采用本代末行，%s（退出码 %i）", async (line, code, kind) => {
+		const manager = new TerminalSessionManager();
+		try {
+			const summary = await manager.startTaskSession(startTaskSessionRequest());
+			spawnedSessions[0]?.triggerData(line.slice(0, 7));
+			spawnedSessions[0]?.triggerData(`${line.slice(7)}\r\n`);
+			const observedAtMs = Date.now();
+			spawnedSessions[0]?.triggerExit(code);
+			expect(manager.getSummary("task-1")?.interruptionEvidence).toEqual({
+				kind,
+				observedAtMs,
+				runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId,
+				turnSequence: summary.agentResponseGenerationTurnSequence ?? 0,
+			});
+		} finally {
+			manager.dispose();
+		}
+	});
+
+	it("没有启动缓冲的 PTY 在批处理清空后由本次退出屏幕补足具体原因", async () => {
+		const manager = new TerminalSessionManager();
+		try {
+			await manager.startTaskSession({
+				...startTaskSessionRequest(),
+				agentId: "gemini",
+				binary: "gemini",
+				autoContinueOnConnectionDropEnabled: false,
+			});
+			spawnedSessions[0]?.triggerData("Error: connection timed out\r\n");
+			await vi.advanceTimersByTimeAsync(1_000);
+			const observedAtMs = Date.now();
+			spawnedSessions[0]?.triggerExit(1);
+			await vi.waitFor(() =>
+				expect(manager.getSummary("task-1")?.interruptionEvidence).toMatchObject({
+					kind: "connection_timeout",
+					observedAtMs,
+				}),
+			);
+		} finally {
+			manager.dispose();
+		}
+	});
+
+	it("同轮中断后收到非零退出仍保留最初的原因和时刻", async () => {
+		const manager = new TerminalSessionManager();
+		try {
+			await manager.startTaskSession(startTaskSessionRequest());
+			manager.transitionToReview("task-1", "hook", "interrupted");
+			const before = manager.getSummary("task-1")?.interruptionEvidence;
+			expect(before?.kind).toBe("user_interrupted");
+			await vi.advanceTimersByTimeAsync(500);
+			spawnedSessions[0]?.triggerExit(1);
+			expect(manager.getSummary("task-1")?.interruptionEvidence).toEqual(before);
+		} finally {
+			manager.dispose();
+		}
+	});
+
 	it("does not resurrect sessions after the runtime interrupts and stops every session", async () => {
 		// markInterruptedAndStopAll 的两个调用方是 runtime 关停与 workspace 移除，之后 manager 就被丢弃。
 		// 它此前既不设 suppress 闩也不作废在途重启，于是被它停掉的会话退出时会真的重启一条——
@@ -260,6 +325,116 @@ describe("auto-restart circuit breaker", () => {
 		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(2);
 	});
 
+	it.each([
+		[31_700, 19_900],
+		[30_800, 11_300],
+		[500, 31_000],
+		[800, 60_000],
+		[200, 32_000],
+		[100, 0],
+	])("路由错误 %i ms 后按原 ID 等十秒续接一次，再失败即停（第二代 %i ms，0 为手动停止）", async (first, second) => {
+		const manager = new TerminalSessionManager();
+		manager.attach("task-1", { onState: vi.fn(), onOutput: vi.fn(), onExit: vi.fn() });
+		try {
+			manager.hydrateFromRecord({
+				"task-1": {
+					taskId: "task-1",
+					state: "idle",
+					agentId: "codex",
+					workspacePath: "/tmp/task-1",
+					pid: null,
+					startedAt: Date.now() - 60_000,
+					updatedAt: Date.now() - 60_000,
+					lastOutputAt: null,
+					reviewReason: null,
+					exitCode: null,
+					lastHookAt: null,
+					latestHookActivity: null,
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "codex",
+						nativeSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+						transcriptPath: "/isolated-codex-session/recorded-native-session.jsonl",
+						observedAt: Date.now() - 60_000,
+					},
+				},
+			});
+			await manager.startTaskSession({
+				...startTaskSessionRequest(),
+				agentId: "codex",
+				binary: "codex",
+				prompt: "",
+				priorAgentConversationResumption: { resumptionCause: "explicit_task_main_agent_session_resume" },
+			});
+			expect(ptySessionSpawnMock).toHaveBeenCalledTimes(1);
+
+			await vi.advanceTimersByTimeAsync(first);
+			spawnedSessions[0]?.triggerData(
+				"Kanban 原生控制宿主失败：account/read failed: workspace routing discovery timed out (code -32603)\r\n",
+			);
+			spawnedSessions[0]?.triggerExit(1);
+			expect(manager.getSummary("task-1")?.interruptionEvidence?.kind).toBe("routing_timeout");
+			await vi.advanceTimersByTimeAsync(9999);
+			expect(spawnedSessions).toHaveLength(1);
+			if (!second) {
+				manager.stopTaskSession("task-1");
+				await vi.advanceTimersByTimeAsync(60000);
+				expect(spawnedSessions).toHaveLength(1);
+				return;
+			}
+			await vi.advanceTimersByTimeAsync(1);
+			expect(spawnedSessions).toHaveLength(2);
+			expect(prepareAgentLaunchMock.mock.calls[1]?.[0]).toMatchObject({
+				prompt: "",
+				images: undefined,
+				startInPlanMode: undefined,
+				observedAgentNativeConversationSessionResumeAddressing: {
+					sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				},
+			});
+			await vi.advanceTimersByTimeAsync(second);
+			if (second === 32_000) {
+				spawnedSessions[1]?.triggerData("Error: connection timed out\r\n");
+				spawnedSessions[1]?.triggerExit(1);
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(spawnedSessions).toHaveLength(2);
+				expect(manager.getSummary("task-1")?.interruptionEvidence?.kind).toBe("connection_timeout");
+				expect(manager.getSummary("task-1")?.warningMessage).toContain("已停止自动重启");
+				return;
+			}
+			if (second === 60_000) {
+				spawnedSessions[1]?.triggerExit(137);
+				await vi.advanceTimersByTimeAsync(1000);
+				expect(manager.getSummary("task-1")?.warningMessage ?? "").not.toContain("路由");
+				expect(manager.getSummary("task-1")?.interruptionEvidence?.kind).not.toBe("routing_failed");
+				return;
+			}
+			const failure =
+				"Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)";
+			spawnedSessions[1]?.triggerData(`${failure}\r\n`);
+			spawnedSessions[1]?.triggerExit(1);
+			await vi.advanceTimersByTimeAsync(60000);
+			expect(spawnedSessions).toHaveLength(2);
+			expect(manager.getSummary("task-1")?.interruptionEvidence?.kind).toBe("routing_failed");
+			expect(manager.getSummary("task-1")?.warningMessage).toContain(failure);
+		} finally {
+			manager.dispose();
+		}
+	});
+	it("无原生 ID 的路由失败超过 30 秒仍不自动续接", async () => {
+		const manager = new TerminalSessionManager();
+		manager.attach("task-1", { onState: vi.fn(), onOutput: vi.fn(), onExit: vi.fn() });
+		try {
+			await manager.startTaskSession({ ...startTaskSessionRequest(), agentId: "codex", binary: "codex" });
+			await vi.advanceTimersByTimeAsync(31700);
+			spawnedSessions[0]?.triggerData("Error: account/read failed: workspace routing discovery failed\r\n");
+			spawnedSessions[0]?.triggerExit(1);
+			await vi.advanceTimersByTimeAsync(60000);
+			expect(spawnedSessions).toHaveLength(1);
+			expect(manager.getSummary("task-1")?.warningMessage).toContain("已停止自动重启");
+		} finally {
+			manager.dispose();
+		}
+	});
 	it("会话启动后立即以非零错误码退出时立即停止自动重启，保留终端报错不闪烁，仍允许人工刷新重试", async () => {
 		const manager = new TerminalSessionManager();
 		const outputs: string[] = [];
@@ -310,10 +485,10 @@ describe("auto-restart circuit breaker", () => {
 				observedAt: Date.now() + 100,
 			});
 
-			const errorLine =
-				"Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)";
+			const errorLine = "Error: account/read failed: invalid configuration";
 			spawnedSessions[0]?.triggerData(`${errorLine}\r\n`);
 			await vi.advanceTimersByTimeAsync(5_000);
+			const exitAt = Date.now();
 			spawnedSessions[0]?.triggerExit(1);
 			await vi.advanceTimersByTimeAsync(60_000);
 
@@ -324,6 +499,10 @@ describe("auto-restart circuit breaker", () => {
 			expect(warning).toContain("启动后立即异常退出（退出码 1）");
 			expect(warning).toContain("已停止自动重启");
 			expect(warning).toContain(errorLine);
+			expect(manager.getSummary("task-1")?.interruptionEvidence).toMatchObject({
+				kind: "startup_exit",
+				observedAtMs: exitAt,
+			});
 
 			const restoreSnapshot = await manager.getRestoreSnapshot("task-1");
 			expect(restoreSnapshot?.snapshot).toContain(errorLine);
@@ -338,6 +517,7 @@ describe("auto-restart circuit breaker", () => {
 				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			});
 			expect(ptySessionSpawnMock).toHaveBeenCalledTimes(2);
+			expect(manager.getSummary("task-1")?.interruptionEvidence ?? null).toBeNull();
 		} finally {
 			manager.dispose();
 		}

@@ -1,4 +1,5 @@
 import { type ChildProcessByStdio, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -13,23 +14,44 @@ import type {
 	AcpPromptResponse,
 	AcpSessionNotification,
 } from "../acp-client-session/acp-protocol-boundary";
-import { withRunningCodexAppServerControlSocketConnection } from "../codex-native-session-protocol/codex-app-server-control-socket-request-connection";
+import {
+	CodexAppServerControlSocketRequestError,
+	withRunningCodexAppServerControlSocketConnection,
+} from "../codex-native-session-protocol/codex-app-server-control-socket-request-connection";
 import {
 	type CodexAppServerRequestPort,
 	readCodexConversationTurns,
 } from "../codex-native-session-protocol/codex-native-conversation-history";
 import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
-import { projectCodexNativeNotification, readNativeProtocolRecord } from "./codex-native-conversation-event-projection";
+import { performanceWindowsEnabled } from "../diagnostics/performance-window";
+import { CodexNativeInteractionError, handleNativeRequest } from "./codex-native-chat-decisions";
+import { acquireCodexChatOwner, type CodexChatOwner } from "./codex-native-chat-owner";
+import { createNativeChatRecovery } from "./codex-native-chat-recovery";
+import {
+	describeCodexFileChanges,
+	projectCodexNativeNotification,
+	readNativeProtocolRecord,
+} from "./codex-native-conversation-event-projection";
+import { measureCodexTurn } from "./codex-turn-performance";
 import type {
 	StructuredAgentConversationConnectionRuntime,
 	StructuredAgentConversationTaskConnection,
 } from "./structured-agent-conversation-connection-runtime";
 
 const openedThreadSchema = z.object({
-	thread: z.object({ id: z.string().min(1), cwd: z.string() }),
+	thread: z.object({ id: z.string().min(1), cwd: z.string(), path: z.string().nullish() }),
+	modelProvider: z.string().optional(),
+	approvalPolicy: z.unknown().optional(),
+	approvalsReviewer: z.string().optional(),
+	sandbox: z.object({ type: z.string() }).optional(),
+	reasoningEffort: z.string().nullish(),
 	model: z.string(),
 });
 interface NativeActiveTurn {
+	measurement?: ReturnType<typeof measureCodexTurn>;
+	interactionError?: CodexNativeInteractionError;
+	early: Map<string, Record<string, unknown>>;
+	confirmed: boolean;
 	id: string | null;
 	cancelRequested: boolean;
 	resolve(value: AcpPromptResponse): void;
@@ -46,6 +68,7 @@ interface NativeConnectionRecord extends StructuredAgentConversationTaskConnecti
 }
 
 export interface CodexNativeConversationRuntimeOptions {
+	workspaceId?: string;
 	binary: string;
 	environment: NodeJS.ProcessEnv;
 	onProtocolEvent?: (event: {
@@ -58,6 +81,30 @@ export interface CodexNativeConversationRuntimeOptions {
 // 与现有 ACP 服务共用投递、facet、历史重播与人机交互；执行只经过原生 App Server。
 export class CodexNativeConversationConnectionRuntime implements StructuredAgentConversationConnectionRuntime {
 	private readonly records = new Map<string, NativeConnectionRecord>();
+	private readonly pending = new Map<
+		string,
+		{
+			cancellation: AbortController;
+			cancelled: boolean;
+			pid: number | null;
+			input: AcpTaskConnectionStartInput;
+			done: Promise<void>;
+			finish: () => void;
+		}
+	>();
+	owns(taskId: string) {
+		return this.pending.has(taskId) || this.records.has(taskId);
+	}
+	getStartingTaskSessionProcessOwnership(taskId: string) {
+		const slot = this.pending.get(taskId);
+		return slot?.pid && !this.records.has(taskId)
+			? {
+					processId: slot.pid,
+					runtimeSessionIncarnationId: slot.input.runtimeSessionIncarnationId ?? null,
+					nativeConversationSessionId: slot.input.observedAgentNativeSessionId ?? null,
+				}
+			: null;
+	}
 	private readonly replaying = new Set<string>();
 	constructor(
 		private readonly handlers: AcpConnectionRuntimeHandlers,
@@ -73,21 +120,73 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 	async startTaskConnection(input: AcpTaskConnectionStartInput): Promise<StructuredAgentConversationTaskConnection> {
 		const existing = this.records.get(input.taskId);
 		if (existing) return existing;
-		if (input.agentId !== "codex") throw new Error("原生比较后端只支持 Codex。");
+		if (this.pending.has(input.taskId)) throw new Error("正在等待原生宿主完成启动或退出。");
+		if (input.agentId !== "codex") throw new Error("原生对话仅支持 Codex。");
+		let finish!: () => void;
+		const done = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const slot = {
+			cancellation: new AbortController(),
+			cancelled: false,
+			spawned: false,
+			pid: null as number | null,
+			input,
+			done,
+			finish: () => {
+				this.pending.delete(input.taskId);
+				finish();
+			},
+		};
+		this.pending.set(input.taskId, slot);
+		let binding: CodexChatOwner | undefined;
+		try {
+			if (this.options.workspaceId)
+				binding = await acquireCodexChatOwner(this.options.workspaceId, input, this.options.environment);
+			return await this.open(input, slot, binding);
+		} catch (error) {
+			if (!slot.spawned) {
+				try {
+					await binding?.close();
+				} finally {
+					slot.finish();
+				}
+			}
+			throw error;
+		}
+	}
+	private async open(
+		input: AcpTaskConnectionStartInput,
+		slot: {
+			cancellation: AbortController;
+			cancelled: boolean;
+			pid: number | null;
+			finish: () => void;
+			spawned?: boolean;
+		},
+		binding?: CodexChatOwner,
+	) {
 		if (isPriorAgentConversationResumptionRequested(input) && !input.observedAgentNativeSessionId)
 			throw new Error("原生恢复必须有确切会话 ID，未按目录猜测或创建空会话。");
 		await input.revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
 		await input.beforeAgentProcessLaunch?.();
-		if (input.isRuntimeSessionIncarnationCurrent?.() === false) throw new Error("原生启动代际已失效。");
+		if (slot.cancelled || input.isRuntimeSessionIncarnationCurrent?.() === false)
+			throw new Error("原生启动代际已失效。");
 		// 临时目录只持有本代 Unix socket；交接证据由比较宿主另行持久保存。
-		const socketDirectory = await mkdtemp("/tmp/kanban-codex-comparison-");
+		const socketDirectory = await mkdtemp(binding ? "/tmp/kanban-codex-chat-" : "/tmp/kanban-codex-comparison-");
 		const socketPath = join(socketDirectory, "s");
-		const child = spawn(this.options.binary, ["app-server", "--listen", `unix://${socketPath}`], {
-			cwd: input.cwd,
-			env: { ...this.options.environment, ...input.env },
-			stdio: ["pipe", "pipe", "pipe"],
-			detached: true,
-		}) as ChildProcessByStdio<Writable, Readable, Readable>;
+		const child = spawn(
+			binding?.binary ?? this.options.binary,
+			[...(binding?.args ?? []), "app-server", "--listen", `unix://${socketPath}`],
+			{
+				cwd: input.cwd,
+				env: binding?.environment ?? { ...this.options.environment, ...input.env },
+				stdio: ["pipe", "pipe", "pipe"],
+				detached: true,
+			},
+		) as ChildProcessByStdio<Writable, Readable, Readable>;
+		slot.spawned = true;
+		slot.pid = child.pid ?? null;
 		child.stdout.resume();
 		child.stderr.resume();
 		let launchError: Error | null = null;
@@ -101,7 +200,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 				accept();
 			}),
 		);
-		const cancellation = new AbortController();
+		const cancellation = slot.cancellation;
 		let release!: () => void;
 		const released = new Promise<void>((accept) => {
 			release = accept;
@@ -113,10 +212,47 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 			rejectReady = reject;
 		});
 		let record: NativeConnectionRecord | undefined;
+		let proposedPlan: string | null = null;
+		const streamed = new Set<string>();
+		const fileChanges = new Map<string, string>();
+		const nativeRequests = new Map<string, { key: string; settle(written: boolean): void }>();
+		const decisionKey = (id: string | number, p: Record<string, unknown>) =>
+			JSON.stringify([binding?.state.generation, record?.sessionId, p.turnId, String(id)]);
+		let recovery: ReturnType<typeof createNativeChatRecovery> | undefined;
+		const finishTurn = (current: NativeConnectionRecord, turn: Record<string, unknown>) => {
+			const active = current.active;
+			if (!active || typeof turn.id !== "string" || (active.id && active.id !== turn.id)) return;
+			if (!active.confirmed) {
+				active.early.set(turn.id, turn);
+				return;
+			}
+			for (const [id, request] of nativeRequests) {
+				request.settle(false);
+				this.handlers.onNativeRequestExpired?.(input.taskId, id);
+			}
+			nativeRequests.clear();
+			active.measurement?.finish(active.interactionError ? "failed" : turn.status);
+			current.active = null;
+			if (active.interactionError) return active.reject(active.interactionError);
+			if (turn.status === "completed" || turn.status === "interrupted") {
+				const stopReason = turn.status === "interrupted" ? ("cancelled" as const) : ("end_turn" as const);
+				if (binding?.state.mode === "plan" && turn.status === "completed") {
+					// 纯文字的规划回复也应有退出 Plan 的入口。切换仍要求本人明确确认。
+					binding.state.proposedPlan = proposedPlan ?? turn.id;
+					void binding.save().then(() => active.resolve({ stopReason }), active.reject);
+				} else active.resolve({ stopReason });
+			} else active.reject(new Error("原生回合失败，未自动重发。"));
+		};
+
 		const lifecycle = (async () => {
 			try {
+				if (binding) {
+					binding.state.childPid = child.pid ?? null;
+					await binding.save();
+				}
 				const deadline = Date.now() + 10_000;
 				while (!(await stat(socketPath).catch(() => null))) {
+					if (slot.cancelled) throw new Error("原生启动已停止。");
 					if (launchError) throw launchError;
 					if (exited || Date.now() > deadline) throw new Error("本代原生 App Server 未就绪。");
 					await delay(25);
@@ -129,10 +265,21 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								return await rawPort.request(method, parameters);
 							},
 						};
+						if (slot.cancelled) throw new Error("原生启动已停止。");
+						await binding?.verify(port);
+						if (slot.cancelled) throw new Error("原生启动已停止。");
 						const settings = {
 							cwd: input.cwd,
-							model: input.modelId,
-							// EXPERIMENT_NODE: 核验新版权限 profile 对逐工具询问的表达，原型暂以只读沙箱收紧。
+							model: binding ? binding.state.model : input.modelId,
+							...(binding
+								? {
+										approvalsReviewer: "user",
+										modelProvider: "openai",
+										...(binding.state.effort
+											? { config: { model_reasoning_effort: binding.state.effort } }
+											: {}),
+									}
+								: {}),
 							approvalPolicy: input.permissionMode === "bypass_all_permission_prompts" ? "never" : "on-request",
 							sandbox:
 								input.permissionMode === "bypass_all_permission_prompts" ? "danger-full-access" : "read-only",
@@ -155,19 +302,29 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								},
 							),
 						);
+						if (
+							input.observedAgentNativeSessionId &&
+							isPriorAgentConversationResumptionRequested(input) &&
+							opened.thread.id !== input.observedAgentNativeSessionId
+						)
+							throw new Error("恢复返回了其他原生线程。");
 						if ((await realpath(opened.thread.cwd)) !== (await realpath(input.cwd)))
 							throw new Error("原生会话目录不匹配。");
 						if (input.taskConversationSessionContextForkSourceNativeSessionId === opened.thread.id)
 							throw new Error("原生 fork 未创建独立分支。");
-						let mode: "plan" | "default" | null = isPriorAgentConversationResumptionRequested(input)
-							? null
-							: input.startInPlanMode
-								? "plan"
-								: "default";
+						await binding?.bind(opened);
+						let mode: "plan" | "default" | null = binding
+							? binding.state.mode
+							: isPriorAgentConversationResumptionRequested(input)
+								? null
+								: input.startInPlanMode
+									? "plan"
+									: "default";
 						record = {
 							taskId: input.taskId,
 							agentId: "codex",
 							sessionId: opened.thread.id,
+							transcriptPath: opened.thread.path ?? null,
 							pid: child.pid ?? null,
 							child,
 							port,
@@ -176,7 +333,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 							release,
 							disposed: false,
 							active: null,
-							prompt: async (blocks) => {
+							prompt: async (blocks, evidence) => {
 								const owner = record;
 								if (
 									!owner ||
@@ -187,25 +344,64 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								)
 									throw new Error("原生会话正在执行或已关闭。");
 								const nativeInput = blocks.map(toNativeUserInput);
+								const clientId = randomUUID();
+								const previousReceipt = binding?.state.input;
+								if (binding) {
+									await binding.verify(port);
+									evidence?.assertCurrent();
+									if (binding.state.input && !binding.state.input.turn)
+										throw new Error("上次消息未确认送达，请先核查原生记录。");
+									recovery?.expire();
+									binding.state.proposedPlan = undefined;
+									if (previousReceipt?.turn) binding.state.lastConfirmedTurnId = previousReceipt.turn;
+									binding.state.input = { event: evidence?.eventId ?? clientId, clientId };
+									try {
+										await binding.save();
+										binding.assertCurrent();
+										evidence?.assertCurrent();
+										if (owner.active || owner.disposed || this.records.get(input.taskId) !== owner)
+											throw new Error("投递已过期。");
+									} catch (error) {
+										binding.state.input = previousReceipt;
+										await binding.save();
+										throw error;
+									}
+								}
+								// 只有确认后新发的真人指令才可开启执行。旧队列即使晚到，也继续按 Plan 处理。
+								const humanQueuedAt = evidence?.humanQueuedAt;
+								const confirmedAt = binding?.state.executionConfirmedAt;
+								const keepPlanning =
+									(humanQueuedAt !== undefined && confirmedAt !== undefined && humanQueuedAt <= confirmedAt) ||
+									(binding?.state.awaitingHumanExecution &&
+										evidence?.queued &&
+										(humanQueuedAt === undefined || confirmedAt === undefined));
+								const turnMode = keepPlanning ? "plan" : mode;
 								return await new Promise<AcpPromptResponse>((accept, reject) => {
 									const active: NativeActiveTurn = {
+										confirmed: false,
+										measurement: performanceWindowsEnabled() ? measureCodexTurn() : undefined,
+										early: new Map(),
 										id: null,
 										cancelRequested: false,
 										resolve: accept,
 										reject,
 									};
+									proposedPlan = null;
+									streamed.clear();
+									fileChanges.clear();
 									owner.active = active;
 									void port
 										.request("turn/start", {
 											threadId: owner.sessionId,
 											input: nativeInput,
-											...(mode
+											...(binding ? { clientUserMessageId: clientId } : {}),
+											...(turnMode
 												? {
 														collaborationMode: {
-															mode,
+															mode: turnMode,
 															settings: {
 																model: opened.model,
-																reasoning_effort: null,
+																reasoning_effort: binding?.state.effort ?? null,
 																developer_instructions: null,
 															},
 														},
@@ -213,11 +409,36 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 												: {}),
 										})
 										.then(async (response) => {
+											const turnId = z.object({ turn: z.object({ id: z.string().min(1) }) }).parse(response)
+												.turn.id;
+											active.id = turnId;
+											if (owner.active === active) active.measurement?.accepted(turnId);
+											if (binding?.state.input?.clientId === clientId) {
+												if (turnMode === "default") binding.state.awaitingHumanExecution = false;
+												binding.state.input.turn = turnId;
+												binding.state.lastConfirmedTurnId = turnId;
+												await binding.save();
+											}
 											if (owner.active !== active) return;
-											active.id = z.object({ turn: z.object({ id: z.string() }) }).parse(response).turn.id;
+											active.confirmed = true;
+											evidence?.accepted();
+											const completion = active.early.get(turnId);
+											if (completion) {
+												finishTurn(owner, completion);
+												return;
+											}
 											if (active.cancelRequested) await owner.cancel();
 										})
-										.catch((error: unknown) => {
+										.catch(async (error: unknown) => {
+											if (
+												binding &&
+												error instanceof CodexAppServerControlSocketRequestError &&
+												error.outcome === "native_error" &&
+												binding.state.input?.clientId === clientId
+											) {
+												binding.state.input = previousReceipt;
+												await binding.save().catch(() => binding.invalidate());
+											}
 											if (owner.active === active) {
 												owner.active = null;
 												reject(error);
@@ -236,12 +457,34 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 							},
 							setSessionMode: async (requestedMode) => {
 								if (requestedMode !== "plan" && requestedMode !== "default") throw new Error("未知原生模式。");
+								if (binding) {
+									const previous = binding.state.mode;
+									binding.state.mode = requestedMode;
+									try {
+										await binding.save();
+										binding.assertCurrent();
+									} catch (error) {
+										binding.state.mode = previous;
+										throw error;
+									}
+								}
 								mode = requestedMode;
+								if (binding) this.handlers.onNativeMode?.(input.taskId, requestedMode);
 							},
 							close: () => {
 								if (this.records.get(input.taskId) === record) this.disposeTaskConnection(input.taskId);
 							},
 						};
+						if (binding) {
+							const current = record;
+							recovery = createNativeChatRecovery(binding, port, this.handlers, record, () => {
+								binding.assertCurrent();
+								if (current.disposed || current.active || this.records.get(input.taskId) !== current)
+									throw new Error("原生线程非空闲或已失效。");
+							});
+							record.notifyReadyForInput = recovery.offer;
+							record.assertCanSubmit = recovery.beforeSubmit;
+						}
 						this.records.set(input.taskId, record);
 						if (
 							isPriorAgentConversationResumptionRequested(input) ||
@@ -249,9 +492,52 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 						) {
 							this.replaying.add(input.taskId);
 							try {
-								for (const turn of await readCodexConversationTurns(port, record.sessionId))
+								const turns = await readCodexConversationTurns(port, record.sessionId);
+								if (binding) {
+									if (turns.some((t) => t.status === "inProgress"))
+										throw new Error("原生线程仍在运行，无法接管。");
+									// 用候选值核验，不提前改动绑定。否则即使恢复失败，close 也会将错误回执写回。
+									const matchingTurn = (clientId: string) => {
+										const matches = turns.filter((turn) =>
+											turn.items.some((item) => item.type === "userMessage" && item.clientId === clientId),
+										);
+										if (matches.length > 1) throw new Error("原生消息归属不唯一，已阻止继续写入。");
+										return matches[0]?.id;
+									};
+									const receipt = binding.state.input;
+									const confirmed = receipt && matchingTurn(receipt.clientId);
+									const abandoned = binding.state.abandoned?.map((previous) => {
+										const matched = matchingTurn(previous.clientId);
+										if (previous.turn && matched && matched !== previous.turn)
+											throw new Error("原生回合边界已变化，已阻止继续写入。");
+										return { ...previous, turn: previous.turn ?? matched };
+									});
+									const boundary = receipt?.turn ?? confirmed ?? binding.state.lastConfirmedTurnId;
+									const lastTurn = turns.at(-1)?.id;
+									if (
+										(receipt?.turn && confirmed && receipt.turn !== confirmed) ||
+										(lastTurn !== boundary &&
+											!abandoned?.some((entry) => entry.turn && entry.turn === lastTurn))
+									)
+										throw new Error("原生回合边界已变化，已阻止继续写入。");
+									binding.assertCurrent();
+									if (abandoned?.length) binding.state.abandoned = abandoned;
+									if (receipt && confirmed) {
+										receipt.turn = confirmed;
+										binding.state.lastConfirmedTurnId = confirmed;
+									}
+									if (abandoned?.length || confirmed) await binding.save();
+									for (const previous of abandoned ?? [])
+										this.handlers.onNativeReceiptAbandoned?.(input.taskId, previous.event, record.sessionId);
+									if (receipt && confirmed)
+										this.handlers.onNativeReceipt?.(input.taskId, receipt.event, record.sessionId);
+								}
+								for (const turn of turns)
 									for (const item of turn.items) {
-										if (item.type === "agentMessage" && typeof item.text === "string")
+										if (
+											(item.type === "agentMessage" || item.type === "plan") &&
+											typeof item.text === "string"
+										)
 											this.deliver(input, {
 												sessionId: record.sessionId,
 												update: {
@@ -272,17 +558,88 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								this.replaying.delete(input.taskId);
 							}
 						}
-						if (input.isRuntimeSessionIncarnationCurrent?.() === false) throw new Error("原生启动已被替换。");
+						if (slot.cancelled || input.isRuntimeSessionIncarnationCurrent?.() === false)
+							throw new Error("原生启动已被替换。");
+						if (binding) this.handlers.onNativeMode?.(input.taskId, binding.state.mode);
 						acceptReady(record);
 						await released;
 					},
 					{
 						socketPath,
-						clientName: "kanban_codex_protocol_comparison",
+						clientName: binding ? "kanban_native_chat" : "kanban_codex_protocol_comparison",
+						mayReplyToServerRequest: binding
+							? (id, parameters) => {
+									try {
+										binding.assertCurrent();
+									} catch {
+										return false;
+									}
+									return (
+										!!record &&
+										!record.disposed &&
+										!!record.active &&
+										!record.active.cancelRequested &&
+										nativeRequests.get(String(id))?.key === decisionKey(id, parameters) &&
+										binding.state.decisions?.[decisionKey(id, parameters)] === "writing"
+									);
+								}
+							: undefined,
+						onServerReplyFailed: (id, p, error) => {
+							const request = nativeRequests.get(String(id));
+							if (!request || request.key !== decisionKey(id, p)) return;
+							request.settle(false);
+							// 已撤销或上一轮的请求不能干扰新回合。仍在等答的请求一旦失去可靠写入路径，
+							// 必须结束这一代宿主，避免假装已授权，或重放可能已经发出的答复。
+							if (!binding || !record?.active || record.disposed || record.active.cancelRequested) return;
+							if (error instanceof CodexNativeInteractionError) {
+								// 协议能力不支持时尚未展示审批，也未尝试回写授权。只中断本轮。
+								const active = record.active;
+								active.interactionError = error;
+								void record.cancel().catch(() => {
+									if (record?.active !== active) return;
+									active.reject(error);
+									release();
+								});
+								return;
+							}
+							binding.invalidate();
+							record.active.reject(
+								new CodexNativeInteractionError("原生交互答复写入未确认，已关闭连接，请核验后恢复。"),
+							);
+							release();
+						},
+						onServerReplyWritten: (id, p) => {
+							const key = decisionKey(id, p);
+							if (binding?.state.decisions?.[key] === "writing") {
+								const request = nativeRequests.get(String(id));
+								if (request?.key === key) request.settle(true);
+								binding.state.decisions[key] = "written";
+								void binding.save().catch(() => binding.invalidate());
+							}
+						},
 						requestTimeoutMs: 15_000,
 						signal: cancellation.signal,
 						onNotification: (method, parameters) => {
 							this.options.onProtocolEvent?.({ direction: "notification", method, parameters });
+							if (binding && record && method === "account/updated") binding.invalidate();
+							if (
+								method === "serverRequest/resolved" &&
+								record &&
+								parameters.threadId === record.sessionId &&
+								!record.disposed
+							) {
+								const request = nativeRequests.get(String(parameters.requestId));
+								request?.settle(false);
+								const key = request?.key;
+								nativeRequests.delete(String(parameters.requestId));
+								if (key && binding?.state.decisions) {
+									if (binding.state.decisions[key]) {
+										binding.state.decisions[key] = "resolved";
+										void binding.save().catch(() => binding.invalidate());
+									}
+								}
+								this.handlers.onNativeRequestExpired?.(input.taskId, String(parameters.requestId));
+							}
 							if (
 								!record ||
 								record.disposed ||
@@ -290,29 +647,64 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								input.isRuntimeSessionIncarnationCurrent?.() === false
 							)
 								return;
+							if (binding && !record.active) return;
+							record.active?.measurement?.observe(method, parameters);
+							if (binding && record.active?.id && parameters.turnId && parameters.turnId !== record.active.id)
+								return;
+							if (
+								(method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta") &&
+								typeof parameters.itemId === "string" &&
+								typeof parameters.delta === "string" &&
+								parameters.delta
+							)
+								streamed.add(parameters.itemId);
+							if (binding && method === "item/started") {
+								const item = readNativeProtocolRecord(parameters.item);
+								if (item.type === "fileChange" && typeof item.id === "string") {
+									const changes = describeCodexFileChanges(item.changes);
+									if (changes) fileChanges.set(item.id, changes.text);
+									else fileChanges.delete(item.id);
+								}
+							}
+							if (binding && method === "item/completed") {
+								const item = readNativeProtocolRecord(parameters.item);
+								if (
+									typeof item.id === "string" &&
+									typeof item.text === "string" &&
+									(item.type === "plan" || (item.type === "agentMessage" && !streamed.has(item.id)))
+								) {
+									this.deliver(input, {
+										sessionId: record.sessionId,
+										update: {
+											sessionUpdate: "agent_message_chunk",
+											messageId: item.id,
+											content: { type: "text", text: item.text },
+										},
+									});
+									if (item.type === "plan" && binding.state.mode === "plan") proposedPlan = item.id;
+								}
+							}
 							if (method === "turn/completed") {
-								const turn = readNativeProtocolRecord(parameters.turn);
-								const active = record.active;
-								if (!active || (active.id !== null && active.id !== turn.id)) return;
-								record.active = null;
-								if (turn.status === "completed" || turn.status === "interrupted")
-									active.resolve({ stopReason: turn.status === "interrupted" ? "cancelled" : "end_turn" });
-								else
-									active.reject(
-										new Error(String(readNativeProtocolRecord(turn.error).message ?? "原生回合失败。")),
-									);
+								finishTurn(record, readNativeProtocolRecord(parameters.turn));
 							} else {
 								for (const notification of projectCodexNativeNotification(
 									record.sessionId,
 									method,
 									parameters,
 								)) {
-									if (notification.update.sessionUpdate !== "user_message_chunk")
+									if (
+										notification.update.sessionUpdate !== "user_message_chunk" &&
+										!(
+											method === "item/completed" &&
+											notification.update.sessionUpdate === "agent_thought_chunk" &&
+											streamed.has(notification.update.messageId ?? "")
+										)
+									)
 										this.deliver(input, notification);
 								}
 							}
 						},
-						onServerRequest: async (method, parameters) => {
+						onServerRequest: async (method, parameters, requestId) => {
 							this.options.onProtocolEvent?.({ direction: "server_request", method, parameters });
 							if (
 								!record ||
@@ -321,6 +713,46 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								input.isRuntimeSessionIncarnationCurrent?.() === false
 							)
 								throw new Error("原生请求归属失效。");
+							if (binding) {
+								const current = record;
+								const turn = current.active;
+								if (!turn || (turn.id && parameters.turnId && turn.id !== parameters.turnId))
+									throw new Error("原生回合已失效。");
+								const key = decisionKey(requestId, parameters);
+								if (nativeRequests.has(String(requestId))) throw new Error("原生请求编号重复，未重放答复。");
+								const replyWritten = new Promise<boolean>((settle) => {
+									nativeRequests.set(String(requestId), { key, settle });
+								});
+								const fileItemId =
+									method === "item/fileChange/requestApproval" && typeof parameters.itemId === "string"
+										? parameters.itemId
+										: undefined;
+								const changes = fileItemId ? fileChanges.get(fileItemId) : undefined;
+								return await handleNativeRequest({
+									handlers: this.handlers,
+									taskId: input.taskId,
+									threadId: record.sessionId,
+									method,
+									parameters,
+									requestId: String(requestId),
+									replyWritten,
+									fileChanges: changes,
+									binding,
+									port: record.port,
+									assertCurrent: () => {
+										binding.assertCurrent();
+										if (
+											nativeRequests.get(String(requestId))?.key !== key ||
+											(fileItemId && changes !== fileChanges.get(fileItemId)) ||
+											current.active !== turn ||
+											current.disposed ||
+											this.records.get(input.taskId) !== current ||
+											turn.cancelRequested
+										)
+											throw new Error("原生请求已失效。");
+									},
+								});
+							}
 							if (
 								method === "item/commandExecution/requestApproval" ||
 								method === "item/fileChange/requestApproval"
@@ -379,24 +811,34 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 				rejectReady(error);
 				record?.active?.reject(error instanceof Error ? error : new Error(String(error)));
 			} finally {
-				if (record && this.records.get(input.taskId) === record) this.records.delete(input.taskId);
-				if (!exited) {
-					try {
-						if (child.pid) process.kill(-child.pid, "SIGTERM");
-					} catch {
-						/* 进程组已退出。 */
-					}
-					const escalation = setTimeout(() => {
+				for (const request of nativeRequests.values()) request.settle(false);
+				nativeRequests.clear();
+				try {
+					if (record && this.records.get(input.taskId) === record) this.records.delete(input.taskId);
+					if (!exited && child.pid) {
 						try {
-							if (child.pid) process.kill(-child.pid, "SIGKILL");
+							if (child.pid) process.kill(-child.pid, "SIGTERM");
 						} catch {
-							/* 已退出。 */
+							/* 进程组已退出。 */
 						}
-					}, 2_000);
-					await childClosed;
-					clearTimeout(escalation);
+						const escalation = setTimeout(() => {
+							try {
+								if (child.pid) process.kill(-child.pid, "SIGKILL");
+							} catch {
+								/* 已退出。 */
+							}
+						}, 2_000);
+						await childClosed;
+						clearTimeout(escalation);
+					}
+					await rm(socketDirectory, { recursive: true, force: true });
+				} finally {
+					try {
+						await binding?.close();
+					} finally {
+						slot.finish();
+					}
 				}
-				await rm(socketDirectory, { recursive: true, force: true });
 				if (record && input.isRuntimeSessionIncarnationCurrent?.() !== false)
 					this.handlers.onConnectionClosed(input.taskId, {
 						exitCode: child.exitCode,
@@ -406,7 +848,9 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 					});
 			}
 		})();
-		void lifecycle;
+		void lifecycle.catch(() => {
+			rejectReady(new Error("原生宿主退出未完成，已阻止接管。"));
+		});
 		return await ready;
 	}
 	private deliver(input: AcpTaskConnectionStartInput, notification: AcpSessionNotification) {
@@ -414,6 +858,11 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 			this.handlers.onSessionUpdate(input.taskId, notification);
 	}
 	disposeTaskConnection(taskId: string) {
+		const slot = this.pending.get(taskId);
+		if (slot) {
+			slot.cancelled = true;
+			slot.cancellation.abort();
+		}
 		const record = this.records.get(taskId);
 		if (!record) return;
 		record.disposed = true;
@@ -424,16 +873,17 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 	}
 	async stopTaskConnectionAndConfirmExit(taskId: string) {
 		const record = this.records.get(taskId);
+		const slot = this.pending.get(taskId);
 		this.disposeTaskConnection(taskId);
-		await record?.finished;
+		await (record?.finished ?? slot?.done);
 		return {
-			rootPid: record?.pid ?? null,
+			rootPid: record?.pid ?? slot?.pid ?? null,
 			rootProcessExitConfirmed: true,
 			usedForcefulEscalation: record?.child.signalCode === "SIGKILL",
 		};
 	}
 	disposeAllTaskConnections() {
-		for (const taskId of this.records.keys()) this.disposeTaskConnection(taskId);
+		for (const taskId of this.pending.keys()) this.disposeTaskConnection(taskId);
 	}
 	getNativeRequestPort(taskId: string) {
 		return this.records.get(taskId)?.port ?? null;
@@ -443,5 +893,5 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 function toNativeUserInput(block: AcpContentBlock) {
 	if (block.type === "text") return { type: "text", text: block.text, text_elements: [] };
 	if (block.type === "image") return { type: "image", url: `data:${block.mimeType};base64,${block.data}` };
-	throw new Error(`原生比较原型暂不支持该输入类型：${block.type}。未丢弃内容或发送半条输入。`);
+	throw new Error(`原生对话暂不支持该输入类型：${block.type}。未丢弃内容或发送半条输入。`);
 }

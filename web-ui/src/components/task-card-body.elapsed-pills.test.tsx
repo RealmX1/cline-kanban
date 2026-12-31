@@ -4,6 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-prompt-cache-warmth-pill";
+import {
+	resolveTaskCardInterruptionNotice,
+	type TaskInterruptionNoticeSource,
+} from "@/components/detail-panels/task-interruption-notice";
 import { TaskCardBody } from "@/components/task-card-body";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeTaskConversationSessionActivityObservation, RuntimeTaskSessionSummary } from "@/runtime/types";
@@ -31,8 +35,6 @@ function createCard(overrides: Partial<BoardCardModel> = {}) {
 		title: "Review API changes",
 		prompt: "Review API changes",
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit" as const,
 		baseRef: "main",
 		// 创建至今固定 1 分钟 ⇒ Clock 段恒为 "1.0m"，不会与下面两颗的读数撞车。
 		createdAt: NOW - 60_000,
@@ -118,6 +120,32 @@ afterEach(() => {
 describe("卡片创建时间药丸", () => {
 	const createdAt = NOW - THREE_DAYS_MS;
 	const creationTimeTooltip = `创建于 · ${new Date(createdAt).toLocaleString()}`;
+
+	it("手机详情卡体不重复展示外层已有的任务创建时间", () => {
+		act(() =>
+			root.render(
+				<TaskCardBody
+					renderRole="focused_task_card_copy_in_mobile_detail_header"
+					card={createCard()}
+					columnId="backlog"
+				/>,
+			),
+		);
+		expect(container.textContent).not.toContain("任务创建于");
+	});
+
+	it("展开 Backlog 卡时忽略超出日期范围的创建时间", () => {
+		act(() =>
+			root.render(
+				<TaskCardBody
+					renderRole="expanded_card_copy_in_cross_project_task_switcher_row"
+					card={createCard({ createdAt: 1e16 })}
+					columnId="backlog"
+				/>,
+			),
+		);
+		expect(container.textContent).not.toContain("任务创建于");
+	});
 
 	function renderCreationTimeCard(columnId: BoardColumnId, sessionSummary?: RuntimeTaskSessionSummary) {
 		act(() =>
@@ -466,43 +494,119 @@ describe("Backlog 卡片的 Description 最后更新药丸", () => {
 	});
 });
 
+function createRetryingSummary() {
+	return createSummary({
+		automaticAgentFailureContinuation: {
+			agentId: "claude",
+			nativeTranscriptPath: null,
+			episodeId: "episode",
+			workspaceId: "project",
+			taskId: "task-1",
+			taskIncarnationCreatedAtEpochMs: null,
+			conversationSessionId: "task-1",
+			runtimeSessionIncarnationId: null,
+			nativeSessionId: null,
+			ownerProcessId: null,
+			executionWorkingDirectoryPath: null,
+			faultTurnIdentity: "fault",
+			faultNativeTurnId: null,
+			reason: "connection",
+			phase: "waiting_backoff",
+			firstErrorAtMs: NOW,
+			lastErrorAtMs: NOW,
+			deadlineAtMs: null,
+			lastCheckAtMs: null,
+			nextCheckAtMs: NOW + 1_001,
+			lastAttemptAtMs: null,
+			attemptCount: 0,
+			acceptedCount: 0,
+			activeDeliveryId: null,
+			activeDeliveryWasAccepted: false,
+			activeDeliveryAttemptCounted: false,
+			unchangedCheckCount: 0,
+			blockingReason: null,
+		},
+	});
+}
+
+function renderExpandedCard(
+	sessionSummary: RuntimeTaskSessionSummary,
+	interruptionNotice: TaskInterruptionNoticeSource,
+) {
+	act(() =>
+		root.render(
+			<TaskCardBody
+				renderRole="expanded_card_copy_in_cross_project_task_switcher_row"
+				card={createCard()}
+				columnId="in_progress"
+				sessionSummary={sessionSummary}
+				crossProjectTaskSwitcherRowElementsMergedIntoCardCopy={{
+					projectName: "project",
+					promptCacheWarmthPill: null,
+					inListExpansionToggle: null,
+					isPresentedAsHoveredFromFirstFrame: false,
+					interruptionNotice,
+				}}
+			/>,
+		),
+	);
+}
+
+it("失联时关联预览和展开卡都忽略已无运行时承接的重试倒计时与活跃状态", () => {
+	const summary: RuntimeTaskSessionSummary = {
+		...createRetryingSummary(),
+		turnOwner: "agent",
+		liveness: "live",
+		userTurnKind: null,
+		pid: null,
+		terminalDeliveryContention: {
+			pendingProgrammaticDeliveryCount: 1,
+			inputBoxHasUncommittedText: true,
+			waitingForHumanBecauseAutomaticPreemptionIsUnavailable: true,
+		},
+		contextUsage: { usedTokens: 500, windowTokens: null, observedAtMs: NOW, source: "last_input", recovery: "lossy" },
+	};
+	const notice = resolveTaskCardInterruptionNotice("project", createCard(), "in_progress", summary, true);
+	if (!notice) throw new Error("未正确识别运行时失联");
+	const assertLost = () => {
+		expect(container.querySelector("[data-task-card-interrupted-notice]")?.textContent).toBe("运行时失联");
+		expect(container.querySelector('[data-task-card-corner-status-indicator^="running"]')).toBeNull();
+		expect(container.textContent).not.toContain("输入框");
+		expect(container.querySelector("[data-automatic-agent-failure-continuation]")).toBeNull();
+		expect(container.querySelector("[data-task-card-session-activity]")).toBeNull();
+		expect(container.querySelector("[data-task-context-usage]")?.getAttribute("aria-label")).toContain("会话已停止");
+	};
+	renderExpandedCard(summary, notice);
+	assertLost();
+	act(() =>
+		root.render(
+			<TaskCardBody
+				renderRole="task_card_copy_in_related_task_preview"
+				card={createCard()}
+				columnId="in_progress"
+				sessionSummary={{ ...summary, automaticAgentFailureContinuation: null }}
+				relatedPreviewHasNoLiveSummary
+				taskCardWorkspaceIdForCrossProjectGitMetadataPolling="project"
+			/>,
+		),
+	);
+	assertLost();
+	expect(summary.automaticAgentFailureContinuation?.phase).toBe("waiting_backoff");
+});
+
+it("旧端提供回合分类而无结构化原因时展开卡只显示一个错误标签", () => {
+	const summary = createSummary({ turnOwner: "user", liveness: "failed", userTurnKind: "error" });
+	const notice = resolveTaskCardInterruptionNotice("project", createCard(), "in_progress", summary);
+	if (!notice) throw new Error("未正确识别失败");
+	renderExpandedCard(summary, { ...notice, entry: { ...notice.entry, interruption: undefined } });
+	expect(container.querySelector("[data-task-card-interrupted-notice]")?.textContent).toBe("出错");
+	expect(container.querySelector("[data-task-card-session-activity]")).toBeNull();
+});
+
 it("待重试卡片活动随细时钟更新，剩余不足 0.1 秒时不显示零秒", () => {
 	vi.useFakeTimers({ now: NOW });
 	try {
-		const host = renderCard(
-			createSummary({
-				automaticAgentFailureContinuation: {
-					agentId: "claude",
-					nativeTranscriptPath: null,
-					episodeId: "episode",
-					workspaceId: "project",
-					taskId: "task-1",
-					taskIncarnationCreatedAtEpochMs: null,
-					conversationSessionId: "task-1",
-					runtimeSessionIncarnationId: null,
-					nativeSessionId: null,
-					ownerProcessId: null,
-					executionWorkingDirectoryPath: null,
-					faultTurnIdentity: "fault",
-					faultNativeTurnId: null,
-					reason: "connection",
-					phase: "waiting_backoff",
-					firstErrorAtMs: NOW,
-					lastErrorAtMs: NOW,
-					deadlineAtMs: null,
-					lastCheckAtMs: null,
-					nextCheckAtMs: NOW + 1_001,
-					lastAttemptAtMs: null,
-					attemptCount: 0,
-					acceptedCount: 0,
-					activeDeliveryId: null,
-					activeDeliveryWasAccepted: false,
-					activeDeliveryAttemptCounted: false,
-					unchangedCheckCount: 0,
-					blockingReason: null,
-				},
-			}),
-		);
+		const host = renderCard(createRetryingSummary());
 		const text = () => host.querySelector("[data-task-card-session-activity]")?.textContent;
 		expect(text()).toContain("1.1 秒后重试");
 		act(() => {

@@ -70,7 +70,15 @@ export interface CodexAppServerControlSocketConnectionInput {
 	onNotification?: (method: string, parameters: Record<string, unknown>) => void;
 	/** 旁路观察者对不归自己处理的请求保持静默，不抢答其它客户端的审批。 */
 	acceptServerRequest?: (method: string, parameters: Record<string, unknown>) => boolean;
-	onServerRequest?: (method: string, parameters: Record<string, unknown>) => Promise<unknown>;
+	onServerRequest?: (
+		method: string,
+		parameters: Record<string, unknown>,
+		requestId: string | number,
+	) => Promise<unknown>;
+	/** 生产宿主在 socket 写出的同一同步区间复核代次。失效时不回错误帧，以免推进模型。 */
+	mayReplyToServerRequest?: (id: string | number, parameters: Record<string, unknown>) => boolean;
+	onServerReplyWritten?: (id: string | number, parameters: Record<string, unknown>) => void;
+	onServerReplyFailed?: (id: string | number, parameters: Record<string, unknown>, error?: unknown) => void;
 	onConnectionClosed?: () => void;
 }
 
@@ -253,17 +261,22 @@ export async function withRunningCodexAppServerControlSocketConnection<T>(
 				if (typeof id !== "string" && typeof id !== "number") return;
 				const method = envelope.method;
 				const handleServerRequest = input.onServerRequest;
+				const failed = (error?: unknown) => input.onServerReplyFailed?.(id, parameters, error);
 				void Promise.resolve()
-					.then(() => handleServerRequest(method, parameters))
-					.then(
-						(result) => {
-							if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, result }));
-						},
-						() => {
-							if (socket.readyState === WebSocket.OPEN)
-								socket.send(JSON.stringify({ id, error: { code: -32603, message: "原生交互未完成。" } }));
-						},
-					);
+					.then(() => handleServerRequest(method, parameters, id))
+					.then((result) => {
+						if (socket.readyState !== WebSocket.OPEN || input.mayReplyToServerRequest?.(id, parameters) === false)
+							return failed();
+						socket.send(JSON.stringify({ id, result }), (error) => {
+							if (error) failed();
+							else input.onServerReplyWritten?.(id, parameters);
+						});
+					})
+					.catch((error: unknown) => {
+						failed(error);
+						if (!input.mayReplyToServerRequest && socket.readyState === WebSocket.OPEN)
+							socket.send(JSON.stringify({ id, error: { code: -32603, message: "原生交互未完成。" } }));
+					});
 			} else if (!("id" in envelope)) {
 				try {
 					input?.onNotification?.(envelope.method, parameters);

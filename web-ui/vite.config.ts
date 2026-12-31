@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -12,6 +12,24 @@ function isXtermModule(id: string): boolean {
 	return id.includes("/node_modules/@xterm/") || id.includes("\\node_modules\\@xterm\\");
 }
 
+// PDF.js 根据原始资源名按需读取中文字符映射、标准字体和图像解码器。
+function pdfReaderAssets(): Plugin {
+	return {
+		name: "kanban-pdf-reader-assets",
+		apply: "build",
+		generateBundle() {
+			for (const directory of ["cmaps", "standard_fonts", "wasm"]) {
+				const root = resolve(__dirname, "node_modules/pdfjs-dist", directory);
+				for (const name of readdirSync(root))
+					this.emitFile({
+						type: "asset",
+						fileName: `pdfjs/${directory}/${name}`,
+						source: readFileSync(resolve(root, name)),
+					});
+			}
+		},
+	};
+}
 function selectiveBuildMinifyPlugin(): Plugin {
 	let resolvedConfig: ResolvedConfig | null = null;
 
@@ -66,6 +84,7 @@ export default defineConfig({
 		},
 		tailwindcss(),
 		react(),
+		pdfReaderAssets(),
 		selectiveBuildMinifyPlugin(),
 	],
 	worker: { format: "es" },
@@ -144,6 +163,10 @@ export default defineConfig({
 				__dirname,
 				"../src/agent-conversation/agent-conversation-tool-call-display.ts",
 			),
+			"@runtime-spoken-form": resolve(
+				__dirname,
+				"../src/notifications/notification-speech-technical-text-to-spoken-form.ts",
+			),
 			"@runtime-agent-conversation-timeline-grouping": resolve(
 				__dirname,
 				"../src/agent-conversation/agent-conversation-timeline-grouping.ts",
@@ -199,6 +222,7 @@ export default defineConfig({
 				"../src/core/agent-conversation-activity-observation.ts",
 			),
 			"@runtime-session-activity": resolve(__dirname, "../src/core/session-activity.ts"),
+			"@runtime-task-interruption": resolve(__dirname, "../src/core/task-interruption.ts"),
 			"@runtime-state-stream-workspace-metadata-probe-scope-declaration": resolve(
 				__dirname,
 				"../src/core/runtime-state-stream-workspace-metadata-probe-scope-declaration.ts",

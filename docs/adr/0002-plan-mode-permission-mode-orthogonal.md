@@ -1,5 +1,7 @@
 # Plan 起步与权限档位是两条正交轴
 
+> [Cline 执行通道已退役](../cline-agent-retirement.md)。下文涉及 Cline 的内容保留为决策背景，plan 起步与权限正交的约束仍然适用。
+
 任务会话有两个刻意独立的选项：「plan 起步」（`startInPlanMode`，开局先只读规划）与「权限档位」（per-task `taskAgentPermissionMode`：`ask_for_every_tool_use` / `auto_approve_file_edits_only` / `bypass_all_permission_prompts`，默认 bypass，域逻辑在 `src/core/task-agent-permission-mode.ts`）。本 ADR 定格的决策是：**二者是正交轴，谁也不得被翻译成另一个**——plan 起步不代表放弃权限，以 plan 起步的会话仍必须能在会话中途进入选定的权限档位。
 
 ## 背景

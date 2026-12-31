@@ -88,8 +88,11 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 		useState<CrossProjectTaskSwitcherRowExpandedInPlaceByHover | null>(null);
 	// 事件处理器要同步读到最新值（不在 setState 的 updater 里做副作用），所以另存一份 ref。
 	const rowExpandedInPlaceByHoverRef = useRef<CrossProjectTaskSwitcherRowExpandedInPlaceByHover | null>(null);
+	// 不持有卸载后的详情原文。
+	const hoveredInterruptionPanelRef = useRef<{ panel: WeakRef<Element>; row: HTMLElement } | null>(null);
 	const setRowExpandedInPlaceByHover = useCallback(
 		(nextRowExpandedInPlaceByHover: CrossProjectTaskSwitcherRowExpandedInPlaceByHover | null) => {
+			hoveredInterruptionPanelRef.current = null;
 			rowExpandedInPlaceByHoverRef.current = nextRowExpandedInPlaceByHover;
 			setRowExpandedInPlaceByHoverState(nextRowExpandedInPlaceByHover);
 		},
@@ -236,6 +239,24 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 					}
 					return;
 				}
+				// 指针从行内别处移进中断按钮时，先撤掉早已排队的整行展开。Portal 的事件也会沿 React 树回到行上。
+				if (
+					event.target instanceof Element &&
+					event.target.closest("[data-task-card-interruption-trigger], [data-task-card-interruption-panel]")
+				) {
+					cancelPendingHoverIntent();
+					// 浮层在 Portal 中，指针跨出行的边界时已启动收起计时。停留在本行浮层同样保留展开。
+					const currentRow = rowExpandedInPlaceByHoverRef.current;
+					if (currentRow && isSameCrossProjectTaskSwitcherRow(currentRow.rowIdentity, rowIdentity)) {
+						clearPanelPointerExitCollapseTimeout();
+						if (!currentRow.isPointerOverRow)
+							setRowExpandedInPlaceByHover({ ...currentRow, isPointerOverRow: true });
+						const panel = event.target.closest("[data-task-card-interruption-panel]");
+						if (panel && hoveredInterruptionPanelRef.current?.panel.deref() !== panel)
+							hoveredInterruptionPanelRef.current = { panel: new WeakRef(panel), row: event.currentTarget };
+					}
+					return;
+				}
 				const lastObservedPointerClientPosition = lastObservedPointerClientPositionRef.current;
 				if (
 					lastObservedPointerClientPosition?.clientX === event.clientX &&
@@ -274,10 +295,13 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 					rowWithPendingHoverIntentRef.current = rowIdentity;
 					setRowWithPendingHoverIntentState(rowIdentity);
 				}
+				const row = event.currentTarget;
 				hoverIntentTimeoutIdRef.current = window.setTimeout(() => {
 					hoverIntentTimeoutIdRef.current = null;
 					rowWithPendingHoverIntentRef.current = null;
 					setRowWithPendingHoverIntentState(null);
+					// 已点开或键盘聚焦的详情不被整行展开覆盖，移出未固定的浮层后仍允许正常展开。
+					if (row.querySelector('[data-task-card-interruption-trigger][aria-expanded="true"]')) return;
 					handOffHoverExpansion(rowExpansionStateBeforeHover === "compact_row" ? rowIdentity : null);
 				}, CROSS_PROJECT_TASK_SWITCHER_ROW_HOVER_INTENT_EXPANSION_DELAY_MS);
 			},
@@ -448,6 +472,17 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 			}, 0);
 			pendingFallbackTimeoutIds.add(timeoutId);
 		};
+		// Esc 直接卸载悬停中的 Portal 时没有 pointerleave。下一次移动按实际落点补回行离开语义。
+		const checkPointerAfterPanelRemoval = (event: PointerEvent) => {
+			const hovered = hoveredInterruptionPanelRef.current;
+			if (!hovered || hovered.panel.deref()?.isConnected) return;
+			hoveredInterruptionPanelRef.current = null;
+			const currentRow = rowExpandedInPlaceByHoverRef.current;
+			if (!currentRow || (event.target instanceof Node && hovered.row.contains(event.target))) return;
+			setRowExpandedInPlaceByHover({ ...currentRow, isPointerOverRow: false });
+			scheduleExpandedRowPointerExitCollapse();
+		};
+		document.addEventListener("pointermove", checkPointerAfterPanelRemoval, true);
 		document.addEventListener("keydown", collapseOnEscapeOutsideDialog);
 		document.addEventListener("pointerdown", collapseOnPointerDownOutsidePanelCapture, true);
 		document.addEventListener("pointerdown", collapseOnPointerDownOutsidePanelBubble);
@@ -455,6 +490,8 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 			isDisposed = true;
 			for (const timeoutId of pendingFallbackTimeoutIds) window.clearTimeout(timeoutId);
 			pendingFallbackTimeoutIds.clear();
+			hoveredInterruptionPanelRef.current = null;
+			document.removeEventListener("pointermove", checkPointerAfterPanelRemoval, true);
 			document.removeEventListener("keydown", collapseOnEscapeOutsideDialog);
 			document.removeEventListener("pointerdown", collapseOnPointerDownOutsidePanelCapture, true);
 			document.removeEventListener("pointerdown", collapseOnPointerDownOutsidePanelBubble);
@@ -463,6 +500,8 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 		collapseRowExpandedInPlaceByHover,
 		isHoverExpansionCollapseOnEscapeOrPointerDownOutsidePanelArmed,
 		panelScrollContainerRef,
+		scheduleExpandedRowPointerExitCollapse,
+		setRowExpandedInPlaceByHover,
 	]);
 
 	useEffect(

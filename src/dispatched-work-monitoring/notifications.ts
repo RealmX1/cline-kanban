@@ -107,6 +107,7 @@ function summary(item: PendingItem) {
 					: "会话中断",
 		shown_running_but_idle: "显示在跑但很久没活动",
 		publication_pending: "发布仍在等待",
+		deploy_follow_blocked: "自动部署暂停，缺少旧端兼容或隔离证据",
 		monitor_self: "监控出现断档",
 		monitor_coverage_gap: "监控读不全",
 		monitor_storage: "监控状态文件无法读写",
@@ -249,13 +250,21 @@ function planNotifications(
 	const active = new Set<string>();
 	const unresolved = new Set<string>();
 	const alerts = new Map<string, string>();
+	const maintenanceAlerts = new Map<string, string>();
 	const targetsByEvent = new Map<string, BatchEventTarget>();
 	const groups = new Map<
 		string,
 		{ to: z.infer<typeof recipient>; lines: Map<string, string>; targets: Map<string, BatchEventTarget> }
 	>();
 	for (const item of items) {
-		const event = sha(JSON.stringify([item.id, item.lastOccurrenceKey]));
+		const maintenance = item.source.kind === "rule" && item.source.ruleId === "main_dependency_blocked";
+		const event = sha(
+			JSON.stringify(
+				maintenance
+					? [item.id, item.lastOccurrenceKey, item.reopenedGeneration]
+					: [item.id, item.lastOccurrenceKey],
+			),
+		);
 		active.add(event);
 		if (item.status === "unknown") unresolved.add(event);
 		const observedTask = o.tasks.find(
@@ -267,7 +276,20 @@ function planNotifications(
 		if (observedTask) {
 			targetsByEvent.set(event, buildBatchEventTargetFromObservedTask(observedTask, item.detectedAt));
 		}
-		if (!eligible(item, state.since)) continue;
+		// 环境问题逐项发送，避免并入四条摘要后丢失补救命令。仅进系统通知，不投递给 Agent。
+		if (maintenance) {
+			if (item.status === "open" && item.lastObservedAt === now && !seenUser.has(event)) {
+				const line = `${item.headline}。先核对主仓，再执行 ${item.evidence[0]?.locator}`;
+				const fallback = `${item.facts.subject === "train" ? "列车环境阻塞" : `${item.facts.subject === "root" ? "主仓" : "web-ui"} 依赖不一致，影响测试和构建`}，详见待查事项。核对后执行 ${item.evidence[0]?.locator}`;
+				const text = safeForMonitoring(line) ? line : fallback;
+				if (safeForMonitoring(text)) maintenanceAlerts.set(event, text);
+			}
+			continue;
+		}
+		// 兼容证明缺口只提醒本拍仍确认的阻塞，避免消警宽限期补发已过期的通知。
+		if (item.source.kind === "rule" && item.source.ruleId === "deploy_follow_blocked") {
+			if (item.status !== "open" || item.lastObservedAt !== o.observedAt) continue;
+		} else if (!eligible(item, state.since)) continue;
 		const line = summary(item);
 		if (!safeForMonitoring(line)) continue;
 		if (item.confidence !== "unsure" && !seenUser.has(event)) alerts.set(event, line);
@@ -539,7 +561,7 @@ function planNotifications(
 		state.lastAlert = now;
 	}
 	state.user = [...seenUser].filter(retain);
-	return { alert, alerts, send };
+	return { alert, alerts, send, maintenanceAlerts };
 }
 
 export type MonitoringBatchAuthorizationCheck =
@@ -633,7 +655,7 @@ export async function deliverNotifications(
 	}
 
 	const before = JSON.stringify(state);
-	const { send, alert, alerts } = planNotifications(o, items, state, subscriptions);
+	const { send, alert, alerts, maintenanceAlerts } = planNotifications(o, items, state, subscriptions);
 	if (!(await owns())) return;
 	const planned = JSON.stringify(state);
 	// 先保存摘要和尝试键，出站成功后再补受理标记。让位后由接任者从预写意图恢复。
@@ -644,6 +666,11 @@ export async function deliverNotifications(
 	if (!(await owns())) return;
 
 	const results = await Promise.allSettled([
+		...Array.from(maintenanceAlerts, async ([event, line]) => {
+			if (!(await owns())) return;
+			await channels.alert(line);
+			state.user.push(event);
+		}),
 		...send.map(async (b) => {
 			if (!(await owns())) return;
 			// 入队前再核对一次最新订阅，堵住规划与出站之间的异步退订竞态。

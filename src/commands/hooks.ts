@@ -10,6 +10,10 @@ import {
 	type HostedSessionBindingToAgentSessionPtyHost,
 	readHostedSessionBindingToAgentSessionPtyHostFromEnvironment,
 } from "../agent-session-pty-host/runtime-client/hosted-session-cli-client-requests-to-agent-session-pty-host";
+import {
+	classifyAgentTurnFailureType,
+	describeAgentTurnFailureType,
+} from "../core/agent-turn-failure-reported-by-harness";
 import type {
 	RuntimeAgentNativeConversationSessionIdentity,
 	RuntimeAgentNativePlanEntry,
@@ -108,6 +112,8 @@ interface HooksIngestArgs {
 	submittedPromptTextNormalization?: RuntimeHookIngestRequest["submittedPromptTextNormalization"];
 	claudeNativeTaskListIdForPhaseGoalProjection?: string | null;
 	claudeTodoWriteEntriesForNativePlanProjection?: RuntimeAgentNativePlanEntry[];
+	// 仅 Claude 的 StopFailure：hook stdin 的 `error` 原文。
+	agentTurnFailureTypeReportedByHarness?: string;
 	// hook stdin 带 `agent_id` ⇔ 事件从子代理内部触发（Claude Code 只在子代理内的事件上带它）。
 	hookEventFiredInsideSubagentContext?: boolean;
 	// 仅压缩完成事件：hook stdin 的 `trigger`（manual / auto）派生而来；未知值或缺失时不带。
@@ -375,6 +381,16 @@ export function inferHookSourceFromPayload(payload: Record<string, unknown> | nu
 	return null;
 }
 
+// Claude 的回合因 API 错误结束时发 StopFailure（不再有 Stop），`error` 是错误类型。其他来源与事件返回 undefined。
+function readClaudeAgentTurnFailureType(
+	payload: Record<string, unknown> | null,
+	source: string | null | undefined,
+): string | undefined {
+	if (!payload || source?.trim().toLowerCase() !== "claude") return undefined;
+	if (readStringField(payload, "hook_event_name")?.toLowerCase() !== "stopfailure") return undefined;
+	return (readStringField(payload, "error")?.trim() || "unknown").slice(0, 64);
+}
+
 function normalizeHookMetadata(
 	event: RuntimeHookEvent,
 	payload: Record<string, unknown> | null,
@@ -415,15 +431,25 @@ function normalizeHookMetadata(
 			readNestedString(payload, ["event", "type"]) ??
 			readNestedString(payload, ["notification", "event"]))
 		: null;
+	const agentTurnFailureType = readClaudeAgentTurnFailureType(payload, sourceHint);
+	const reportsUsageLimit =
+		agentTurnFailureType !== undefined && classifyAgentTurnFailureType(agentTurnFailureType) === "usage_limit";
 	const finalMessage = payload
-		? (readStringField(payload, "last_assistant_message") ??
+		? // 触限的原文写着限额何时恢复，是账号级配额信息；活动正文会随摘要推流、也能被别的 agent 读到，所以只留原因。
+			((reportsUsageLimit ? describeAgentTurnFailureType(agentTurnFailureType) : null) ??
+			readStringField(payload, "last_assistant_message") ??
 			readStringField(payload, "lastAssistantMessage") ??
 			readStringField(payload, "last-assistant-message") ??
 			readNestedString(payload, ["taskComplete", "taskMetadata", "result"]) ??
-			readNestedString(payload, ["taskComplete", "result"]))
+			readNestedString(payload, ["taskComplete", "result"]) ??
+			// 缺省会让卡片与通知沿用上一轮的正文，把出错说成别的事。
+			(agentTurnFailureType !== undefined ? describeAgentTurnFailureType(agentTurnFailureType) : null))
 		: null;
 
-	const activityText = inferActivityText(event, payload, toolName, finalMessage, notificationType);
+	const activityText =
+		agentTurnFailureType !== undefined
+			? `Failed turn: ${finalMessage}`
+			: inferActivityText(event, payload, toolName, finalMessage, notificationType);
 	const merged: Partial<RuntimeTaskHookActivity> = {
 		source: flagMetadata.source ?? inferredSource ?? null,
 		hookEventName: flagMetadata.hookEventName ?? hookEventName ?? null,
@@ -513,6 +539,7 @@ function parseHooksIngestArgs(
 		hookEventName: metadata?.hookEventName,
 		toolName: metadata?.toolName,
 	});
+	const agentTurnFailureTypeReportedByHarness = readClaudeAgentTurnFailureType(payload, metadata?.source);
 	const claudeTodoWriteEntriesForNativePlanProjection =
 		agentNativeConversationSessionIdentity?.sourceAgentId === "claude" &&
 		metadata?.hookEventName?.toLowerCase() === "posttooluse" &&
@@ -548,6 +575,7 @@ function parseHooksIngestArgs(
 					submittedPromptTextNormalization: "preserve_internal_whitespace",
 				}
 			: {}),
+		...(agentTurnFailureTypeReportedByHarness !== undefined ? { agentTurnFailureTypeReportedByHarness } : {}),
 		...(payload &&
 		readStringField(payload, "agent_id") &&
 		!(metadata?.source === "kimi" && readStringField(payload, "agent_id") === "main")
@@ -820,6 +848,9 @@ function buildHookIngestRequest(
 		...(args.submittedPromptTextNormalization
 			? { submittedPromptTextNormalization: args.submittedPromptTextNormalization }
 			: {}),
+		...(args.agentTurnFailureTypeReportedByHarness !== undefined
+			? { agentTurnFailureTypeReportedByHarness: args.agentTurnFailureTypeReportedByHarness }
+			: {}),
 		...(args.hookEventFiredInsideSubagentContext
 			? { hookEventFiredInsideSubagentContext: args.hookEventFiredInsideSubagentContext }
 			: {}),
@@ -1032,6 +1063,9 @@ function spawnBackgroundKanban(args: string[]): void {
 			detached: false,
 			stdio: "ignore",
 			env: process.env,
+		});
+		child.once("error", () => {
+			// As with synchronous launch failures, a missed notification must not block the agent.
 		});
 		child.unref();
 	} catch {
@@ -1595,6 +1629,21 @@ export function registerHooksCommand(program: Command): void {
 		});
 }
 
+// 通知留档在界面上能翻到原始内容。触限的原文写着限额何时恢复（账号级配额信息），留档前换成只说原因的一句。
+function withoutUsageLimitResetTime(
+	stdinPayload: string,
+	payload: Record<string, unknown> | null,
+	options: HookCommandMetadataOptionValues,
+): string {
+	const failureType = readClaudeAgentTurnFailureType(payload, options.source ?? inferHookSourceFromPayload(payload));
+	if (failureType === undefined || classifyAgentTurnFailureType(failureType) !== "usage_limit") return stdinPayload;
+	return JSON.stringify({
+		...payload,
+		last_assistant_message: describeAgentTurnFailureType(failureType),
+		error_details: undefined,
+	});
+}
+
 async function captureRawNotificationHook(
 	event: RuntimeHookEvent,
 	stdinPayload: string,
@@ -1610,6 +1659,11 @@ async function captureRawNotificationHook(
 		workspaceId: process.env.KANBAN_HOOK_WORKSPACE_ID ?? "unresolved-workspace",
 		taskId: process.env.KANBAN_HOOK_TASK_ID ?? "unresolved-task",
 		sourceKind: "hook_cli_raw",
-		rawPayload: { event, stdinPayload, payloadArg, options },
+		rawPayload: {
+			event,
+			stdinPayload: withoutUsageLimitResetTime(stdinPayload, payload, options),
+			payloadArg,
+			options,
+		},
 	});
 }

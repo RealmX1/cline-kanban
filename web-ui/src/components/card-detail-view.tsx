@@ -4,6 +4,7 @@ import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummary,
 	resolveSessionFacets,
@@ -55,6 +56,7 @@ import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/deta
 import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
 import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
+import { TaskFileExchangePanel } from "@/components/detail-panels/task-file-exchange-panel";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskLongRunningProgressPanel } from "@/components/detail-panels/task-long-running-progress-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
@@ -104,6 +106,7 @@ import {
 	useMobileFocusViewCollapsibleControls,
 } from "@/hooks/use-mobile-focus-view-collapsible-controls";
 import { MobileFocusViewIdleCollapseControllerProvider } from "@/hooks/use-mobile-focus-view-idle-collapse-controller";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { StoredPrompt } from "@/hooks/use-prompt-library";
 import { useQueuedTaskPromptDeliveryQueueController } from "@/hooks/use-queued-task-prompt-delivery-queue-controller";
 import { useQueuedTaskPromptDeliveryRestartReminder } from "@/hooks/use-queued-task-prompt-delivery-restart-reminder";
@@ -126,6 +129,7 @@ import {
 } from "@/runtime/queued-task-prompt-delivery-status-wording";
 import { startTaskFileDownload } from "@/runtime/task-file-download-query";
 import type {
+	InitialPromptRecovery,
 	RuntimeAgentId,
 	RuntimeAgentSessionTransport,
 	RuntimeConfigResponse,
@@ -144,11 +148,12 @@ import { useTaskWorkspaceInfoValue, useTaskWorkspaceStateVersionValue } from "@/
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
 import { stashTerminalInputBoxToPromptLibrary } from "@/terminal/terminal-input-box-stash-shortcut";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
-import { type BoardCard, type CardSelection, getTaskAutoReviewCancelButtonLabel } from "@/types";
+import type { BoardCard, CardSelection } from "@/types";
 import {
 	type AgentInputShortcutInsertionFocusHandle,
 	shouldHandOffKeyboardFocusToAgentEntryNow,
 } from "@/utils/keyboard-focus-handoff-to-agent-entry";
+import { isLocalhostAccess } from "@/utils/localhost-detection";
 import { matchesMobileViewportNow } from "@/utils/mobile-viewport-breakpoint";
 import { isSafePeerGrantIdFormat } from "@/utils/peer-kanban-instance-access-presentation";
 import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
@@ -509,12 +514,14 @@ type MobileTab =
 	| "queue"
 	| "diff"
 	| "files"
+	| "task_files"
 	| "visualizations";
 
 const MOBILE_DEFAULT_TABS: { id: MobileTab; label: string; icon: React.ReactElement }[] = [
 	{ id: "chat", label: "Chat", icon: <MessageSquare size={14} /> },
 	{ id: "progress", label: "进度", icon: <Activity size={14} /> },
 	{ id: "sessions", label: "Sessions", icon: <List size={14} /> },
+	{ id: "task_files", label: "任务文件", icon: <Files size={14} /> },
 	{ id: "visualizations", label: "可视化", icon: <Monitor size={14} /> },
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
 	{ id: "commands", label: "Commands", icon: <SquareTerminal size={14} /> },
@@ -787,7 +794,6 @@ export function CardDetailView({
 	onRestoreTaskFromTrash,
 	onStartFreshTaskSessionWithOriginalPrompt,
 	onDeleteTask,
-	onCancelAutomaticTaskAction,
 	onRequestPinToTaskPinboard,
 	onUnpinFromTaskPinboard,
 	initiatives,
@@ -801,6 +807,7 @@ export function CardDetailView({
 	onSendReviewComments,
 	onSendAgentConversationChatMessage,
 	onCancelAgentConversationChatTurn,
+	onControlNativeChatSession,
 	onResolveTaskAgentUserDecision,
 	onLoadAgentConversationChatMessages,
 	latestAgentConversationChatMessage,
@@ -825,6 +832,7 @@ export function CardDetailView({
 	isBottomTerminalExpanded,
 	onBottomTerminalToggleExpand,
 	isDocumentVisible = true,
+	taskFilesRequest,
 	isTaskChangesSidebarOpen = false,
 	isFocusViewTaskListSidebarHidden = false,
 	onToggleFocusViewTaskListSidebar,
@@ -834,6 +842,8 @@ export function CardDetailView({
 	onDiffExpandedChange,
 	onCreateTaskConversationSession,
 	taskChatMessagesByTaskId,
+	taskChatGapRevisionByTaskId,
+	isRuntimeDisconnected = false,
 	exploratoryFindings,
 	explorationThreadGraph,
 	runtimeStreamSnapshotGeneration = 0,
@@ -876,9 +886,8 @@ export function CardDetailView({
 	onMoveCardToReview?: (taskId: string) => void;
 	onRestoreTaskFromTrash?: (taskId: string) => void;
 	// 「对话从未建立」时以卡片原 prompt 全新开局（终端面板的恢复提示条调用；面板负责先让人确认 prompt）。
-	onStartFreshTaskSessionWithOriginalPrompt?: (taskId: string) => Promise<void>;
+	onStartFreshTaskSessionWithOriginalPrompt?: (taskId: string, confirmation?: InitialPromptRecovery) => Promise<void>;
 	onDeleteTask?: (taskId: string) => void;
-	onCancelAutomaticTaskAction?: (taskId: string) => void;
 	// Task Pinboard：Focus View 主卡上的置顶 / 取消置顶与搁置。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
@@ -897,10 +906,12 @@ export function CardDetailView({
 		options?: { mode?: RuntimeTaskSessionMode },
 	) => Promise<AgentConversationChatActionResult>;
 	onCancelAgentConversationChatTurn?: (taskId: string) => Promise<{ ok: boolean; message?: string }>;
+	onControlNativeChatSession?: (action: "stop" | "restart") => Promise<AgentConversationChatActionResult>;
 	onResolveTaskAgentUserDecision?: (
 		taskId: string,
 		decisionId: string,
 		optionId: string | null,
+		answers?: Record<string, string[]>,
 	) => Promise<{ ok: boolean; message?: string }>;
 	onLoadAgentConversationChatMessages?: (taskId: string) => Promise<AgentConversationChatMessage[] | null>;
 	latestAgentConversationChatMessage?: AgentConversationChatMessage | null;
@@ -925,6 +936,7 @@ export function CardDetailView({
 	isBottomTerminalExpanded?: boolean;
 	onBottomTerminalToggleExpand?: () => void;
 	isDocumentVisible?: boolean;
+	taskFilesRequest?: { identity: string };
 	isTaskChangesSidebarOpen?: boolean;
 	onCreateTaskConversationSession?: (input: {
 		agentId: RuntimeAgentId;
@@ -937,6 +949,8 @@ export function CardDetailView({
 		mainSessionOriginUserMessagePreview: string | null;
 	}) => Promise<{ ok: boolean; message?: string; taskConversationSessionId?: string }>;
 	taskChatMessagesByTaskId?: Record<string, RuntimeTaskChatMessage[]>;
+	taskChatGapRevisionByTaskId?: Record<string, number>;
+	isRuntimeDisconnected?: boolean;
 	// Exploratory findings 的 workspace 级集合（M2，App 侧 use-exploratory-findings 归并结果）：
 	// 「本会话 findings」切片与聊天消息「存为 finding」查重共用同一份；undefined =
 	// 无 findings 上下文（两者都不渲染 affordance），null = 尚未加载。
@@ -983,6 +997,15 @@ export function CardDetailView({
 		owningPeerKanbanInstance != null &&
 		(owningPeerKanbanInstance.grantedPermissionLevel !== "act_as_user" || isPeerInstanceProtocolVersionIncompatible);
 	const isPeerInstanceWriteDisabled = isPeerInstanceReadOnlyGrant || isPeerInstanceTemporarilyDisconnected;
+	const taskFilesUnavailable = looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId ?? "")
+		? !owningPeerKanbanInstance || isPeerInstanceTemporarilyDisconnected
+			? "所属设备暂时断开连接，请重新连接后重试。"
+			: isPeerInstanceProtocolVersionIncompatible || !owningPeerKanbanInstance.supportsTaskWorkspaceFiles
+				? "请升级任务所属设备的看板以使用任务文件。"
+				: owningPeerKanbanInstance.grantedPermissionLevel !== "act_as_user"
+					? "查看任务文件需要所属设备授予「视同本人」权限。"
+					: null
+		: null;
 	const isTaskExecutionWriteDisabled = isDoneTaskReadOnly || isPeerInstanceWriteDisabled;
 	const peerTranscriptReaderScrollContainerRef = useRef<HTMLElement | null>(null);
 	const desktopArrangement = useFocusViewDesktopPanelArrangement();
@@ -1105,16 +1128,18 @@ export function CardDetailView({
 		window.addEventListener(OPEN_TASK_PROGRESS_WORKBENCH_EVENT, handler);
 		return () => window.removeEventListener(OPEN_TASK_PROGRESS_WORKBENCH_EVENT, handler);
 	}, [openTaskProgressWorkbench, currentProjectId, selection.card.id]);
+	const boardActive = usePageActive();
 	const taskVisualizations = useTaskVisualizationArtifacts({
 		peerDisconnected: isPeerInstanceTemporarilyDisconnected,
 		onPeerRecheck: onForceRecheckPeerConnection,
 		peerSupportsRead: owningPeerKanbanInstance?.supportsTaskVisualizationRead,
 		workspaceId: currentProjectId,
 		taskId: selection.card.id,
-		observeBrowser: !taskLookupWorkbenchContent && !isDoneTaskReadOnly,
+		observeBrowser: boardActive && !taskLookupWorkbenchContent && !isDoneTaskReadOnly,
 		isAutomaticPreviewForegroundEligible:
-			!foregroundView?.target ||
-			(foregroundBelongsToThisTask && foregroundView.target.viewKind === "task_visualization"),
+			boardActive &&
+			(!foregroundView?.target ||
+				(foregroundBelongsToThisTask && foregroundView.target.viewKind === "task_visualization")),
 		onAutomaticPreview: showAutomaticVisualizationPreview,
 	});
 	const taskVisualizationPanel = (headerNavigationContent?: ReactNode, headerEndActions?: ReactNode) => (
@@ -1254,10 +1279,11 @@ export function CardDetailView({
 			selectedTaskConversationSessionId,
 		],
 	);
-	const activeTaskConversationSessionSummary =
-		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card)
-			? (resolveMainTaskConversationSessionSummary(selection.card, taskSessions) ?? sessionSummary ?? null)
-			: (taskSessions[selectedTaskConversationSessionId] ?? null);
+	const isMainTaskConversationSessionSelected =
+		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card);
+	const activeTaskConversationSessionSummary = isMainTaskConversationSessionSelected
+		? (resolveMainTaskConversationSessionSummary(selection.card, taskSessions) ?? sessionSummary ?? null)
+		: (taskSessions[selectedTaskConversationSessionId] ?? null);
 	const pendingUserDecisionSessionFacets = activeTaskConversationSessionSummary
 		? resolveSessionFacets(activeTaskConversationSessionSummary)
 		: null;
@@ -1373,16 +1399,30 @@ export function CardDetailView({
 	const nextLaunchAgentSessionTransport: RuntimeAgentSessionTransport | null = effectiveTaskConversationSessionAgentId
 		? resolveAgentSessionTransportForLaunch({
 				agentId: effectiveTaskConversationSessionAgentId,
-				cardPinnedSessionTransport: selection.card.ompAgentSessionTransport ?? null,
+				cardPinnedSessionTransport:
+					effectiveTaskConversationSessionAgentId === "codex"
+						? isMainTaskConversationSessionSelected && selectedTaskConversationSessionId === selection.card.id
+							? selection.card.initialSessionTransport
+							: null
+						: effectiveTaskConversationSessionAgentId === "omp" &&
+								selectedTaskConversationSessionId === selection.card.id
+							? (selection.card.ompAgentSessionTransport ??
+								(selection.card.mostRecentlyLaunchedAgentSessionAgentId === "omp" ? "pty_terminal" : null))
+							: null,
 				globalDefaultSessionTransportForNewTasks: runtimeConfig?.ompAgentSessionTransportForNewTasks ?? null,
 			}).effectiveSessionTransport
 		: null;
 	// 分流依据是「会话传输形态」而不是「是不是 Cline」：Cline SDK 与 ACP（omp）都由 Kanban
 	// 直接持有结构化消息，渲染成会话面板；只有 PTY 终端 agent 才渲染 xterm。
 	// 有活会话时读会话自己盖的通道章（omp 可在 TUI ⇄ ACP 之间切换，agentId 判不出来）。
-	const showAgentConversationChatPanel = activeTaskConversationSessionSummary
-		? isRuntimeAgentSessionSummaryRenderedAsConversationPanel(activeTaskConversationSessionSummary)
-		: nextLaunchAgentSessionTransport !== null && nextLaunchAgentSessionTransport !== "pty_terminal";
+	const isNativeChat =
+		(activeTaskConversationSessionSummary?.sessionTransport ?? nextLaunchAgentSessionTransport) ===
+		"codex_app_server_subprocess";
+	const showAgentConversationChatPanel =
+		isNativeChat ||
+		(activeTaskConversationSessionSummary
+			? isRuntimeAgentSessionSummaryRenderedAsConversationPanel(activeTaskConversationSessionSummary)
+			: nextLaunchAgentSessionTransport !== null && nextLaunchAgentSessionTransport !== "pty_terminal");
 	// ── 会话 turn 投影（姊妹蓝图 §2.2）──────────────────────────────────
 	// 只对「渲染为 conversation 面板」的会话拉取（Cline SDK 与 ACP；PTY 终端会话不拉）。消费者：
 	// 聊天面板「存为 finding」的锚三元 commit 解析；B.2 的 exploration thread graph 面板复用同一份。
@@ -1700,6 +1740,29 @@ export function CardDetailView({
 			taskIdsOnBoard={promptLibraryIdentifiersStillOwnedByBoardTasks}
 		/>
 	);
+	const handledFileRequest = useRef(taskFilesRequest);
+	useEffect(() => {
+		if (!taskFilesRequest || handledFileRequest.current === taskFilesRequest) return;
+		handledFileRequest.current = taskFilesRequest;
+		if (taskFilesRequest.identity !== focusedTaskIdentityForSessionCreation) return;
+		if (gitHistoryPanel) onCloseGitHistory?.();
+		onFocusViewWorkbenchSidebarHiddenChange?.(false);
+		taskVisualizations.dismissAutomaticPreview();
+		setVisualizationOverridesWorkspaceChanges(false);
+		setWorkbenchModuleSelectionRequest({
+			slot: 1,
+			module: "task_files",
+			requestKey: ++workbenchModuleSelectionRequestSequence.current,
+			persistSelection: false,
+		});
+	}, [
+		taskFilesRequest,
+		focusedTaskIdentityForSessionCreation,
+		gitHistoryPanel,
+		onCloseGitHistory,
+		onFocusViewWorkbenchSidebarHiddenChange,
+		taskVisualizations,
+	]);
 	const isWorkbenchContainerVisible =
 		!taskLookupWorkbenchContent &&
 		(isMobile ||
@@ -1817,8 +1880,6 @@ export function CardDetailView({
 				}}
 			/>
 		) : null;
-	const isMainTaskConversationSessionSelected =
-		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card);
 	const selectedConversationSessionMeta = activeTaskConversationSessionSummary?.taskConversationSessionMetadata;
 	const taskContextOverviewMetadata = useMemo<TaskSessionContextOverviewMetadata>(
 		() => ({
@@ -2000,24 +2061,48 @@ export function CardDetailView({
 	const isSelectedConversationSessionLive =
 		activeTaskConversationSessionSummary !== null &&
 		resolveSessionFacets(activeTaskConversationSessionSummary).liveness === "live";
+	const nativeChatReadOnly =
+		isNativeChat &&
+		(!isMainTaskConversationSessionSelected ||
+			selectedTaskConversationSessionId !== selection.card.id ||
+			owningPeerKanbanInstance !== null ||
+			!isLocalhostAccess() ||
+			isMobile ||
+			isMovementWithheldForSelectedCard);
+	const nativeChatNeedsFirstStart =
+		isNativeChat &&
+		!isSelectedConversationSessionLive &&
+		isTaskCardMainSessionNeverSuccessfullyLaunched(selection.card, activeTaskConversationSessionSummary);
+	const nativeChatAction = isSelectedConversationSessionLive ? "stop" : "restart";
+	const nativeChatStartUnconfirmed =
+		nativeChatNeedsFirstStart &&
+		!selection.card.mainTaskConversationSessionId &&
+		!selection.card.taskShelvingState?.isShelved &&
+		!isTaskExecutionWriteDisabled &&
+		Boolean(selection.card.prompt.trim()) &&
+		(selection.card.backlogTaskStartReadinessReview?.phase === "waiting_for_evidence" ||
+			selection.card.backlogTaskStartReadinessReview?.phase === "start_failed" ||
+			Boolean(activeTaskConversationSessionSummary?.warningMessage));
 	const messageSendBlockedReason = isMovedOutTaskReadOnly
 		? "任务已迁到另一台设备，请在那边发送"
 		: isDoneTaskReadOnly
 			? "任务已结案，重新打开后才能发送"
 			: isPeerInstanceReadOnlyGrant
 				? "这台设备只给了只读权限，不能发送"
-				: isTaskMessageComposerColumn || isSelectedConversationSessionLive
-					? null
-					: "任务还没开始，启动后才能发送";
+				: nativeChatReadOnly
+					? "请在本机桌面打开 Codex 主会话后发送"
+					: isTaskMessageComposerColumn || isSelectedConversationSessionLive
+						? null
+						: "任务还没开始，启动后才能发送";
 	// ACP 直接使用聊天面板的输入框。可写 TUI 的草稿覆盖实时终端，其他面板保持行内找回入口。
 	const messageComposer =
 		messageDraftTarget &&
 		effectiveTaskConversationSessionAgentId !== "cline" &&
-		(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled)
+		(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled || nativeChatReadOnly)
 			? {
 					target: messageDraftTarget,
 					sendBlockedReason: messageSendBlockedReason,
-					isShownOnlyWithUnsentContent: isDoneTaskReadOnly || !isTaskMessageComposerColumn,
+					isShownOnlyWithUnsentContent: isDoneTaskReadOnly || nativeChatReadOnly || !isTaskMessageComposerColumn,
 					isAgentTurnRunning:
 						owningPeerKanbanInstance === null &&
 						activeTaskConversationSessionSummary !== null &&
@@ -2031,6 +2116,11 @@ export function CardDetailView({
 			: null;
 	const showsTerminalOverlay =
 		isTaskTerminalEnabled && !isTaskExecutionWriteDisabled && !showAgentConversationChatPanel;
+	const isAgentPanelVisible =
+		!taskLookupWorkbenchContent &&
+		(isMobile
+			? visibleMobileTab === "chat"
+			: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden));
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([
@@ -2056,7 +2146,41 @@ export function CardDetailView({
 		</div>
 	) : showAgentConversationChatPanel ? (
 		<AgentConversationChatPanel
+			isPanelVisible={boardActive && isAgentPanelVisible}
 			ref={agentConversationChatPanelRef}
+			key={isNativeChat ? sessionIdentityKeySuffix : undefined}
+			refreshKey={
+				isNativeChat
+					? `${runtimeStreamSnapshotGeneration}:${taskChatGapRevisionByTaskId?.[selectedTaskConversationSessionId] ?? 0}`
+					: undefined
+			}
+			isRuntimeDisconnected={isRuntimeDisconnected}
+			sessionControl={
+				!isNativeChat || nativeChatReadOnly
+					? undefined
+					: nativeChatNeedsFirstStart &&
+							onStartTask &&
+							(selection.column.id === "backlog" || selection.column.id === "in_progress")
+						? nativeChatStartUnconfirmed && onStartFreshTaskSessionWithOriginalPrompt
+							? {
+									action: "start",
+									originalPromptToResend: selection.card.prompt,
+									run: async () => {
+										await onStartFreshTaskSessionWithOriginalPrompt(selection.card.id);
+										return { ok: true };
+									},
+								}
+							: {
+									action: "start",
+									run: async () => {
+										onStartTask(selection.card.id);
+										return { ok: true };
+									},
+								}
+						: !nativeChatNeedsFirstStart && isTaskMessageComposerColumn && onControlNativeChatSession
+							? { action: nativeChatAction, run: () => onControlNativeChatSession(nativeChatAction) }
+							: undefined
+			}
 			taskId={selectedTaskConversationSessionId}
 			messageDraftTarget={messageDraftTarget}
 			agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
@@ -2079,7 +2203,11 @@ export function CardDetailView({
 					? undefined
 					: onResolveTaskAgentUserDecision
 			}
-			onLoadMessages={onLoadAgentConversationChatMessages}
+			onLoadMessages={
+				nativeChatNeedsFirstStart && !activeTaskConversationSessionSummary
+					? undefined
+					: onLoadAgentConversationChatMessages
+			}
 			incomingMessages={activeTaskConversationSessionMessages}
 			incomingMessage={isMainTaskConversationSessionSelected ? latestAgentConversationChatMessage : null}
 			onCommit={
@@ -2100,25 +2228,22 @@ export function CardDetailView({
 			showMoveToValidation={isMainTaskConversationSessionSelected && showMoveToValidationActions}
 			onMoveToValidation={onMoveToValidation}
 			isMoveToValidationLoading={isMoveToValidationLoading}
-			onCancelAutomaticAction={
-				isMainTaskConversationSessionSelected &&
-				selection.card.autoReviewEnabled === true &&
-				onCancelAutomaticTaskAction
-					? () => onCancelAutomaticTaskAction(selection.card.id)
-					: undefined
-			}
-			cancelAutomaticActionLabel={
-				selection.card.autoReviewEnabled === true
-					? getTaskAutoReviewCancelButtonLabel(selection.card.autoReviewMode)
-					: null
-			}
 			// 「存为 finding」（蓝图 §D.2.1）：查重集合 + turn 投影（锚三元 commit 解析）；
 			// 不传 exploratoryFindings 时消息项不出该 affordance。聊天内锚 chip 已休眠：不传 resolver。
 			exploratoryFindings={exploratoryFindings}
 			turnProjection={conversationSessionTurnProjection.projection}
-			sendBlockedReason={messageSendBlockedReason}
-			isReadOnly={isPeerInstanceWriteDisabled}
-			readOnlyNotice={isPeerInstanceWriteDisabled ? peerPermissionModeNoticeText : null}
+			sendBlockedReason={
+				messageSendBlockedReason ??
+				(isNativeChat && !isSelectedConversationSessionLive ? "请先启动对话，草稿会保留。" : null)
+			}
+			isReadOnly={isPeerInstanceWriteDisabled || nativeChatReadOnly}
+			readOnlyNotice={
+				nativeChatReadOnly
+					? "仅可在本机桌面操作可执行任务的 Codex 主会话。"
+					: isPeerInstanceWriteDisabled
+						? peerPermissionModeNoticeText
+						: null
+			}
 			readOnlyNoticeAction={
 				isPeerInstanceWriteDisabled && owningPeerKanbanInstance && onOpenPeerKanbanInstanceManagement ? (
 					<Button
@@ -2184,6 +2309,7 @@ export function CardDetailView({
 				</div>
 			) : null}
 			<TaskConversationTranscriptDocumentReaderPanel
+				answerStreaming={turnProjectionRefreshFacets?.turnOwner === "agent"}
 				key={JSON.stringify([
 					currentProjectId,
 					selection.card.id,
@@ -2201,7 +2327,7 @@ export function CardDetailView({
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.nativeSessionId,
 					activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.transcriptPath,
 				])}
-				isVisible
+				isVisible={boardActive && isAgentPanelVisible}
 				scrollContainerRef={peerTranscriptReaderScrollContainerRef}
 			/>
 			{isMobile && !taskLookupWorkbenchContent && mobileTab === "chat" ? (
@@ -2227,12 +2353,7 @@ export function CardDetailView({
 			workspaceId={currentProjectId}
 			terminalEnabled={isTaskTerminalEnabled}
 			messageComposer={showsTerminalOverlay ? messageComposer : null}
-			isVisible={
-				!taskLookupWorkbenchContent &&
-				(isMobile
-					? visibleMobileTab === "chat"
-					: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden))
-			}
+			isVisible={isAgentPanelVisible}
 			disableTerminalInput={isTaskExecutionWriteDisabled}
 			isMouseWheelScrollInteractionEnabled={!taskLookupWorkbenchContent && (!isMobile || mobileTab === "chat")}
 			isRestartHotkeyEnabled={isAgentTerminalRestartHotkeyEnabled}
@@ -2286,6 +2407,12 @@ export function CardDetailView({
 				</div>
 			}
 			autoFocus={!taskLookupWorkbenchContent}
+			showPendingTaskActions={
+				isMainTaskConversationSessionSelected &&
+				!isMovementWithheldForSelectedCard &&
+				selection.column.id === "in_progress" &&
+				Boolean(onMoveToTrash || onMoveToValidation)
+			}
 			showMoveToTrash={
 				!isTaskExecutionWriteDisabled && isMainTaskConversationSessionSelected && showMoveToTrashActions
 			}
@@ -2296,19 +2423,6 @@ export function CardDetailView({
 			}
 			onMoveToValidation={isTaskExecutionWriteDisabled ? undefined : onMoveToValidation}
 			isMoveToValidationLoading={isMoveToValidationLoading}
-			onCancelAutomaticAction={
-				!isTaskExecutionWriteDisabled &&
-				isMainTaskConversationSessionSelected &&
-				selection.card.autoReviewEnabled === true &&
-				onCancelAutomaticTaskAction
-					? () => onCancelAutomaticTaskAction(selection.card.id)
-					: undefined
-			}
-			cancelAutomaticActionLabel={
-				!isTaskExecutionWriteDisabled && selection.card.autoReviewEnabled === true
-					? getTaskAutoReviewCancelButtonLabel(selection.card.autoReviewMode)
-					: null
-			}
 			panelBackgroundColor="var(--color-surface-0)"
 			terminalBackgroundColor={terminalThemeColors.surfacePrimary}
 			cursorColor={terminalThemeColors.textPrimary}
@@ -2326,7 +2440,7 @@ export function CardDetailView({
 				isMainTaskConversationSessionSelected &&
 				!selection.card.mainTaskConversationSessionId &&
 				onStartFreshTaskSessionWithOriginalPrompt
-					? () => onStartFreshTaskSessionWithOriginalPrompt(selection.card.id)
+					? (confirmation) => onStartFreshTaskSessionWithOriginalPrompt(selection.card.id, confirmation)
 					: undefined
 			}
 			taskOverview={taskContextOverviewMetadata}
@@ -2359,6 +2473,7 @@ export function CardDetailView({
 				(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null) ||
 			(pendingUserDecision.decision.agentId === "antigravity" &&
 				pendingUserDecisionSessionFacets?.liveness !== "live"));
+	const canOperateQuestion = !isTaskExecutionWriteDisabled && !isPeerInstanceTerminalAccessWithheld;
 	const agentChatPanel = (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 			{(isDoneTaskReadOnly || showAgentConversationChatPanel || isPeerTranscriptDocumentReaderDefaultMode) &&
@@ -2372,7 +2487,8 @@ export function CardDetailView({
 					{pendingUserDecision.transcriptRecoveryNotice}
 				</p>
 			) : null}
-			{pendingUserDecision.decision && !isTaskExecutionWriteDisabled && !isPeerInstanceTerminalAccessWithheld ? (
+			{pendingUserDecision.decision &&
+			(canOperateQuestion || (!isDoneTaskReadOnly && pendingUserDecision.decision.recordedAnswerQuestionAnswers)) ? (
 				<AgentRaisedPendingUserDecisionPanel
 					key={JSON.stringify([
 						currentProjectId,
@@ -2381,11 +2497,26 @@ export function CardDetailView({
 					])}
 					workspaceId={currentProjectId}
 					decision={pendingUserDecision.decision}
-					isSubmitting={pendingUserDecision.isSubmitting}
+					isSubmitting={!canOperateQuestion || pendingUserDecision.isSubmitting}
 					onAnswer={pendingUserDecision.answer}
 					onDismiss={pendingUserDecision.dismiss}
 					onReconcileDelivery={pendingUserDecision.reconcileDelivery}
 					onConfirmHandled={pendingUserDecision.confirmHandled}
+					onFillAnswer={
+						canOperateQuestion &&
+						pendingUserDecision.decision.taskId === selectedTaskConversationSessionId &&
+						(!pendingUserDecision.decision.nativeConversationSessionId ||
+							pendingUserDecision.decision.nativeConversationSessionId ===
+								activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity
+									?.nativeSessionId) &&
+						pendingUserDecisionSessionFacets?.liveness === "live" &&
+						(!pendingUserDecisionSessionFacets.userTurnKind ||
+							pendingUserDecisionSessionFacets.userTurnKind === "review") &&
+						!isPeerTranscriptDocumentReaderDefaultMode &&
+						(showAgentConversationChatPanel || (isTaskTerminalEnabled && onAddReviewComments))
+							? handleFillPromptIntoActiveInput
+							: undefined
+					}
 					onDecisionNoLongerPending={() => void pendingUserDecision.refresh()}
 					agentResponseGenerationTurnSequence={
 						activeTaskConversationSessionSummary?.agentResponseGenerationTurnSequence ?? 0
@@ -2417,17 +2548,19 @@ export function CardDetailView({
 		if (isDetailUtilityTab(tab)) setDetailUtilityTab(tab);
 	};
 	const mobileVisibleWorkbenchModules: TaskWorkbenchModule[] =
-		visibleMobileTab === "progress"
-			? ["task_progress"]
-			: visibleMobileTab === "visualizations"
-				? ["task_visualizations"]
-				: visibleMobileTab === "sessions"
-					? ["task_sessions", "exploration_map", "cross_task_relations"]
-					: visibleMobileTab === "queue"
-						? ["prompt_queue"]
-						: isDetailUtilityTab(visibleMobileTab)
-							? ["prompt_tools"]
-							: [];
+		visibleMobileTab === "task_files"
+			? ["task_files"]
+			: visibleMobileTab === "progress"
+				? ["task_progress"]
+				: visibleMobileTab === "visualizations"
+					? ["task_visualizations"]
+					: visibleMobileTab === "sessions"
+						? ["task_sessions", "file_exchange", "exploration_map", "cross_task_relations"]
+						: visibleMobileTab === "queue"
+							? ["prompt_queue"]
+							: isDetailUtilityTab(visibleMobileTab)
+								? ["prompt_tools"]
+								: [];
 
 	// 断点只改变布局与可见性；Agent、工作台模块和 iframe 始终留在同一棵内容树。
 	const isTaskListSidebarEffectivelyHidden =
@@ -2566,9 +2699,6 @@ export function CardDetailView({
 										onMoveToReviewTask: isPeerInstanceWriteDisabled ? undefined : onMoveCardToReview,
 										onRestoreFromTrashTask: isPeerInstanceWriteDisabled ? undefined : onRestoreTaskFromTrash,
 										onDeleteTask: isPeerInstanceWriteDisabled ? undefined : onDeleteTask,
-										onCancelAutomaticTaskAction: isPeerInstanceWriteDisabled
-											? undefined
-											: onCancelAutomaticTaskAction,
 										onRequestPinToTaskPinboard: isPeerInstanceWriteDisabled
 											? undefined
 											: onRequestPinToTaskPinboard,
@@ -2924,7 +3054,11 @@ export function CardDetailView({
 																				workspaceFiles={runtimeFiles}
 																				selectedPath={selectedPath}
 																				onSelectPath={handleExplicitSelectPath}
-																				onDownloadFile={(path) => void handleDownloadTaskFile(path)}
+																				onDownloadFile={
+																					taskFilesUnavailable
+																						? undefined
+																						: (path) => void handleDownloadTaskFile(path)
+																				}
 																				panelFlex="1 1 0"
 																			/>
 																		</div>
@@ -3040,8 +3174,10 @@ export function CardDetailView({
 													),
 													task_sessions: taskConversationSessionsPanel,
 													prompt_tools: detailUtilityPanel,
-													task_files: (headerNavigationContent, headerEndActions) => (
+													task_files: (headerNavigationContent, headerEndActions, visible) => (
 														<TaskFilesPanel
+															isVisible={visible && boardActive && isWorkbenchContainerVisible}
+															unavailable={taskFilesUnavailable}
 															key={JSON.stringify([
 																currentProjectId,
 																selection.card.id,
@@ -3067,6 +3203,48 @@ export function CardDetailView({
 															{sessionFindingsSection}
 														</>
 													),
+													file_exchange: (headerNavigationContent, headerEndActions, isModuleVisible) => {
+														const isRemoteProject = looksLikePeerKanbanInstanceQualifiedWorkspaceId(
+															currentProjectId ?? "",
+														);
+														const isTaskOwnershipWithheld =
+															isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card);
+														const isTaskDone = isDoneTaskReadOnly || selection.column.id === "trash";
+														const isRemoteFileTransferSwitchDisabled =
+															isRemoteProject &&
+															owningPeerKanbanInstance?.acceptsPeerFileTransfers !== true;
+														const isRemoteUploadBlocked =
+															isPeerInstanceWriteDisabled || isRemoteFileTransferSwitchDisabled;
+														const canUploadToTask =
+															!isTaskDone && !isTaskOwnershipWithheld && !isRemoteUploadBlocked;
+														const canUploadToWs = !isRemoteUploadBlocked;
+														const uploadDisabledReason = isPeerInstanceWriteDisabled
+															? "当前远端项目为只读或离线状态，暂不支持上传文件（仍可浏览与下载已发布文件）。"
+															: isRemoteFileTransferSwitchDisabled
+																? `所属设备「${owningPeerKanbanInstance?.displayName ?? "远端实例"}」未开启「允许其他设备向本机推送文件」（acceptsPeerFileTransfers）开关，当前仅支持浏览与下载。`
+																: isTaskOwnershipWithheld
+																	? "当前任务受跨实例认领单活围栏保护（已迁出或流转中），不允许向本实例任务 Inbox 写入文件（仍可下载或上传至 Workspace Inbox）。"
+																	: isTaskDone
+																		? "当前任务处于只读状态（Done），不允许继续向任务 Inbox 写入文件（仍可下载或上传至 Workspace Inbox）。"
+																		: null;
+														return (
+															<TaskFileExchangePanel
+																key={`${currentProjectId ?? ""}:${selection.card.id}:${selection.card.createdAt}`}
+																workspaceId={currentProjectId}
+																taskId={selection.card.id}
+																taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
+																isRemotePeerProject={isRemoteProject}
+																isVisible={
+																	isModuleVisible && (isMobile || !isFocusViewWorkbenchSidebarHidden)
+																}
+																canUploadToTaskInbox={canUploadToTask}
+																canUploadToWorkspaceInbox={canUploadToWs}
+																uploadDisabledReason={uploadDisabledReason}
+																headerNavigationContent={headerNavigationContent}
+																headerEndActions={headerEndActions}
+															/>
+														);
+													},
 													task_visualizations: taskVisualizationPanel,
 												}}
 											/>

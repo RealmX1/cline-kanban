@@ -1,10 +1,12 @@
 import { getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveTaskConversationSessionMainContextForkSelection } from "@runtime-session-activity";
 import { useEffect, useId, useRef, useState } from "react";
 import {
 	CreationWorkbenchContextControl,
 	CreationWorkbenchStartupSettings,
 } from "@/components/creation-workbench-startup-settings";
+import { ExternalSessionForm } from "@/components/external-sessions";
 import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { NonModalFloatingFormWindow } from "@/components/non-modal-floating-form-window";
@@ -21,10 +23,12 @@ import { DialogBody, DialogFooter } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useFormPrimaryActionSubmitKeyboardShortcut } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
 import {
+	getDefaultClaudeExecutionDevice,
 	lookupTaskConversationSessionCreation,
 	previewTaskConversationSessionCreation,
 	submitOrRecoverTaskConversationSessionCreation,
 } from "@/runtime/task-conversation-session-creation-query";
+
 import type { RuntimeCreationResolvedSettings, RuntimeTaskConversationSessionCreateRequest } from "@/runtime/types";
 import {
 	useHaveUserInterfacePreferencesLoadedFromServer,
@@ -361,7 +365,14 @@ function SideSessionCreationWorkbenchForm({
 		});
 	};
 	const submit = async (frozenDraft = draft) => {
-		if (submissionInFlight.current || isPreparingImages || !canUseAgent) return;
+		if (
+			submissionInFlight.current ||
+			isPreparingImages ||
+			!canUseAgent ||
+			remote ||
+			(appliesDefault && claudeRemote === undefined)
+		)
+			return;
 		submissionInFlight.current = true;
 		const abortController = new AbortController();
 		activeSubmissionAbortControllerRef.current = abortController;
@@ -552,6 +563,28 @@ function SideSessionCreationWorkbenchForm({
 			}
 		}
 	}, [planPreference, preferencesLoaded, role, target]);
+	const localOwner = !looksLikePeerKanbanInstanceQualifiedWorkspaceId(target.workspaceId);
+	const [explicitDevice, setExplicitDevice] = useState<boolean | undefined>();
+	const [claudeRemote, setClaudeRemote] = useState<boolean | undefined>();
+	const appliesDefault =
+		localOwner && agentId === "claude" && !draft.pendingSubmission && explicitDevice === undefined;
+	const remote = explicitDevice ?? (appliesDefault && claudeRemote === true);
+	useEffect(() => {
+		if (!appliesDefault) return;
+		let active = true;
+		const resolveDevice = async () => {
+			try {
+				const device = await getDefaultClaudeExecutionDevice(target.workspaceId, target.task.id);
+				if (active) setClaudeRemote(Boolean(device));
+			} catch {
+				if (active) setError("无法查询默认 Claude 设备，请显式选择执行设备。");
+			}
+		};
+		void resolveDevice();
+		return () => {
+			active = false;
+		};
+	}, [appliesDefault, target.workspaceId, target.task.id]);
 	const handleKeyDown = useFormPrimaryActionSubmitKeyboardShortcut({
 		onSubmit: () => submit(),
 		disabled: isSubmitting || isPreparingImages || !canUseAgent,
@@ -591,7 +624,7 @@ function SideSessionCreationWorkbenchForm({
 			onClickCapture={undefined}
 			onKeyDownCapture={undefined}
 			title={role === "task_collaborator" ? "新建 Peer 会话" : "新建 By the way 会话"}
-			onKeyDown={handleKeyDown}
+			onKeyDown={remote ? undefined : handleKeyDown}
 		>
 			<TaskEditorSettingPresentationProvider temporarilyRevealedKeys={new Set()}>
 				<DialogBody>
@@ -615,7 +648,42 @@ function SideSessionCreationWorkbenchForm({
 						<option value="task_collaborator">Peer 协作会话</option>
 						<option value="by_the_way">By the way</option>
 					</NativeSelect>
-					<fieldset disabled={isSubmitting || Boolean(draft.pendingSubmission)} className="mt-4 min-w-0 space-y-5">
+					{localOwner && (
+						<label className="my-2 block text-xs">
+							<input
+								type="checkbox"
+								disabled={isSubmitting || Boolean(draft.pendingSubmission)}
+								checked={remote}
+								onChange={(event) => setExplicitDevice(event.currentTarget.checked)}
+							/>{" "}
+							在其他设备上使用 Claude
+						</label>
+					)}
+					{appliesDefault && claudeRemote === undefined && (
+						<Button size="sm" onClick={() => setExplicitDevice(false)}>
+							明确使用本机
+						</Button>
+					)}
+					{remote && (
+						<ExternalSessionForm
+							key={role}
+							workspaceId={target.workspaceId}
+							taskId={target.task.id}
+							incarnation={target.task.createdAt}
+							sessionRole={role}
+							initial={request}
+							onDraft={update}
+							onCreated={() => {
+								persistSideSessionCreationDraft(target, null, role, draft.draftId);
+								onClose();
+							}}
+						/>
+					)}
+					<fieldset
+						hidden={remote}
+						disabled={remote || isSubmitting || Boolean(draft.pendingSubmission)}
+						className="mt-4 min-w-0 space-y-5"
+					>
 						{/* 名称与正文各自挂在带前缀的 draftId 上，切换角色时分别卸载。 */}
 						<TaskNameInputWithAiSuggestions
 							key={`side-session-name:${draft.draftId}`}
@@ -626,6 +694,8 @@ function SideSessionCreationWorkbenchForm({
 						/>
 						<div className="space-y-1">
 							<TaskPromptComposer
+								markdown
+								disabled={isSubmitting || Boolean(draft.pendingSubmission)}
 								key={`side-session-prompt:${draft.draftId}`}
 								id={`${sessionFieldIdPrefix}-creation-workbench-side-session-prompt`}
 								workspaceId={target.workspaceId}
@@ -792,42 +862,49 @@ function SideSessionCreationWorkbenchForm({
 						</p>
 					)}
 				</DialogBody>
-				<DialogFooter>
-					<Button
-						size="sm"
-						disabled={isSubmitting}
-						onClick={() => {
-							const generation = ++previewGeneration.current;
-							void previewTaskConversationSessionCreation(target.workspaceId, {
-								...request,
-								agentId,
-								terminalAgentModelOverrideSettings: effectiveTerminalAgentModelOverrideSettings,
-								requestedAgentSessionTransport: effectiveRequestedAgentSessionTransport,
-								contextSource: effectiveContextSource,
-								contextSourceTaskConversationSessionId: effectiveContextSourceTaskConversationSessionId,
-							})
-								.then((result) => {
-									if (mounted.current && previewGeneration.current === generation) {
-										setPreview(result.resolvedSettings);
-										setError(result.error ?? null);
-									}
+				{!remote && (
+					<DialogFooter>
+						<Button
+							size="sm"
+							disabled={isSubmitting}
+							onClick={() => {
+								const generation = ++previewGeneration.current;
+								void previewTaskConversationSessionCreation(target.workspaceId, {
+									...request,
+									agentId,
+									terminalAgentModelOverrideSettings: effectiveTerminalAgentModelOverrideSettings,
+									requestedAgentSessionTransport: effectiveRequestedAgentSessionTransport,
+									contextSource: effectiveContextSource,
+									contextSourceTaskConversationSessionId: effectiveContextSourceTaskConversationSessionId,
 								})
-								.catch((cause) => {
-									if (mounted.current && previewGeneration.current === generation) setError(String(cause));
-								});
-						}}
-					>
-						预览启动设置
-					</Button>
-					<Button
-						size="sm"
-						variant="primary"
-						disabled={isSubmitting || isPreparingImages || !canUseAgent}
-						onClick={() => void submit()}
-					>
-						{isSubmitting ? "正在创建…" : draft.pendingSubmission ? "核验原提交" : "创建会话"}
-					</Button>
-				</DialogFooter>
+									.then((result) => {
+										if (mounted.current && previewGeneration.current === generation) {
+											setPreview(result.resolvedSettings);
+											setError(result.error ?? null);
+										}
+									})
+									.catch((cause) => {
+										if (mounted.current && previewGeneration.current === generation) setError(String(cause));
+									});
+							}}
+						>
+							预览启动设置
+						</Button>
+						<Button
+							size="sm"
+							variant="primary"
+							disabled={
+								isSubmitting ||
+								isPreparingImages ||
+								!canUseAgent ||
+								(appliesDefault && claudeRemote === undefined)
+							}
+							onClick={() => void submit()}
+						>
+							{isSubmitting ? "正在创建…" : draft.pendingSubmission ? "核验原提交" : "创建会话"}
+						</Button>
+					</DialogFooter>
+				)}
 			</TaskEditorSettingPresentationProvider>
 		</NonModalFloatingFormWindow>
 	);

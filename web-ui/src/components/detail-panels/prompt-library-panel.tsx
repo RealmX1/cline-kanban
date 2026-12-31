@@ -373,6 +373,7 @@ function PromptRow({
 		>
 			<PromptMetadataPill prompt={prompt} />
 			<TaskPromptComposer
+				markdown
 				textareaRef={textareaRef}
 				value={prompt.text}
 				targetAgentId={targetAgentId}

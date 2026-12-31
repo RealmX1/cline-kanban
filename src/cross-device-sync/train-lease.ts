@@ -303,6 +303,7 @@ async function deploymentGate(
 	commitOid: string,
 	requireProof: boolean,
 	completedRunId?: string,
+	coordination: "refresh" | "observed" = "refresh",
 ): Promise<string | null> {
 	const config = await readCrossDeviceSyncConfig(repoPath);
 	const git = await resolveRepositoryGitIdentity(repoPath);
@@ -324,9 +325,15 @@ async function deploymentGate(
 		if (inFlight.some((f) => !f.retired && f.target === commitOid && f.runId !== completedRunId))
 			return trainConflictReasons.localRunning;
 	}
-	if (!config.coordinationRemote) return requireProof ? trainConflictReasons.noRemote : null;
-	await fetchAllCoordinationRefs(repoPath);
+	if (!config.coordinationRemote)
+		return requireProof || coordination === "observed" ? trainConflictReasons.noRemote : null;
+	if (coordination === "refresh") await fetchAllCoordinationRefs(repoPath);
 	const entries = await trackedLedgers(repoPath, baseRef);
+	if (
+		coordination === "observed" &&
+		!entries.some((entry) => entry.results.some((r) => r.commitOid === commitOid && r.state === "passed"))
+	)
+		return trainConflictReasons.conflictsUnknown;
 	for (const entry of entries) {
 		if (
 			entry.current.commitOid === commitOid &&
@@ -387,6 +394,12 @@ async function deploymentGate(
 
 export async function trainConflictBlocker(repoPath: string, baseRef: string, commitOid: string) {
 	return deploymentGate(repoPath, baseRef, commitOid, false).catch(() => trainConflictReasons.conflictsUnknown);
+}
+/** 部署预检已拉取协调记录。恢复观察与预算锁内复查旧提交时只读，不发起新的同步。 */
+export async function observedTrainConflict(repoPath: string, baseRef: string, commitOid: string) {
+	return deploymentGate(repoPath, baseRef, commitOid, false, undefined, "observed").catch(
+		() => trainConflictReasons.conflictsUnknown,
+	);
 }
 export async function trainDeploymentBlocker(
 	repoPath: string,

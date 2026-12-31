@@ -1,6 +1,7 @@
 import * as RadixTooltip from "@radix-ui/react-tooltip";
 import { createContext, isValidElement, type ReactNode, useContext, useRef } from "react";
 import { cn } from "@/components/ui/cn";
+import { usePagePortal } from "@/hooks/use-page-activity";
 import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
 
 const HasTooltipProviderContext = createContext(false);
@@ -28,6 +29,7 @@ export function Tooltip({
 }): React.ReactElement {
 	const hasTooltipProvider = useContext(HasTooltipProviderContext);
 	const triggerRef = useRef<HTMLButtonElement>(null);
+	const portal = usePagePortal();
 	const forwardWheelRef = useTaskCardPortalWheelScrollForwarding<HTMLDivElement>(triggerRef);
 	if (!content) {
 		return <>{children}</>;
@@ -46,7 +48,7 @@ export function Tooltip({
 			<RadixTooltip.Trigger ref={triggerRef} asChild>
 				{trigger}
 			</RadixTooltip.Trigger>
-			<RadixTooltip.Portal>
+			<RadixTooltip.Portal container={portal}>
 				<RadixTooltip.Content
 					ref={forwardWheelRef}
 					side={side}

@@ -11,6 +11,7 @@ import {
 	type AcpTaskSessionService,
 	createAcpTaskSessionService,
 } from "../acp-client-session/acp-task-session-service";
+import { getCodexNativeChatAvailability } from "../agent-conversation/codex-native-chat-owner";
 import { createDeterministicHandoverUserIntentContextProvider } from "../agent-session-history/deterministic-handover-user-intent-context-provider";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
@@ -25,7 +26,11 @@ import { recoverHandlingRecords, refreshArchivedReceipt } from "../cockpit/handl
 import { prepareNativeReturn, queuedReplyOwner, taskQuestion, verifyQuestionOwner } from "../cockpit/questions";
 import { type CockpitProviders, type CockpitWriteGrant, registerSource } from "../cockpit/registry";
 import { collectItems, createCockpitService } from "../cockpit/service";
-import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
+import {
+	getRuntimeAgentCatalogEntry,
+	isStructuredConversationSession,
+	usesStructuredConversationService,
+} from "../core/agent-catalog";
 import { IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES } from "../core/agent-idle-context-compaction-policy";
 import type {
 	RuntimeAgentSessionCountsAffectedByRuntimeExit,
@@ -37,6 +42,7 @@ import type {
 	RuntimePlannedHandoverRestartResponse,
 	RuntimeRunUpdateResponse,
 	RuntimeStopTerminatingHostedAgentSessionsResponse,
+	RuntimeSystemLoadAndRuntimeStatusSnapshot,
 	RuntimeTaskSessionSummary,
 	RuntimeUpdateStatusResponse,
 } from "../core/api-contract";
@@ -54,6 +60,7 @@ import {
 	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
 import {
+	PEER_COCKPIT_BROWSER_HEADER,
 	PEER_HANDOVER_BROWSER_HEADER,
 	PEER_PUBLIC_MAIN_BROWSER_HEADER,
 } from "../core/peer-kanban-instance-ingress-procedure-classification";
@@ -90,14 +97,10 @@ import {
 	resolveMainTaskConversationSessionId,
 } from "../core/task-main-conversation-session-binding";
 import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/task-main-session-handover-contract";
-import {
-	findTaskMessageInjectionRecord,
-	getTaskMessageInjectionLedgerPath,
-	readTaskMessageInjectionLedger,
-} from "../core/task-message-injection-ledger";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import { refreshConfiguration } from "../cross-device-sync/configuration-delivery";
+import { maintainDeployedRepository } from "../cross-device-sync/dependency-maintenance";
 import { createKanbanCliDeployFollowTaskDispatcher } from "../cross-device-sync/deploy-follow-cli-dispatch";
 import { createCrossDevicePeriodicRefreshService } from "../cross-device-sync/periodic-refresh";
 import { createDailyWorkProgressStatisticsCollector } from "../daily-work-progress-statistics/daily-work-progress-statistics-collector";
@@ -111,10 +114,14 @@ import {
 } from "../deployment/post-deploy-verification-done-entry-gate";
 import { startPostDeployVerificationRecovery } from "../deployment/post-deploy-verification-recovery";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
+import { readDeploymentEvidence } from "../deployment/task-deployment-evidence";
+import { queryTaskDeployment } from "../deployment/task-deployment-query";
 import { startVerificationExecutionRecoveryLifecycle } from "../deployment/verification-execution-recovery";
 import { startEventLoopDelayMonitor } from "../diagnostics/event-loop-delay-monitor";
 import { startExternallyAppendedDiagnosticLogRotation } from "../diagnostics/externally-appended-diagnostic-log-rotation";
 import { startKanbanRuntimeProcessSelfResourceSampleMonitor } from "../diagnostics/kanban-runtime-process-self-resource-sample-monitor";
+import { createNetworkProcessSampler } from "../diagnostics/network-process-sampler";
+import { observeNetworkServer } from "../diagnostics/network-usage";
 import { readPosixProcessResourceTable } from "../diagnostics/posix-process-table-with-resource-columns-reader";
 import { startProcessFileDescriptorWatermarkMonitor } from "../diagnostics/process-file-descriptor-watermark-monitor";
 import { createTaskAgentConversationModelTokenUsageJournalMonitor } from "../diagnostics/task-agent-conversation-model-token-usage-journal-monitor";
@@ -127,6 +134,12 @@ import { createExplorationThreadGraphMaintenanceTrigger } from "../exploration-t
 import { loadExplorationThreadGraphProjection } from "../exploration-thread-graph/exploration-thread-graph-projection-loader";
 import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread-graph/exploration-thread-graph-session-refs";
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
+import {
+	BROWSER_FILE_EXCHANGE_DOWNLOAD_PATH,
+	BROWSER_FILE_EXCHANGE_UPLOAD_PATH,
+	handleBrowserFileExchangeDownloadHttpRequest,
+	handleBrowserFileExchangeUploadHttpRequest,
+} from "../file-exchange/browser-file-exchange-http-handler";
 import { FileExchangeService } from "../file-exchange/file-exchange-service";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
@@ -156,6 +169,7 @@ import { startOutboundMessageChecks } from "../peer-kanban-instance-access/outbo
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
+	listPairedPeerKanbanInstances,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import { onPeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access/peer-kanban-instance-access-token-rejection-observation";
@@ -163,6 +177,7 @@ import { getPeerKanbanInstanceConfigurationGeneration } from "../peer-kanban-ins
 import { createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout } from "../peer-kanban-instance-access/peer-kanban-instance-cross-project-worktree-git-metadata-fanout";
 import { createPeerKanbanInstanceDailyWorkProgressTokenUsageFanout } from "../peer-kanban-instance-access/peer-kanban-instance-daily-work-progress-token-usage-fanout";
 import {
+	getActivePeerKanbanInstanceIngressListener,
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
@@ -174,6 +189,7 @@ import { createPeerKanbanInstanceTaskEstimatedCostFanout } from "../peer-kanban-
 import { createPeerTaskClaimService } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import { createPeerTaskReleaseService } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { providerSync } from "../provider-sync/service";
 import {
 	checkRateLimit,
 	clearRateLimit,
@@ -224,13 +240,14 @@ import {
 	listWorkspaceIndexEntries,
 	loadPersistedWorkspaceSessionsById,
 	loadWorkspaceBoardById,
-	loadWorkspaceState,
 	persistHookReviewLifecycleApplicationInWorkspaceSnapshot,
 	probeHookReviewLifecycleWorkspaceSnapshotCommitReadiness,
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
 import { createAntigravityDeviceUsageReader } from "../subscription-quota/antigravity-device-account-usage";
+import { createDeviceUsagePaceReader } from "../subscription-quota/device-usage-pace";
+import { probeAntigravityQuotaReadOnly } from "../subscription-quota/probes/antigravity-quota-probe";
 import { resolveSubscriptionQuotaControlPlaneRootPath } from "../subscription-quota/quota-control-plane-storage";
 import { SubscriptionQuotaForecastService } from "../subscription-quota/subscription-quota-forecast-service";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
@@ -249,6 +266,7 @@ import { isTaskConversationSessionExecutionProhibitedError } from "../task-conve
 import { resolveWebTaskCreationSettings } from "../task-editor-creation/resolve-web-task-creation-settings";
 import { createTaskEditorCreationSubmissionService } from "../task-editor-creation/task-editor-creation-submission-service";
 import { recordTaskEditorCreationExplicitStop } from "../task-editor-creation/task-editor-creation-submission-store";
+import { proxyTaskFileDownload } from "../task-file-downloads/proxy-task-file-download";
 import { handleTaskFileDownloadHttpRequest } from "../task-file-downloads/task-file-download-http-handler";
 import { closeDefaultTaskIncidentEventArchive } from "../task-incident-event-archive/task-incident-event-archive";
 import { collectTaskIndexingMaterials } from "../task-indexing-support/collect-task-indexing-materials";
@@ -280,6 +298,7 @@ import { createConversationTreeApi } from "../trpc/conversation-tree-api";
 import { createDeploymentApi } from "../trpc/deployment-api";
 import { createExploratoryApi } from "../trpc/exploratory-api";
 import { createHooksApi } from "../trpc/hooks-api";
+import { isLocalChatRequest, targetsNativeChat } from "../trpc/native-chat-access";
 import { createProjectsApi } from "../trpc/projects-api";
 import { createRuntimeApi, type TaskSessionStopRequestScope } from "../trpc/runtime-api";
 import { createTaskCardActionApi } from "../trpc/task-card-action-api";
@@ -293,6 +312,7 @@ import {
 	readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
 } from "../trpc/work-unit-relation-read-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
+import { createBackupScheduler } from "../user-intent-backup/service";
 import { createCockpitBackfill } from "../user-intent-records/cockpit-backfill";
 import {
 	type ActiveRuntimeSessionShutdownResult,
@@ -307,15 +327,19 @@ import { getRuntimeAssetCacheControl, getWebUiDir, normalizeRequestPath, readAss
 import { plannedHandoverInterruptionDecision } from "./authorized-unretainable-session-handover";
 import { hasBrowserRequestOriginHeaders } from "./browser-request-origin-headers";
 import { createCrossProjectTaskWorktreeGitMetadataCache } from "./cross-project-task-worktree-git-metadata-cache";
+import { readDeviceActivity } from "./device-activity";
 import { createDuplicateProjectConsolidationService } from "./duplicate-project-consolidation";
 import { loadHostedSessionOrphanReclamationEligibleAtReaderForWorkspace } from "./hosted-agent-session-orphan-reclamation-deadline-at-runtime-detach";
 import { withCompressedHttpResponses } from "./http-response-compression";
 import { handleHttpRequest, handleSocketUpgrade } from "./middleware";
 import {
 	deliverOwnedCommandResultToActiveSession,
+	observeOwnedCommandResultSubmission,
 	readOwnedCommandResultReadinessTimeoutObservedAtEpochMs,
 	reconcileOwnedCommandResultPromptDelivery,
+	resumeOwnedCommandResultSession,
 } from "./owned-command-result-prompt-delivery";
+import { readOwnedCommandWorkspaceState } from "./owned-command-workspace-state";
 import {
 	createPeerKanbanInstanceIngressServerManager,
 	type PeerKanbanInstanceIngressServerManager,
@@ -637,6 +661,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const crossDevicePeriodicRefreshService = createCrossDevicePeriodicRefreshService({
 		listRepositories: () => listWorkspaceIndexEntries(),
 		readDeployedOid: readCurrentDeployedSourceCommitOfWorkspace,
+		checkDependencies: maintainDeployedRepository,
 		checkConfiguration: async (repo, workspaceId, groupIds) => {
 			const state = await refreshConfiguration(repo, workspaceId, groupIds);
 			return state
@@ -717,11 +742,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			for (const column of board.columns) {
 				const card = column.cards.find((entry) => entry.id === taskId);
 				if (card) {
+					const ownershipBlock = resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card);
 					return {
 						workspaceId,
 						taskId: card.id,
 						columnId: column.id,
 						createdAtEpochMs: card.createdAt,
+						peerOwnershipTransferBlockReason: ownershipBlock?.message ?? null,
 					};
 				}
 			}
@@ -855,6 +882,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	let trial: Trial | undefined;
 	let trialClose: Promise<void> | undefined;
 	const cockpitBackfill = createCockpitBackfill(deps.warn);
+	const backupScheduler = createBackupScheduler(deps.warn);
 	const managedQuestion = async (workspaceId: string, taskId: string) =>
 		(await authenticateChair?.isManaged(workspaceId, taskId)) ?? false;
 	// 只解析已登记的项目。未打开的项目先恢复本机摘要，真正唤醒仍由原队列负责。
@@ -984,6 +1012,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 	});
 	const dispatchedWorkMonitoringService = createDispatchedWorkMonitoringService({
+		observeDeployFollow: crossDevicePeriodicRefreshService.observeDeployFollow,
 		onItemsChanged: () => {
 			cockpit.invalidate();
 			trial?.wake();
@@ -1015,6 +1044,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		warn: deps.warn,
 	});
+	let resources: RuntimeSystemLoadAndRuntimeStatusSnapshot | null = null;
 	let stopSystemLoadAndRuntimeStatusSampler: (() => void) | undefined;
 	// 「停止生成响应后固定宽限期」回收调度器。放在这里是因为三种 transport 的服务持有者都在本作用域：
 	// listProjectRuntimeSessionSummaries 已经把三条 summary 流合并成一个查询面，正是陈旧定时器防护
@@ -1360,7 +1390,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			);
 		},
 		isSessionStillEligibleForScheduledReclamationSynchronously: (workspaceId, record) => {
-			if (record.sessionTransport === "acp_stdio_subprocess") {
+			if (usesStructuredConversationService(record.sessionTransport)) {
 				return (
 					acpTaskSessionServiceByWorkspaceId
 						.get(workspaceId)
@@ -1389,6 +1419,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						.getTerminalManagerForWorkspace(workspaceId)
 						?.applyAgentSessionReclamationOutcome(record.taskId, outcome);
 					return;
+				case "codex_app_server_subprocess":
 				case "acp_stdio_subprocess":
 					acpTaskSessionServiceByWorkspaceId
 						.get(workspaceId)
@@ -1398,6 +1429,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 	});
 	const queuedTaskPromptDeliveryDispatcher = createQueuedTaskPromptDeliveryDispatcher({
+		// 没有浏览器打开的项目也要完成会话水合，才能区分接回中和确已结束。只使用已登记的归属。
+		ensureResumedDeliveryWorkspace: async (workspaceId) => {
+			if (deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId)) return;
+			const path =
+				deps.workspaceRegistry.getWorkspacePathById(workspaceId) ??
+				(await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId))?.repoPath;
+			if (!path) throw new Error("程序消息所属项目暂不可读。");
+			await deps.ensureTerminalManagerForWorkspace(workspaceId, path);
+		},
 		checkQuestionReply: async (workspaceId, sessionId, taskId, key, final) => {
 			const owner = queuedReplyOwner(workspaceId, sessionId, taskId, key);
 			return !!owner && !!(await resolveReplyTarget(owner, final));
@@ -1438,6 +1478,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			onProgrammaticTerminalDeliverySettled,
 			injectionLedgerTaskId,
 			validateBeforeTerminalWrite,
+			humanQueuedAt,
 		) =>
 			await sendTaskChatMessageAcrossSessionTransports(
 				{
@@ -1449,6 +1490,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					programmaticTerminalDeliveryReceiptPersistenceOwner: "queued_task_prompt_delivery_store",
 					programmaticInjectionLedgerTaskId: injectionLedgerTaskId,
 					validateBeforeTerminalWrite,
+					humanQueuedAt,
 				},
 				scope,
 				request,
@@ -1469,11 +1511,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		onProjectedQueueChanged: deps.runtimeStateHub.broadcastQueuedTaskPromptDeliveriesUpdated,
 		warn: deps.warn,
-		// 托管门 + 持续盖章屏障：只发本实例托管的条目；托管者判死的条目先盖章等人确认（见 dispatcher 头注）。
+		// 只发本实例托管的条目。接管程序化等待时逐个核验旧托管者的心跳。
 		runtimeProcessInstanceCustody: {
 			thisRuntimeProcessInstanceId: runtimeProcessInstanceHeartbeat.runtimeProcessInstanceId,
 			runtimeProcessStartedAtEpochMs: runtimeProcessInstanceHeartbeat.startedAtEpochMs,
 			readLiveRuntimeProcessInstanceIds: async () => await readLiveRuntimeProcessInstanceIds(),
+			readCustodianLiveness: readRuntimeProcessInstanceLiveness,
 		},
 	});
 	const unregisterQueuedTaskPromptDeliveryDispatchObserver =
@@ -1488,6 +1531,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// （门控 0 据此等人看见再发）。必须在心跳写下之后——盖章按「托管实例此刻不在心跳里」判，同刻启动的
 	// 另一个实例得先看得见我。不 await：纠偏动作，不是服务可用性的前置条件。
 	void scheduleQueuedTaskPromptDeliverySweepsAfterRuntimeRestart({
+		readCustodianLiveness: readRuntimeProcessInstanceLiveness,
 		runtimeProcessStartedAtEpochMs: runtimeProcessInstanceHeartbeat.startedAtEpochMs,
 		sweepingRuntimeProcessInstanceId: runtimeProcessInstanceHeartbeat.runtimeProcessInstanceId,
 		onWorkspaceQueueRewritten: (workspaceId, snapshot) => {
@@ -1520,7 +1564,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			listAcpSessionSources: listAcpTaskResourceUsageAttributionSessionSources,
 		});
 	// harness 根进程、MCP、agent 命令、残留孤儿、用户 shell / dev server 的内存与 CPU，按 task 归因后写 journal。
+	const networkSampler = createNetworkProcessSampler({
+		ui: getKanbanRuntimePort,
+		ingress: () => getActivePeerKanbanInstanceIngressListener()?.port,
+		peers: listPairedPeerKanbanInstances,
+	});
 	const taskAttributedProcessTreeResourceSampler = createTaskAttributedProcessTreeResourceSampler({
+		onNetworkOwners: networkSampler.observe,
 		enumerateAttributionRoots: enumerateCurrentTaskResourceUsageAttributionRoots,
 		// 卡片上的实时内存 / CPU 药丸：独立推流消息，不进 session summary。
 		onLiveTaskResourceUsageSnapshotsUpdated: (snapshots) => {
@@ -1555,6 +1605,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		samplingInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 	});
 	const subscriptionQuotaForecastService = new SubscriptionQuotaForecastService({
+		probes: {
+			probeAntigravity: (options) =>
+				probeAntigravityQuotaReadOnly({ ...options, onDeviceObservation: readAntigravityUsage.observe }),
+		},
 		localInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 		localInstanceDisplayName: persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
 		disableAutomaticBackgroundPolling:
@@ -1590,6 +1644,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			),
 			...(await readAntigravityUsage(input?.sampleOnDemand === true)),
 		].slice(0, MAX_LOCAL_DEVICE_USAGE_ROWS);
+	const readUsageOverview = createDeviceUsagePaceReader((sampleOnDemand) =>
+		getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand }), sampleOnDemand),
+	);
 
 	// Claude Code / Codex 的模型 token 用量：每 5 分钟增量读 transcript / rollout，写累计快照进 journal。
 	// Codex rollout 里的 rate_limits 通过内存回调直通独立的订阅配额控制面，不再写入通用诊断日志。
@@ -2351,12 +2408,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			columnAutoflow.reconsider(workspaceId, taskId);
 			void deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
 		},
-		readOwner: async (workspaceId, taskId, execution) => {
+		readOwner: async (workspaceId, taskId, execution, observationOnly) => {
 			const workspacePath =
 				deps.workspaceRegistry.getWorkspacePathById(workspaceId) ??
 				(await listWorkspaceIndexEntries()).find((entry) => entry.workspaceId === workspaceId)?.repoPath;
 			if (!workspacePath) return null;
-			const state = await loadWorkspaceState(workspacePath);
+			const state = await readOwnedCommandWorkspaceState(workspaceId, workspacePath, observationOnly);
 			const card = state.board.columns.flatMap((column) => column.cards).find((item) => item.id === taskId);
 			if (
 				!card ||
@@ -2383,7 +2440,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				nativeSessionId,
 				worktreePath,
 				summary: summary ?? null,
-				isNativeInputSubmissionBusy: isRuntimeAgentSessionSummaryDrivenByAcpProtocol(summary)
+				isNativeInputSubmissionBusy: isStructuredConversationSession(summary)
 					? (
 							await getScopedAcpTaskSessionService({ workspaceId, workspacePath })
 						).getTaskSessionInputSubmissionReadiness(conversationSessionId).isBusy
@@ -2403,7 +2460,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			};
 			const acp = await getScopedAcpTaskSessionService(scope);
 			const conversationSessionId = record.originatingConversationSessionId;
-			const service = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(acp.getSummary(conversationSessionId))
+			const service = isStructuredConversationSession(acp.getSummary(conversationSessionId))
 				? acp
 				: await getScopedTerminalManager(scope);
 			const summary = service.getSummary(conversationSessionId);
@@ -2427,7 +2484,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					deps.workspaceRegistry.getWorkspacePathById(record.workspaceId) ?? record.worktreeIdentity.realPath,
 			};
 			const acp = await getScopedAcpTaskSessionService(scope);
-			if (isRuntimeAgentSessionSummaryDrivenByAcpProtocol(acp.getSummary(record.originatingConversationSessionId)))
+			if (isStructuredConversationSession(acp.getSummary(record.originatingConversationSessionId)))
 				acp.unparkTaskSession(record.originatingConversationSessionId, record.executionId);
 			else
 				(await getScopedTerminalManager(scope)).unparkTaskSession(
@@ -2444,33 +2501,17 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			let summary = findRuntimeSessionSummary(record.workspaceId, record.originatingConversationSessionId);
 			if (!summary || resolveSessionFacets(summary).liveness !== "live") {
 				await validateBeforeTerminalWrite();
-				const board = await loadWorkspaceBoardById(record.workspaceId);
-				const card = board.columns.flatMap((column) => column.cards).find((item) => item.id === record.taskId);
-				if (!card) throw new Error("原任务已不存在");
-				const originatingSessionLaunchSettings =
-					summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings;
-				const restored = await runtimeApi.startTaskSession(
+				summary ??=
+					(await readOwnedCommandWorkspaceState(record.workspaceId, workspacePath)).sessions[
+						record.originatingConversationSessionId
+					] ?? null;
+				summary = await resumeOwnedCommandResultSession(
+					runtimeApi,
 					scope,
-					{
-						taskId: record.originatingConversationSessionId,
-						workspaceTaskId: record.taskId,
-						prompt: "",
-						baseRef: card.baseRef ?? "main",
-						codexReasoningEffortOverride: originatingSessionLaunchSettings
-							? originatingSessionLaunchSettings.codexReasoningEffortOverride
-							: card.codexReasoningEffortOverride,
-						priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
-					},
-					undefined,
-					undefined,
-					{ kind: "existing_session_resume", reason: "task_owned_command_result_delivery_wake" },
+					record,
+					summary,
+					validateBeforeTerminalWrite,
 				);
-				summary = restored.summary;
-				if (
-					!restored.ok ||
-					summary?.agentNativeConversationSessionIdentity?.nativeSessionId !== record.originatingNativeSessionId
-				)
-					throw new Error("原主会话尚未通过持久恢复入口恢复到同一原生身份");
 			}
 			return deliverOwnedCommandResultToActiveSession({
 				record,
@@ -2515,20 +2556,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				deps.workspaceRegistry.getWorkspacePathById(record.workspaceId) ??
 				(await listWorkspaceIndexEntries()).find((entry) => entry.workspaceId === record.workspaceId)?.repoPath;
 			const acpInputSubmissionReadiness =
-				workspacePath && isRuntimeAgentSessionSummaryDrivenByAcpProtocol(summary)
+				workspacePath && isStructuredConversationSession(summary)
 					? (
 							await getScopedAcpTaskSessionService({ workspaceId: record.workspaceId, workspacePath })
 						).getTaskSessionInputSubmissionReadiness(record.originatingConversationSessionId)
 					: null;
 			let submissionEvidence: unknown = null;
 			if (purpose === "reconcile_submission" && record.resultDelivery) {
-				const managed = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(record.workspaceId)).entriesByTaskId[
-					record.originatingConversationSessionId
-				]?.find((entry) => entry.queueEntryId === record.resultDelivery?.resultId);
-				const ledgerPath = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(record.workspaceId));
-				const entry = findTaskMessageInjectionRecord(
-					await readTaskMessageInjectionLedger(ledgerPath),
-					record.taskId,
+				const { managed, entry } = await observeOwnedCommandResultSubmission(
+					record,
 					record.resultDelivery.resultId,
 				);
 				submissionEvidence = {
@@ -2848,6 +2884,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				scope,
 				{
 					...record.acceptedStartRequest,
+					confirmInitialPromptRecovery: undefined,
+					discardPriorAgentConversationAndStartFresh: undefined,
 					overrideUnmetBacklogTaskStartConditions: record.previousWorkspaceIds.length
 						? undefined
 						: record.acceptedStartRequest.overrideUnmetBacklogTaskStartConditions,
@@ -3088,6 +3126,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		const chair = marked ? authenticateChair?.authenticate(req.headers[chairHeader]) : undefined;
 		return {
 			chair,
+			isLoopbackRequest: isLocalChatRequest(req),
+			getCodexNativeChatAvailability,
+			targetsNativeChat: (workspaceId, target) =>
+				targetsNativeChat(workspaceId, target, (id) =>
+					acpTaskSessionServiceByWorkspaceId.get(workspaceId)?.getSummary(id),
+				),
 			isManagedTask: authenticateChair
 				? async (workspace, id) =>
 						authenticateChair?.isManaged(workspace, await taskForTrial(workspace, id)) ?? true
@@ -3141,14 +3185,24 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						.digest("hex")
 				: undefined,
 			dispatchedWorkMonitoringApi: dispatchedWorkMonitoringService.api,
+			readDeviceActivity: (query) => readDeviceActivity(query, resources),
 			deviceUsageApi: {
-				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
+				getOverview: readUsageOverview,
 				readLocal: readDeviceUsage,
 				checkClaudeActivity: claudeAccountUsageMonitorService.checkLocalActivity,
 			},
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
 			searchWorkspaceEvidence,
+			readDeploymentEvidence,
+			queryTaskDeployment: (input, signal) =>
+				queryTaskDeployment(
+					input,
+					async () =>
+						(await deps.workspaceRegistry.buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability(null))
+							.projects,
+					signal,
+				),
 			searchTaskEvidence: async (input, signal) =>
 				searchTaskEvidence(
 					input,
@@ -3161,6 +3215,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			peerKanbanInstanceAccessorPrincipal,
 			emptyHttpPost:
 				req.method === "POST" && req.headers["content-length"] === "0" && !req.headers["transfer-encoding"],
+			peerCockpitBrowserSession:
+				peerKanbanInstanceAccessorPrincipal && typeof req.headers[PEER_COCKPIT_BROWSER_HEADER] === "string"
+					? req.headers[PEER_COCKPIT_BROWSER_HEADER]
+					: undefined,
 			peerVerifiedPublicMainBrowser:
 				peerKanbanInstanceAccessorPrincipal?.permissionLevel === "act_as_user" &&
 				req.headers[PEER_PUBLIC_MAIN_BROWSER_HEADER] === "1",
@@ -3264,6 +3322,25 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					deps.agentSessionPtyHostHookSpool?.drainPendingHookSpoolEntriesBeforeDirectHookIngest,
 			}),
 			deploymentApi: createDeploymentApi({
+				taskAccess: persistentLocalInstanceIdentity
+					? {
+							localInstanceId: persistentLocalInstanceIdentity.persistentKanbanInstanceId,
+							readDirectory: async (instanceId, workspaceId) => {
+								if (instanceId !== persistentLocalInstanceIdentity.persistentKanbanInstanceId)
+									return deps.runtimeStateHub.readDeploymentPeerTasks?.(instanceId, workspaceId) ?? null;
+								const board = await loadWorkspaceBoardById(workspaceId, { requireCompleteRead: true });
+								return {
+									device: persistentLocalInstanceIdentity.displayName,
+									stillAuthorized: () => true,
+									titles: new Map(
+										board.columns.flatMap((column) =>
+											column.cards.map((card) => [card.id, card.title] as const),
+										),
+									),
+								};
+							},
+						}
+					: undefined,
 				loadBoardTasksForWorkspace: (scope) => readVerificationBoard(scope.workspaceId),
 				// 确认框 agent response 按 agent 类型分源（plan Grilling #5）。
 				loadTaskAgentResponsePreview: async (scope, taskId) => {
@@ -3271,7 +3348,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					const card = board.columns.flatMap((column) => column.cards).find((entry) => entry.id === taskId);
 					const conversationSessionId = card ? resolveMainTaskConversationSessionId(card) : taskId;
 					const acpTaskSessionService = await getScopedAcpTaskSessionService(scope);
-					const isAcpTask = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(
+					const isAcpTask = isStructuredConversationSession(
 						acpTaskSessionService.getSummary(conversationSessionId),
 					);
 					if (isAcpTask) {
@@ -3652,6 +3729,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				}
 			}
 			if (pathname === "/api/task-file-download") {
+				const id = readWorkspaceIdFromRequest(req, requestUrl);
+				if (id && looksLikePeerKanbanInstanceQualifiedWorkspaceId(id)) {
+					await proxyTaskFileDownload(req, res, requestUrl, id);
+					return;
+				}
 				const { workspaceScope } = await resolveWorkspaceScopeFromRequest(req, requestUrl);
 				if (!workspaceScope) {
 					res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
@@ -3661,6 +3743,32 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				await handleTaskFileDownloadHttpRequest(req, res, (input) =>
 					runtimeApi.openTaskFileDownload(workspaceScope, input),
 				);
+				return;
+			}
+			if (pathname === BROWSER_FILE_EXCHANGE_UPLOAD_PATH) {
+				await handleBrowserFileExchangeUploadHttpRequest(req, res, requestUrl, {
+					fileExchangeApi,
+					resolveLocalWorkspaceScopeById: async (workspaceId) => {
+						const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
+						return workspace ? { workspaceId, workspacePath: workspace.repoPath } : null;
+					},
+					verifyWebUiPageLoadRequestOriginNonce: (request) =>
+						verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
+							request.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
+						),
+					warn: deps.warn,
+				});
+				return;
+			}
+			if (pathname === BROWSER_FILE_EXCHANGE_DOWNLOAD_PATH) {
+				await handleBrowserFileExchangeDownloadHttpRequest(req, res, requestUrl, {
+					fileExchangeApi,
+					resolveLocalWorkspaceScopeById: async (workspaceId) => {
+						const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
+						return workspace ? { workspaceId, workspacePath: workspace.repoPath } : null;
+					},
+					warn: deps.warn,
+				});
 				return;
 			}
 			if (pathname.startsWith("/api/trpc")) {
@@ -3828,6 +3936,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const server = tlsConfig
 		? createHttpsServer({ key: tlsConfig.key, cert: tlsConfig.cert }, requestHandler)
 		: createServer(requestHandler);
+	observeNetworkServer(server, Boolean(tlsConfig), false, runtimeAppRouter._def.procedures);
 	server.on("upgrade", (request, socket, head) => {
 		if (handleSocketUpgrade(request, socket).end) {
 			return;
@@ -4005,6 +4114,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			crossDevicePeriodicRefreshService.close(),
 			dispatchedWorkMonitoringService.stop(),
 			cockpitBackfill.stop(),
+			backupScheduler.stop(),
+			providerSync.stop(),
 			deps.chiefConversation?.close(),
 			trialClose ?? trial?.close(),
 			recoveredCockpitAnswers,
@@ -4028,6 +4139,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		await beginRuntimeOwnedBackgroundServicesShutdown();
 		// 先于会话拆除停止：把此刻仍存活进程的生命周期冲刷成 episode，而不是记成「进程退出」。
 		taskAttributedProcessTreeResourceSampler.stop();
+		networkSampler.stop();
 		stopSystemLoadAndRuntimeStatusSampler?.();
 		await subscriptionQuotaForecastService.stop();
 		taskAgentConversationModelTokenUsageJournalMonitor.stop();
@@ -4124,9 +4236,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			if (deps.chair || !deps.readPrivateTrial) throw error;
 			// 可选试用的私有状态不得阻断普通看板。保留已接通的所属端写保护，绝不复活旧任。
 			trial?.unavailable();
-			deps.warn("助理试用状态暂不可用，已停止试用写入。普通看板继续运行。");
+			deps.warn("全局 Agent 试用状态暂不可用，已停止试用写入。普通看板继续运行。");
 		}
 		await new Promise<void>((resolveListen, rejectListen) => {
+			networkSampler.start();
 			server.once("error", rejectListen);
 			server.listen(getKanbanRuntimePort(), getKanbanRuntimeHost(), () => {
 				server.off("error", rejectListen);
@@ -4177,6 +4290,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
 		: getKanbanRuntimeOrigin();
 
+	backupScheduler.start();
+	providerSync.start();
 	recoveredCockpitAnswers = recoverHandlingRecords()
 		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
 		.finally(cockpitBackfill.request);
@@ -4215,7 +4330,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					...acpTaskSessionServiceByWorkspaceId.keys(),
 				]),
 			).flatMap((workspaceId) => listProjectRuntimeSessionSummaries(workspaceId)),
-		onSnapshot: deps.runtimeStateHub.broadcastSystemLoadAndRuntimeStatusUpdated,
+		onSnapshot: (snapshot) => {
+			resources = snapshot;
+			deps.runtimeStateHub.broadcastSystemLoadAndRuntimeStatusUpdated(snapshot);
+		},
 	});
 	taskAgentConversationModelTokenUsageJournalMonitor.start();
 	subscriptionQuotaForecastService.start();

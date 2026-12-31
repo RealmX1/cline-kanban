@@ -24,9 +24,14 @@ import {
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import type { RuntimeTaskChatMessage, RuntimeTaskConversationHistoryBodyLocator } from "@/runtime/types";
+import { useAnswerPlayback } from "@/voice/playback";
 
 export interface AgentConversationTimelineProps extends DeferredBodyInteractionProps {
 	messages: readonly RuntimeTaskChatMessage[];
+	voiceSession?: string;
+	autoReadBlocked?: boolean;
+	answerStreaming?: boolean;
+	manualSpeechOnly?: boolean;
 	visibility?: AgentConversationTimelineVisibility;
 	searchQuery?: string;
 	keepSubstantiveMidTurnInLevel0?: boolean;
@@ -37,10 +42,12 @@ export interface AgentConversationTimelineProps extends DeferredBodyInteractionP
 	onExpandedItemIdsChange?: (next: ReadonlySet<string>) => void;
 	reasoningLabel?: string;
 	taskId?: string | null;
+	userDecisionDisabledReason?: string;
 	onResolveUserDecision?: (
 		taskId: string,
 		decisionId: string,
 		optionId: string | null,
+		answers?: Record<string, string[]>,
 	) => Promise<{ ok: boolean; message?: string }>;
 	resolveConversationAnchor?: ResolveConversationAnchor | null;
 	onConversationAnchorClick?: (anchorId: string) => void;
@@ -90,6 +97,10 @@ function getGroupTurnNumber(
 }
 
 export function AgentConversationTimeline({
+	voiceSession,
+	autoReadBlocked = false,
+	answerStreaming = false,
+	manualSpeechOnly = false,
 	messages,
 	visibility = "all_records",
 	searchQuery = "",
@@ -101,6 +112,7 @@ export function AgentConversationTimeline({
 	onExpandedItemIdsChange,
 	reasoningLabel = "Reasoning",
 	taskId,
+	userDecisionDisabledReason,
 	onResolveUserDecision,
 	resolveConversationAnchor,
 	onConversationAnchorClick,
@@ -165,6 +177,14 @@ export function AgentConversationTimeline({
 		[keepSubstantiveMidTurnInLevel0, messages, precomputedTimeline, searchQuery, visibility],
 	);
 	const timeline = precomputedTimeline ?? computedTimeline!;
+	const playback = useAnswerPlayback(
+		voiceSession ?? taskId,
+		messages,
+		autoReadBlocked,
+		answerStreaming,
+		isOfflineCacheMode || manualSpeechOnly,
+		!!searchQuery.trim(),
+	);
 
 	const normalizedSearch = searchQuery.trim();
 	const previousNormalizedSearchRef = useRef(normalizedSearch);
@@ -408,6 +428,7 @@ export function AgentConversationTimeline({
 							<AgentConversationChatMessageItem
 								message={node.message}
 								taskId={taskId}
+								userDecisionDisabledReason={userDecisionDisabledReason}
 								onResolveUserDecision={onResolveUserDecision}
 								resolveConversationAnchor={resolveConversationAnchor}
 								onConversationAnchorClick={onConversationAnchorClick}
@@ -416,6 +437,7 @@ export function AgentConversationTimeline({
 								bodyErrorByMessageId={bodyErrorByMessageId}
 								isOfflineCacheMode={isOfflineCacheMode}
 							/>
+							{playback(node.message)}
 							{renderPrimaryMessageOverlay?.(node.message, turnNumber) ?? null}
 						</div>
 					);

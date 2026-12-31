@@ -13,12 +13,15 @@ import { type BrowserContext, chromium } from "../../web-ui/node_modules/playwri
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { nodeScriptHeader } from "../utilities/node-script-header";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
+import { fixedArrivals } from "./fixtures/fixed-arrivals";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline,
 	waitForRuntimeServerStartupBannerOrSigkillChild,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
 
+const rate = Number(process.env.KANBAN_HIGH_LOAD_ARRIVALS_PER_SECOND ?? 0);
+const calibrateWindows = process.env.KANBAN_HIGH_LOAD_COMPARE_PERFORMANCE_WINDOWS === "1";
 const baselineCliPath = process.env.KANBAN_HIGH_LOAD_BASELINE_CLI_PATH;
 const candidateCliPath = process.env.KANBAN_HIGH_LOAD_RELIABILITY_PACKAGED_CLI_PATH;
 const evidenceDirectory = process.env.KANBAN_HIGH_LOAD_PROFILE_EVIDENCE_DIRECTORY;
@@ -41,6 +44,8 @@ describe.skipIf(!baselineCliPath || !candidateCliPath || !evidenceDirectory)(
 	() => {
 		it("固定 1/10/30 项目、0/1/4 浏览器与四种工作负载，不调用外部模型", async (testContext) => {
 			assert(baselineCliPath && candidateCliPath && evidenceDirectory);
+			assert(Number.isInteger(rate) && rate >= 0 && rate <= 100);
+			if (calibrateWindows) assert.equal(candidateCliPath, baselineCliPath);
 			assert(Number.isInteger(pairCount) && pairCount >= 1 && pairCount <= 5);
 			await mkdir(evidenceDirectory, { recursive: true });
 			const fixture = createIsolatedGitTestWorkspaceFixture();
@@ -182,7 +187,7 @@ if(args.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');el
 						const address = reservation.address();
 						assert(address && typeof address !== "string");
 						await new Promise<void>((resolve) => reservation.close(() => resolve()));
-						const environment: NodeJS.ProcessEnv = {};
+						const environment: NodeJS.ProcessEnv = { NODE_OPTIONS: fixtureEnvironment.NODE_OPTIONS };
 						for (const [name, value] of Object.entries(fixtureEnvironment))
 							if (/^(GIT_|LANG$|LC_|TMPDIR$|TMP$|TEMP$|XDG_CONFIG_HOME$)/u.test(name)) environment[name] = value;
 						Object.assign(environment, {
@@ -203,6 +208,7 @@ if(args.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');el
 						const transcriptPath = environment.KANBAN_LOAD_TRANSCRIPT_PATH;
 						const outputMarkerPath = environment.KANBAN_LOAD_OUTPUT_MARKER_PATH;
 						assert(launchRecordPath && transcriptPath && outputMarkerPath);
+						if (calibrateWindows) environment.KANBAN_PERFORMANCE_WINDOWS = variant === "baseline" ? "0" : "1";
 						const cli = variant === "baseline" ? baselineCliPath : candidateCliPath;
 						const runtime = children.register(
 							spawn(
@@ -394,8 +400,8 @@ if(args.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');el
 										await metrics("begin", { instrumentationEnabled: true, profileEnabled });
 										const latencies: number[] = [];
 										const startedAt = performance.now();
-										let iteration = 0;
-										while (performance.now() - startedAt < 1_500) {
+										let mutation = Promise.resolve();
+										const mutate = async (iteration: number) => {
 											if (workload === "git_changes")
 												await writeFile(
 													join(first.repositoryPath, "source-0.ts"),
@@ -407,6 +413,12 @@ if(args.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');el
 													`${JSON.stringify({ type: "assistant", uuid: randomUUID(), sessionId: launch.id, timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: `历史增量 ${iteration}` }] } })}\n`,
 													{ flag: "a" },
 												);
+										};
+										const runBatch = async (iteration: number) => {
+											if (workload === "git_changes" || workload === "history_increment") {
+												mutation = mutation.then(() => mutate(iteration));
+												await mutation;
+											}
 											const before = performance.now();
 											await Promise.all([
 												client.projects.list.query(),
@@ -423,7 +435,11 @@ if(args.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');el
 												}),
 											]);
 											latencies.push(performance.now() - before);
-											iteration += 1;
+										};
+										const arrivals = rate ? await fixedArrivals(rate, 1500, runBatch) : null;
+										if (!arrivals) {
+											let iteration = 0;
+											while (performance.now() - startedAt < 1500) await runBatch(iteration++);
 										}
 										const elapsedMs = performance.now() - startedAt;
 										const measured = await metrics("finish", { profilePath });
@@ -436,6 +452,8 @@ if(args.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');el
 											workload,
 											profileEnabled,
 											elapsedMs,
+											arrivals,
+											calibrateWindows,
 											sampleCount: latencies.length,
 											batchP95Ms: latencies[Math.ceil(latencies.length * 0.95) - 1],
 											batchP99Ms: latencies[Math.ceil(latencies.length * 0.99) - 1],

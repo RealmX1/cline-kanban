@@ -2,7 +2,6 @@ import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
 	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
-	isCrossProjectTaskSwitcherEntryInterruptedMidWork,
 	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
 	isCrossProjectTaskSwitcherEntryRunning,
 	resolveRunningTaskEntryQuietState,
@@ -13,20 +12,7 @@ import {
 } from "@runtime-session-activity";
 import { resolveTaskPinboardPinRevisitState } from "@runtime-task-pinboard-pinning";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
-import {
-	AlertOctagon,
-	BellRing,
-	Cpu,
-	Hourglass,
-	ListOrdered,
-	Moon,
-	Pencil,
-	Pin,
-	PinOff,
-	Target,
-	Users,
-	Wrench,
-} from "lucide-react";
+import { BellRing, Cpu, Hourglass, ListOrdered, Moon, Pencil, Pin, PinOff, Target, Users, Wrench } from "lucide-react";
 import { type ReactElement, type ReactNode, type RefObject, useCallback, useLayoutEffect, useRef } from "react";
 import {
 	BacklogTaskCardBatchStartSelectionCheckbox,
@@ -39,6 +25,7 @@ import { CROSS_PROJECT_TASK_SWITCHER_FULL_TASK_CARD_FRAME_GEOMETRY_CLASS_NAME } 
 import { CrossProjectTaskSwitcherAgentStartupProgressStatusNotice } from "@/components/detail-panels/cross-project-task-switcher-agent-startup-progress-status-notice";
 import { CrossProjectTaskSwitcherRowAgentAndTitle } from "@/components/detail-panels/cross-project-task-switcher-row-agent-and-title";
 import { CrossProjectTaskSwitcherRowSummaryMetadata } from "@/components/detail-panels/cross-project-task-switcher-row-summary-metadata";
+import { TaskInterruptionNotice } from "@/components/detail-panels/task-interruption-notice";
 import {
 	TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE,
 	useIsTaskOwnedByAnotherKanbanInstance,
@@ -251,8 +238,6 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 		isEntryRunning && runningQuietState?.waitingOnLegalBackgroundWork
 			? describeActiveLegalBackgroundWorkNotice(entry)
 			: null;
-	const isEntryInterruptedMidWork =
-		!isShownAsMovedOutToPeerInstance && isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry);
 	const rowContainerAttributes = {
 		"data-cross-project-task-switcher-section": isOutsideSectionsFocusedTaskCopy ? undefined : sectionId,
 		"data-cross-project-task-switcher-workspace-id": workspaceId,
@@ -462,27 +447,8 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									<span>{formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs, 1)}</span>
 								</span>
 							) : null}
-							{isEntryInterruptedMidWork ? (
-								<span
-									role="img"
-									className="pointer-events-auto inline-flex shrink-0 items-center gap-0.5 text-status-red"
-									data-task-card-interrupted-notice=""
-									aria-label={
-										entry.userTurnKind === "error" || entry.liveness === "failed"
-											? "执行出错中断"
-											: "工作中途被打断"
-									}
-									title={
-										entry.userTurnKind === "error" || entry.liveness === "failed"
-											? "执行出错中断：任务在代理工作到一半时出错中断，尚未交付审查；打开任务可恢复继续执行"
-											: "工作中途被打断：任务在代理工作到一半时被打断，尚未交付审查；打开任务可恢复继续执行"
-									}
-								>
-									<AlertOctagon size={10} className="shrink-0" aria-hidden="true" />
-									<span>
-										{entry.userTurnKind === "error" || entry.liveness === "failed" ? "出错" : "中断"}
-									</span>
-								</span>
+							{!isShownAsMovedOutToPeerInstance ? (
+								<TaskInterruptionNotice entryInProject={entryInProject} />
 							) : null}
 							{isCrossProjectTaskSwitcherEntryRunning(entry, nowMs) &&
 								entry.codexNativeTurnVerificationPending && (

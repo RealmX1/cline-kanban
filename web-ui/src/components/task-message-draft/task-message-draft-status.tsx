@@ -8,10 +8,13 @@ import { type TaskMessageDraftController, useTaskMessageDeliveryProgress } from 
 import type { TaskMessageCancelOutcome } from "@/runtime/task-message-delivery-transport";
 import { isTaskMessageAwaitingUserDecision, joinReturnedTaskMessageText } from "@/state/task-message-draft-session";
 
-function describeOutgoingPhase(message: TaskMessageDraftOutgoingMessage): string {
+function describeOutgoingPhase(message: TaskMessageDraftOutgoingMessage, hasProgressDetail: boolean): string {
 	if (message.phase === "outcome_unknown") return "不确定是否送达";
 	if (message.phase === "not_delivered") return "没有送达";
-	if (message.strategy === "after_agent_turn" && message.phase === "accepted") return "已排队，本轮结束后发";
+	if (message.strategy === "after_agent_turn" && message.phase === "accepted") {
+		// 有进度详情时由它说明在等什么，这里不再另给一个可能不同的时机。
+		return hasProgressDetail ? "已排队" : "已排队，本轮结束后发";
+	}
 	return message.phase === "accepted" ? "等待送达确认" : "正在发送";
 }
 
@@ -57,7 +60,7 @@ function TaskMessageOutgoingRow({
 				<Spinner size={12} className="shrink-0" />
 			)}
 			<span className={cn("shrink-0", needsUserDecision && "text-status-orange")}>
-				{describeOutgoingPhase(message)}
+				{describeOutgoingPhase(message, Boolean(progress))}
 			</span>
 			<span className="min-w-0 flex-1 basis-32 truncate text-text-primary" title={message.text}>
 				{message.text}

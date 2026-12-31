@@ -28,6 +28,10 @@ Plan 开关用于新会话起步。按 ID 续接后可在终端用 `Shift+Tab` �
 - **npm 10+**
 - **git**
 
+### 工作树的软链与构建隔离
+
+构建或安装前先查软链的 realpath。验证构建前，隔离根目录的 `dist` 和 `web-ui/dist`，设置 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 指向独立输出目录。安装前逐层检查 `node_modules`、包级目录（含 `@scope`）、`.bin` 及其入口，先移除指向工作树外的软链。即使顶层目录独立，`npm install` 仍可能沿内层软链改写主仓依赖，`npm ci` 可能清空主仓依赖。
+
 ### 安装依赖
 
 本仓库是**一个 git 仓库里的三个互相独立的 npm 项目**，各有自己的 `package.json` 与 lockfile，必须分别安装：
@@ -56,6 +60,12 @@ npm --prefix packages/desktop install
 若发现跨依赖目录的软链或无法解析的链接，先确认归属，只移开本工作树里的链接或含链接的依赖目录，再独立安装。不要清空链接目标。Git 关联工作树的根安装会跳过 Husky 初始化。桌面项目的 `postinstall` 检查只保护后续原生依赖重建和补丁写入，无法保护此前的 npm 安装。
 
 CI 走的是 `npm ci` 对三处分别安装，见 `.github/workflows/test.yml`。**在 `packages/` 下新增 workspace 时必须同步给该 workflow 补 install/test 步骤**，否则新 workspace 会悄悄掉出 CI 覆盖。
+
+### 主仓快进后的依赖补装
+
+快进只更新代码。[自动跟进的已部署主仓](docs/cross-device-git-sync.md#主仓依赖核对)每轮检查根与 `web-ui`，空闲时增量补装普通依赖，风险或失败在工作监控提醒。未覆盖的项目（含 `packages/desktop`）仍由合入方随即处理。先核对授权、占用与软链，使用 `node scripts/use-dependencies.mjs write npm install`，子项目在 npm 后加 `--prefix <目录>`。禁用 `npm ci`，装后核对锁文件未变。没有主仓安装授权时在任务目录隔离安装并汇报。
+
+同版本号的 Git 依赖换了提交 SHA 时，增量安装可能只更新隐藏锁文件，包内容仍旧，测试列车的依赖预检也识别不了。先确认安装授权与软链归属，把该包及对应的 `.bin` 入口移到工作树外备份，再增量安装。核对锁文件和入口执行权限并复测，失败时还原，通过后清理备份。
 
 ### 把当前 checkout 装成全局 `kanban` 命令
 

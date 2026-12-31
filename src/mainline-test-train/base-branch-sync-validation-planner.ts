@@ -204,6 +204,7 @@ export function readAlertRemediationDispatchPolicyFromRepo(repoRoot: string): Al
 
 export interface AffectedChecksJsonPlanInput {
 	changedFiles: readonly string[];
+	rootPackageWebInputsUnchanged?: boolean;
 	runWebTypecheck: boolean;
 	webSkipReason: string | null;
 	webTestMode: "skip" | "related" | "full";
@@ -347,7 +348,9 @@ export interface ValidationDimensionAssessment {
 		detail: string;
 	};
 	dimension5PlatformCoverage: {
+		/** 包含路径提示在内的实际覆盖情况。仅宿主支持性参与交回门禁。 */
 		covered: boolean;
+		currentPlatformSupported: boolean;
 		platformSpecificMatches: string[];
 		currentPlatformId: string;
 		supportedTrainPlatforms: string[];
@@ -860,7 +863,9 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	const hasWebSupplement = taskValidation?.supplementalTests.some((file) => file.startsWith("web-ui/")) ?? false;
 	const webTypecheckAffected = affectedPlan.runWebTypecheck || !!work?.requireWebRecovery;
 	const webRuntimeEval = evaluateWebRuntimeAffected({
-		changedFiles,
+		changedFiles: affectedPlan.rootPackageWebInputsUnchanged
+			? changedFiles.filter((file) => file !== "package.json")
+			: changedFiles,
 		webRuntimeDirectEntryPaths: input.webRuntimeDirectEntryPaths,
 		webRuntimeDependencyGraph: input.webRuntimeDependencyGraph,
 	});
@@ -1027,30 +1032,35 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	const currentPlatformId = `${trainReadiness.osPlatform}-${trainReadiness.cpuArch}`;
 	const currentPlatformSupported =
 		supportedTrainPlatforms.length === 0 || supportedTrainPlatforms.includes(currentPlatformId);
-	const platformGapTriggered = platformSpecificMatches.length > 0;
-	const dim5: ValidationDimensionAssessment["dimension5PlatformCoverage"] = platformGapTriggered
-		? {
-				covered: false,
-				platformSpecificMatches,
-				currentPlatformId,
-				supportedTrainPlatforms: [...supportedTrainPlatforms],
-				detail: `改动命中平台特定路径（${platformSpecificMatches.join(", ")}），当前列车平台列表 [${supportedTrainPlatforms.join(", ")}] 无法覆盖跨平台验证，回落 inline_full_before_handback 并声明剩余平台缺口。`,
-			}
-		: !currentPlatformSupported
-			? {
-					covered: false,
-					platformSpecificMatches: [],
-					currentPlatformId,
-					supportedTrainPlatforms: [...supportedTrainPlatforms],
-					detail: `当前宿主平台 ${currentPlatformId} 不在 supportedTrainPlatforms [${supportedTrainPlatforms.join(", ")}] 内，回落 inline_full_before_handback。`,
-				}
-			: {
-					covered: true,
-					platformSpecificMatches: [],
-					currentPlatformId,
-					supportedTrainPlatforms: [...supportedTrainPlatforms],
-					detail: `当前宿主平台 ${currentPlatformId} 受列车覆盖，且未改动平台专属路径。`,
-				};
+	const platformNotes: string[] = [];
+	if (!currentPlatformSupported)
+		platformNotes.push(
+			`当前宿主平台 ${currentPlatformId} 不在 supportedTrainPlatforms [${supportedTrainPlatforms.join(", ")}] 内。`,
+		);
+	if (platformSpecificMatches.length) {
+		const linuxOnly = platformSpecificMatches.every((file) => file.includes("linux-kernel-containment"));
+		const otherPlatforms = Object.entries({ darwin: "macOS", linux: "Linux", win32: "Windows" })
+			.filter(([os]) => os !== trainReadiness.osPlatform && (!linuxOnly || os === "linux"))
+			.map(([, label]) => label);
+		if (otherPlatforms.length)
+			platformNotes.push(
+				`平台覆盖缺口（${platformSpecificMatches.join(", ")}）：本机 ${currentPlatformId} 无法验证 ${otherPlatforms.join("、")} 上的行为。`,
+			);
+		if (
+			platformSpecificMatches.some(
+				(file) => file.startsWith("packages/desktop/") || file.startsWith(".github/workflows/"),
+			)
+		)
+			platformNotes.push("根测试不执行桌面壳独立套件或 CI 工作流。");
+	}
+	const dim5: ValidationDimensionAssessment["dimension5PlatformCoverage"] = {
+		covered: !platformNotes.length,
+		currentPlatformSupported,
+		platformSpecificMatches,
+		currentPlatformId,
+		supportedTrainPlatforms: [...supportedTrainPlatforms],
+		detail: platformNotes.join("") || `当前宿主平台 ${currentPlatformId} 受列车覆盖。`,
+	};
 
 	const reasons: string[] = [];
 	// 已完成当前任务版本所需的全量后，单纯生产者暂时停摆不再使这项义务重开。
@@ -1070,7 +1080,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		trainReadiness.launchdAgentLoaded &&
 		latestRun?.status !== "failed" &&
 		!conditional &&
-		dim5.covered;
+		currentPlatformSupported;
 	const currentFull = work && fulfilled && taskValidation?.testedSnapshot?.tree === taskValidation?.snapshot.tree;
 	if (!work && !dim1.ok && !(fulfilled && pendingRecovery)) reasons.push(`dim1:${dim1.status}:${dim1.detail}`);
 	if (pendingRecovery && fulfilled) warnings.push("本任务已完成一次全量。整合树仍需在主线列车恢复后补验。");
@@ -1098,8 +1108,8 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	if (work?.scope === "full" && !currentFull) reasons.push("review:full:语义复核要求全量");
 	if (dim3.highRisk && !currentFull) reasons.push(`dim3:high_semantic_conflict:${dim3.detail}`);
 	if (dim4.requireFull && !currentFull) reasons.push(`dim4:require_full:${dim4.detail}`);
-	const newPlatformImpact = work && platformSpecificMatches.some((file) => work.incrementalPaths.includes(file));
-	if (!dim5.covered && !(work && fulfilled && !newPlatformImpact)) reasons.push(`dim5:platform_gap:${dim5.detail}`);
+	if (!currentPlatformSupported && !(work && fulfilled)) reasons.push(`dim5:platform_gap:${dim5.detail}`);
+	else if (!dim5.covered) warnings.push(dim5.detail);
 
 	const route: ValidationRoutingRoute = reasons.length === 0 ? "defer_heavy_to_train" : "inline_full_before_handback";
 
@@ -1427,7 +1437,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 
 	const npmBinDir = dirname(npmExe);
 	const recommendedPostHandbackAction =
-		(route === "defer_heavy_to_train" || (taskValidation && dim1.ok && dim5.covered)) &&
+		(route === "defer_heavy_to_train" || (taskValidation && dim1.ok && currentPlatformSupported)) &&
 		!trainReadiness.launchdAgentLoaded
 			? `PATH="${npmBinDir}:$PATH" "${npmExe}" run train:trigger -- --base-ref ${candidateBinding.baseRef} --detached --reason base-branch-sync-handback`
 			: null;
@@ -1463,7 +1473,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		const disqualifyingReasons: string[] = [];
 		if (requireFull) disqualifyingReasons.push("dim4_require_full");
 		if (highSemanticConflict) disqualifyingReasons.push("dim3_high_semantic_conflict");
-		if (!dim5.covered) disqualifyingReasons.push("dim5_platform_gap");
+		if (!currentPlatformSupported) disqualifyingReasons.push("dim5_platform_gap");
 		if (dim2.tier === "high_blast_radius") disqualifyingReasons.push("dim2_high_blast_radius");
 		if (deterministic2Of2Unfixed) disqualifyingReasons.push("deterministic_2_of_2_unfixed_or_triage_incomplete");
 		if (!health?.unattributedOrInfraPending.verified0Of2Unattributed) {
@@ -1496,7 +1506,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		dim2.tier !== "high_blast_radius" &&
 		!highSemanticConflict &&
 		!requireFull &&
-		dim5.covered &&
+		currentPlatformSupported &&
 		candidateBinding.candidateHeadSha &&
 		candidateBinding.candidateTreeOid &&
 		!candidateBinding.worktreeDirty &&
@@ -1591,7 +1601,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 							: "train_on_recovery"
 						: pendingRecovery
 							? "train_on_recovery"
-							: dim1.ok && dim5.covered
+							: dim1.ok && currentPlatformSupported
 								? "mainline_train"
 								: "none",
 					...(remainingImpact ? { remainingImpact } : {}),

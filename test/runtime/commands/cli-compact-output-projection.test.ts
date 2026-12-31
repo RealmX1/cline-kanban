@@ -323,7 +323,7 @@ describe("cli-compact-output-projection", () => {
 			liveness: "retrying",
 			userTurnKind: null,
 		});
-		expect(resolveSessionFacets(compactSession as Parameters<typeof resolveSessionFacets>[0])).toEqual({
+		expect(resolveSessionFacets(compactSession as unknown as Parameters<typeof resolveSessionFacets>[0])).toEqual({
 			turnOwner: "agent",
 			liveness: "retrying",
 			userTurnKind: null,

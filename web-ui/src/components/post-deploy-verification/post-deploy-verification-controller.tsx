@@ -198,7 +198,12 @@ export function PostDeployVerificationController({
 			if (confirmed?.ok) {
 				showAppToast({
 					intent: "success",
-					message: closedWithUncheckedItemsReasoned ? "已带原因结案" : "已完成核对并结案",
+					message:
+						confirmed.task?.checklist.length === 0
+							? "无核对项，已结案"
+							: closedWithUncheckedItemsReasoned
+								? "已带原因结案"
+								: "已完成核对并结案",
 				});
 			} else {
 				// 卡片已结案，但 state 标记失败（token 过期 / 校验未过）——如实告知，轮询会对账。
@@ -263,7 +268,10 @@ export function PostDeployVerificationController({
 				});
 				showAppToast(
 					confirmed?.ok
-						? { intent: "success", message: "已重试并标记核对完成" }
+						? {
+								intent: "success",
+								message: confirmed.task?.checklist.length === 0 ? "无核对项，已结案" : "已重试并标记核对完成",
+							}
 						: { intent: "warning", message: confirmed?.error ?? "重试标记失败（token 可能已过期），请手动处理" },
 				);
 				setCompletingTaskId(null);
@@ -698,7 +706,7 @@ export function PostDeployVerificationController({
 				<PostDeployVerificationUncheckedItemsClosureReasonDialog
 					key={`single:${singleTaskCompletionAwaitingClosureDialog.taskId}:${singleTaskCompletionAwaitingClosureDialog.token}`}
 					openingRequestIdentity={singleTaskCompletionAwaitingClosureDialog}
-					dialogTitle="完成核对并结案"
+					dialogTitle={closureDialogTaskEntries[0]?.hasEmptyChecklist ? "结案" : "完成核对并结案"}
 					hostedCompletionContext={
 						verification.activeGroup
 							? {

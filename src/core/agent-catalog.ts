@@ -215,8 +215,13 @@ export function isRuntimeAgentLaunchSupported(agentId: RuntimeAgentId): boolean 
 
 export const CLINE_AGENT_RETIRED_EXECUTION_ERROR = "Cline agent 已退役，历史数据保留；请选择其他已安装的 Agent。";
 
+export function getRuntimeAgentRetirementError(agentId: RuntimeAgentId | null | undefined): string | null {
+	return agentId === "cline" ? CLINE_AGENT_RETIRED_EXECUTION_ERROR : null;
+}
+
 export function assertRuntimeAgentIsNotRetired(agentId: RuntimeAgentId | null | undefined): void {
-	if (agentId === "cline") throw new Error(CLINE_AGENT_RETIRED_EXECUTION_ERROR);
+	const error = getRuntimeAgentRetirementError(agentId);
+	if (error) throw new Error(error);
 }
 
 export function getRuntimeLaunchSupportedAgentCatalog(): RuntimeAgentCatalogEntry[] {
@@ -271,6 +276,28 @@ export function isRuntimeAgentSessionSummaryRenderedAsConversationPanel(
 		return false;
 	}
 	return resolveRuntimeAgentSessionTransportFromSummary(summary) !== "pty_terminal";
+}
+
+/** 共用会话服务的独立执行通道。只有 ACP 进程需要 ACP 握手。 */
+export function usesStructuredConversationService(transport: RuntimeAgentSessionTransport | null | undefined) {
+	return transport === "acp_stdio_subprocess" || transport === "codex_app_server_subprocess";
+}
+
+/** 交接或复刻前也要检查未启动的持久设置，避免把只属于本机原任务的宿主交给新会话。 */
+export function isCodexNativeChatSession(
+	summary: Pick<RuntimeTaskSessionSummary, "sessionTransport" | "taskConversationSessionMetadata"> | null | undefined,
+) {
+	return (
+		summary?.sessionTransport === "codex_app_server_subprocess" ||
+		summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ===
+			"codex_app_server_subprocess"
+	);
+}
+
+export function isStructuredConversationSession(
+	summary: Pick<RuntimeTaskSessionSummary, "agentId" | "sessionTransport"> | null | undefined,
+) {
+	return !!summary && usesStructuredConversationService(resolveRuntimeAgentSessionTransportFromSummary(summary));
 }
 
 export function isRuntimeAgentSessionSummaryDrivenByAcpProtocol(

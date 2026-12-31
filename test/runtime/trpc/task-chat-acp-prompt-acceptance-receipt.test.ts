@@ -66,6 +66,7 @@ describe("ACP 统一发送出口使用真实接受回执", () => {
 					taskId: "task-1",
 					text: "git push origin task",
 					deliveryOrigin: { messageType: "task_action", sourceLabel },
+					manualGitAction: sourceLabel.endsWith("pr") ? "pr" : "commit",
 				},
 			);
 			expect(response.ok).toBe(accepted);
@@ -77,6 +78,21 @@ describe("ACP 统一发送出口使用真实接受回执", () => {
 			);
 		},
 	);
+	it.each(["commit", "设备 · pr"])("拒绝旧快捷按钮 %s，不接触任何会话", async (sourceLabel) => {
+		const transport = vi.fn();
+		const result = await sendTaskChatMessageAcrossSessionTransports(
+			{
+				getScopedAcpTaskSessionService: transport,
+				getScopedTerminalManager: transport,
+				loadScopedRuntimeConfig: vi.fn(),
+			},
+			{ workspaceId: "workspace", workspacePath: "/repo" } as RuntimeTrpcWorkspaceScope,
+			{ taskId: "task-1", text: "git", deliveryOrigin: { messageType: "task_action", sourceLabel } },
+		);
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain("刷新");
+		expect(transport).not.toHaveBeenCalled();
+	});
 	it("非 ACP 会话拒绝图片，避免静默丢弃附件", async () => {
 		const submitTaskChatInput = vi.fn();
 		const loadScopedRuntimeConfig = vi.fn();

@@ -6,6 +6,10 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as waitForRuntimeReadiness } from "node:timers/promises";
 import { z } from "zod";
 import {
+	macOSLoginSessionReportSchema,
+	macOSLoginSessionWarnings,
+} from "../core/agent-session-pty-host-diagnostics-contract";
+import {
 	type AuthorizedUnretainableHandoverSession,
 	authorizedUnretainableHandoverSessionSchema,
 	authorizedUnretainableSessionHandoverSchema,
@@ -113,6 +117,7 @@ import {
 	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
 	readLocalRedeploymentSessionInterruptionAuthorization,
+	readSingleDeploymentRuntimeListener,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 import {
@@ -225,7 +230,9 @@ export function canonicalizeInterruptedSessionsForHandover(
 		const runtimeSessionIncarnationId =
 			typeof session.runtimeSessionIncarnationId === "string" ? session.runtimeSessionIncarnationId : null;
 		const sessionKind =
-			session.sessionTransport === "acp_stdio_subprocess" || session.sessionTransport === "in_process_cline_sdk"
+			session.sessionTransport === "acp_stdio_subprocess" ||
+			session.sessionTransport === "codex_app_server_subprocess" ||
+			session.sessionTransport === "in_process_cline_sdk"
 				? session.sessionTransport
 				: session.ownership === "runtime_process"
 					? "runtime_process_pty"
@@ -291,7 +298,11 @@ export function resolveAuthorizedOwnerSessionFromBlockingInventory(input: {
 			}
 			continue;
 		}
-		if (session.sessionTransport !== "acp_stdio_subprocess" && session.sessionTransport !== "in_process_cline_sdk") {
+		if (
+			session.sessionTransport !== "codex_app_server_subprocess" &&
+			session.sessionTransport !== "acp_stdio_subprocess" &&
+			session.sessionTransport !== "in_process_cline_sdk"
+		) {
 			sawUnconfirmedOwner = true;
 			continue;
 		}
@@ -369,22 +380,14 @@ function matchesDeploymentRuntimeTarget(
 	);
 }
 
-async function readSingleDeploymentRuntimeListener(port: number): Promise<number | null> {
-	const binary = process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
-	try {
-		const { stdout } = await executeLocalRedeploymentFile(binary, ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], {
-			timeout: 3_000,
-		});
-		const listeners = [...new Set([...stdout.matchAll(/^p([1-9]\d*)$/gmu)].map((item) => Number(item[1])))];
-		return listeners.length === 1 ? listeners[0] : null;
-	} catch {
-		return null;
-	}
+function printLoginWarning(message: string) {
+	process.stderr.write(`[kanban] ${message}\n`);
 }
 
 export async function observeLocalRedeploymentRuntimeBaseline(
 	frozen: FrozenLocalRedeploymentRequest,
 	expectedLoadedEntrypointSha256?: string,
+	warn?: (message: string) => void,
 ) {
 	const request = frozen.request;
 	try {
@@ -432,6 +435,15 @@ export async function observeLocalRedeploymentRuntimeBaseline(
 				repeatedIdentity.nativeProcessGenerationIdentity !== nativeIdentity.nativeProcessGenerationIdentity
 			)
 				throw new Error("监听实例在旧诊断原生补证期间变化");
+		}
+		// 只报告已核对归属的实例。日志写入失败也不能影响监听归属或部署。
+		if (warn) {
+			try {
+				const parsed = macOSLoginSessionReportSchema.safeParse(report);
+				if (parsed.success) for (const warning of macOSLoginSessionWarnings(parsed.data)) warn(warning);
+			} catch {
+				// 诊断仅用于提示。
+			}
 		}
 		return localRedeploymentRuntimeBaselineSchema.parse({
 			state: "verified_online",
@@ -1388,7 +1400,7 @@ export async function startBoundLocalRedeploymentService(
 		frozen.serviceExecutableSha256
 	)
 		throw new Error("冻结服务启动入口内容变化");
-	const current = await observeLocalRedeploymentRuntimeBaseline(frozen);
+	const current = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, printLoginWarning);
 	if (current.state === "verified_online") return;
 	if (current.state !== "verified_offline") throw new Error("监听归属仍未知，禁止另起实例");
 	const session =
@@ -1447,7 +1459,11 @@ export async function startBoundLocalRedeploymentService(
 	const readinessDeadlineAtEpochMs = Date.now() + 30_000;
 	while (Date.now() < readinessDeadlineAtEpochMs) {
 		assertLocalRedeploymentNotRevoked(directory);
-		if ((await observeLocalRedeploymentRuntimeBaseline(frozen)).state === "verified_online") return;
+		if (
+			(await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, printLoginWarning)).state ===
+			"verified_online"
+		)
+			return;
 		await waitForRuntimeReadiness(1_000);
 	}
 	throw new Error("绑定服务尚未就绪，保留原 tmux pane 与启动原件");
@@ -2345,7 +2361,10 @@ export async function executeStandardLocalRedeploymentStage(
 				}
 			}
 		}
-		const successor = await observeLocalRedeploymentRuntimeBaseline(frozen);
+		const successorWarnings: string[] = [];
+		const successor = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, (message) =>
+			successorWarnings.push(message),
+		);
 		if (successor.state === "verified_offline") {
 			if (!versioned && !(await verifyLocalDeploymentPublishedFiles(manifest)))
 				throw new LocalRedeploymentIdentityMismatch("现场分发目录与冻结候选不匹配，禁止启动");
@@ -2363,6 +2382,8 @@ export async function executeStandardLocalRedeploymentStage(
 			)
 		)
 			throw new Error("原 runtime 尚未交接，保留待证");
+		if (successor.state === "verified_online" && successor.runtimeBefore.processId === after.runtimeProcessId)
+			for (const message of successorWarnings) printLoginWarning(message);
 		await preserveLocalRedeploymentRuntimeRestartAcceptance(directory, manifest, after);
 	}
 	if (stage === "runtime_validation") {
@@ -2936,7 +2957,12 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		if (activeStage === "candidate_bootstrap" && targetBudget) {
 			const train = await observeReverifiedTrain(directory, frozen, targetBudget).catch(() => null);
 			if (train) return train;
-			const repaired = await observeCancelledQualityFailure(directory, frozen, targetBudget);
+			const repaired = await observeCancelledQualityFailure(directory, frozen, targetBudget, async () => {
+				const baseline = await observeLocalRedeploymentRuntimeBaseline(frozen);
+				if (baseline.state !== "verified_online") return null;
+				const listener = await readSingleDeploymentRuntimeListener(frozen.request.runtimeIdentity.runtimePort);
+				return listener === baseline.runtimeBefore.processId ? baseline.runtimeBefore : null;
+			});
 			if (repaired) return repaired;
 		}
 		if (activeStage === "candidate_preparation" && targetBudget) {

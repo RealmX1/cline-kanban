@@ -1,4 +1,4 @@
-import { appendFile, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -8,6 +8,10 @@ import {
 import { AcpTaskSessionService } from "../../../src/acp-client-session/acp-task-session-service";
 import { buildAntigravityNativeTranscriptPath } from "../../../src/agent-session-history/antigravity-native-transcript";
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import {
+	createRuntimeStateBroadcastCostRecorder,
+	type RuntimeStateBroadcastCostWindowSample,
+} from "../../../src/diagnostics/runtime-state-broadcast-cost-recorder";
 import * as agentSessionResponseGenerationStopObserver from "../../../src/server/agent-session-response-generation-stop-observer";
 import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "../../../src/server/persisted-task-session-facts-cache-for-unloaded-projects";
 import { createRuntimeStateHub, type RuntimeStateHub } from "../../../src/server/runtime-state-hub";
@@ -453,6 +457,51 @@ describe("workspace registry runtime project availability cache", () => {
 			else process.env.HOME = previousHome;
 			if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
 			else process.env.CODEX_HOME = previousCodexHome;
+		}
+	});
+
+	it("整板快照复用时隔离调用方的修改，同 revision 原子替换仍重新读取", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const project = fixture.createNonBareRepository({ repositoryDirectoryName: "snapshot-reuse" });
+		const previousHome = process.env.HOME;
+		process.env.HOME = fixture.isolatedHomeDirectoryPath;
+		const samples: RuntimeStateBroadcastCostWindowSample[] = [];
+		const recorder = createRuntimeStateBroadcastCostRecorder({ writeWindowSample: (sample) => samples.push(sample) });
+		try {
+			const initial = await loadWorkspaceState(project.repositoryPath);
+			const { workspaceId } = await loadWorkspaceContext(project.repositoryPath);
+			const path = workspaceState.getPersistedWorkspaceBoardFilePathById(workspaceId);
+			await mkdir(initial.statePath, { recursive: true });
+			const card = {
+				id: "same-id",
+				title: "before",
+				prompt: "task",
+				baseRef: "main",
+				startInPlanMode: false,
+				createdAt: 1,
+				updatedAt: 1,
+			};
+			initial.board.columns[0].cards.push(card);
+			await writeFile(path, JSON.stringify(initial.board));
+			const snapshotCache = workspaceState.createWorkspaceSnapshotReadCache();
+			const operation = recorder.beginOperation("initial_snapshot");
+			const read = () => loadWorkspaceState(project.repositoryPath, { snapshotCache, operation });
+			(await read()).board.columns[0].cards.length = 0;
+			expect((await read()).board.columns[0].cards[0].title).toBe("before");
+			card.title = "second";
+			await writeFile(`${path}.next`, JSON.stringify(initial.board));
+			await rename(`${path}.next`, path);
+			expect((await read()).board.columns[0].cards[0].title).toBe("second");
+			operation.finish("completed");
+			recorder.flushWindow();
+			const stages = samples[0].operations.initial_snapshot.stages;
+			expect(stages.board_file_read_and_parse.completedStageCount).toBe(2);
+			expect(stages.sessions_file_read_and_parse.completedStageCount).toBe(2);
+			expect(stages.snapshot_read.completedStageCount).toBe(3);
+		} finally {
+			recorder.close();
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
 		}
 	});
 

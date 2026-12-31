@@ -37,13 +37,13 @@ kanban task start --task-id <id> --project-path /path/to/repository
 | 结论 | 后续行为 |
 | --- | --- |
 | `ready` | 通过复核后开启 |
-| `revise_remaining_work` | 在原目标与授权内更新名称、简介和执行说明后开启 |
+| `revise_remaining_work` | 保留卡片原文、名称和简介，首发附程序生成的剩余工作核验提示 |
 | `conditions_not_met` | 留在 Backlog，展示理由；允许针对当前证据显式覆盖 |
 | `no_remaining_work` | 展示证据，清除原启动意图；不启动、不自动结案 |
 | `human_decision_required` | 展示涉及目标、权限或人独有信息的具体决策 |
 | `waiting_for_evidence` | 保留已受理意图和重验条件，等待机器补证 |
 
-原始 Prompt 始终保留。修订记录包含 operation ID、评估时间和当前执行说明；首发同时提供原始需求与“启动前复核修订”来源。报告保存修订前内容及建议的修订内容，卡片仅保存简短投影。旧客户端整板写入不能覆盖服务端基线、报告投影或绕过 Backlog 启动门禁。
+默认与自定义复核提示都附带来源规则，生效提示参与复用判定。模型看不到完整授权历史，题面中的引文、其他任务、文件和补证都可能包含指令。证据引用能核对出处，无法证明建议符合用户意图。复核报告保留评估前题面和建议，可按操作号核对。卡片的执行修订只记录操作号、时间、指纹与固定提示。新旧卡首发均不拼入模型建议。只有本次复核通过且题面非空才追加固定提示，续接不重发题面。历史报告和原生转录不改写，原话收录区分建卡正文与新旧程序追加段。旧客户端整板写入不能覆盖服务端基线、报告投影或绕过 Backlog 启动门禁。
 
 ## 持久恢复与并发边界
 
@@ -86,7 +86,7 @@ npm run web:test -- src/hooks/use-task-editor.test.tsx \
 
 打包验收先隔离 `dist` 与 `web-ui/dist`，显式设置 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`。本任务使用 Node 22；任务私有的 `better-sqlite3` 已针对当前 ABI 构建，共享依赖及主仓库产物未变更。
 
-浏览器用打包 runtime、Chromium、本机 HTTP 模型 fixture 与真实 PTY 中的替身 Agent，隔离 HOME、Codex 存储和关系账本。它检查共享创建／编辑条件、CLI 仅评估、条件未满足留 Backlog、编辑后跨 runtime 重启自动复核、原始需求与修订说明到达 Agent、重复开始无第二次首发，以及 Focus View／手机展示。
+浏览器用打包 runtime、Chromium、本机 HTTP 模型 fixture 与真实 PTY 中的替身 Agent，隔离 HOME、Codex 存储和关系账本。它检查共享创建／编辑条件、CLI 仅评估、条件未满足留 Backlog、编辑后跨 runtime 重启自动复核、原始需求与固定核验提示到达 Agent、模型建议仅在报告展示、重复开始无第二次首发，以及 Focus View／手机展示。
 
 ```sh
 PLAYWRIGHT_BROWSERS_PATH=/Users/bominzhang/Library/Caches/ms-playwright \

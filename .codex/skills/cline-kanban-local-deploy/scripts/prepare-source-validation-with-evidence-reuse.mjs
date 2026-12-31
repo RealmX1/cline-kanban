@@ -25,7 +25,11 @@ import { fileURLToPath } from "node:url";
 
 const REPORT_FILENAME = "source-validation-evidence-reuse-report.json";
 const MAXIMUM_METADATA_BYTES = 4 * 1024 * 1024;
-const MAXIMUM_EVIDENCE_BYTES = 256 * 1024 * 1024;
+const MAXIMUM_EVIDENCE_FILE_BYTES = 256 * 1024 * 1024;
+// 环境指纹也核对可执行文件。给版本切换期间的第二份 Node 预留 128 MiB，单文件限制不变。
+const MAXIMUM_EVIDENCE_BYTES = 384 * 1024 * 1024;
+// 独立限制多代快照的实际读取量。允许同一批原件、两代历史和本次副本逐份复核。
+const MAXIMUM_EVIDENCE_READ_BYTES = 1024 * 1024 * 1024;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 const GIT_OBJECT_ID_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const isNonEmptyText = (value) => typeof value === "string" && value.length > 0;
@@ -148,12 +152,16 @@ const evidenceVerificationStatistics = {
 	metadataFilesRead: 0,
 	hashedFiles: 0,
 	evidenceBytesHashed: 0,
+	uniqueEvidenceBytes: 0,
 };
 const hashedFiles = new Map();
+const chargedDigests = new Set();
+let evidenceBudgetExceeded = false;
 const evidenceSnapshots = new Map();
 const evidenceDiscoveryIssues = [];
 let sourceValidationOutputDirectory;
 let readOnlyRecoveryObservation = false;
+let requireOriginalEvidence = false;
 let stopped = false;
 let activeChild;
 
@@ -265,20 +273,42 @@ async function writeJsonFileDurablyWhenChanged(path, value) {
 	}
 }
 
+// 发现阶段允许忽略损坏的可选来源，但耗尽总预算后不能继续采信其余来源。
+function checkEvidenceBudget(uniqueBytes = 0, readBytes = 0) {
+	if (
+		readBytes > MAXIMUM_EVIDENCE_FILE_BYTES ||
+		evidenceVerificationStatistics.uniqueEvidenceBytes + uniqueBytes > MAXIMUM_EVIDENCE_BYTES ||
+		evidenceVerificationStatistics.evidenceBytesHashed + readBytes > MAXIMUM_EVIDENCE_READ_BYTES
+	)
+		evidenceBudgetExceeded = true;
+	assert(!evidenceBudgetExceeded, "证据摘要预算已用完，保留待补证状态");
+}
+
 async function computeEvidenceFileSha256Once(path) {
+	checkEvidenceBudget();
 	const resolved = await realpath(path);
-	if (hashedFiles.has(resolved)) return hashedFiles.get(resolved);
 	const stat = await lstat(path);
 	assert(stat.isFile(), `证据必须是普通文件：${path}`);
-	assert(
-		evidenceVerificationStatistics.evidenceBytesHashed + stat.size <= MAXIMUM_EVIDENCE_BYTES,
-		"证据摘要预算已用完，保留待补证状态",
-	);
-	evidenceVerificationStatistics.evidenceBytesHashed += stat.size;
-	evidenceVerificationStatistics.hashedFiles++;
+	if (hashedFiles.has(resolved)) return hashedFiles.get(resolved);
+	checkEvidenceBudget(0, stat.size);
+	// 原件、前序快照和本次副本逐路径实算。只有读完后才能按实际内容合并计量。
 	const digest = createHash("sha256");
-	for await (const chunk of createReadStream(path)) digest.update(chunk);
+	let bytes = 0;
+	for await (const chunk of createReadStream(path)) {
+		bytes += chunk.length;
+		evidenceVerificationStatistics.evidenceBytesHashed += chunk.length;
+		checkEvidenceBudget();
+		assert(bytes <= stat.size, "读取期间证据文件大小发生变化");
+		digest.update(chunk);
+	}
+	assert(bytes === stat.size, "读取期间证据文件大小发生变化");
 	const value = digest.digest("hex");
+	evidenceVerificationStatistics.hashedFiles++;
+	if (!chargedDigests.has(value)) {
+		checkEvidenceBudget(bytes);
+		chargedDigests.add(value);
+		evidenceVerificationStatistics.uniqueEvidenceBytes += bytes;
+	}
 	hashedFiles.set(resolved, value);
 	return value;
 }
@@ -663,7 +693,7 @@ function selectLatestSourceValidationConclusion(matches) {
 
 async function verifyAndSnapshotEvidenceFile(path, expected, bundleDirectory, copyManifest = []) {
 	assert(typeof path === "string" && isAbsolute(path) && SHA256_PATTERN.test(expected), "证据路径或摘要缺失");
-	const copy = copyManifest.find((entry) => entry.sourcePath === path && entry.sha256 === expected);
+	const copy = !requireOriginalEvidence && copyManifest.find((entry) => entry.sourcePath === path && entry.sha256 === expected);
 	const candidates =
 		copy && isPathInsideDirectory(bundleDirectory, resolve(copy.durableCopyPath))
 			? [copy.durableCopyPath, path]
@@ -672,7 +702,7 @@ async function verifyAndSnapshotEvidenceFile(path, expected, bundleDirectory, co
 	for (const candidate of candidates) {
 		try {
 			assert((await computeEvidenceFileSha256Once(candidate)) === expected, `证据摘要不匹配：${candidate}`);
-			if (readOnlyRecoveryObservation) return candidate;
+			if (readOnlyRecoveryObservation || requireOriginalEvidence) return candidate;
 			const snapshotPath = join(sourceValidationOutputDirectory, "consumed-source-validation-evidence", expected);
 			if (!evidenceSnapshots.has(expected)) {
 				await mkdir(dirname(snapshotPath), { recursive: true });
@@ -1485,7 +1515,8 @@ async function readReferencedSourceValidationChecks(
 				inheritedPaths.add(check.boundEvidencePath);
 			}
 		}
-		if (inheritedPaths.size)
+		// 恢复核验要求失败执行自己的快照可读，不能将回退来源标作该报告的证明。
+		if (inheritedPaths.size && !requireOriginalEvidence)
 			sourceValidationCheckResults.push(...await readReferencedSourceValidationChecks(
 				sourceCheckoutPath, gitCommonDirectory, treeOid, contentManifestSha256, [...inheritedPaths],
 				currentEnvironment, visitedDeploymentValidationReports,
@@ -1830,6 +1861,7 @@ async function readReferencedSourceValidationChecks(
 			addUnreadableSharedReceiptMarker(evidencePath);
 		}
 	}
+	checkEvidenceBudget();
 	return sourceValidationCheckResults;
 }
 
@@ -2452,6 +2484,7 @@ async function main() {
 			"validation-plan": { type: "string" },
 			"source-validation-evidence-file-path": { type: "string", multiple: true, default: [] },
 			"inspect-only": { type: "boolean", default: false },
+			"require-original-evidence": { type: "boolean", default: false },
 			"isolate-test-pty-lifetime": { type: "boolean", default: false },
 			"observe-recovery-evidence": { type: "boolean", default: false },
 		},
@@ -2470,6 +2503,8 @@ async function main() {
 		!isPathInsideDirectory(sourceCheckoutPath, sourceValidationOutputDirectory),
 		"报告必须写入源码目录之外的持久位置",
 	);
+	requireOriginalEvidence = values["require-original-evidence"];
+	assert(!requireOriginalEvidence || values["inspect-only"], "原件复核只用于只读检查");
 	if (values["observe-recovery-evidence"])
 		return observeSourceValidationRecoveryEvidence(values, sourceCheckoutPath, commit);
 	await mkdir(sourceValidationOutputDirectory, { recursive: true });
@@ -2583,6 +2618,7 @@ async function main() {
 				evidenceDiscoveryIssues.push({ evidencePath: imported.check?.evidencePath, reason: error.message });
 			}
 		}
+		checkEvidenceBudget();
 		const fingerprint = sha256(
 			JSON.stringify({
 				contextFingerprint,

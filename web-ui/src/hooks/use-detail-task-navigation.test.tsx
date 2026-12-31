@@ -2,8 +2,8 @@ import type { Dispatch, SetStateAction } from "react";
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import { useDetailTaskNavigation } from "@/hooks/use-detail-task-navigation";
+import { PageActive } from "@/hooks/use-page-activity";
 import type { BoardData } from "@/types";
 
 function createBoard(): BoardData {
@@ -18,8 +18,6 @@ function createBoard(): BoardData {
 						title: "Task 1",
 						prompt: "Task 1",
 						startInPlanMode: false,
-						autoReviewEnabled: false,
-						autoReviewMode: "commit",
 						baseRef: "main",
 						createdAt: 1,
 						updatedAt: 1,
@@ -136,6 +134,64 @@ describe("useDetailTaskNavigation", () => {
 		expect(requireSnapshot(latestSnapshot).selectedTaskId).toBe("task-1");
 	});
 
+	it("同项目恢复后同号任务已重建，旧详情不会绑定到新任务", () => {
+		window.history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		const onDetailClosed = vi.fn();
+		const render = (board: BoardData) =>
+			act(() =>
+				root.render(
+					<HookHarness
+						board={board}
+						currentProjectId="project-1"
+						onDetailClosed={onDetailClosed}
+						onSnapshot={onSnapshot}
+					/>,
+				),
+			);
+		render(createBoard());
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		const replacement = createBoard();
+		const card = replacement.columns[0]?.cards[0];
+		if (!card) throw new Error("缺少测试卡片");
+		card.createdAt = 2;
+		render(replacement);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
+		expect(onDetailClosed).toHaveBeenCalledOnce();
+		expect(window.location.search).toBe("");
+	});
+
+	it("同号新卡出现的首帧不泄漏已选择状态，元数据落定前可主动重新选择", () => {
+		window.history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		const render = (board: BoardData, settled: boolean) => {
+			const read = (snapshot: HookSnapshot) => onSnapshot(snapshot);
+			act(() =>
+				root.render(
+					<HookHarness
+						board={board}
+						currentProjectId="project-1"
+						isCurrentProjectBoardSettled={settled}
+						onSnapshot={read}
+					/>,
+				),
+			);
+		};
+		render(createBoard(), true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		const replacement = createBoard();
+		const card = replacement.columns[0]?.cards[0];
+		if (!card) throw new Error("缺少测试卡片");
+		card.createdAt = 2;
+		onSnapshot.mockClear();
+		render(replacement, false);
+		expect(onSnapshot.mock.calls[0]?.[0].selectedTaskId).toBeNull();
+		act(() => onSnapshot.mock.lastCall?.[0].setSelectedTaskId("task-1"));
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		render(replacement, true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+	});
+
 	it("closes the selected task when the project changes", () => {
 		const board = createBoard();
 		let latestSnapshot: HookSnapshot | null = null;
@@ -202,6 +258,52 @@ describe("useDetailTaskNavigation", () => {
 		expect(location.hash).toBe("#anchor");
 	});
 
+	it("驾驶舱前进后退不重置选卡，隐藏看板更新不改驾驶舱 URL", () => {
+		history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		const render = (active: boolean) =>
+			act(() =>
+				root.render(
+					<PageActive.Provider value={active}>
+						<HookHarness board={createBoard()} currentProjectId="project-1" onSnapshot={onSnapshot} />
+					</PageActive.Provider>,
+				),
+			);
+		render(true);
+		history.replaceState({}, "", "/project-1?view=cockpit&item=paper");
+		act(() => window.dispatchEvent(new PopStateEvent("popstate")));
+		render(false);
+		expect(location.search).toBe("?view=cockpit&item=paper");
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		history.replaceState({}, "", "/project-1?task=task-1");
+		act(() => window.dispatchEvent(new PopStateEvent("popstate")));
+		render(true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+	});
+
+	it("从驾驶舱直接跳回没有选卡的历史项时按地址关闭详情", () => {
+		const onSnapshot = vi.fn();
+		const render = (active: boolean) =>
+			act(() =>
+				root.render(
+					<PageActive.Provider value={active}>
+						<HookHarness board={createBoard()} currentProjectId="project-1" onSnapshot={onSnapshot} />
+					</PageActive.Provider>,
+				),
+			);
+		history.replaceState({}, "", "/project-1?task=task-1");
+		render(true);
+		history.replaceState({}, "", "/project-1?view=cockpit");
+		render(false);
+		history.replaceState({}, "", "/project-1");
+		act(() => {
+			window.dispatchEvent(new PopStateEvent("popstate"));
+		});
+		render(true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
+		expect(location.search).toBe("");
+	});
+
 	it("同一任务的浏览器历史导航不会清除当前详情", () => {
 		window.history.replaceState({}, "", "/project-1?task=task-1");
 		const onSnapshot = vi.fn();
@@ -228,5 +330,29 @@ describe("useDetailTaskNavigation", () => {
 		);
 		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
 		expect(location.search).toBe("?source=restored");
+	});
+
+	it("加载中的选卡链接会被后退取消，不在加载完后重新打开", () => {
+		history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		const render = (settled: boolean) =>
+			act(() =>
+				root.render(
+					<HookHarness
+						board={createBoard()}
+						currentProjectId="project-1"
+						isCurrentProjectBoardSettled={settled}
+						onSnapshot={onSnapshot}
+					/>,
+				),
+			);
+		render(false);
+		history.replaceState({}, "", "/project-1");
+		act(() => {
+			window.dispatchEvent(new PopStateEvent("popstate"));
+		});
+		render(true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
+		expect(location.search).toBe("");
 	});
 });

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1798,12 +1798,20 @@ describe("prepareAgentLaunch hook strategies", () => {
 		const settingsPath = launch.args[launch.args.indexOf("--settings") + 1] ?? "";
 		expect(settingsPath).toMatch(/[/\\]\.cline[/\\]kanban[/\\]hooks[/\\]claude[/\\]settings-[0-9a-f]{12}\.json$/);
 		const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as {
-			hooks?: Record<string, unknown>;
+			hooks?: Record<string, Array<{ matcher?: string; hooks: Array<{ command: string }> }>>;
 		};
 		expect(settings.hooks?.PermissionRequest).toBeDefined();
 		expect(settings.hooks?.PreToolUse).toBeDefined();
 		expect(settings.hooks?.PostToolUse).toBeDefined();
 		expect(settings.hooks?.PostToolUseFailure).toBeDefined();
+		// 触限、5xx、断网等让回合结束时不发 Stop，只发 StopFailure；不带 matcher（所有错误类型都收）。
+		expect(settings.hooks?.StopFailure).toHaveLength(1);
+		expect(settings.hooks?.StopFailure?.[0]?.matcher).toBeUndefined();
+		expect(settings.hooks?.StopFailure?.[0]?.hooks[0]?.command).toContain("to_review");
+		// 限额恢复后 Claude 自己继续时只有这条通知能说明新的一轮已开始。
+		expect(
+			settings.hooks?.Notification?.find((entry) => entry.matcher === "quota_auto_resume_fired")?.hooks[0]?.command,
+		).toContain("to_in_progress");
 		// 压缩完成推进 Cache warm 起点：不带 matcher（manual / auto 都收）。
 		expect(JSON.stringify(settings.hooks?.PostCompact)).toContain(
 			"main_agent_conversation_context_compaction_completed",
@@ -4834,5 +4842,331 @@ describe("system prompt conflict and delivery evidence regressions", () => {
 			extraAppend: "Antigravity 追加",
 			append: { status: "unrecorded", source: null, text: null },
 		});
+	});
+});
+
+describe("Antigravity 续跑 Plan Mode 双源融合保持与显式覆盖", () => {
+	const CONVERSATION_A = "11111111-1111-4111-8111-111111111111";
+	const CONVERSATION_B = "22222222-2222-4222-8222-222222222222";
+
+	function writeAgyTranscript(homeDirectoryPath: string, conversationId: string, records: unknown[]): string {
+		const filePath = join(
+			homeDirectoryPath,
+			".gemini",
+			"antigravity-cli",
+			"brain",
+			conversationId,
+			".system_generated",
+			"logs",
+			"transcript_full.jsonl",
+		);
+		mkdirSync(dirname(filePath), { recursive: true });
+		writeFileSync(filePath, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`, "utf8");
+		return filePath;
+	}
+
+	it("实时 title 观测为 plan 时续跑自动恢复 --mode=plan 且不重投 prompt；Shift+Tab 退出后不再拉回", async () => {
+		const cwd = setupTempHome();
+		const home = process.env.HOME ?? cwd;
+		const tPlan = Date.parse("2026-12-23T08:00:00.000Z");
+		const transcriptPath = writeAgyTranscript(home, CONVERSATION_A, [
+			{
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				content: "<USER_REQUEST>\n/plan 起草计划\n</USER_REQUEST>",
+				created_at: new Date(tPlan).toISOString(),
+			},
+		]);
+
+		const resumedInPlan = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "agy-resume-live-plan",
+			cwd,
+			args: [],
+			prompt: "original prompt should not resend",
+			startInPlanMode: true,
+			taskAgentPermissionMode: "bypass_all_permission_prompts",
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: CONVERSATION_A,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			priorTaskSessionSummary: {
+				agentId: "antigravity",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: CONVERSATION_A,
+					transcriptPath,
+					observedAt: tPlan,
+				},
+				antigravityObservedCycleMode: {
+					nativeSessionId: CONVERSATION_A,
+					cycleMode: "plan",
+					observedAtMs: tPlan + 1500,
+				},
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(resumedInPlan.args).toContain("--mode=plan");
+		expect(resumedInPlan.args).toContain("--dangerously-skip-permissions");
+		expect(resumedInPlan.args.slice(-2)).toEqual(["--conversation", CONVERSATION_A]);
+		expect(JSON.parse(resumedInPlan.args[1])).toMatchObject({ agentMode: "plan" });
+		expect(resumedInPlan.antigravityLaunchedInPlanMode).toBe(true);
+		expect(resumedInPlan.deferredStartupPromptText).toBeUndefined();
+		expect(resumedInPlan.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+
+		// Shift+Tab 退出 Plan（未发新消息）：即使转录尾条仍是 /plan，live 更新（或同秒）仍以 live 为准
+		for (const exitedMode of ["default", "accept-edits", "auto"] as const) {
+			const resumedAfterExit = await prepareAgentLaunch({
+				agentId: "antigravity",
+				taskId: `agy-resume-exited-${exitedMode}`,
+				cwd,
+				args: [],
+				prompt: "",
+				startInPlanMode: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+				observedAgentNativeConversationSessionResumeAddressing: {
+					sourceAgentId: "antigravity",
+					sourceSessionId: CONVERSATION_A,
+					sourceSessionReuseMode: "resume_existing_session",
+				},
+				priorTaskSessionSummary: {
+					agentId: "antigravity",
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "antigravity",
+						nativeSessionId: CONVERSATION_A,
+						transcriptPath,
+						observedAt: tPlan,
+					},
+					antigravityObservedCycleMode: {
+						nativeSessionId: CONVERSATION_A,
+						cycleMode: exitedMode,
+						observedAtMs: tPlan + 400,
+					},
+				} as RuntimeTaskSessionSummary,
+			});
+			expect(resumedAfterExit.args).not.toContain("--mode=plan");
+			expect(JSON.parse(resumedAfterExit.args[1])).toMatchObject({ agentMode: "" });
+			expect(resumedAfterExit.antigravityLaunchedInPlanMode).toBeUndefined();
+		}
+	});
+
+	it("看板外新回合晚于实时观测时由转录覆盖陈旧 live，且无实时观测时退回转录探针", async () => {
+		const cwd = setupTempHome();
+		const home = process.env.HOME ?? cwd;
+		const tLive = Date.parse("2026-12-23T08:00:10.500Z");
+		const tLaterOutsideKanban = Date.parse("2026-12-23T08:00:25.000Z");
+
+		// 1) live 为 plan，但看板外用户后续发了普通消息 → 不再恢复 plan
+		const transcriptExitedOutside = writeAgyTranscript(home, CONVERSATION_A, [
+			{
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				content: "<USER_REQUEST>\n/plan 起草计划\n</USER_REQUEST>",
+				created_at: "2026-12-23T08:00:01.000Z",
+			},
+			{
+				step_index: 3,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				content: "<USER_REQUEST>\n开始实施吧\n</USER_REQUEST>",
+				created_at: new Date(tLaterOutsideKanban).toISOString(),
+			},
+		]);
+		const exitedOutsideLaunch = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "agy-outside-exit-plan",
+			cwd,
+			args: [],
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: CONVERSATION_A,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			priorTaskSessionSummary: {
+				agentId: "antigravity",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: CONVERSATION_A,
+					transcriptPath: transcriptExitedOutside,
+					observedAt: tLive,
+				},
+				antigravityObservedCycleMode: {
+					nativeSessionId: CONVERSATION_A,
+					cycleMode: "plan",
+					observedAtMs: tLive,
+				},
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(exitedOutsideLaunch.args).not.toContain("--mode=plan");
+
+		// 2) 无实时观测（升级前存量会话），转录末尾为 /plan → 恢复 --mode=plan
+		const transcriptLegacyPlan = writeAgyTranscript(home, CONVERSATION_B, [
+			{
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				content: "<USER_REQUEST>\n/plan 存量未退出计划\n</USER_REQUEST>",
+				created_at: new Date(tLaterOutsideKanban).toISOString(),
+			},
+		]);
+		const legacyResumed = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "agy-legacy-transcript-plan",
+			cwd,
+			args: [],
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: CONVERSATION_B,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			priorTaskSessionSummary: {
+				agentId: "antigravity",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: CONVERSATION_B,
+					transcriptPath: transcriptLegacyPlan,
+					observedAt: tLive,
+				},
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(legacyResumed.args).toContain("--mode=plan");
+		expect(JSON.parse(legacyResumed.args[1])).toMatchObject({ agentMode: "plan" });
+	});
+
+	it("带参数重启显式 --mode / --settings.agentMode 优先让位；--conversation 切换目标不串用旧 live；交接空 fork 保留 Plan", async () => {
+		const cwd = setupTempHome();
+		const home = process.env.HOME ?? cwd;
+		const tNow = Date.parse("2026-12-23T09:00:00.000Z");
+		const transcriptPlanB = writeAgyTranscript(home, CONVERSATION_B, [
+			{
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				content: "<USER_REQUEST>\n/plan 目标会话 B 在 plan 中\n</USER_REQUEST>",
+				created_at: new Date(tNow).toISOString(),
+			},
+		]);
+		const priorSummaryAInPlan = {
+			agentId: "antigravity",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: CONVERSATION_A,
+				transcriptPath: null,
+				observedAt: tNow,
+			},
+			antigravityObservedCycleMode: {
+				nativeSessionId: CONVERSATION_A,
+				cycleMode: "plan",
+				observedAtMs: tNow,
+			},
+		} as RuntimeTaskSessionSummary;
+
+		// 显式 --mode=auto 覆盖自动 Plan 恢复
+		const explicitModeOverride = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "agy-explicit-mode-override",
+			cwd,
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: ["--mode=auto"],
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: CONVERSATION_A,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			priorTaskSessionSummary: priorSummaryAInPlan,
+		});
+		expect(explicitModeOverride.args).toContain("--mode=auto");
+		expect(explicitModeOverride.args).not.toContain("--mode=plan");
+		expect(JSON.parse(explicitModeOverride.args[1])).not.toHaveProperty("agentMode");
+
+		// 显式重启 --settings '{"agentMode":""}' 覆盖自动 Plan 恢复
+		const explicitSettingsOverride = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "agy-explicit-settings-override",
+			cwd,
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: ["--settings", JSON.stringify({ agentMode: "" })],
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: CONVERSATION_A,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			priorTaskSessionSummary: priorSummaryAInPlan,
+		});
+		expect(explicitSettingsOverride.args).not.toContain("--mode=plan");
+		expect(JSON.parse(explicitSettingsOverride.args[1])).toMatchObject({ agentMode: "" });
+
+		// 显式 --conversation <B> 不串用 A 的 live（即便 A 为 default），转而探测 B 自身转录恢复 Plan
+		const switchedTargetLaunch = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "agy-switch-target",
+			cwd,
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: ["--conversation", CONVERSATION_B],
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+			priorTaskSessionSummary: {
+				agentId: "antigravity",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: CONVERSATION_A,
+					transcriptPath: transcriptPlanB,
+					observedAt: tNow,
+				},
+				antigravityObservedCycleMode: {
+					nativeSessionId: CONVERSATION_A,
+					cycleMode: "default",
+					observedAtMs: tNow + 60_000,
+				},
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(switchedTargetLaunch.args).toContain("--mode=plan");
+		expect(switchedTargetLaunch.args).toContain(CONVERSATION_B);
+		expect(switchedTargetLaunch.deferredStartupPromptText).toBeUndefined();
+
+		// 主会话交接空 fork（无 live 且无转录）：沿用 startInPlanMode
+		const handoverLaunch = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "agy-handover-empty-fork",
+			cwd,
+			args: [],
+			prompt: "",
+			startInPlanMode: true,
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" },
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: CONVERSATION_A,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task",
+				taskConversationSessionRole: "main",
+				taskConversationSessionRoleAtCreation: "task_collaborator",
+				taskConversationSessionContextSource: "forked_from_main_current_turn",
+				taskAutomationSuspendedForMainSessionHandover: true,
+				parentTaskConversationSessionId: "source",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		});
+		expect(handoverLaunch.args).toContain("--mode=plan");
+		expect(JSON.parse(handoverLaunch.args[1])).toMatchObject({ agentMode: "plan" });
 	});
 });

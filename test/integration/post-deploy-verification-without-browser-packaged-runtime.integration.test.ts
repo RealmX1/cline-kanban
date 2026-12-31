@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, expect, it, vi } from "vitest";
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX as rejection } from "../../src/core/post-deploy-verification-done-entry-closure-contract";
 import { moveTaskToColumn } from "../../src/core/task-board-mutations";
+import { upsertAuthoredVerificationDefinition } from "../../src/deployment/authored-verification-definitions";
 import { authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone } from "../../src/deployment/post-deploy-verification-done-entry-gate";
 import {
 	createDeploymentGroup,
@@ -59,7 +60,7 @@ it.skipIf(!process.env.KANBAN_PDV_PACKAGED_CLI_PATH)(
 			authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
 		});
 		const { workspaceId } = await loadWorkspaceContext(cwd);
-		const cards = ["abc12", "def34", "abc56"].map((id, index) => ({
+		const cards = ["abc12", "def34", "abc56", "def78"].map((id, index) => ({
 			id,
 			title: id,
 			prompt: "验证",
@@ -98,6 +99,23 @@ it.skipIf(!process.env.KANBAN_PDV_PACKAGED_CLI_PATH)(
 				throw error;
 			}
 		};
+		for (const taskId of ["abc12", "def34", "abc56"]) {
+			const now = new Date().toISOString();
+			await upsertAuthoredVerificationDefinition(
+				{
+					verificationId: randomUUID(),
+					workspaceId,
+					taskId,
+					kind: "guided_manual",
+					label: "核对部署结果",
+					guidance: null,
+					script: null,
+					cleanup: { mode: "manual", assetsDir: null, manualSteps: [] },
+					createdAtIso: now,
+				},
+				now,
+			);
+		}
 		let child = await runtime.startRuntime(cwd);
 		const restart = async () => {
 			child.kill("SIGKILL");
@@ -115,6 +133,20 @@ it.skipIf(!process.env.KANBAN_PDV_PACKAGED_CLI_PATH)(
 			});
 		const done = () =>
 			taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree.mutate({ taskId: "abc12" });
+		await move("def78", "validation");
+		expect(await cli("task", "done", "--task-id", "def78")).toMatch(/"ok"\s*:\s*true/);
+		expect(await read("def78")).toMatchObject({
+			checklist: [],
+			verifiedAt: null,
+			postDeployVerificationClosure: { postDeployVerificationClosureOutcome: "no_checklist_items" },
+		});
+		expect(JSON.parse(await cli("deployment", "verification-summary"))).toMatchObject({
+			pendingCount: 0,
+			doneCount: 1,
+			closedWithoutChecklistItemsCount: 1,
+			passedCount: 0,
+			closedWithUncheckedItemsReasonedCount: 0,
+		});
 		await move("abc12", "validation");
 		await move("abc12", "review");
 		await expect(done()).rejects.toThrow(rejection);

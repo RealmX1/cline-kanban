@@ -62,6 +62,7 @@ export interface IsolatedGitTestWorkspaceFixture {
 			gitTrace2EventOutputFileName?: string;
 			independentPtyHostLaunchIsExcluded?: true;
 			allowAutomaticSubscriptionQuotaBackgroundPolling?: true;
+			stripInheritedAgentEnvironment?: true;
 		},
 	): NodeJS.ProcessEnv;
 	createNonBareRepository(options: {
@@ -462,6 +463,18 @@ export function createIsolatedGitTestWorkspaceFixture(
 		ownedIntegrationProjectsDirectoryPath,
 		createIsolatedChildProcessEnvironment(environmentVariableOverrides = {}, observations = {}) {
 			const environment = { ...isolatedGitEnvironment };
+			// 先清理继承的运行时与 Agent 配置，再绑定隔离保护。调用方事后清扫会一并删除保护。
+			if (observations.stripInheritedAgentEnvironment) {
+				for (const key of Object.keys(environment)) {
+					if (
+						/^(KANBAN_|CLINE_KANBAN_|RVF_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_|AGENT_CONVERSATION_)/u.test(
+							key,
+						)
+					)
+						delete environment[key];
+				}
+				environment.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_DISABLED = "1";
+			}
 			for (const [name, value] of Object.entries(environmentVariableOverrides)) {
 				if (name.toUpperCase().startsWith("GIT_") || ISOLATION_OWNED_ENVIRONMENT_VARIABLE_NAMES.has(name)) {
 					throw new Error(`Cannot override isolation-owned environment variable ${name}`);

@@ -14,12 +14,19 @@ import {
 	Square,
 	X,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { usePageActive } from "@/hooks/use-page-activity";
+import type { RuntimeTaskChatMessage } from "@/runtime/types";
+import { VoiceInput } from "@/voice/input";
+import { useAnswerPlayback } from "@/voice/playback";
+import { editVoice, keyboardEdit, type VoiceSource } from "@/voice/source";
 import { AgentBrandIcon } from "../components/ui/agent-brand-icon";
 import { cn } from "../components/ui/cn";
 
 type HostingStatus = { host: string; change: string; targets: { board: string; ready: boolean; recovery?: string }[] };
-export type Snapshot = NonNullable<inferRouterOutputs<RuntimeAppRouter>["chiefConversation"]["snapshot"]> & {
+type LocalSnapshot = NonNullable<inferRouterOutputs<RuntimeAppRouter>["chiefConversation"]["snapshot"]>;
+export type Snapshot = Omit<LocalSnapshot, "opening"> & {
+	opening?: LocalSnapshot["opening"];
 	hosting?: HostingStatus | null;
 	generation?: string;
 };
@@ -33,15 +40,44 @@ type Pending = ConversationInput;
 export type ConversationReference = Pick<Pending, "inputId" | "itemRef" | "conflictRef">;
 type Subject = Omit<ConversationReference, "inputId">;
 export type ReferenceProps = {
+	peer?: { id: string; label: string };
+	foreignItem?: boolean;
+	panelVisible?: boolean;
+	trialMode?: string;
+	onActivity?: (activity: {
+		busy: boolean;
+		latest?: string;
+		available: boolean;
+		issue?: "未启动" | "连接异常" | "正在启动" | "连接中" | "请核对" | "需要更新" | "连不上" | "权限不足";
+	}) => void;
+	unavailableContent?: ReactNode;
+	unavailableLabel?: string;
 	subject?: Subject | null;
 	renderReference?: (reference: ConversationReference) => ReactNode;
 	restoreInputId?: string | null;
 };
+export type ChangeSelection = {
+	action: "confirmChange" | "keepChange";
+	inputId: string;
+	revision: string;
+	selectionId: string;
+};
 export interface ConversationTransport {
-	snapshot: (inputId?: string) => Promise<Snapshot | null>;
+	snapshot: (inputId?: string, signal?: AbortSignal) => Promise<Snapshot | null>;
+	start?: (revision: string) => Promise<void>;
 	wait: (after: string, signal: AbortSignal) => Promise<string | null>;
 	send: (input: Pending) => Promise<Snapshot | null>;
 	stop: (inputId: string, turnId?: string) => Promise<Snapshot | null>;
+	reconsider?: (inputId: string, revision: string) => Promise<void>;
+	decideChange?: (selection: ChangeSelection) => Promise<void>;
+}
+export class RemoteUnavailable extends Error {
+	constructor(
+		readonly reason: "off" | "old" | "denied" | "busy" | "offline",
+		readonly revision?: string | null,
+	) {
+		super(reason);
+	}
 }
 export class RejectedInput extends Error {}
 export class BrowserAccessLost extends Error {}
@@ -60,8 +96,7 @@ const embeddedKeys = {
 	draftKey: "chief-embedded-draft-v2",
 	replyKey: "chief-embedded-reply",
 };
-const referenceKey = "chief-embedded-subject";
-function selectedSubject() {
+function selectedSubject(referenceKey: string) {
 	try {
 		const data = JSON.parse(sessionStorage.getItem(referenceKey) ?? "null") as Subject | null;
 		if (data && !!data.itemRef !== !!data.conflictRef) return data;
@@ -85,7 +120,13 @@ function sameSubject(a: Subject, b?: Subject | null) {
 		a.conflictRef.partId === b.conflictRef.partId
 	);
 }
-type Draft = { text: string; history?: DraftHistory; usedIme?: boolean };
+type Draft = {
+	unverifiedInsertion?: true;
+	voiceInput?: VoiceSource;
+	text: string;
+	history?: DraftHistory;
+	usedIme?: boolean;
+};
 
 function emptyDraft(): Draft {
 	return { text: "", history: { edits: 0, pasted: false, dropped: false, programmatic: false } };
@@ -103,6 +144,15 @@ function readDraft(keys: typeof previewKeys): Draft {
 				const draft = JSON.parse(raw);
 				if (typeof draft?.text === "string") {
 					if (!draft.text) return emptyDraft();
+					const source = draft.voiceInput;
+					const voiceInput =
+						keys !== previewKeys &&
+						typeof source?.original === "string" &&
+						source.original.length > 0 &&
+						source.original.length <= 48000 &&
+						typeof source.composed === "boolean"
+							? { original: source.original, composed: source.composed }
+							: undefined;
 					const h = draft.history;
 					if (
 						h &&
@@ -114,10 +164,12 @@ function readDraft(keys: typeof previewKeys): Draft {
 					)
 						return {
 							text: draft.text,
+							voiceInput,
+							unverifiedInsertion: draft.unverifiedInsertion === true ? true : undefined,
 							history: { edits: h.edits, pasted: h.pasted, dropped: h.dropped, programmatic: h.programmatic },
 							usedIme: draft.usedIme === true,
 						};
-					return { text: draft.text };
+					return { text: draft.text, voiceInput: voiceInput ? { ...voiceInput, composed: true } : undefined };
 				}
 			} catch {
 				/* 无法还原撰写来源时保留旧文字，不凭推断升级。 */
@@ -155,6 +207,18 @@ const keyboardEdits = new Set([
 ]);
 type Transfer = "paste" | "drop";
 
+// 系统短语展开也可能报 insertReplacementText。仅允许已知来源的草稿在短距离纠错时延续原记录。
+function shortCorrection(before: string, after: string) {
+	if (!before.trim()) return false;
+	let start = 0;
+	while (start < before.length && before[start] === after[start]) start++;
+	let end = 0;
+	while (end < Math.min(before.length, after.length) - start && before.at(-end - 1) === after.at(-end - 1)) end++;
+	const replaced = before.slice(start, before.length - end);
+	const inserted = after.slice(start, after.length - end);
+	return replaced.length <= 32 && inserted.length <= 32 && !/[\r\n]/u.test(replaced + inserted);
+}
+
 function updateDraft(previous: Draft, value: string, inputType: string, transfer?: Transfer): Draft {
 	if (!value) return emptyDraft();
 	// 浏览器的撤销栈可能越过清空、切换和发送边界，不能用当前记录替历史内容作证。
@@ -162,7 +226,12 @@ function updateDraft(previous: Draft, value: string, inputType: string, transfer
 	if (!history || inputType === "historyUndo" || inputType === "historyRedo") return { text: value };
 	const paste = transfer === "paste" || inputType.startsWith("insertFromPaste") || inputType === "insertFromYank";
 	const drop = transfer === "drop" || inputType === "insertFromDrop";
-	const keyboard = keyboardEdits.has(inputType) || inputType.startsWith("delete");
+	const keyboard =
+		keyboardEdits.has(inputType) ||
+		inputType.startsWith("delete") ||
+		((inputType === "insertReplacementText" || inputType === "insertTranspose") &&
+			history.edits > 0 &&
+			shortCorrection(previous.text, value));
 	if (!keyboard && !paste && !drop && inputType !== "programmatic") return { text: value };
 	return {
 		text: value,
@@ -196,7 +265,7 @@ function clock(date: string | number) {
 	return new Date(date).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 }
 
-function Context({ opening, onClose }: { opening: Snapshot["opening"]; onClose: () => void }) {
+function Context({ opening, onClose }: { opening: LocalSnapshot["opening"]; onClose: () => void }) {
 	const [query, setQuery] = useState("");
 	const [matches, setMatches] = useState<QuoteResult[] | null>(null);
 	const [error, setError] = useState(false);
@@ -406,9 +475,15 @@ function CardDialog({
 		rejected: "",
 		acceptance: "",
 	};
+	const pageActive = usePageActive();
 	useEffect(() => {
-		dialog.current?.showModal();
-	}, []);
+		const element = dialog.current;
+		if (!pageActive || !element) return;
+		element.showModal();
+		return () => {
+			if (element.open) element.close();
+		};
+	}, [pageActive]);
 	return (
 		<dialog
 			ref={dialog}
@@ -554,15 +629,157 @@ function scrollPosition(el: HTMLElement) {
 	return { top: el.scrollTop, height: el.scrollHeight, viewport: el.clientHeight };
 }
 
+function LookupReply({ reply, onRead }: { reply: string; onRead: () => void }) {
+	// 旧查询只有材料，没有独立的短答。没有材料段的提示直接显示。
+	const heading = "本次查询（";
+	const separator = reply.indexOf(`\n\n${heading}`);
+	const start = reply.startsWith(heading) ? 0 : separator < 0 ? -1 : separator + 2;
+	if (start < 0) return <p className="whitespace-pre-wrap break-words">{reply}</p>;
+	return (
+		<>
+			<p className="whitespace-pre-wrap break-words">
+				{start === 0 ? "这条旧查询没有单独的回答，展开可查看当时的查询记录。" : reply.slice(0, separator)}
+			</p>
+			<details className="mt-2 text-sm leading-6 text-text-secondary">
+				<summary className="cursor-pointer py-2 text-orange-200" onClick={onRead}>
+					查看出处和查询范围
+				</summary>
+				<p className="whitespace-pre-wrap break-words">{reply.slice(start)}</p>
+			</details>
+		</>
+	);
+}
+
+function TrialCorrection({
+	message,
+	transport,
+	refresh,
+	disabled,
+}: {
+	message: Message;
+	transport: ConversationTransport;
+	refresh: () => Promise<unknown>;
+	disabled: boolean;
+}) {
+	const inFlight = useRef(false);
+	const [pending, setPending] = useState(false);
+	const [stale, setStale] = useState(false);
+	const [notice, setNotice] = useState("");
+	const { inputId, pendingChange, outsideTrial } = message;
+	const { decideChange, reconsider } = transport;
+	const result = pendingChange ? pendingChange.result : outsideTrial?.result;
+	if (result)
+		return (
+			<p role="status" className="mt-2 text-sm leading-5 whitespace-pre-wrap text-text-secondary">
+				{result}
+			</p>
+		);
+	const options: { label: string; submit: () => Promise<void> }[] = [];
+	if (pendingChange && decideChange) {
+		const { revision, selectionId } = pendingChange;
+		for (const action of ["confirmChange", "keepChange"] as const)
+			options.push({
+				label: action === "confirmChange" ? "确认改动" : "保持原要求",
+				submit: () => decideChange({ action, inputId, revision, selectionId }),
+			});
+	} else if (!pendingChange && outsideTrial && reconsider) {
+		options.push({ label: "按这张卡的改口核对", submit: () => reconsider(inputId, outsideTrial.revision) });
+	} else return null;
+	async function check(submit: () => Promise<void>) {
+		if (inFlight.current || disabled || stale) return;
+		inFlight.current = true;
+		setPending(true);
+		setNotice("");
+		try {
+			await submit();
+			setNotice(pendingChange ? "已提交选择，等待结果。" : "已提交核对，等待结果。");
+		} catch (cause) {
+			setStale(cause instanceof StaleReference);
+			setNotice(
+				cause instanceof BrowserAccessLost
+					? "会话已失效，请重新连接后核对。"
+					: cause instanceof RejectedInput
+						? cause.message
+						: "核对结果未知，未自动重试。请查看最新消息。",
+			);
+		} finally {
+			// 只从原消息读取结果，不把原文当作新的本人输入重新发送。
+			await refresh();
+			inFlight.current = false;
+			setPending(false);
+		}
+	}
+	return (
+		<div className="mt-2 min-w-0 rounded-lg bg-surface-2 px-3 py-2 text-sm leading-5">
+			{pendingChange ? (
+				<>
+					<p className="text-orange-200">把这张卡的要求改成下面这句吗？</p>
+					<p className="mt-1 whitespace-pre-wrap break-words">{pendingChange.proposal}</p>
+				</>
+			) : (
+				<>
+					<p className="text-orange-200">这句没有算作对这张卡的改口。</p>
+					<p className="text-xs text-text-secondary">可按原话重新判断，不会重发这条消息。</p>
+				</>
+			)}
+			<div data-trial-correction="" className="mt-1 flex flex-wrap gap-2">
+				{options.map(({ label, submit }) => (
+					<button
+						key={label}
+						type="button"
+						className="min-h-10 max-w-full rounded-lg border border-border-bright px-2 py-1 hover:bg-surface-3 disabled:opacity-50"
+						disabled={disabled || pending || stale}
+						onClick={() => void check(submit)}
+					>
+						{label}
+					</button>
+				))}
+			</div>
+			{(notice || pending) && (
+				<p role="status" className="mt-1 text-xs text-orange-200">
+					{pending ? "正在核对…" : notice}
+				</p>
+			)}
+		</div>
+	);
+}
+
 export function ConversationPanel({
+	peer,
+	foreignItem,
+	panelVisible = true,
+	trialMode,
+	onActivity,
+	unavailableContent,
+	unavailableLabel,
 	embedded,
 	renderReference,
 	subject,
 	restoreInputId,
 }: ReferenceProps & { embedded?: ConversationTransport } = {}) {
-	const keys = embedded ? embeddedKeys : previewKeys;
+	const pageActive = usePageActive();
+	const owner = peer?.id;
+	const keys = useMemo(
+		() =>
+			owner
+				? {
+						draftKey: `chief.${owner}.draft`,
+						legacyKey: `chief.${owner}.text`,
+						replyKey: `chief.${owner}.reply`,
+						movingDraftKey: `chief.${owner}.moving`,
+						pendingKey: `chief.${owner}.pending`,
+					}
+				: embedded
+					? embeddedKeys
+					: previewKeys,
+		[owner, embedded],
+	);
+	const referenceKey = owner ? `chief.${owner}.reference` : "chief-embedded-subject";
 	const { draftKey, legacyKey, replyKey, movingDraftKey, pendingKey } = keys;
-	const [linked, setLinked] = useState(() => (embedded ? selectedSubject() : null));
+	const [problem, setProblem] = useState<RemoteUnavailable>();
+	const [starting, setStarting] = useState(false);
+	const [startFailed, setStartFailed] = useState(false);
+	const [linked, setLinked] = useState(() => (embedded ? selectedSubject(referenceKey) : null));
 	const attach = useCallback(
 		(next: Subject | null) => {
 			if (!embedded) return;
@@ -570,7 +787,7 @@ export function ConversationPanel({
 			else sessionStorage.removeItem(referenceKey);
 			setLinked(next);
 		},
-		[embedded],
+		[embedded, referenceKey],
 	);
 	const [unavailable, setUnavailable] = useState(false);
 	const [state, setState] = useState<Snapshot>();
@@ -632,6 +849,23 @@ export function ConversationPanel({
 	const [open, setOpen] = useState(false);
 	const [draft, setDraft] = useState(() => readDraft(keys));
 	const { text } = draft;
+	const answers = new Map<string, RuntimeTaskChatMessage>();
+	if (embedded)
+		for (const m of state?.messages ?? []) {
+			if (m.program || !m.reply || m.inputStatus !== "completed") continue;
+			const short = m.lookup
+				? m.reply.split(/(?:^|\n)(?:本次查询（|出处\s*·|查询范围[：:]|缺口[：:])/u, 1)[0]
+				: m.reply;
+			if (short?.trim())
+				answers.set(m.inputId, {
+					role: "assistant",
+					content: short,
+					id: m.inputId,
+					createdAt: m.recordedAt,
+					meta: { assistantTier: "turn_final_response" },
+				});
+		}
+	const playback = useAnswerPlayback("chief", [...answers.values()], !embedded || !panelVisible);
 	const [unconfirmed, setUnconfirmed] = useState(() => sessionStorage.getItem(pendingKey));
 	const [posting, setPosting] = useState(false);
 	const [error, setError] = useState("");
@@ -672,63 +906,95 @@ export function ConversationPanel({
 		},
 		[attach, keys, draftKey, legacyKey, pendingKey],
 	);
-	const refresh = useCallback(async () => {
-		const generation = ++serial.current;
-		try {
-			const expected = sessionStorage.getItem(pendingKey);
-			const data = embedded
-				? await embedded.snapshot(expected ?? undefined)
-				: await request<Snapshot>({ action: "snapshot", inputId: expected ?? undefined });
-			if (!data) {
-				if (generation === serial.current) {
-					setOnline(false);
-					setUnavailable(true);
-					setState(undefined);
-					setNotFound(false);
-				}
-				return null;
-			}
-			if (generation === serial.current) {
-				const prior = sessionStorage.getItem(pendingKey);
-				setNotFound(!inFlight.current && !!prior && expected === prior && data.inputStatus === "not_found");
-				const accepted = prior ? data.messages.find((m) => !m.program && m.inputId === prior) : undefined;
-				if (accepted) {
-					setReplyTo(undefined);
-					confirmDraft(accepted.text, accepted.inputId);
-					setError("");
-				}
-				const moved = sessionStorage.getItem(movingDraftKey);
-				if (moved && !prior && !inFlight.current && !ime.current) {
-					const match = data.messages.find(
-						(m) =>
-							m.handoff?.phase === "ready" && moved === JSON.stringify({ id: m.inputId, text: m.handoff.draft }),
-					);
-					if (match?.handoff) {
-						sessionStorage.removeItem(movingDraftKey);
-						if (!match.handoff.conflict && currentDraft.current.text === match.handoff.draft)
-							confirmDraft(match.handoff.draft);
+	const remoteFailure = useCallback((cause: unknown) => {
+		if (cause instanceof BrowserAccessLost) {
+			setProblem(undefined);
+			setState(undefined);
+			setUnavailable(false);
+			setExpired(true);
+			return true;
+		}
+		const failure = cause instanceof RemoteUnavailable ? cause : new RemoteUnavailable("offline");
+		setProblem(failure);
+		setUnavailable(failure.reason === "old" || (failure.reason === "off" && !failure.revision));
+		if (failure.reason !== "offline" && failure.reason !== "busy") setState(undefined);
+		return failure.reason === "denied" || failure.reason === "old";
+	}, []);
+	const refresh = useCallback(
+		async (signal?: AbortSignal) => {
+			const generation = ++serial.current;
+			try {
+				const expected = sessionStorage.getItem(pendingKey);
+				const data = embedded
+					? await embedded.snapshot(expected ?? undefined, signal)
+					: await request<Snapshot>({ action: "snapshot", inputId: expected ?? undefined });
+				if (!data) {
+					if (generation === serial.current) {
+						setOnline(false);
+						setUnavailable(true);
+						setState(undefined);
+						setNotFound(false);
 					}
-				}
-				setState(data);
-				setExpired(false);
-				setUnavailable(false);
-				setOnline(true);
-			}
-			return data.generation;
-		} catch (cause) {
-			if (generation === serial.current) {
-				setOnline(false);
-				setNotFound(false);
-				if (cause instanceof BrowserAccessLost) {
-					setState(undefined);
-					setExpired(true);
 					return null;
 				}
+				if (generation === serial.current) {
+					const prior = sessionStorage.getItem(pendingKey);
+					setNotFound(!inFlight.current && !!prior && expected === prior && data.inputStatus === "not_found");
+					const accepted = prior ? data.messages.find((m) => !m.program && m.inputId === prior) : undefined;
+					if (accepted) {
+						setReplyTo(undefined);
+						confirmDraft(accepted.text, accepted.inputId);
+						setError("");
+					}
+					const moved = sessionStorage.getItem(movingDraftKey);
+					if (moved && !prior && !inFlight.current && !ime.current) {
+						const match = data.messages.find(
+							(m) =>
+								m.handoff?.phase === "ready" &&
+								moved === JSON.stringify({ id: m.inputId, text: m.handoff.draft }),
+						);
+						if (match?.handoff) {
+							sessionStorage.removeItem(movingDraftKey);
+							if (!match.handoff.conflict && currentDraft.current.text === match.handoff.draft)
+								confirmDraft(match.handoff.draft);
+						}
+					}
+					setState(data);
+					setExpired(false);
+					setStartFailed(false);
+					setProblem((prior) => (prior?.reason === "busy" ? prior : undefined));
+					setUnavailable(false);
+					setOnline(true);
+				}
+				return data.generation;
+			} catch (cause) {
+				if (generation === serial.current) {
+					setOnline(false);
+					setNotFound(false);
+					if (owner && remoteFailure(cause)) return null;
+					if (cause instanceof BrowserAccessLost) {
+						setState(undefined);
+						setExpired(true);
+						return null;
+					}
+				}
 			}
-		}
-	}, [confirmDraft, embedded, pendingKey, movingDraftKey]);
+		},
+		[confirmDraft, embedded, pendingKey, movingDraftKey, owner, remoteFailure],
+	);
+	const collapsed = !!owner && !panelVisible;
 	useEffect(() => {
 		if (embedded) {
+			if (collapsed) {
+				setState(undefined);
+				setOnline(false);
+				setProblem(undefined);
+				setUnavailable(false);
+				setStartFailed(false);
+				return;
+			}
+			if (!pageActive || starting) return;
+			if (owner) setProblem((previous) => (previous?.reason === "busy" ? undefined : previous));
 			let timer: number | undefined;
 			let retry = 600;
 			let pending: AbortController | undefined;
@@ -743,7 +1009,7 @@ export function ConversationPanel({
 				const controller = new AbortController();
 				pending?.abort();
 				pending = controller;
-				const after = await refresh();
+				const after = await refresh(controller.signal);
 				if (controller.signal.aborted) return;
 				if (after === null) return;
 				if (after) {
@@ -753,6 +1019,7 @@ export function ConversationPanel({
 							const changed = await embedded.wait(after, controller.signal);
 							if (controller.signal.aborted) return;
 							retry = 600;
+							if (owner) setProblem((previous) => (previous?.reason === "busy" ? undefined : previous));
 							if (changed !== after) {
 								schedule(0);
 								return;
@@ -761,6 +1028,13 @@ export function ConversationPanel({
 						return;
 					} catch (cause) {
 						if (controller.signal.aborted) return;
+						if (owner && cause instanceof RemoteUnavailable && cause.reason === "busy") {
+							// 仅等待名额不足，读写仍可用。退避期间靠下一次快照追平。
+							setProblem(cause);
+							schedule(retry);
+							retry = Math.min(15000, retry * 2);
+							return;
+						}
 						setOnline(false);
 						setNotFound(false);
 						if (cause instanceof BrowserAccessLost) {
@@ -769,6 +1043,7 @@ export function ConversationPanel({
 							schedule(retry);
 							return;
 						}
+						if (owner && remoteFailure(cause)) return;
 					}
 				}
 				schedule(retry);
@@ -786,6 +1061,7 @@ export function ConversationPanel({
 				++serial.current;
 				setOnline(false);
 				setNotFound(false);
+				if (owner) remoteFailure(new RemoteUnavailable("offline"));
 				schedule(retry);
 			};
 			const show = (event: PageTransitionEvent) => {
@@ -818,9 +1094,38 @@ export function ConversationPanel({
 			if (events.readyState === EventSource.CLOSED) setExpired(true);
 		};
 		return () => events.close();
-	}, [refresh, embedded]);
+	}, [pageActive, refresh, embedded, trialMode, collapsed, starting, owner, remoteFailure]);
 	const current = state?.messages.at(-1);
 	const busy = !current?.program && (current?.inputStatus === "received" || current?.inputStatus === "running");
+	const latest = Array.from(answers.keys()).at(-1);
+	const available = !!state;
+	const fallback = !state && !!unavailableLabel;
+	const issue = starting
+		? "正在启动"
+		: problem?.reason === "old"
+			? "需要更新"
+			: problem?.reason === "offline"
+				? "连不上"
+				: problem?.reason === "denied"
+					? "权限不足"
+					: problem?.reason === "off"
+						? problem.revision
+							? "未启动"
+							: "请核对"
+						: expired
+							? "连接异常"
+							: owner && !online
+								? "连接中"
+								: undefined;
+	useEffect(() => {
+		if (owner || available || unavailable || problem || expired)
+			onActivity?.({
+				busy,
+				latest,
+				available,
+				issue,
+			});
+	}, [available, unavailable, busy, latest, onActivity, problem, expired, issue, owner]);
 	const restored = useRef<string | null>(null);
 	const list = useRef<HTMLDivElement>(null);
 	const content = useRef<HTMLDivElement>(null);
@@ -896,23 +1201,32 @@ export function ConversationPanel({
 			if (transfer.current === pending) transfer.current = null;
 		}, 0);
 	}
-	function edit(value: string, inputType = "programmatic") {
+	function edit(value: string, inputType = "programmatic", original?: string, verified = true) {
 		if (!value || inputType === "programmatic") ime.current = false;
 		sessionStorage.removeItem(movingDraftKey);
-		const next = updateDraft(currentDraft.current, value, inputType, transfer.current?.kind);
+		const before = currentDraft.current;
+		const next = updateDraft(before, value, inputType, transfer.current?.kind);
+		if (embedded && value && (before.unverifiedInsertion || !verified)) next.unverifiedInsertion = true;
+		if (embedded && (before.voiceInput || original)) {
+			const history = next.history;
+			const clean =
+				!next.unverifiedInsertion && !!history && !history.pasted && !history.dropped && !history.programmatic;
+			const voice = editVoice(before.voiceInput, before.text, value, original, clean, 48000, clean);
+			if (voice) next.voiceInput = { ...voice, composed: voice.composed || !clean };
+		}
 		transfer.current = null;
 		currentDraft.current = next;
 		saveDraft(next, keys);
 		setDraft(next);
 	}
-	async function send() {
+	async function send(retryId?: string) {
 		const draftToSend = currentDraft.current;
 		if (replyTo && !reply && !fresh) {
 			setError("原讨论已关闭，请先选择自动接话");
 			return;
 		}
 		if (
-			sessionStorage.getItem(pendingKey) ||
+			sessionStorage.getItem(pendingKey) !== (retryId ?? null) ||
 			posting ||
 			!online ||
 			!state?.writable ||
@@ -921,7 +1235,7 @@ export function ConversationPanel({
 		)
 			return;
 		const input: Pending = {
-			inputId: crypto.randomUUID(),
+			inputId: retryId ?? crypto.randomUUID(),
 			...(linked?.itemRef
 				? { itemRef: linked.itemRef }
 				: linked?.conflictRef
@@ -931,6 +1245,7 @@ export function ConversationPanel({
 			...(fresh ? { fresh: true } : reply ? { replyTo: reply.inputId } : {}),
 			inputEvidence: inputSource(draftToSend),
 			draftHistory: draftToSend.history,
+			...(embedded && draftToSend.voiceInput ? { voiceInput: draftToSend.voiceInput } : {}),
 		};
 		setError("");
 		inFlight.current = true;
@@ -952,11 +1267,14 @@ export function ConversationPanel({
 			if (result?.messages.some((m) => !m.program && m.inputId === input.inputId)) {
 				if (sessionStorage.getItem(pendingKey) === input.inputId) setReplyTo(undefined);
 				confirmDraft(input.text, input.inputId);
-			} else if (reason instanceof RejectedInput && sessionStorage.getItem(pendingKey) === input.inputId) {
+			} else if (
+				(reason instanceof RejectedInput || (owner && reason instanceof BrowserAccessLost)) &&
+				sessionStorage.getItem(pendingKey) === input.inputId
+			) {
 				sessionStorage.removeItem(pendingKey);
 				setUnconfirmed(null);
 				if (reason instanceof StaleReference) attach(null);
-				setError(reason.message);
+				setError(reason instanceof BrowserAccessLost ? "本机会话失效，未发送。" : reason.message);
 			}
 		} finally {
 			inFlight.current = false;
@@ -1007,11 +1325,11 @@ export function ConversationPanel({
 					<h2 className="text-sm font-semibold tracking-tight">
 						{embedded ? (
 							<>
-								<span className="hidden min-[1100px]:inline">助理对话</span>
+								<span className="hidden min-[1100px]:inline">全局 Agent 对话</span>
 								<span className="min-[1100px]:hidden">主聊</span>
 							</>
 						) : (
-							"Chief of Staff"
+							"全局 Agent"
 						)}
 					</h2>
 					{!embedded && (
@@ -1019,7 +1337,7 @@ export function ConversationPanel({
 							隔离体验
 						</span>
 					)}
-					{state?.hosting && (
+					{!peer && state?.hosting && (
 						<HostSelector
 							status={state.hosting}
 							refresh={async () => {
@@ -1031,7 +1349,16 @@ export function ConversationPanel({
 						<span
 							className={online ? "size-1.5 rounded-full bg-emerald-300" : "size-1.5 rounded-full bg-orange-300"}
 						/>
-						{unavailable ? "未接入" : online ? "已连接" : "重连中"}
+						{(owner && issue) ||
+							(unavailable || fallback
+								? (unavailableLabel ?? "未连接")
+								: online
+									? owner
+										? busy
+											? "正在回答"
+											: "空闲"
+										: "已连接"
+									: "重连中")}
 					</span>
 					{!embedded && (
 						<button
@@ -1044,6 +1371,54 @@ export function ConversationPanel({
 						</button>
 					)}
 				</header>
+				{peer && problem?.reason !== "old" && (
+					<div className="px-3 py-1 text-xs text-text-secondary [overflow-wrap:anywhere]">
+						现在这里只能问答，派活和改口请到 {peer.label}
+						{foreignItem && <p>当前事项不在 {peer.label}，无法引用。</p>}
+						{problem && (
+							<div role="status" className="text-orange-200">
+								{problem.reason === "offline"
+									? `连不上 ${peer.label}，正在重连。请检查网络和对方看板。`
+									: problem.reason === "denied"
+										? `无法访问 ${peer.label}，请核对设备是否启用和配对权限。`
+										: problem.reason === "busy"
+											? "等待连接较多，已改为定期刷新"
+											: problem.revision
+												? starting
+													? ""
+													: "全局 Agent 未启动"
+												: `请到 ${peer.label} 核对试用状态`}
+								{startFailed && <p>启动未确认，请核对状态。</p>}
+								{(problem.reason === "offline" ||
+									problem.reason === "denied" ||
+									(startFailed && problem.revision)) &&
+									unavailableContent}
+								{problem.revision && embedded?.start && (
+									<button
+										type="button"
+										className="ml-2 min-h-10 underline"
+										disabled={starting}
+										onClick={async () => {
+											if (!problem.revision || !embedded.start) return;
+											setStarting(true);
+											setStartFailed(false);
+											setError("");
+											try {
+												await embedded.start(problem.revision);
+											} catch {
+												setStartFailed(true);
+											} finally {
+												setStarting(false);
+											}
+										}}
+									>
+										{starting ? "正在启动…" : `在 ${peer.label} 启动`}
+									</button>
+								)}
+							</div>
+						)}
+					</div>
+				)}
 				{embedded && state && ((!state.writable && !busy) || state.gaps.length > 0) && (
 					<p role="status" className="px-3 py-2 text-xs text-orange-200">
 						{!state.writable && !busy && "对话已暂停写入。"}
@@ -1086,20 +1461,24 @@ export function ConversationPanel({
 					className={cn("min-h-0 flex-1 overflow-y-auto", embedded ? "px-3" : "px-5")}
 				>
 					<div ref={content} className="mx-auto flex min-h-full max-w-2xl flex-col py-8">
-						{embedded && !state?.messages.length && (
-							<div className="my-auto space-y-2 px-1 text-sm leading-6 text-text-secondary">
-								<h3 className="text-base font-medium text-text-primary">
-									{unavailable ? "对话尚未接入" : online ? "从这里开始对话" : "正在连接助理…"}
-								</h3>
-								<p>
-									{unavailable
-										? "仍可在驾驶舱查看和处理事项。"
-										: subject
-											? "可以引用当前详情。作答请使用问题下方的选项。"
-											: "写下要讨论的事，或从驾驶舱选择一件事项。"}
-								</p>
-							</div>
-						)}
+						{embedded && (unavailable || fallback) && unavailableContent}
+						{embedded &&
+							!problem &&
+							!state?.messages.length &&
+							!((unavailable || fallback) && unavailableContent) && (
+								<div className="my-auto space-y-2 px-1 text-sm leading-6 text-text-secondary">
+									<h3 className="text-base font-medium text-text-primary">
+										{unavailable ? "对话尚未接入" : online ? "从这里开始对话" : "正在连接全局 Agent…"}
+									</h3>
+									<p>
+										{unavailable
+											? "仍可在驾驶舱查看和处理事项。"
+											: subject
+												? "可以引用当前详情。作答请使用问题下方的选项。"
+												: "写下要讨论的事，或从驾驶舱选择一件事项。"}
+									</p>
+								</div>
+							)}
 						{!embedded && !state?.messages.length && (
 							<div className="my-auto space-y-5 py-6">
 								<div className="flex items-center gap-2 text-sm font-medium text-orange-300">
@@ -1149,7 +1528,7 @@ export function ConversationPanel({
 								)}
 								<div className="mt-5 mb-2 flex items-center gap-2 text-xs text-text-secondary">
 									<Orbit size={16} className="text-orange-300" />
-									Chief of Staff · {clock(m.recordedAt)}
+									全局 Agent · {clock(m.recordedAt)}
 									{m.topic && (
 										<span className="truncate text-orange-200">
 											{m.corrects ? "更正至 " : ""}
@@ -1166,7 +1545,17 @@ export function ConversationPanel({
 										</button>
 									)}
 								</div>
-								{m.reply ? (
+								{m.lookup && m.reply ? (
+									<LookupReply
+										reply={m.reply}
+										onRead={() => {
+											// 展开材料时保持阅读位置，避免尺寸变化把用户带到材料末尾。
+											if (!following.current) return;
+											following.current = false;
+											resumeAfter.current = current?.inputId;
+										}}
+									/>
+								) : m.reply ? (
 									<p className="whitespace-pre-wrap break-words">{m.reply}</p>
 								) : (
 									<div className="flex items-center gap-2 text-sm text-text-secondary" role="status">
@@ -1195,6 +1584,20 @@ export function ConversationPanel({
 											</>
 										)}
 									</div>
+								)}
+								{answers.has(m.inputId) && playback(answers.get(m.inputId)!)}
+								{!peer && !m.program && (m.pendingChange || m.outsideTrial) && embedded && (
+									<TrialCorrection
+										key={
+											m.pendingChange
+												? `${m.pendingChange.revision}:${m.pendingChange.selectionId}`
+												: m.outsideTrial?.revision
+										}
+										message={m}
+										transport={embedded}
+										disabled={!online || !state.writable || busy || posting || !!unconfirmed}
+										refresh={refresh}
+									/>
 								)}
 								{(m.itemRef || m.conflictRef) &&
 									renderReference?.({ inputId: m.inputId, itemRef: m.itemRef, conflictRef: m.conflictRef })}
@@ -1329,6 +1732,16 @@ export function ConversationPanel({
 							<button type="button" className="underline" onClick={() => void refresh()}>
 								核对记录
 							</button>{" "}
+							{peer && online && notFound && (
+								<button
+									type="button"
+									className="mr-2 underline disabled:opacity-50"
+									disabled={!state?.writable || busy}
+									onClick={() => void send(unconfirmed)}
+								>
+									查无记录，按原编号重试
+								</button>
+							)}
 							{online && notFound && (
 								<button
 									type="button"
@@ -1349,6 +1762,24 @@ export function ConversationPanel({
 							{error}
 						</p>
 					)}
+					{!peer && !draft.history && !!text.trim() && !unconfirmed && (
+						<div role="status" className="mb-1 flex flex-wrap items-center gap-x-2 text-xs text-orange-200">
+							<span className="min-w-36 flex-1">
+								无法确认整条键入。可照常发送，若要作为要求请清空后重新键入。
+							</span>
+							<button
+								type="button"
+								className="min-h-10 px-1 underline"
+								disabled={posting}
+								onClick={() => {
+									edit("");
+									field.current?.focus();
+								}}
+							>
+								清空重写
+							</button>
+						</div>
+					)}
 					<form
 						className="rounded-2xl border border-border-bright bg-surface-1 p-3 shadow-lg focus-within:border-orange-300/60"
 						onSubmit={(e) => {
@@ -1356,6 +1787,23 @@ export function ConversationPanel({
 							void send();
 						}}
 					>
+						{embedded && draft.voiceInput && (
+							<div role="status" className="text-xs text-text-secondary">
+								语音草稿 · 核对后点发送，仅用于问答
+								<button
+									type="button"
+									className="ml-2 underline"
+									disabled={posting || !!unconfirmed}
+									onClick={() => {
+										setError("");
+										edit("");
+										field.current?.focus();
+									}}
+								>
+									清空重写
+								</button>
+							</div>
+						)}
 						<textarea
 							ref={field}
 							aria-label="消息"
@@ -1389,6 +1837,8 @@ export function ConversationPanel({
 								edit(
 									e.target.value,
 									composing && inputType === "insertText" ? "insertCompositionText" : inputType,
+									undefined,
+									composing || keyboardEdit(event),
 								);
 							}}
 							onKeyDown={(e) => {
@@ -1401,10 +1851,22 @@ export function ConversationPanel({
 									e.keyCode !== 229
 								) {
 									e.preventDefault();
-									void send();
+									if (!currentDraft.current.voiceInput) void send();
 								}
 							}}
 						/>
+						{embedded && panelVisible && (
+							<VoiceInput
+								purpose="chief_conversation"
+								target={draftKey}
+								workspaceId={null}
+								textarea={field}
+								value={text}
+								originalLength={draft.voiceInput?.original.length}
+								disabled={posting || !!unconfirmed || !state}
+								onChange={(value, original) => edit(value, "insertFromDictation", original)}
+							/>
+						)}
 						<div className="flex items-center justify-between gap-2 pl-2 text-xs text-text-secondary">
 							<span className="inline-flex items-center gap-1.5">
 								<AgentBrandIcon agentId="codex" size={12} />
@@ -1436,7 +1898,7 @@ export function ConversationPanel({
 					)}
 				</div>
 			</main>
-			{state && !embedded && (
+			{state?.opening && !embedded && (
 				<div
 					className={cn(
 						open

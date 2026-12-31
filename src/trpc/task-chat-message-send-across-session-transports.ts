@@ -1,5 +1,6 @@
 import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
 import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
+import { isIncompatibleGitAction, LEGACY_GIT_ACTION_MESSAGE } from "../core/retired-auto-review";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
 import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../core/runtime-bound-kanban-cli-executable";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
@@ -20,7 +21,7 @@ import {
 	NativeIndependentUserTurnSubmissionRecoverySuspended,
 } from "../codex-native-session-protocol/native-independent-user-turn-delivery-gate";
 import type { RuntimeConfigState } from "../config/runtime-config";
-import { isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
+import { isStructuredConversationSession } from "../core/agent-catalog";
 import type {
 	RuntimeTaskChatMessage,
 	RuntimeTaskChatSendRequest,
@@ -70,6 +71,8 @@ export interface SendTaskChatMessageAcrossSessionTransportsDependencies {
 	preserveExistingComposerDraft?: boolean;
 	owningCommandExecutionId?: string;
 	programmaticSubmissionAttemptId?: string;
+	// 只接受队列托管者核验后的真人排队时间。浏览器和 CLI 均不能从请求正文传入。
+	humanQueuedAt?: number;
 }
 
 function buildTerminalTaskChatDeliveryMessage(input: {
@@ -146,6 +149,13 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 			terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
 		};
 	const origin = input.deliveryOrigin;
+	if (isIncompatibleGitAction(input))
+		return {
+			ok: false,
+			summary: null,
+			error: LEGACY_GIT_ACTION_MESSAGE,
+			terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+		};
 	if (origin?.messageType === "task_action" && (await publicMainRef(workspaceScope.workspacePath))) {
 		// 统一看板会给标签添加设备及发起人前缀。仅接受已知的提交动作，旧模板正文一律不透传。
 		const action = origin.sourceLabel?.split(" · ").at(-1);
@@ -217,7 +227,7 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 			summary,
 			cancellationSupported:
 				summary != null &&
-				!isRuntimeAgentSessionSummaryDrivenByAcpProtocol(summary) &&
+				!isStructuredConversationSession(summary) &&
 				summary.sessionTransport !== "in_process_cline_sdk",
 		});
 		const { handle, entry } = registration;
@@ -273,8 +283,10 @@ async function sendTaskChatMessageThroughSelectedTransport(
 		const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 		// 同 getTaskChatMessages：按活会话盖的通道章分派，而不是「账本里有没有 entry」。
 		const acpCurrentSummary = acpTaskSessionService.getSummary(body.taskId);
-		if (isRuntimeAgentSessionSummaryDrivenByAcpProtocol(acpCurrentSummary)) {
+		if (isStructuredConversationSession(acpCurrentSummary)) {
 			if (/^\/clear\s*$/i.test(body.text.trim())) {
+				if (acpCurrentSummary?.sessionTransport === "codex_app_server_subprocess")
+					return { ok: false, summary: acpCurrentSummary, error: "原生对话不支持清除线程，请新建任务。" };
 				const clearedSummary = await acpTaskSessionService.clearTaskSession(body.taskId);
 				deps.broadcastTaskChatCleared?.(workspaceScope.workspaceId, body.taskId);
 				return { ok: true, summary: clearedSummary, message: null };
@@ -342,6 +354,14 @@ async function sendTaskChatMessageThroughSelectedTransport(
 						};
 					},
 					deps.owningCommandExecutionId,
+					...(acpCurrentSummary?.sessionTransport === "codex_app_server_subprocess"
+						? [
+								{
+									humanQueuedAt: deps.humanQueuedAt,
+									programmatic: body.source != null && deps.humanQueuedAt == null,
+								},
+							]
+						: []),
 				);
 			} catch (error) {
 				if (!notStartedReceipt) throw error;

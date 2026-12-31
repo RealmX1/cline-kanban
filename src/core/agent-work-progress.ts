@@ -40,9 +40,23 @@ export function resolveAgentWorkProgressEntriesForDisplay(summary: RuntimeTaskSe
 		}));
 }
 
+export function findCurrentAgentWorkProgress(summary: RuntimeTaskSessionSummary) {
+	return summary.agentWorkProgressEntries
+		?.filter(
+			(entry) =>
+				entry.owningKanbanTaskConversationSessionId === summary.taskId &&
+				entry.outcome === "in_progress" &&
+				(entry.owningNativeConversationSessionId
+					? entry.owningNativeConversationSessionId ===
+						summary.agentNativeConversationSessionIdentity?.nativeSessionId
+					: entry.owningRuntimeSessionIncarnationId === (summary.runtimeSessionIncarnationId ?? null)),
+		)
+		.at(-1);
+}
+
 export function advanceAgentWorkProgress(
 	summary: RuntimeTaskSessionSummary,
-	request: RuntimeRecordCurrentTaskProgressRequest,
+	request: RuntimeRecordCurrentTaskProgressRequest & { progressEntryId: string },
 	progressMutationFingerprint: string,
 	now: number,
 ): RuntimeAgentWorkProgressEntry[] {
@@ -54,18 +68,9 @@ export function advanceAgentWorkProgress(
 		return existing;
 	}
 	const entries = existing.map((entry) => ({ ...entry }));
-	const current = resolveAgentWorkProgressEntriesForDisplay(summary)
-		.filter(
-			(entry) =>
-				entry.outcome === "in_progress" &&
-				(entry.owningNativeConversationSessionId
-					? entry.owningNativeConversationSessionId ===
-						summary.agentNativeConversationSessionIdentity?.nativeSessionId
-					: entry.owningRuntimeSessionIncarnationId === (summary.runtimeSessionIncarnationId ?? null)),
-		)
-		.at(-1);
+	const current = findCurrentAgentWorkProgress(summary);
 	if (current?.progressEntryId !== request.previousProgressEntryId)
-		throw new Error("上一条当前进展已变化，请读取最新进展后再更新。");
+		throw new Error("上一条当前进展已变化，请用 task get-current-task 或侧会话 get 核对当前进展和结果后再更新。");
 	if (request.previousProgressEntryId) {
 		const previous = entries.find((entry) => entry.progressEntryId === request.previousProgressEntryId);
 		if (!previous || previous.outcome !== "in_progress") throw new Error("上一条进展不能再次改变结果。");

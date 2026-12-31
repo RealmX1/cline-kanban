@@ -40,7 +40,20 @@ import {
 	request,
 } from "./helpers/task-main-session-handover-coordinator-test-harness";
 
-describe.sequential("主会话交接的持久控制与会话身份", () => {
+// 真实 Git 和工作区快照可能在并行集成测试中排队，外层预算须覆盖准备、恢复与清理。
+describe.sequential("主会话交接的持久控制与会话身份", { timeout: 45_000 }, () => {
+	it("原生 Codex 对话在改变责任或停止前拒绝交接", async () =>
+		fixture(async (f) => {
+			f.live["task-1"] = { ...f.source, agentId: "codex", sessionTransport: "codex_app_server_subprocess" };
+			const coordinator = f.create();
+			try {
+				await expect(coordinator.request(f.scope, request)).rejects.toThrow("暂不支持交接");
+				expect(f.live["task-1"]?.sessionTransport).toBe("codex_app_server_subprocess");
+			} finally {
+				await coordinator.close();
+			}
+		}));
+
 	it.each(["pty_terminal", "acp_stdio_subprocess"] as const)(
 		"旧 %s peer 绑定缺少会话模式时仍按自身 exploratory 模式冷恢复",
 		async (sessionTransport) =>
@@ -460,7 +473,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
 			f.advanceRecoveryClock(15_000);
 			const recovered = f.create();
-			await f.startAndWaitForRecovery(recovered);
+			await f.startAndWaitForRecovery(recovered, 20_000);
 			await recovered.sweep();
 			expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
 				"awaiting_user_message",
@@ -693,10 +706,15 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			await coordinator.sweep();
 			await coordinator.close();
 			const recovered = f.create();
-			recovered.start();
-			await vi.waitFor(async () =>
-				expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe("failed"),
-			);
+			// 首次写回时补证还未结束。让一次真实状态读取落在这个窗口内，再核验整轮恢复的结果。
+			let statusDuringRecovery: string | undefined;
+			f.queryReportAcceptance.mockImplementationOnce(async ({ probe }) => {
+				statusDuringRecovery = (await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status;
+				return probe;
+			});
+			await f.startAndWaitForRecovery(recovered, 20_000);
+			expect(statusDuringRecovery).toBe("report_delivery_pending");
+			expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe("failed");
 			await expect(recovered.retry(f.scope, { taskId: "task-1" })).rejects.toThrow("上次投递可能已经发生");
 			expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
 			const record = (await recovered.getStatus(f.scope, { taskId: "task-1" })).record;

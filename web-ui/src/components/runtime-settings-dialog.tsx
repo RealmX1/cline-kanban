@@ -1,11 +1,14 @@
 // Settings dialog composition for Kanban.
 // Generic app settings live here, while Cline-specific provider state and
 // side effects should stay in use-runtime-settings-cline-controller.ts.
+
 import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import * as RadixPopover from "@radix-ui/react-popover";
 import * as RadixSelect from "@radix-ui/react-select";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
+import { macOSLoginSessionWarnings } from "@runtime-agent-session-pty-host-diagnostics-contract";
+import { DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS } from "@runtime-agent-session-transport-selection";
 import {
 	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
@@ -107,6 +110,7 @@ import { useUnmount, useWindowEvent } from "@/utils/react-use";
 import { resolveProjectFilesystemAccessRouteForBrowser } from "@/utils/resolve-project-filesystem-access-route-for-browser";
 import { describeSaveRequestError } from "@/utils/trpc-input-validation-error-message";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
+import { VoiceUsage } from "@/voice/usage";
 
 interface RuntimeSettingsAgentRowModel {
 	id: RuntimeAgentId;
@@ -176,6 +180,7 @@ type SettingsNavId =
 	| "general"
 	| "git-prompts"
 	| "notifications"
+	| "voice"
 	| "task-analysis"
 	| "subscription-quota"
 	| "agent-reliability"
@@ -191,6 +196,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	{ id: "git-prompts", label: "Git Prompts", icon: <GitCommit size={16} /> },
 	{ id: "notifications", label: "Notifications", icon: <Bell size={16} /> },
 	{ id: "task-analysis", label: "AI 与播报", icon: <Bot size={16} /> },
+	{ id: "voice", label: "语音用量", icon: <Gauge size={16} /> },
 	{ id: "subscription-quota", label: "订阅配额", icon: <Gauge size={16} /> },
 	{ id: "agent-reliability", label: "可靠性", icon: <PlugZap size={16} /> },
 	{ id: "appearance", label: "Appearance", icon: <Palette size={16} /> },
@@ -515,7 +521,7 @@ function RuntimeSettingsDialogForm({
 	// omp 新任务的默认通话通道。严格是「新任务默认值」：建卡时固化到卡上，改它不追溯已有卡片。
 	// 已存在的会话要换通道走详情页会话工具条上的那个开关，与本项无关。
 	const [ompAgentSessionTransportForNewTasks, setOmpAgentSessionTransportForNewTasks] =
-		useState<RuntimeAgentSessionTransport>("pty_terminal");
+		useState<RuntimeAgentSessionTransport>(DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS);
 	const [readyForReviewNotificationsEnabled, setReadyForReviewNotificationsEnabled] = useState(true);
 	const [notificationSoundEnabled, setNotificationSoundEnabled] = useState(true);
 	const [autoContinueOnConnectionDropEnabled, setAutoContinueOnConnectionDropEnabled] = useState(true);
@@ -797,7 +803,7 @@ function RuntimeSettingsDialogForm({
 		idleCompactionCodexIdleMinutesDraft.trim() !== initialIdleCompactionCodexIdleMinutesDraft;
 	const initialNewTaskStartInPlanModeByDefault = config?.newTaskStartInPlanModeByDefault ?? true;
 	const initialOmpAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport =
-		config?.ompAgentSessionTransportForNewTasks ?? "pty_terminal";
+		config?.ompAgentSessionTransportForNewTasks ?? DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS;
 	const initialReadyForReviewNotificationsEnabled = config?.readyForReviewNotificationsEnabled ?? true;
 	const initialNotificationSoundEnabled = config?.notificationSoundEnabled ?? true;
 	const initialAutoContinueOnConnectionDropEnabled = config?.autoContinueOnConnectionDropEnabled ?? true;
@@ -986,7 +992,9 @@ function RuntimeSettingsDialogForm({
 		);
 		setAgentSessionPtyHostEnablementPreferenceEnabled(config?.agentSessionPtyHostEnablementPreference !== "disabled");
 		setNewTaskStartInPlanModeByDefault(config?.newTaskStartInPlanModeByDefault ?? true);
-		setOmpAgentSessionTransportForNewTasks(config?.ompAgentSessionTransportForNewTasks ?? "pty_terminal");
+		setOmpAgentSessionTransportForNewTasks(
+			config?.ompAgentSessionTransportForNewTasks ?? DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS,
+		);
 		setReadyForReviewNotificationsEnabled(config?.readyForReviewNotificationsEnabled ?? true);
 		setNotificationSoundEnabled(config?.notificationSoundEnabled ?? true);
 		setAutoContinueOnConnectionDropEnabled(config?.autoContinueOnConnectionDropEnabled ?? true);
@@ -1595,9 +1603,7 @@ function RuntimeSettingsDialogForm({
 							</span>
 						</div>
 						<p className="text-text-secondary text-[13px] ml-11 mt-0 mb-0">
-							Off (default) runs Oh My Pi as a terminal TUI, like Claude Code and Codex. ACP renders the session
-							as a chat panel instead. Either way you can switch an individual session at any time from its
-							toolbar; this only sets the starting point for new tasks.
+							新建 Oh My Pi 任务默认使用 ACP 对话。关闭后使用终端。已有任务可在会话工具栏单独切换。
 						</p>
 						<div
 							className="mt-4 pt-3 border-t border-border/60"
@@ -2263,6 +2269,7 @@ function RuntimeSettingsDialogForm({
 							</Button>
 						</div>
 						<TaskPromptComposer
+							markdown
 							key={selectedPromptVariant}
 							workspaceId={workspaceId}
 							value={selectedPromptValue}
@@ -2365,6 +2372,8 @@ function RuntimeSettingsDialogForm({
 					<div data-settings-section="task-analysis" />
 					<NotificationIntelligenceSettingsSection draft={notificationSettings} disabled={controlsDisabled} />
 
+					<div data-settings-section="voice" />
+					<VoiceUsage />
 					<div data-settings-section="subscription-quota" />
 					<SubscriptionQuotaSettingsSection open={open} disabled={controlsDisabled} />
 
@@ -2419,7 +2428,11 @@ function RuntimeSettingsDialogForm({
 							保存后在下次 runtime 启动时生效。已托管的会话继续由原 host
 							保持；机器关机后恢复偏好，不能保留断电前的进程。
 						</p>
-						<div className="text-[13px] text-text-secondary mt-2" aria-live="polite">
+						<div
+							className="text-[13px] text-text-secondary mt-2"
+							aria-live="polite"
+							data-verification-anchor="runtime-settings-pty-host-diagnostics"
+						>
 							{agentSessionPtyHostDiagnostics.isError ? (
 								<p className="m-0 text-status-orange">实际托管状态暂时不可用，连接恢复后自动重查。</p>
 							) : !agentSessionPtyHostDiagnostics.data ? (
@@ -2447,6 +2460,23 @@ function RuntimeSettingsDialogForm({
 									return (
 										<>
 											<p className="m-0">当前实际模式：{modeLabels[status.newSessionHostingMode]}</p>
+											{status.macOSLoginSession && (
+												<p className="m-0">运行时的 macOS 会话类型为 {status.macOSLoginSession.manager}</p>
+											)}
+											{status.generations.map(
+												({ socketPath, hostStatus }) =>
+													hostStatus?.macOSLoginSession && (
+														<p key={socketPath} className="m-0">
+															PTY 宿主 PID {hostStatus.hostProcessId} 的 macOS 会话类型为{" "}
+															{hostStatus.macOSLoginSession.manager}
+														</p>
+													),
+											)}
+											{macOSLoginSessionWarnings(status).map((warning) => (
+												<p key={warning} className="mt-1 mb-0 text-status-orange">
+													{warning}
+												</p>
+											))}
 											<p className="m-0">
 												启动偏好来源：
 												{status.startupDecision?.enablementPreferenceSource === "environment_override"

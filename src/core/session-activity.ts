@@ -1,3 +1,4 @@
+import { isCodexNativeChatSession } from "./agent-catalog";
 import {
 	mergeLastEffectiveAgentConversationActivityObservation,
 	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
@@ -26,6 +27,8 @@ import type {
 	RuntimeAgentId,
 	RuntimeAgentResponseGenerationStopSignalConfidence,
 	RuntimeBoardCard,
+	RuntimeTaskInterruptionEvidence,
+	RuntimeTaskInterruptionKind,
 	RuntimeTaskSessionLiveness,
 	RuntimeTaskSessionReviewReason,
 	RuntimeTaskSessionState,
@@ -88,6 +91,9 @@ export function resolveTaskConversationSessionMainContextForkSelection(input: {
 		return { forkRejectionReason: null };
 	}
 	const mainSummary = input.mainSessionSummary;
+	if (isCodexNativeChatSession(mainSummary)) {
+		return { forkRejectionReason: "Codex 原生对话暂不支持复刻为侧会话，请使用全新上下文。" };
+	}
 	if (mainSummary?.agentId && mainSummary.agentId !== input.launchAgentId) {
 		return {
 			forkRejectionReason: isTaskCollaborator
@@ -323,6 +329,31 @@ export interface SummaryWriteDomainEventTiming {
 	hookEventDeliveryIdempotencyKey?: string;
 }
 
+// 在收到失败或中断信号时盖章。历史摘要加载、补录进展和刷新 updatedAt 均不能生成这个时间。
+export function buildTaskInterruptionEvidence(
+	summary: Pick<RuntimeTaskSessionSummary, "runtimeSessionIncarnationId" | "agentResponseGenerationTurnSequence">,
+	kind: RuntimeTaskInterruptionKind,
+	observedAtMs = Date.now(),
+): RuntimeTaskInterruptionEvidence {
+	return {
+		kind,
+		observedAtMs,
+		runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+		turnSequence: summary.agentResponseGenerationTurnSequence ?? 0,
+	};
+}
+
+// 原生回合先报告了失败，随后进程退出或自动恢复结束时沿用同一次失败的原因和发生时刻。
+export function currentTaskInterruptionEvidence(
+	summary: RuntimeTaskSessionSummary,
+): RuntimeTaskInterruptionEvidence | undefined {
+	const evidence = summary.interruptionEvidence;
+	return evidence?.runtimeSessionIncarnationId === (summary.runtimeSessionIncarnationId ?? null) &&
+		evidence.turnSequence === (summary.agentResponseGenerationTurnSequence ?? 0)
+		? evidence
+		: undefined;
+}
+
 // 原生接受核验可能落后于无工具回合的完成 hook。完成信号证明发生过工作，提交状态仍保持待确认。
 export function canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission(
 	summary: RuntimeTaskSessionSummary,
@@ -333,7 +364,8 @@ export function canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission
 	return (
 		facets.turnOwner === "user" &&
 		facets.liveness === "live" &&
-		facets.userTurnKind === "review" &&
+		// error：上一轮出错停下后又提交了一次（用户重试、触限等待中插话），这一轮同样可能没有工具事件就结束。
+		(facets.userTurnKind === "review" || facets.userTurnKind === "error") &&
 		!isParkedAwaitingDispatchedBackgroundWork(summary) &&
 		summary.runtimeSessionIncarnationId != null &&
 		submission != null &&
@@ -423,6 +455,10 @@ export function mergeSummaryWithFacets(
 				{
 					...mergedWithFacets,
 					agentResponseGenerationTurnSequence: (prev.agentResponseGenerationTurnSequence ?? 0) + 1,
+					// 新的一轮开始，上一轮的失败记录即失效（没有记录的会话不平白多出一个字段）。
+					...(mergedWithFacets.agentTurnFailureReportedByHarness
+						? { agentTurnFailureReportedByHarness: null }
+						: {}),
 				},
 				domainEventObservedAtEpochMs,
 			)
@@ -461,6 +497,12 @@ export function mergeSummaryWithFacets(
 	delete result.lastMainAgentConversationModelRequestDispatchObservation;
 	delete result.agentResponseGenerationStopped;
 	const finalFacets = resolveSessionFacets(result);
+	if (
+		result.interruptionEvidence &&
+		(!isSessionInterruptedMidWork(finalFacets) || !currentTaskInterruptionEvidence(result))
+	) {
+		result.interruptionEvidence = null;
+	}
 	if (
 		result.activeBackgroundWork != null &&
 		(finalFacets.turnOwner !== "agent" ||
@@ -556,6 +598,38 @@ function mergeAgentConversationActivityProjections(
 		patch.lastAgentConversationPromptCacheReferenceObservation !== undefined
 	) {
 		result = { ...result, lastAgentConversationPromptCacheReferenceObservation: cacheReference };
+	}
+	const previousAntigravityCycleMode = prev.antigravityObservedCycleMode ?? null;
+	const incomingAntigravityCycleMode = patch.antigravityObservedCycleMode;
+	let observedAntigravityCycleMode = previousAntigravityCycleMode;
+	if (
+		merged.agentId !== "antigravity" ||
+		!currentAntigravityNativeSessionId ||
+		(observedAntigravityCycleMode &&
+			observedAntigravityCycleMode.nativeSessionId !== currentAntigravityNativeSessionId)
+	) {
+		observedAntigravityCycleMode = null;
+	}
+	if (incomingAntigravityCycleMode === null) {
+		observedAntigravityCycleMode = null;
+	} else if (
+		incomingAntigravityCycleMode &&
+		currentAntigravityNativeSessionId &&
+		incomingAntigravityCycleMode.nativeSessionId === currentAntigravityNativeSessionId &&
+		Number.isFinite(incomingAntigravityCycleMode.observedAtMs) &&
+		incomingAntigravityCycleMode.observedAtMs > 0 &&
+		(!observedAntigravityCycleMode ||
+			incomingAntigravityCycleMode.observedAtMs >= observedAntigravityCycleMode.observedAtMs)
+	) {
+		observedAntigravityCycleMode = incomingAntigravityCycleMode;
+	}
+	if (
+		observedAntigravityCycleMode != null ||
+		incomingAntigravityCycleMode === null ||
+		prev.antigravityObservedCycleMode !== undefined ||
+		patch.antigravityObservedCycleMode !== undefined
+	) {
+		result = { ...result, antigravityObservedCycleMode: observedAntigravityCycleMode };
 	}
 	return result;
 }
@@ -721,12 +795,17 @@ export function nonPtySessionWouldEndWhenRuntimeExits(
 	const { liveness } = resolveSessionFacets(summary);
 	if (liveness === "starting" || liveness === "retrying") return true;
 	const hasLiveConnection = connectionOwnership?.hasLiveConnection;
-	if (summary.sessionTransport === "acp_stdio_subprocess" && typeof hasLiveConnection === "boolean") {
+	if (
+		(summary.sessionTransport === "acp_stdio_subprocess" ||
+			summary.sessionTransport === "codex_app_server_subprocess") &&
+		typeof hasLiveConnection === "boolean"
+	) {
 		return hasLiveConnection;
 	}
 	if (liveness === "live") return true;
 	return (
-		summary.sessionTransport === "acp_stdio_subprocess" &&
+		(summary.sessionTransport === "acp_stdio_subprocess" ||
+			summary.sessionTransport === "codex_app_server_subprocess") &&
 		liveness === "interrupted" &&
 		typeof summary.pid === "number" &&
 		Number.isInteger(summary.pid) &&
@@ -893,7 +972,7 @@ export function isSessionInterruptedMidWork(facets: Pick<SessionFacets, "livenes
 // 决策型「真正需要用户或 Orchestrator 评审/作答」判据（facet 权威，单一真相源）：
 // 与 isSessionInterruptedMidWork 严格互斥，涵盖正常完工交棒（review）及四类模态待答
 // （question / plan_review / permission / needs_input），彻底排除 error / interrupted / failed。
-// 驱动 in_progress → review 自动流转、review 计数叠加、Cache warm · your turn 归属及 auto-review 门禁。
+// 驱动 in_progress → review 自动流转、review 计数叠加、Cache warm · your turn 归属。
 export function isSessionReadyForUserOrOrchestratorReview(facets: SessionFacets): boolean {
 	return (
 		facets.turnOwner === "user" &&

@@ -1,4 +1,29 @@
-import type { RuntimeTaskSessionSummary, RuntimeWorkspaceStateResponse } from "./api-contract";
+import {
+	type RuntimeTaskSessionSummary,
+	type RuntimeWorkspaceStateResponse,
+	runtimeTaskSessionSummarySchema,
+} from "./api-contract";
+import { resolveSessionFacets } from "./session-activity";
+import { CODEX_CHAT_LOGIN_WARNING, resolveTaskInterruption } from "./task-interruption";
+
+// 旧版 ACP 把异常正文写进 warningMessage。历史快照也只能带分类进入浏览器和对端。
+function projectAcpFailureWarning(summary: RuntimeTaskSessionSummary): string | undefined {
+	if (
+		(summary.sessionTransport === "acp_stdio_subprocess" ||
+			summary.sessionTransport === "codex_app_server_subprocess") &&
+		summary.warningMessage &&
+		resolveSessionFacets(summary).liveness === "failed"
+	) {
+		// 只放行固定的重新登录提示，禁止把原生错误、配置或账号信息带到浏览器。
+		if (
+			summary.sessionTransport === "codex_app_server_subprocess" &&
+			summary.warningMessage === CODEX_CHAT_LOGIN_WARNING
+		)
+			return CODEX_CHAT_LOGIN_WARNING;
+		return `${summary.sessionTransport === "codex_app_server_subprocess" ? "Codex 对话" : "ACP"} ${resolveTaskInterruption(summary)?.label ?? "失败"}`;
+	}
+	return undefined;
+}
 
 export function projectTaskSessionSummaryForBrowser(summary: RuntimeTaskSessionSummary): RuntimeTaskSessionSummary {
 	const { codexNativeSessionControlEndpoint: _controlEndpoint, ...browserSummary } =
@@ -16,6 +41,8 @@ export function projectTaskSessionSummaryForLocalBrowserAction(
 		agentNativePlanSnapshot: _nativePlanSnapshot,
 		...browserSummary
 	} = summary;
+	const warning = projectAcpFailureWarning(summary);
+	if (warning) browserSummary.warningMessage = warning;
 	return browserSummary;
 }
 
@@ -40,12 +67,49 @@ export function preserveRuntimeOnlySessionFieldsFromSameGeneration(
 			persisted.startedAt !== null &&
 			persisted.startedAt === incoming.startedAt &&
 			persisted.agentId === incoming.agentId;
-	if (!sameGeneration) return incoming;
+	// 旧 ACP 在创建进程前就可能失败。此时没有代号和启动时间，只接受未变化的失败快照，
+	// 且不能借此恢复控制端点、启动参数等其他仅运行时可见的字段。
+	const samePrelaunchFailure =
+		!persisted.runtimeSessionIncarnationId &&
+		!incoming.runtimeSessionIncarnationId &&
+		persisted.startedAt === null &&
+		incoming.startedAt === null &&
+		!persisted.interruptionEvidence &&
+		!incoming.interruptionEvidence &&
+		persisted.updatedAt === incoming.updatedAt &&
+		persisted.agentId === incoming.agentId &&
+		persisted.workspacePath === incoming.workspacePath;
+	if (!sameGeneration && !samePrelaunchFailure) return incoming;
+	const projectedWarning = projectAcpFailureWarning(persisted);
+	const restoreWarning =
+		projectedWarning &&
+		incoming.warningMessage === projectedWarning &&
+		incoming.taskId === persisted.taskId &&
+		incoming.sessionTransport === persisted.sessionTransport &&
+		(incoming.agentResponseGenerationTurnSequence ?? 0) === (persisted.agentResponseGenerationTurnSequence ?? 0) &&
+		resolveSessionFacets(incoming).liveness === "failed";
+	const restored = restoreWarning ? { ...incoming, warningMessage: persisted.warningMessage } : incoming;
+	if (!sameGeneration) return restored;
+	const interruption = persisted.interruptionEvidence;
 	return {
-		...incoming,
+		...restored,
 		agentSessionForkReplayLaunchArguments: persisted.agentSessionForkReplayLaunchArguments,
 		sessionSystemPromptSnapshot: persisted.sessionSystemPromptSnapshot,
 		codexNativeSessionControlEndpoint: persisted.codexNativeSessionControlEndpoint,
+		// 兼容未携带原因字段的旧页面，同一回合改为正常交棒或显式清空时不能把旧证据补回去。
+		...(incoming.interruptionEvidence === undefined &&
+		interruption &&
+		interruption.runtimeSessionIncarnationId === (incoming.runtimeSessionIncarnationId ?? null) &&
+		interruption.turnSequence === (incoming.agentResponseGenerationTurnSequence ?? 0) &&
+		persisted.userTurnKind === incoming.userTurnKind &&
+		persisted.liveness === incoming.liveness
+			? { interruptionEvidence: interruption }
+			: {}),
+		// 旧页面不认识这个字段，整板保存会把它丢掉；同一回合内以运行时记下的为准，否则回收保护和消息暂扣随之失效。
+		...(persisted.agentTurnFailureReportedByHarness &&
+		persisted.agentTurnFailureReportedByHarness.turnSequence === (incoming.agentResponseGenerationTurnSequence ?? 0)
+			? { agentTurnFailureReportedByHarness: persisted.agentTurnFailureReportedByHarness }
+			: {}),
 	};
 }
 
@@ -74,9 +138,20 @@ function stripTaskSessionSummaryFieldsDeeply<T>(value: T, fieldNames: ReadonlySe
 	if (value === null || typeof value !== "object") return value;
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== Object.prototype && prototype !== null) return value;
-	return Object.fromEntries(
+	const projected = Object.fromEntries(
 		Object.entries(value)
 			.filter(([key]) => !fieldNames.has(key))
 			.map(([key, entry]) => [key, stripTaskSessionSummaryFieldsDeeply(entry, fieldNames)]),
-	) as T;
+	);
+	if (
+		(projected.sessionTransport === "acp_stdio_subprocess" ||
+			projected.sessionTransport === "codex_app_server_subprocess") &&
+		projected.warningMessage
+	) {
+		// 卡片动作嵌套活态与盘上两份摘要。只对带告警的 ACP 对象解码，缺少判定字段时不透传原文。
+		const decoded = runtimeTaskSessionSummarySchema.safeParse(value);
+		const warning = decoded.success ? projectAcpFailureWarning(decoded.data) : "ACP 会话告警";
+		if (warning) projected.warningMessage = warning;
+	}
+	return projected as T;
 }

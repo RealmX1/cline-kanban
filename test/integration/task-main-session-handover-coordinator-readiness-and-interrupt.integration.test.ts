@@ -35,7 +35,8 @@ import {
 	request,
 } from "./helpers/task-main-session-handover-coordinator-test-harness";
 
-describe.sequential("主会话交接的持久控制与会话身份", () => {
+// 真实 Git 和工作区快照可能在并行集成测试中排队，外层预算须覆盖准备、恢复与清理。
+describe.sequential("主会话交接的持久控制与会话身份", { timeout: 45_000 }, () => {
 	it.each(["backlog", "in_progress", "acp_spawn_failed", "acp_spawn_failed_with_inherited_identity"] as const)(
 		"尚不能启动的 %s 任务在切主前拒绝",
 		async (scenario) =>

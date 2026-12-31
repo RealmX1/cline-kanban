@@ -8,7 +8,7 @@ import type { RuntimePostDeployVerificationTask } from "./api-contract";
 // 容忍字段缺失：服务端读到的条目已由 zod default 补齐 2026-10-11 新增字段；web-ui 收到的是 JSON，旧 runtime（回滚 /
 // 版本错位）与浏览器测试 fixture 可能根本没有这些键，缺失一律按默认值（null / false）处理。
 
-// 已结案 = 全勾通过（verifiedAt）或带原因结案（postDeployVerificationClosure）二者之一。
+// 结案记录覆盖全勾、带原因和无核对项三种结局。兼容只有 verifiedAt 的旧记录。
 export function isPostDeployVerificationTaskClosed(
 	task: Pick<RuntimePostDeployVerificationTask, "verifiedAt" | "postDeployVerificationClosure">,
 ): boolean {
@@ -23,4 +23,8 @@ export function isPostDeployVerificationTaskAwaitingVerification(task: RuntimePo
 		task.includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded !== true &&
 		(task.carriedForwardIntoDeploymentId ?? null) === null
 	);
+}
+/** 空清单仍参与对账、门禁和跨部署延续，只在待核对计数与批量操作中跳过。 */
+export function hasPendingPostDeployVerificationItems(task: RuntimePostDeployVerificationTask): boolean {
+	return task.checklist.length > 0 && isPostDeployVerificationTaskAwaitingVerification(task);
 }

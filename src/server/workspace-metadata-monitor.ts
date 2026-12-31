@@ -7,12 +7,12 @@ import type {
 } from "../core/api-contract";
 import { attachTaskCommitCoverageInCurrentDeploymentToMetadata } from "../deployment/task-commit-coverage-in-current-deployment";
 import { computeWorktreeGitChangeToken } from "../workspace/git-change-token";
-import { getGitSyncSummary, probeGitWorkspaceState } from "../workspace/git-sync";
 import {
 	type CachedTaskWorkspaceMetadata,
 	createEffectiveTaskBaseRefResolver,
 	GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_HOME_REPOSITORY_AND_ACTIVE_TASK_WORKTREE_MS,
 	loadTaskWorkspaceMetadata,
+	probeWorkspaceMetadataState,
 	type TaskWorktreeGitMetadataProbeTarget,
 	workspaceMetadataGitSpawnConcurrencyLimiter,
 } from "../workspace/task-worktree-git-metadata-probe";
@@ -39,9 +39,6 @@ interface CachedHomeGitMetadata {
 interface WorkspaceMetadataEntry {
 	workspacePath: string;
 	trackedTasks: TaskWorktreeGitMetadataProbeTarget[];
-	// Review 列里开了 auto-review 的卡（由 board 推出）：按焦点任务探测时也总要探，自动提交 / 自动 PR 要看
-	// 它们有没有未提交改动。
-	autoReviewTaskIdsInReviewColumn: ReadonlySet<string>;
 	// 每个订阅（一个状态流连接）声明的探测范围，键是 hub 分配的订阅 id。实际探测范围取并集。
 	probeScopeBySubscriberId: Map<string, RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient>;
 	pollTimer: NodeJS.Timeout | null;
@@ -89,28 +86,13 @@ export interface WorkspaceMetadataMonitor {
 	close: () => void;
 }
 
-function collectAutoReviewTaskIdsInReviewColumn(board: RuntimeBoardData): Set<string> {
-	const taskIds = new Set<string>();
-	for (const column of board.columns) {
-		if (column.id !== "review") {
-			continue;
-		}
-		for (const card of column.cards) {
-			if (card.autoReviewEnabled === true) {
-				taskIds.add(card.id);
-			}
-		}
-	}
-	return taskIds;
-}
-
 // 所有订阅声明的范围的并集。任一订阅要整个项目（含不声明的旧客户端）就探整个项目；没有订阅时（只剩保留的缓存）
 // 也按整个项目算——此时不轮询，只用来拼快照。
 function resolveTrackedTasksInProbeScope(entry: WorkspaceMetadataEntry): TaskWorktreeGitMetadataProbeTarget[] {
 	if (entry.probeScopeBySubscriberId.size === 0) {
 		return entry.trackedTasks;
 	}
-	const taskIdsInProbeScope = new Set<string>(entry.autoReviewTaskIdsInReviewColumn);
+	const taskIdsInProbeScope = new Set<string>();
 	for (const probeScope of entry.probeScopeBySubscriberId.values()) {
 		if (probeScope.workspaceMetadataProbeScopeKind === "all_tracked_task_worktrees_of_workspace") {
 			return entry.trackedTasks;
@@ -136,7 +118,6 @@ function collectTrackedTasks(board: RuntimeBoardData): TaskWorktreeGitMetadataPr
 				baseRef: card.baseRef,
 				...(card.worktreeMode ? { worktreeMode: card.worktreeMode } : {}),
 				taskCardBoardColumnId: column.id,
-				taskCardAutoReviewEnabled: card.autoReviewEnabled === true,
 			});
 		}
 	}
@@ -228,7 +209,6 @@ function createWorkspaceEntry(workspacePath: string): WorkspaceMetadataEntry {
 	return {
 		workspacePath,
 		trackedTasks: [],
-		autoReviewTaskIdsInReviewColumn: new Set<string>(),
 		probeScopeBySubscriberId: new Map<string, RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient>(),
 		evictionTimerAfterLastSubscriberDisconnected: null,
 		pollTimer: null,
@@ -270,27 +250,25 @@ async function loadHomeGitMetadata(entry: WorkspaceMetadataEntry): Promise<Cache
 		) {
 			return cached;
 		}
-		// 门控放行后才进入限流器：真正 spawn git 的探针工作（probe + getGitSyncSummary）钳进共享并发上限。
-		return await workspaceMetadataGitSpawnConcurrencyLimiter(async () => {
-			const probe = await probeGitWorkspaceState(entry.workspacePath, { knownRepoRoot: entry.workspacePath });
-			// 真探针可能刷新 index 的 stat 缓存，故在其后重算 token 存下，保证后续跳过判定稳定。
-			const cheapTokenAfterProbe = await computeWorktreeGitChangeToken(entry.workspacePath);
-			if (cached.stateToken === probe.stateToken) {
-				return {
-					...cached,
-					cheapChangeToken: cheapTokenAfterProbe,
-					lastFullRefreshAtMs: now,
-				};
-			}
-			const summary = await getGitSyncSummary(entry.workspacePath, { probe });
+		const { probe, cheapTokenAfterProbe, readSummary } = await probeWorkspaceMetadataState(
+			entry.workspacePath,
+			cheapTokenBeforeProbe,
+		);
+		if (cached.stateToken === probe.stateToken) {
 			return {
-				summary,
-				stateToken: probe.stateToken,
-				stateVersion: Date.now(),
+				...cached,
 				cheapChangeToken: cheapTokenAfterProbe,
 				lastFullRefreshAtMs: now,
 			};
-		});
+		}
+		const summary = await readSummary();
+		return {
+			summary,
+			stateToken: probe.stateToken,
+			stateVersion: Date.now(),
+			cheapChangeToken: cheapTokenAfterProbe,
+			lastFullRefreshAtMs: now,
+		};
 	} catch {
 		return entry.homeGit;
 	}
@@ -387,7 +365,6 @@ export function createWorkspaceMetadataMonitor(
 		const existing = workspaces.get(input.workspaceId) ?? createWorkspaceEntry(input.workspacePath);
 		existing.workspacePath = input.workspacePath;
 		existing.trackedTasks = collectTrackedTasks(input.board);
-		existing.autoReviewTaskIdsInReviewColumn = collectAutoReviewTaskIdsInReviewColumn(input.board);
 		workspaces.set(input.workspaceId, existing);
 		return existing;
 	};
@@ -448,7 +425,6 @@ export function createWorkspaceMetadataMonitor(
 			return buildWorkspaceMetadataSnapshot({
 				...entry,
 				trackedTasks: collectTrackedTasks(board),
-				autoReviewTaskIdsInReviewColumn: collectAutoReviewTaskIdsInReviewColumn(board),
 				// 探测共享并集，投递只取本观看者范围；范围变化由 hub 定向补缓存快照。
 				probeScopeBySubscriberId: new Map([["initial-stream-snapshot", probeScope]]),
 			});

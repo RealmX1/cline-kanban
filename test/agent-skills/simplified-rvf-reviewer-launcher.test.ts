@@ -369,6 +369,231 @@ function setupReview() {
 	};
 }
 
+describe("简化 RVF 远程委派", () => {
+	it("默认 Codex 席先核对显式模型委派，已取消才允许原生补位", () => {
+		const { harness, round } = setupReview();
+		const seat = join(round, "seats", "codex");
+		mkdirSync(seat, { recursive: true });
+		writeFileSync(
+			join(seat, "meta.json"),
+			JSON.stringify({
+				seat: "codex",
+				seatName: "codex",
+				worktree: harness.worktreePath,
+				requestedModel: "gpt-6.3-astra",
+				status: "interrupted",
+				delegation: { id: "original" },
+				invocations: [{ kind: "launch", status: "interrupted" }],
+			}),
+		);
+		const command = join(harness.controlDirectoryPath, "kanban");
+		writeFileSync(
+			command,
+			`${nodeScriptHeader()}
+console.log(JSON.stringify({version:1, id:"original", agent:"codex",status:"cancelled",executionUnconfirmed:process.env.TEST_UNCONFIRMED==="yes"}));
+`,
+		);
+		chmodSync(command, 0o755);
+		const replace = (unconfirmed: string) =>
+			harness.runLauncher(
+				[
+					"launch",
+					"--seat",
+					"codex",
+					"--seat-name",
+					"codex-2",
+					"--worktree",
+					harness.worktreePath,
+					"--round-dir",
+					round,
+					"--prompt-file",
+					harness.promptFilePath,
+				],
+				{ [KEPT_RUNTIME_CLI_PATH_VARIABLE]: command, TEST_UNCONFIRMED: unconfirmed },
+			);
+		expect(replace("yes").status).toBe(2);
+		expect(replace("no").status).toBe(0);
+		expect(harness.readCalls("codex")).toHaveLength(1);
+	}, 60_000);
+
+	it("换名及切换原生均回查原委派，未确认时禁补，迟报只收一次", () => {
+		const { harness, round } = setupReview();
+		const seat = join(round, "seats", "agy");
+		mkdirSync(seat, { recursive: true });
+		const command = join(harness.controlDirectoryPath, "kanban");
+		writeFileSync(
+			command,
+			`${nodeScriptHeader()}
+if (process.argv[3] !== "get" || process.env.KANBAN_CLI_HARD_TIMEOUT_MS || process.env.KANBAN_CLI_TRPC_TIMEOUT_MS) process.exit(1);
+const mode=process.env.TEST_DELEGATION_STATUS;
+if (mode === "lost") process.exit(1);
+console.log(JSON.stringify({ version:1, id:mode==="wrong"?"wrong":"original", agent:"agy",
+	status: mode==="running"||mode==="completed"?mode:"failed",
+	nativeId:mode==="resume"||mode==="completed"?"session":undefined, failure:mode==="orphan"?"interrupted":"execution",
+	error:mode==="completed"?undefined:"原失败", report:mode==="completed"?"迟报":undefined }));
+`,
+		);
+		chmodSync(command, 0o755);
+		writeFileSync(
+			join(seat, "meta.json"),
+			JSON.stringify({
+				seat: "agy",
+				seatName: "agy",
+				worktree: harness.worktreePath,
+				requestedModel: "gemini-4-neon-xhigh",
+				status: "interrupted",
+				delegation: { id: "original" },
+				invocations: [{ kind: "launch", status: "interrupted", statusReason: "超时" }],
+			}),
+		);
+		const replace = (mode: string, delegated = false) =>
+			harness.runLauncher(
+				[
+					"launch",
+					"--seat",
+					"agy",
+					"--seat-name",
+					"agy-2",
+					"--model",
+					"gemini-4-neon-xhigh",
+					"--worktree",
+					harness.worktreePath,
+					"--round-dir",
+					round,
+					"--prompt-file",
+					harness.promptFilePath,
+					...(delegated ? ["--delegate"] : []),
+				],
+				{
+					[KEPT_RUNTIME_CLI_PATH_VARIABLE]: command,
+					TEST_DELEGATION_STATUS: mode,
+					KANBAN_CLI_HARD_TIMEOUT_MS: "240000",
+					KANBAN_CLI_TRPC_TIMEOUT_MS: "215000",
+				},
+			);
+		for (const mode of ["lost", "wrong", "running", "orphan"])
+			expect(replace(mode, mode === "running").status).toBe(2);
+		expect(replace("resume").stderr).toContain("请先 resume");
+		expect(harness.readMeta("agy").invocations[0]).toMatchObject({ statusReason: "超时" });
+		expect(replace("completed").status).toBe(0);
+		expect(readFileSync(join(seat, "report.md"), "utf8")).toBe("迟报");
+		expect(replace("completed").status).toBe(2);
+		expect(existsSync(join(round, "seats", "agy-2"))).toBe(false);
+		expect(existsSync(join(harness.controlDirectoryPath, "agy.calls.jsonl"))).toBe(false);
+	}, 60_000);
+
+	it("续接启动器退出后对账原回合，持久记录运行状态并收回已完成首报", () => {
+		const { harness, round } = setupReview();
+		const seat = join(round, "seats", "claude");
+		mkdirSync(seat, { recursive: true });
+		const command = join(harness.controlDirectoryPath, "kanban");
+		writeFileSync(
+			command,
+			`${nodeScriptHeader()}
+const fs = require("node:fs");
+const path = require("node:path");
+if (process.argv[3] !== "get") {
+	fs.writeFileSync(path.join(__dirname, "unexpected-resume"), "duplicate");
+	process.exit(1);
+}
+const status = process.env.TEST_DELEGATION_STATUS;
+if (status === "unknown") process.exit(1);
+console.log(JSON.stringify({ version:1, id:"original", agent:"claude", nativeId:"session", status,
+	report: status === "completed" ? "冻结首报" : undefined }));
+`,
+		);
+		chmodSync(command, 0o755);
+		writeFileSync(
+			join(seat, "meta.json"),
+			JSON.stringify({
+				seat: "claude",
+				seatName: "claude",
+				status: "running",
+				worktree: harness.worktreePath,
+				nativeSessionId: "session",
+				delegation: { id: "original" },
+				invocations: [
+					{ index: 1, kind: "launch", status: "interrupted" },
+					{ index: 2, kind: "resume", status: "running" },
+				],
+			}),
+		);
+		const resume = (status: string) =>
+			harness.runLauncher(["resume", "--seat-dir", seat], {
+				[KEPT_RUNTIME_CLI_PATH_VARIABLE]: command,
+				TEST_DELEGATION_STATUS: status,
+			});
+		expect(resume("unknown").status).toBe(2);
+		expect(harness.readMeta("claude")).toMatchObject({
+			status: "interrupted",
+			delegation: { observedStatus: "unknown" },
+		});
+		expect(resume("running").status).toBe(2);
+		expect(harness.readMeta("claude")).toMatchObject({
+			status: "running",
+			delegation: { observedStatus: "running" },
+		});
+		expect(resume("completed").status).toBe(0);
+		expect(harness.readMeta("claude")).toMatchObject({
+			status: "delivered",
+			delegation: { observedStatus: "completed" },
+		});
+		expect(readFileSync(join(seat, "report.md"), "utf8")).toBe("冻结首报");
+		expect(resume("completed").stderr).toContain("禁止覆盖");
+		expect(existsSync(join(harness.controlDirectoryPath, "unexpected-resume"))).toBe(false);
+	}, 60_000);
+
+	it("跳过本机禁用状态，对首审和修复复审分别提供冻结快照与对应补丁", () => {
+		const { harness, round, snapshotCommit } = setupReview();
+		const command = join(harness.controlDirectoryPath, "kanban");
+		writeFileSync(
+			command,
+			`${nodeScriptHeader()}
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const request = JSON.parse(fs.readFileSync(process.argv.at(-1), "utf8"));
+const id = crypto.createHash("sha256").update(request.key).digest("hex");
+const source = fs.readFileSync(path.join(request.cwd, "source.txt"), "utf8");
+const patch = fs.readFileSync(request.materials[0], "utf8");
+if (fs.existsSync(path.join(request.cwd, ".git")) || request.executionInstance !== "ws-a") process.exit(1);
+console.log(JSON.stringify({version:1, agent:"claude", executionInstance:"ws-a", id, nativeId:"reviewer", status:"completed", report:source+patch}));
+`,
+		);
+		chmodSync(command, 0o755);
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "本机不登录" } }));
+		const launch = (directory: string) => {
+			const result = harness.runLauncher(
+				[
+					"launch",
+					"--seat",
+					"claude",
+					"--worktree",
+					harness.worktreePath,
+					"--round-dir",
+					directory,
+					"--prompt-file",
+					harness.promptFilePath,
+					"--execution-instance",
+					"ws-a",
+					"--claude-permission-mode",
+					"dontAsk",
+				],
+				{ [KEPT_RUNTIME_CLI_PATH_VARIABLE]: command },
+			);
+			expect(result.status, result.stderr + result.stdout).toBe(0);
+			return readFileSync(join(directory, "seats", "claude", "report.md"), "utf8");
+		};
+		writeFileSync(join(harness.worktreePath, "source.txt"), "修复版\n");
+		expect(snapshot(harness, harness.worktreePath, "fix", snapshotCommit).status).toBe(0);
+		writeFileSync(join(harness.worktreePath, "source.txt"), "后来改动\n");
+		expect(launch(round)).toBe("原快照\n" + readFileSync(join(round, "material", "review.patch"), "utf8"));
+		expect(launch(join(round, "fix-review"))).toBe(
+			"修复版\n" + readFileSync(join(round, "material", "fix.patch"), "utf8"),
+		);
+	}, 60_000);
+});
+
 describe("简化 RVF 首报后独立追加", () => {
 	it("三种宿主各续接一次，冻结首报与首审统计，保留独立用量和异构来源", () => {
 		const { harness, round, ask, summary, snapshotCommit } = setupReview();

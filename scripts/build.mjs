@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, copyFile, cp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -23,7 +22,7 @@ const builtWebUiDirectoryPath = resolve(process.env.KANBAN_WEB_UI_BUILD_OUTPUT_D
  * and a spawn-helper binary that must live on disk, so it can't be bundled.
  * Everything else esbuild can inline.
  */
-const external = ["node-pty", "better-sqlite3", "@napi-rs/keyring", "sharp"];
+import external from "./runtime-externals.json" with { type: "json" };
 
 /** 仅固定打包运行模式；Kanban telemetry 在运行时读取配置。 */
 const define = {
@@ -63,7 +62,6 @@ const hookBuildOptions = {
 
 function verifyHookBundle(result) {
 	const forbidden = Object.keys(result.metafile.inputs).filter((path) =>
-		path.includes("node_modules/@sentry/") ||
 		path.startsWith("src/server/") ||
 		path.startsWith("src/trpc/") ||
 		path === "src/core/api-contract.ts" ||
@@ -86,7 +84,7 @@ if (process.argv[2] === "--check-agent-hook") {
 
 assertBuildDirectory(process.cwd(), distributionDirectoryPath);
 // 全部产物先写进 dist 内的暂存目录（同一文件系统，换入时 rename 才是原子的），再逐文件换入。
-// 构建或上传失败时 dist 保持原样。
+// 构建失败时 dist 保持原样。
 if (!existsSync(join(builtWebUiDirectoryPath, "index.html"))) {
 	console.error(`${builtWebUiDirectoryPath}/index.html is missing; run \`npm run web:build\` first.`);
 	process.exit(1);
@@ -191,6 +189,10 @@ try {
 	);
 
 	await copyFile(
+		"src/independent-task-creation/git-working-state-file-worker.mjs",
+		join(stagingDirectoryPath, "git-working-state-file-worker.mjs"),
+	);
+	await copyFile(
 		"src/notifications/notification-lifecycle-database-worker.mjs",
 		join(stagingDirectoryPath, "notification-lifecycle-database-worker.mjs"),
 	);
@@ -212,15 +214,6 @@ try {
 	await cp("docs/agent-guidance", join(stagingDirectoryPath, "agent-guidance"), { recursive: true });
 	await chmod(join(stagingDirectoryPath, "cli.js"), 0o755);
 	await chmod(join(stagingDirectoryPath, "kanban-agent-hook-cli.js"), 0o755);
-
-	// sentry-cli 的 inject 会改写产物本身，必须在换入前对暂存目录做。
-	const sentryUpload = spawnSync(process.execPath, ["scripts/upload-sentry-sourcemaps.mjs"], {
-		env: { ...process.env, KANBAN_SENTRY_SOURCEMAP_UPLOAD_DISTRIBUTION_DIRECTORY: stagingDirectoryPath },
-		stdio: "inherit",
-	});
-	if (sentryUpload.status !== 0) {
-		throw new Error(`upload-sentry-sourcemaps exited with ${sentryUpload.status ?? sentryUpload.signal}`);
-	}
 
 	const { promotedRelativeFilePathsInPromotionOrder, removedStaleRelativeFilePaths } =
 		await promoteStagedKanbanBuildOutputIntoDistributionDirectory({ stagingDirectoryPath, distributionDirectoryPath });

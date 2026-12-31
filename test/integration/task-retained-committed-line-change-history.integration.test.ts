@@ -84,7 +84,7 @@ async function metadata(
 	return await loadTaskWorkspaceMetadata(
 		workspaceId,
 		repository.repositoryPath,
-		{ taskId, baseRef: "main", taskCardBoardColumnId: "review", taskCardAutoReviewEnabled: false },
+		{ taskId, baseRef: "main", taskCardBoardColumnId: "review" },
 		current,
 		resolveEffectiveBaseRef,
 	);

@@ -30,6 +30,20 @@ function searchStatus(result: Result) {
 	return count ? `返回 ${count} 条证据。` : "已检索的范围内没有匹配项。可缩短关键词或扩大检索范围。";
 }
 
+function WaitingTime() {
+	const [seconds, setSeconds] = useState(0);
+	useEffect(() => {
+		const start = Date.now();
+		const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+		return () => window.clearInterval(timer);
+	}, []);
+	return seconds >= 2 ? (
+		<p role="timer" aria-live="off" className="text-xs text-text-secondary">
+			已等待 {seconds} 秒
+		</p>
+	) : null;
+}
+
 function Coverage({ result }: { result: Result }) {
 	const searched = result.coverage.filter((project) => project.searched);
 	const notices = new Set(result.coverage.flatMap((project) => project.notices ?? []));
@@ -44,10 +58,16 @@ function Coverage({ result }: { result: Result }) {
 		<div className="space-y-1 break-words rounded-md border border-border p-3 text-xs text-text-secondary">
 			<p className="font-medium text-text-primary">
 				{result.scope === "same_repository"
-					? "本项目跨设备全部卡"
+					? result.taskFilter
+						? "本项目跨设备"
+						: "本项目跨设备全部卡"
 					: result.scope === "selected_projects"
-						? "选定项目 · 跨设备全部卡"
+						? result.taskFilter
+							? "选定项目 · 跨设备"
+							: "选定项目 · 跨设备全部卡"
 						: "全部可读项目 · 跨设备"}{" "}
+				{result.taskFilter &&
+					`· ${result.taskFilter.mode === "only" ? "只搜" : "排除"}卡号 ${result.taskFilter.taskId} `}
 				· {result.includeToolOutput ? "含工具输出" : "不含工具输出"}
 			</p>
 			{projects.length > 3 ? (
@@ -120,6 +140,8 @@ export function TaskEvidenceSearchPanel({
 	const [all, setAll] = useState(includeAllProjectsByDefault);
 	const [tools, setTools] = useState(false);
 	const [limit, setLimit] = useState(5);
+	const [filterMode, setFilterMode] = useState<"all" | "only" | "exclude">("all");
+	const [filterId, setFilterId] = useState("");
 	const [pending, setPending] = useState(false);
 	const [result, setResult] = useState<Result | null>(null);
 	const [error, setError] = useState("");
@@ -128,7 +150,13 @@ export function TaskEvidenceSearchPanel({
 		if (!hidden) inputRef.current?.focus();
 	}, [hidden]);
 	useEffect(() => () => request.current?.abort(), []);
-	const canSubmit = Boolean(query.trim() && query.length <= 512 && (projectId || useGroup || all));
+	const canSubmit = Boolean(
+		query.trim() &&
+			query.length <= 512 &&
+			(projectId || useGroup || all) &&
+			(filterMode === "all" || filterId.trim()),
+	);
+	const pendingSessions = result?.coverage.reduce((sum, project) => sum + (project.pendingSessions ?? 0), 0) ?? 0;
 	function clearSearch() {
 		request.current?.abort();
 		request.current = null;
@@ -153,10 +181,18 @@ export function TaskEvidenceSearchPanel({
 					allProjects: all,
 					includeToolOutput: tools,
 					limit,
+					...(filterMode === "all" ? {} : { taskFilter: { mode: filterMode, taskId: filterId.trim() } }),
 				},
 				{ signal: controller.signal, context: { sendAsIndependentHttpRequest: true } },
 			);
-			if (!controller.signal.aborted) setResult(response);
+			if (!controller.signal.aborted) {
+				if (
+					filterMode !== "all" &&
+					(response.taskFilter?.mode !== filterMode || response.taskFilter.taskId !== filterId.trim())
+				)
+					throw new Error("运行时未确认卡号筛选，请核对版本后重试。");
+				setResult(response);
+			}
 		} catch (cause) {
 			if (!controller.signal.aborted) {
 				setError(
@@ -194,7 +230,11 @@ export function TaskEvidenceSearchPanel({
 							value={query}
 							maxLength={512}
 							aria-label="会话关键词"
-							aria-describedby="task-evidence-scope"
+							aria-describedby={
+								query.length > 512
+									? "task-evidence-query-error task-evidence-scope task-evidence-query-tip"
+									: "task-evidence-scope task-evidence-query-tip"
+							}
 							aria-invalid={query.length > 512}
 							placeholder="搜索原话、决定或讨论内容"
 							className={cn(
@@ -219,12 +259,19 @@ export function TaskEvidenceSearchPanel({
 							</Button>
 						) : (
 							<Button key="search" className={touch} type="submit" disabled={!canSubmit} variant="primary">
-								{error || result?.coverageStatus === "unavailable" ? "重试" : "搜索"}
+								{error || result?.coverageStatus === "unavailable"
+									? "重试"
+									: pendingSessions > 0 && submittedQuery === query.trim()
+										? "继续检索"
+										: "搜索"}
 							</Button>
 						)}
 					</div>
+					<p id="task-evidence-query-tip" className="text-sm text-text-secondary">
+						原话或完整标识符可以单独搜。只记得大意时，用空格分隔关键词，如“草稿 切换 保存”。
+					</p>
 					{query.length > 512 && (
-						<p role="alert" className="text-sm text-status-red">
+						<p id="task-evidence-query-error" role="alert" className="text-sm text-status-red">
 							请将关键词缩短到 512 个字符以内。
 						</p>
 					)}
@@ -233,10 +280,14 @@ export function TaskEvidenceSearchPanel({
 							{all
 								? "全部可读项目 · 跨设备"
 								: useGroup
-									? `已选 ${group?.length} 个项目 · 跨设备全部卡`
+									? `已选 ${group?.length} 个项目 · 跨设备${filterMode === "all" ? "全部卡" : ""}`
 									: projectId
-										? `${currentProjectName} · 跨设备全部卡`
+										? `${currentProjectName} · 跨设备${filterMode === "all" ? "全部卡" : ""}`
 										: "请先选择项目或勾选全部项目"}{" "}
+							{filterMode !== "all" &&
+								(filterId.trim()
+									? `· ${filterMode === "only" ? "只搜" : "排除"}卡号 ${filterId.trim()} `
+									: "· 请先输入卡号 ")}
 							· 不调用模型
 							{initialQuery !== undefined && " · 已带入搜索词，按这里的范围检索"}
 						</span>
@@ -286,6 +337,36 @@ export function TaskEvidenceSearchPanel({
 								</option>
 							))}
 						</NativeSelect>
+						<NativeSelect
+							size="sm"
+							className={cn(touch, mobile && "text-base!")}
+							aria-label="卡号筛选"
+							value={filterMode}
+							onChange={(e) =>
+								setFilterMode(
+									e.target.value === "only" ? "only" : e.target.value === "exclude" ? "exclude" : "all",
+								)
+							}
+						>
+							<option value="all">全部卡号</option>
+							<option value="only">只搜指定卡</option>
+							<option value="exclude">排除指定卡</option>
+						</NativeSelect>
+						{filterMode !== "all" && (
+							<input
+								aria-label="任务卡号"
+								aria-describedby="task-evidence-scope"
+								required
+								placeholder="输入卡号"
+								maxLength={128}
+								value={filterId}
+								onChange={(e) => setFilterId(e.target.value)}
+								className={cn(
+									"w-32 rounded-md border border-border bg-surface-1 px-2 py-1.5 text-text-primary placeholder:text-text-tertiary focus-visible:outline-accent",
+									mobile && "min-h-11 text-base",
+								)}
+							/>
+						)}
 					</div>
 				</form>
 				<p
@@ -297,10 +378,17 @@ export function TaskEvidenceSearchPanel({
 					)}
 				>
 					{pending ? "正在检索会话，首次建立索引可能需要几十秒…" : result ? searchStatus(result) : ""}
+					{result?.hits.some((hit) => !hit.exact) && " 词项匹配可能只包含部分关键词，请核对摘录。"}
 					{(pending || result) &&
 						submittedQuery !== query.trim() &&
 						` 当前显示的是“${submittedQuery}”的检索，修改后的关键词尚未提交。`}
 				</p>
+				{pending && <WaitingTime />}
+				{pendingSessions > 0 && submittedQuery === query.trim() && (
+					<p className="text-xs text-text-secondary">
+						还有 {pendingSessions} 个会话未读完。继续检索会复用已核实的索引。
+					</p>
+				)}
 				{!hasLocalContext && (
 					<p className="text-xs text-text-secondary">AI 查卡需要本机项目。这里仍可跨设备搜索和打开任务。</p>
 				)}

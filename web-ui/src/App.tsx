@@ -1,3 +1,4 @@
+import { DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS } from "@runtime-agent-session-transport-selection";
 import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	formatTaskIncarnationKeyInUnifiedBoard,
@@ -42,6 +43,7 @@ import {
 	useNonModalFloatingFormWindowHost,
 } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationCenter } from "@/components/notification-center";
+import { DevicePaceIndicator } from "@/components/peer-kanban-instance-management/device-pace-indicator";
 import { PeerKanbanInstanceManagementDialog } from "@/components/peer-kanban-instance-management/peer-kanban-instance-management-dialog";
 import { TopBarPeerKanbanInstanceStatusControl } from "@/components/peer-kanban-instance-management/top-bar-peer-kanban-instance-status-control";
 import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
@@ -52,6 +54,7 @@ import { PostDeployVerificationReviewBeforeMoveIntoDoneForWorkspace } from "@/co
 import { PostDeployVerificationTaskClosureFormHost } from "@/components/post-deploy-verification-task-closure-form-host";
 import { ProjectNavigationPanel } from "@/components/project-navigation-panel";
 import { ProjectVisualIdentityProvider } from "@/components/project-visual-identity";
+import { RecentlyCreatedTaskMenu } from "@/components/recently-created-task-menu";
 import { RuntimeSettingsDialog, type RuntimeSettingsSection } from "@/components/runtime-settings-dialog";
 import { SideSessionCreationWorkbench } from "@/components/side-session-creation-workbench";
 import { SkipValidationConfirmDialog } from "@/components/skip-validation-confirm-dialog";
@@ -63,10 +66,6 @@ import type { TaskCreationDraftSeed } from "@/components/task-creation-draft-see
 import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import type { TaskCreationTargetProjectField } from "@/components/task-creation-target-project-field";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
-import {
-	TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
-	TASK_EDITOR_FLOATING_FORM_KIND,
-} from "@/components/task-editor-hosted-session";
 import { TaskLookupWorkbenchView } from "@/components/task-lookup-workbench-view";
 import { TaskPinboardPinReasonDialog } from "@/components/task-pinboard-pin-reason-dialog";
 import { TaskProjectAssignmentPreflightHost } from "@/components/task-project-assignment-preflight-host";
@@ -115,6 +114,7 @@ import { useNotificationCenter } from "@/hooks/use-notification-center";
 import { useNotificationTaskFocus } from "@/hooks/use-notification-task-focus";
 import { useNotificationTaskFocusRouting } from "@/hooks/use-notification-task-focus-routing";
 import { useOpenWorkspace } from "@/hooks/use-open-workspace";
+import { usePageActive } from "@/hooks/use-page-activity";
 import { usePeerKanbanInstanceManagementPanel } from "@/hooks/use-peer-kanban-instance-management-panel";
 import { usePostDeployVerificationControllerInputsForBoardOrSingleProjectScope } from "@/hooks/use-post-deploy-verification-controller-inputs-for-board-or-single-project-scope";
 import { usePostDeployVerificationEntryNavigation } from "@/hooks/use-post-deploy-verification-entry-navigation";
@@ -158,7 +158,7 @@ import {
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
 import { purgeTaskConversationHistoryClientCacheForPeerInstance } from "@/runtime/task-conversation-history-client-cache";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
-import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
+import type { InitialPromptRecovery, RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import { useRuntimeProjectConfig } from "@/runtime/use-runtime-project-config";
 import type { StreamedTaskSessionSummariesApplier } from "@/runtime/use-runtime-state-stream";
 import { useTerminalConnectionReady } from "@/runtime/use-terminal-connection-ready";
@@ -233,6 +233,7 @@ export default function App(): ReactElement {
 	// Exploratory findings 浏览器开关（蓝图 §G.2）：isGitHistoryOpen 同款形态——
 	// 开启时置换 home 主视图，非 overlay；与 git history / All projects 首页互斥。
 	const [isFindingsOpen, setIsFindingsOpen] = useState(false);
+	const [taskFilesRequest, setTaskFilesRequest] = useState<{ identity: string }>();
 	const [isTaskChangesSidebarOpen, setIsTaskChangesSidebarOpen] = useState(false);
 	const [pendingEditedTaskCardAgentSessionStart, setPendingEditedTaskCardAgentSessionStart] = useState<{
 		taskId: string;
@@ -240,7 +241,6 @@ export default function App(): ReactElement {
 	} | null>(null);
 	// useWorkspacePersistence 在本组件更下方才调用；切项目入口经这个 ref 先把旧项目防抖中的整板保存立刻发出。
 	const flushPendingWorkspaceStatePersistImmediatelyRef = useRef<() => void>(() => {});
-	const lastStreamErrorRef = useRef<string | null>(null);
 	const handleProjectSwitchStart = useCallback(() => {
 		flushPendingWorkspaceStatePersistImmediatelyRef.current();
 		setCanPersistWorkspaceState(false);
@@ -279,6 +279,7 @@ export default function App(): ReactElement {
 		workspaceMetadata,
 		latestTaskChatMessage,
 		taskChatMessagesByTaskId,
+		taskChatGapRevisionByTaskId,
 		latestTaskReadyForReview,
 		taskReadyForReviewEvents,
 		exploratoryFindings: pushedExploratoryFindings,
@@ -288,6 +289,7 @@ export default function App(): ReactElement {
 		notificationLogByWorkspaceId,
 		peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError,
+		streamServerError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
 		initialSnapshotRecoveryFailed,
@@ -309,7 +311,6 @@ export default function App(): ReactElement {
 		isAddProjectDialogOpen,
 		addProjectOpeningRequestSequence,
 		setIsAddProjectDialogOpen,
-		pendingNativeGitInitPath,
 		resetProjectNavigationState,
 	} = useProjectNavigation({
 		onProjectSwitchStart: handleProjectSwitchStart,
@@ -370,9 +371,9 @@ export default function App(): ReactElement {
 	const currentProjectBelongsToAnotherKanbanInstance = Boolean(currentProjectSummary?.owningPeerKanbanInstance);
 	const projectRuntimeWorkspaceId = isCurrentProjectBlockingUnavailable ? null : currentProjectId;
 	const activeNotificationWorkspaceId = isCurrentProjectBlockingUnavailable ? null : navigationCurrentProjectId;
-	const isDocumentVisible = useDocumentVisibility();
-	const isInitialRuntimeLoad = !hasReceivedSnapshot;
-	const isAwaitingWorkspaceSnapshot = projectRuntimeWorkspaceId !== null && streamedWorkspaceState === null;
+	// 实时快照与持久化仍关心整个标签页。
+	const isDocumentVisible = useDocumentVisibility({ includeInactivePage: true });
+	const boardActive = usePageActive();
 	const {
 		config: runtimeProjectConfig,
 		isLoading: isRuntimeProjectConfigLoading,
@@ -455,6 +456,8 @@ export default function App(): ReactElement {
 	}, [runtimeProjectConfig?.selectedShortcutLabel, shortcuts]);
 	const {
 		upsertSession,
+		startTaskSession,
+		stopTaskSession,
 		createTaskConversationSession,
 		actOnAutomaticFailureContinuation,
 		continueConnectionRetrySessions,
@@ -492,6 +495,7 @@ export default function App(): ReactElement {
 		latestWorkspaceBoardHydrationFromRuntime,
 		recordWorkspaceBoardSavedByRuntime,
 		isWorkspaceStateRefreshing,
+		workspaceRefreshFailed,
 		isWorkspaceMetadataPending,
 		refreshWorkspaceState,
 		resetWorkspaceSyncState,
@@ -513,6 +517,10 @@ export default function App(): ReactElement {
 	// 凡消费 board + currentProjectId 的逻辑均须核验它，禁止把旧项目的卡片冠名到新项目。
 	const isCurrentProjectBoardHydrated =
 		projectRuntimeWorkspaceId !== null && projectIdOwningHydratedBoard === projectRuntimeWorkspaceId;
+	const hasUsableBoard = isCurrentProjectBoardHydrated && !isProjectSwitching && !isWorkspaceMetadataPending;
+	const isInitialRuntimeLoad = !hasReceivedSnapshot && !hasUsableBoard;
+	const isAwaitingWorkspaceSnapshot =
+		projectRuntimeWorkspaceId !== null && streamedWorkspaceState === null && !hasUsableBoard;
 
 	// 当前 workspace 内正处于连接重试的会话视图（驱动顶栏「重连中」指示器）。
 	const connectionRetrySessions = useMemo<ConnectionRetrySessionView[]>(() => {
@@ -716,6 +724,7 @@ export default function App(): ReactElement {
 	);
 	const visitedTaskNavigation = useVisitedTaskNavigationHistoryController({
 		displayedTask:
+			boardActive &&
 			selectedCard &&
 			projectRuntimeWorkspaceId &&
 			projectIdOwningHydratedBoard === projectRuntimeWorkspaceId &&
@@ -883,6 +892,7 @@ export default function App(): ReactElement {
 		latestObservedHandoffAtMsByPeerTaskKey,
 	]);
 	const openedHydratedPeerTaskId =
+		boardActive &&
 		currentProjectId !== null &&
 		projectIdOwningHydratedBoard === currentProjectId &&
 		pendingCrossProjectTaskOpen === null &&
@@ -937,7 +947,7 @@ export default function App(): ReactElement {
 		permanentArchiveEnabled: true,
 		selectedWorkspaceId: currentProjectId,
 		notificationLogByWorkspaceId,
-		selectedTaskId,
+		selectedTaskId: boardActive ? selectedTaskId : null,
 		onMarkTaskVisited: handleMarkTaskNotificationsVisited,
 		onClearWorkspace: handleClearWorkspaceNotifications,
 	});
@@ -991,15 +1001,13 @@ export default function App(): ReactElement {
 		hasReceivedSnapshot,
 	});
 	const isTaskLoadFailureShown = shouldShowProjectLoadingState && initialSnapshotRecoveryFailed;
-	const showBoardConnectionStatus =
-		streamedWorkspaceState !== null &&
-		!shouldShowProjectLoadingState &&
-		(isRuntimeDisconnected || initialSnapshotRecoveryFailed);
-	const boardConnectionStatus = initialSnapshotRecoveryFailed
-		? "任务加载失败，正在显示上次加载的看板"
-		: streamError === KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE
+	const showBoardConnectionStatus = hasUsableBoard && (streamError !== null || workspaceRefreshFailed);
+	const boardConnectionStatus =
+		streamError === KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE
 			? "Kanban 正在热重启，会话继续运行。正在重连。"
-			: "Kanban 连接已断开，正在自动重连";
+			: isRuntimeDisconnected && !initialSnapshotRecoveryFailed
+				? "Kanban 连接已断开，正在自动重连"
+				: "后台同步暂未完成，已保留当前内容";
 
 	useReviewReadyNotifications({
 		activeWorkspaceId: activeNotificationWorkspaceId,
@@ -1065,12 +1073,10 @@ export default function App(): ReactElement {
 		setNewTaskCodexReasoningEffortOverride,
 		newTaskAgentPermissionMode,
 		setNewTaskAgentPermissionMode,
+		newTaskUsesNativeChat,
+		setNewTaskUsesNativeChat,
 		newTaskConversationMode,
 		setNewTaskConversationMode,
-		newTaskAutoReviewEnabled,
-		setNewTaskAutoReviewEnabled,
-		newTaskAutoReviewMode,
-		setNewTaskAutoReviewMode,
 		isNewTaskStartInPlanModeDisabled,
 		newTaskBranchRef,
 		setNewTaskBranchRef,
@@ -1097,10 +1103,6 @@ export default function App(): ReactElement {
 		setEditTaskAgentPermissionMode,
 		editTaskConversationMode,
 		setEditTaskConversationMode,
-		editTaskAutoReviewEnabled,
-		setEditTaskAutoReviewEnabled,
-		editTaskAutoReviewMode,
-		setEditTaskAutoReviewMode,
 		isEditTaskStartInPlanModeDisabled,
 		editTaskBranchRef,
 		setEditTaskBranchRef,
@@ -1127,6 +1129,7 @@ export default function App(): ReactElement {
 		handleOpenCreateTaskInBoardScope,
 		handleSelectTaskCreationTargetProject,
 		createTaskBranchOptionsForCreationTarget,
+		creationTargetBranchLoad,
 		resolvedDefaultCreateTaskBranchRefForCreationTarget,
 		rememberedTaskCreateBaseRefForCreationTargetOtherProject,
 		repositoryDefaultBranchRefOfCreationTargetOtherProject,
@@ -1155,8 +1158,8 @@ export default function App(): ReactElement {
 		currentProjectId: projectRuntimeWorkspaceId,
 		selectedAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
 		newTaskStartInPlanModeByDefault: runtimeProjectConfig?.newTaskStartInPlanModeByDefault ?? true,
-		// 配置还没到（首屏）时回落 TUI —— 与运行时 DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS 同值。
-		ompAgentSessionTransportForNewTasks: runtimeProjectConfig?.ompAgentSessionTransportForNewTasks ?? "pty_terminal",
+		ompAgentSessionTransportForNewTasks:
+			runtimeProjectConfig?.ompAgentSessionTransportForNewTasks ?? DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS,
 		isNewTaskStartInPlanModeDefaultLoaded: runtimeProjectConfig !== null,
 		// 全局那个旧开关如今只决定「新任务的默认权限档」，不再直接作用于会话启动。
 		newTaskAgentPermissionModeByDefault: "bypass_all_permission_prompts",
@@ -1173,14 +1176,14 @@ export default function App(): ReactElement {
 	useEffect(
 		() =>
 			floatingFormWindowHost?.subscribeToRevealedTaskEditors((ownership) => {
-				if (!ownership.workspaceId || !ownership.taskId) return;
+				if (!boardActive || !ownership.workspaceId || !ownership.taskId) return;
 				void recordTaskOpenedByUserOnRuntime(
 					ownership.workspaceId,
 					ownership.taskId,
 					ownership.taskIncarnationCreatedAtEpochMs,
 				).catch(() => undefined);
 			}),
-		[floatingFormWindowHost],
+		[boardActive, floatingFormWindowHost],
 	);
 
 	const [taskCreationDraftSeed, setTaskCreationDraftSeed] = useState<TaskCreationDraftSeed | null>(null);
@@ -1206,6 +1209,7 @@ export default function App(): ReactElement {
 	// 说明原因——会话项目不可用的编辑器不打开，否则连改选本机项目的机会都没有。
 	const handleOpenCreateTaskInBoardScopeOnAvailableEditorSession = useCallback(
 		(defaultTargetWorkspaceId: string) => {
+			setTaskCreationDraftSeed(null);
 			const resolved = resolveTaskEditorSessionAndTargetForBoardScopeCreation(projects, defaultTargetWorkspaceId);
 			if (!resolved) {
 				notifyError("没有可用的项目可以建卡：所有项目此刻都不可用。");
@@ -1245,6 +1249,7 @@ export default function App(): ReactElement {
 	// 项目时同样优先本机的同仓库项目。
 	// EXPERIMENT_NODE: Board Scope 建卡默认目标项目取上下文项目，还是跨次记忆的上次所用项目
 	const handleOpenCreateTaskInCurrentScope = useCallback(() => {
+		setTaskCreationDraftSeed(null);
 		if (!isBoardScopeAllProjectsSelected) {
 			handleOpenCreateTaskPreferringLocalDevice();
 			return;
@@ -1311,7 +1316,6 @@ export default function App(): ReactElement {
 
 	const {
 		runningGitAction,
-		taskGitActionLoadingByTaskId,
 		agentCommitTaskLoadingById,
 		agentOpenPrTaskLoadingById,
 		isDiscardingHomeWorkingChanges,
@@ -1324,7 +1328,6 @@ export default function App(): ReactElement {
 		discardHomeWorkingChanges,
 		handleAgentCommitTask,
 		handleAgentOpenPrTask,
-		runAutoReviewGitAction,
 		resetGitActionState,
 	} = useGitActions({
 		currentProjectId: projectRuntimeWorkspaceId,
@@ -1409,10 +1412,10 @@ export default function App(): ReactElement {
 	);
 
 	// 终端面板上「对话从未建立」的出路之一：以卡片原 prompt 全新开局（走 taskCardAction 并显式带
-	// discardPriorAgentConversationAndStartFresh，才能打破停在 waiting_for_evidence 的死结并避免直调 runtime 被拒）。
+	// 该代首发恢复条件。原有 Cursor / Antigravity 路径沿用显式放弃旧对话。
 	// 面板只在人确认过 prompt 预览之后才调到这里。
 	const handleStartFreshTaskSessionWithOriginalPrompt = useCallback(
-		async (taskId: string) => {
+		async (taskId: string, confirmation?: InitialPromptRecovery) => {
 			if (!projectRuntimeWorkspaceId) {
 				notifyError("No active project workspace.");
 				return;
@@ -1440,7 +1443,9 @@ export default function App(): ReactElement {
 					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(
 						selection.card.id,
 					),
-					discardPriorAgentConversationAndStartFresh: true,
+					...(confirmation
+						? { confirmInitialPromptRecovery: confirmation }
+						: { discardPriorAgentConversationAndStartFresh: true as const }),
 					skipTaskProjectAssignmentPreflight: true,
 					currentProjectBoardForOptimisticOverlay: board,
 				});
@@ -1498,21 +1503,6 @@ export default function App(): ReactElement {
 		onWorkspaceBoardSavedByRuntime: recordWorkspaceBoardSavedByRuntime,
 	});
 	flushPendingWorkspaceStatePersistImmediatelyRef.current = flushPendingWorkspaceStatePersistImmediately;
-
-	useEffect(() => {
-		if (!streamError) {
-			lastStreamErrorRef.current = null;
-			return;
-		}
-		if (isRuntimeDisconnected || initialSnapshotRecoveryFailed || shouldShowProjectLoadingState) {
-			lastStreamErrorRef.current = streamError;
-			return;
-		}
-		if (lastStreamErrorRef.current !== streamError) {
-			notifyError(streamError, { key: `error:${streamError}` });
-		}
-		lastStreamErrorRef.current = streamError;
-	}, [initialSnapshotRecoveryFailed, isRuntimeDisconnected, shouldShowProjectLoadingState, streamError]);
 
 	useEffect(() => {
 		if (!hasReceivedSnapshot || isProjectSwitching || !isCurrentProjectBlockingUnavailable) {
@@ -1681,7 +1671,6 @@ export default function App(): ReactElement {
 		handleCancelDeleteTask,
 		handleConfirmDeleteTask,
 		deleteTaskTarget,
-		handleCancelAutomaticTaskAction,
 		handleRequestPinTaskToTaskPinboard,
 		handleRequestEditTaskPinboardPinReason,
 		handleCancelTaskPinboardPinReason,
@@ -1707,8 +1696,6 @@ export default function App(): ReactElement {
 		sendTaskSessionInput,
 		sendTaskChatMessage,
 		readyForReviewNotificationsEnabled,
-		taskGitActionLoadingByTaskId,
-		runAutoReviewGitAction,
 		postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck:
 			postDeployVerificationForBoardOrSingleProjectScope.postDeployVerificationActiveDeploymentGroupForCurrentProjectDoneEntryGatePrecheck,
 		refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection:
@@ -1786,7 +1773,6 @@ export default function App(): ReactElement {
 		onMoveToReviewTask: handleMoveCardToReview,
 		onRestoreFromTrashTask: handleRestoreTaskFromTrash,
 		onDeleteTask: handleOpenDeleteTask,
-		onCancelAutomaticTaskAction: handleCancelAutomaticTaskAction,
 		onSaveTitle: handleSaveTaskTitle,
 		onEditTask: handleOpenEditTask,
 		onRequestPinToTaskPinboard: handleRequestPinTaskToTaskPinboard,
@@ -1797,16 +1783,10 @@ export default function App(): ReactElement {
 		moveToTrashLoadingById,
 		moveToReviewLoadingById,
 	});
-	// 常驻浮窗宿主下，Backlog 编辑窗按任务身份独立存在，可与新建任务窗并存；
-	// 仅已有存活的新建任务窗（单例会话）会与新种子冲突，须通过 hasOpenWindow 在点击时实时读取 windowsRef 防止多浮窗下状态失步。
+	// 预填只与仍可填写的创建窗冲突，不能用入口的 open 状态推断提交是否结束。
 	const isTaskCreationEditorOpenNow = () =>
-		floatingFormWindowHost
-			? isInlineTaskCreateOpen ||
-				floatingFormWindowHost.hasOpenWindow(
-					TASK_EDITOR_FLOATING_FORM_KIND,
-					TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
-				)
-			: isInlineTaskCreateOpen || editingTaskId !== null;
+		floatingFormWindowHost?.getTaskCreationSessions?.().some((session) => !session.isSubmitting()) ??
+		(isInlineTaskCreateOpen || editingTaskId !== null);
 	const handleCreateFollowUpTaskFromPostDeployVerificationChecklistItems = useCreatePostDeployVerificationFollowUpTask(
 		{
 			activeGroup: postDeployVerification.activeGroup,
@@ -2170,7 +2150,6 @@ export default function App(): ReactElement {
 					? undefined
 					: handleSetTaskInitiative,
 			onSetTaskShelvingState: isCurrentPeerProjectWriteDisabled ? undefined : handleSetTaskShelvingState,
-			onCancelAutomaticTaskAction: isCurrentPeerProjectWriteDisabled ? undefined : handleCancelAutomaticTaskAction,
 			moveToTrashLoadingById,
 			moveToReviewLoadingById,
 		});
@@ -2294,7 +2273,7 @@ export default function App(): ReactElement {
 	const mobileFocusViewControls = useMobileFocusViewCollapsibleControls({
 		enabled: selectedCardRenderedInFocusView !== null,
 		focusedTaskIdentity: JSON.stringify([currentProjectId, selectedCardRenderedInFocusView?.card.id ?? null]),
-		isDocumentVisible,
+		isDocumentVisible: boardActive && isDocumentVisible,
 	});
 	const latestSelectedTaskChatMessage = selectLatestTaskChatMessageForTask(
 		selectedCard?.card.id,
@@ -2380,7 +2359,26 @@ export default function App(): ReactElement {
 							}
 							onToggleSidebar={!isFocusViewChromeShown ? handleToggleSidebar : undefined}
 							projectSwitcher={topBarProjectSwitcherState}
-							visitedTaskNavigationControl={<VisitedTaskNavigationControls controller={visitedTaskNavigation} />}
+							taskNavigationControls={
+								<>
+									<VisitedTaskNavigationControls controller={visitedTaskNavigation} />
+									<RecentlyCreatedTaskMenu
+										entriesInProjects={viewingSystemEntriesInProjects}
+										projects={projects}
+										movedOutSourceKeys={peerClaimEvidence.sourceKeys}
+										currentBoard={
+											isCurrentProjectBoardHydrated && projectRuntimeWorkspaceId
+												? { workspaceId: projectRuntimeWorkspaceId, board: displayedBoard, sessions }
+												: undefined
+										}
+										onOpenTaskInProject={(...args) => {
+											if (taskLookupWorkbench.isOpen) taskLookupWorkbench.close();
+											handleCloseGitHistory();
+											handleOpenTaskInProject(...args);
+										}}
+									/>
+								</>
+							}
 							onOpenTaskSpotlightSearch={taskSpotlightSearch.canOpen ? taskSpotlightSearch.open : undefined}
 							onToggleTaskLookupWorkbench={
 								!hasNoProjects
@@ -2491,6 +2489,25 @@ export default function App(): ReactElement {
 									: undefined
 							}
 							isFindingsOpen={isFindingsOpen}
+							onOpenTaskFiles={
+								selectedCardRenderedInFocusView &&
+								detailSession &&
+								!taskLookupWorkbench.isOpen &&
+								!viewingSystemModel.topicMap?.open &&
+								!expandedForegroundView?.target
+									? () => {
+											setIsTaskChangesSidebarOpen(false);
+											setIsFocusViewDiffExpanded(false);
+											setTaskFilesRequest({
+												identity: JSON.stringify([
+													currentProjectId,
+													selectedCardRenderedInFocusView.card.id,
+													selectedCardRenderedInFocusView.card.createdAt,
+												]),
+											});
+										}
+									: undefined
+							}
 							onToggleTaskChangesSidebar={
 								selectedCardRenderedInFocusView && !taskLookupWorkbench.isOpen
 									? () => setIsTaskChangesSidebarOpen((open) => !open)
@@ -2522,6 +2539,9 @@ export default function App(): ReactElement {
 							}
 							postDeployVerificationPendingCount={postDeployVerificationPendingCount}
 							onOpenPostDeployVerification={handleOpenPostDeployVerification}
+							devicePaceControl={
+								<DevicePaceIndicator controller={peerKanbanInstanceManagement} isMobile={isMobile} />
+							}
 							peerInstanceStatusControl={
 								<TopBarPeerKanbanInstanceStatusControl
 									controller={peerKanbanInstanceManagement}
@@ -2540,15 +2560,21 @@ export default function App(): ReactElement {
 					<MainlineTestTrainWarningBanner projects={projects} currentProjectId={currentProjectId} />
 					{showBoardConnectionStatus ? (
 						<div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-2 text-sm text-text-primary">
-							<span role="status">{boardConnectionStatus}</span>
-							{initialSnapshotRecoveryFailed ? (
-								<Button size="sm" onClick={recheckProjectAvailability}>
-									重试
-								</Button>
-							) : null}
+							<span role="status" className="min-w-0 truncate" title={streamServerError ?? undefined}>
+								{boardConnectionStatus}
+								{streamServerError ? `（${streamServerError}）` : null}
+							</span>
+							<Button
+								size="sm"
+								onClick={streamError !== null ? recheckProjectAvailability : refreshWorkspaceState}
+							>
+								重试
+							</Button>
 						</div>
 					) : null}
-					{shouldRetainHydratedPeerProjectInPlace && currentUnavailableProject?.owningPeerKanbanInstance ? (
+					{!showBoardConnectionStatus &&
+					shouldRetainHydratedPeerProjectInPlace &&
+					currentUnavailableProject?.owningPeerKanbanInstance ? (
 						<div
 							role="status"
 							data-testid="peer-project-temporary-disconnect-banner"
@@ -2757,6 +2783,7 @@ export default function App(): ReactElement {
 						) : selectedCardRenderedInFocusView && detailSession ? (
 							<div className="absolute inset-0 flex min-h-0 min-w-0">
 								<CardDetailView
+									taskFilesRequest={taskFilesRequest}
 									isFocusViewTaskListSidebarHidden={sidebarVisibility.isFocusViewTaskListSidebarHidden}
 									onToggleFocusViewTaskListSidebar={handleToggleCurrentPageLeftSidebar}
 									isFocusViewWorkbenchSidebarHidden={sidebarVisibility.isFocusViewWorkbenchSidebarHidden}
@@ -2796,6 +2823,8 @@ export default function App(): ReactElement {
 									sessionSummary={detailSession}
 									taskSessions={sessions}
 									taskChatMessagesByTaskId={taskChatMessagesByTaskId}
+									taskChatGapRevisionByTaskId={taskChatGapRevisionByTaskId}
+									isRuntimeDisconnected={isRuntimeDisconnected || !hasReceivedSnapshot}
 									exploratoryFindings={exploratoryFindingsData.findings}
 									explorationThreadGraph={explorationThreadGraphData}
 									runtimeStreamSnapshotGeneration={streamSnapshotGeneration}
@@ -2826,7 +2855,6 @@ export default function App(): ReactElement {
 									onRestoreTaskFromTrash={handleRestoreTaskFromTrash}
 									onStartFreshTaskSessionWithOriginalPrompt={handleStartFreshTaskSessionWithOriginalPrompt}
 									onDeleteTask={handleOpenDeleteTask}
-									onCancelAutomaticTaskAction={handleCancelAutomaticTaskAction}
 									onRequestPinToTaskPinboard={handleRequestPinTaskToTaskPinboard}
 									onUnpinFromTaskPinboard={handleUnpinTaskFromTaskPinboard}
 									initiatives={initiativeModel.initiatives}
@@ -2840,6 +2868,11 @@ export default function App(): ReactElement {
 									}}
 									onSendAgentConversationChatMessage={sendTaskChatMessage}
 									onCancelAgentConversationChatTurn={cancelTaskChatTurn}
+									onControlNativeChatSession={(action) =>
+										action === "stop"
+											? stopTaskSession(selectedCardRenderedInFocusView.card.id)
+											: startTaskSession(selectedCardRenderedInFocusView.card, "restart_native_chat")
+									}
 									onResolveTaskAgentUserDecision={resolveTaskAgentUserDecision}
 									onLoadAgentConversationChatMessages={fetchTaskChatMessages}
 									latestAgentConversationChatMessage={latestSelectedTaskChatMessage}
@@ -2868,7 +2901,7 @@ export default function App(): ReactElement {
 									onBottomTerminalSendAgentCommand={handleSendAgentCommandToDetailTerminal}
 									isBottomTerminalExpanded={isDetailTerminalExpanded}
 									onBottomTerminalToggleExpand={handleToggleExpandDetailTerminal}
-									isDocumentVisible={isDocumentVisible}
+									isDocumentVisible={boardActive && isDocumentVisible}
 								/>
 							</div>
 						) : null}
@@ -2966,6 +2999,8 @@ export default function App(): ReactElement {
 					startInPlanMode={editingTaskId ? editTaskStartInPlanMode : newTaskStartInPlanMode}
 					onStartInPlanModeChange={editingTaskId ? setEditTaskStartInPlanMode : setNewTaskStartInPlanMode}
 					taskAgentPermissionMode={editingTaskId ? editTaskAgentPermissionMode : newTaskAgentPermissionMode}
+					usesNativeChat={editingTaskId ? undefined : newTaskUsesNativeChat}
+					onUsesNativeChatChange={editingTaskId ? undefined : setNewTaskUsesNativeChat}
 					onTaskAgentPermissionModeChange={
 						editingTaskId ? setEditTaskAgentPermissionMode : setNewTaskAgentPermissionMode
 					}
@@ -2974,13 +3009,10 @@ export default function App(): ReactElement {
 					startInPlanModeDisabled={
 						editingTaskId ? isEditTaskStartInPlanModeDisabled : isNewTaskStartInPlanModeDisabled
 					}
-					autoReviewEnabled={editingTaskId ? editTaskAutoReviewEnabled : newTaskAutoReviewEnabled}
-					onAutoReviewEnabledChange={editingTaskId ? setEditTaskAutoReviewEnabled : setNewTaskAutoReviewEnabled}
-					autoReviewMode={editingTaskId ? editTaskAutoReviewMode : newTaskAutoReviewMode}
-					onAutoReviewModeChange={editingTaskId ? setEditTaskAutoReviewMode : setNewTaskAutoReviewMode}
 					// 编辑其他项目的卡（All projects 面板原地编辑）时，@file 搜索、会话起步列表、分支都按那个项目取。
 					workspaceId={editingTaskId ? editTaskWorkspaceId : taskCreationTargetWorkspaceId}
 					branchRef={editingTaskId ? editTaskBranchRef : newTaskBranchRef}
+					branchLoad={editingTaskId ? null : creationTargetBranchLoad}
 					branchOptions={
 						editingTaskId ? editTaskBranchOptionsForEditTarget : createTaskBranchOptionsForCreationTarget
 					}
@@ -3049,13 +3081,11 @@ export default function App(): ReactElement {
 				/>
 
 				<AddProjectDialog
-					registeredProjectPaths={projects.map((project) => project.path)}
 					openingRequestSequence={addProjectOpeningRequestSequence}
 					open={isAddProjectDialogOpen}
 					onOpenChange={setIsAddProjectDialogOpen}
 					onProjectAdded={handleAddProjectSuccess}
 					currentProjectId={currentProjectId}
-					initialGitInitPath={pendingNativeGitInitPath}
 				/>
 
 				<UpdateNotificationController />

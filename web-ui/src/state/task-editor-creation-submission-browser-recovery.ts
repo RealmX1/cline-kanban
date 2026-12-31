@@ -8,6 +8,13 @@ import {
 	submitTaskEditorCreation,
 } from "@/runtime/task-editor-creation-submission-query";
 
+// 单张卡可能经归属分析改投其他项目。剩余批量继续使用原项目和用户选择，null 表示按目标目录自动探测。
+export const codexBatchSettingsSchema = z.object({
+	workspaceId: z.string(),
+	baseRef: z.string(),
+	nativeChatPreference: z.boolean().nullable(),
+});
+
 const pendingSubmissionSchema = z.object({
 	workspaceId: z.string(),
 	request: taskEditorCreationSubmissionRequestSchema,
@@ -16,6 +23,7 @@ const pendingSubmissionSchema = z.object({
 	openTaskAfterPersistence: z.boolean(),
 	keepEditorOpenAfterPersistence: z.boolean().default(false),
 	batchPromptsAfterCurrentCard: z.array(z.string()).nullable().default(null),
+	codexBatchSettings: codexBatchSettingsSchema.optional(),
 	keepEditorOpenAfterBatchCompletion: z.boolean().default(false),
 });
 export type PendingTaskEditorCreationSubmission = z.infer<typeof pendingSubmissionSchema>;
@@ -34,9 +42,9 @@ const POST_PERSISTENCE_RELATIONS_STALLED_PHASES = new Set<TaskEditorCreationSubm
 	"waiting_for_evidence",
 ]);
 
-export function taskEditorPendingCreationStorageKey(sourceWorkspaceId: string) {
+export function taskEditorPendingCreationStorageKey(sourceWorkspaceId: string, sessionId = "") {
 	const ownerId = sessionStorage.getItem("reference-relation-modeling-browser-tab-identity") ?? "default";
-	return `task-editor-pending-creation-submission:${sourceWorkspaceId}:${ownerId}`;
+	return `task-editor-pending-creation-submission:${sourceWorkspaceId}:${ownerId}${sessionId ? `:${sessionId}` : ""}`;
 }
 export function readPendingTaskEditorCreationSubmission(key: string) {
 	const text = localStorage.getItem(key);

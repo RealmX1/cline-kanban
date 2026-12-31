@@ -39,6 +39,10 @@ export const cockpitRowSchema = z.object({
 	itemId: key,
 	conflictId: key.optional(),
 	eventAt: z.number().optional(),
+	askedAt: z.number().optional(),
+	questionPurpose: z.enum(["preference", "decision", "authorization"]).optional(),
+	// 仅记录有凭据的最近一次归队动作，不参与收件箱排序。
+	pendingReturn: z.object({ at: z.number(), reason: z.enum(["due", "resume", "reopen"]) }).optional(),
 	occurrenceId: key,
 	revision: key,
 	handlingVersion: key,
@@ -148,6 +152,7 @@ export const cockpitHandleSchema = z.discriminatedUnion("kind", [
 	operation
 		.extend({
 			kind: z.literal("comment"),
+			voiceInput: z.strictObject({ original: z.string().min(1).max(48000), composed: z.boolean() }).optional(),
 			expectedHandlingVersion: key.optional(),
 			text: z.string().min(1).max(12000),
 			partId: key.optional(),
@@ -230,7 +235,12 @@ export const cockpitEvidenceSchema = z.object({
 	returnTo: questionOwnerSchema.optional(),
 	receipt: cockpitReceiptSchema,
 	action: cockpitHandleSchema,
-	actor: z.object({ sessionId: key, instanceId: z.string().nullable(), kind: z.literal("browser") }),
+	actor: z.object({
+		openedFromInstanceId: key.optional(),
+		sessionId: key,
+		instanceId: z.string().nullable(),
+		kind: z.literal("browser"),
+	}),
 	question: z.string().nullable(),
 	answers: z.array(
 		z.object({
@@ -258,6 +268,9 @@ export const cockpitDraftSchema = /* @__PURE__ */ (() =>
 	cockpitTargetSchema
 		.extend({
 			orderedQuestionAnswers: z.array(response).max(100),
+			// 只在服务端声明 protectEdit 能力时使用，不能覆盖其他页面的草稿。
+			editing: z.literal(true).optional(),
+			returnNote: z.string().max(4000).optional(),
 			answerDraftEditVersion: z.number().int().nonnegative(),
 		})
 		.strict())();
@@ -361,3 +374,25 @@ export const cockpitOriginalSchema = z.discriminatedUnion("kind", [
 	}),
 ]);
 export type CockpitOriginal = z.infer<typeof cockpitOriginalSchema>;
+
+// 固定操作及双端校验器。只接页面所需的输入，不接受路径、行动者或二次转发目标。
+function peerOperation<K extends string, T extends z.ZodType>(name: K, input: T) {
+	return z.strictObject({ name: z.literal(name), input });
+}
+export const cockpitOperationSchema = /* @__PURE__ */ (() =>
+	z.discriminatedUnion("name", [
+		peerOperation("listItems", cockpitReadSchema),
+		peerOperation("getInboxBadgeSummary", z.null()),
+		peerOperation("waitForChange", z.strictObject({ generation: z.string().min(1).max(100) })),
+		peerOperation("getItem", cockpitTargetSchema),
+		peerOperation("getConflict", cockpitConflictTargetSchema),
+		peerOperation("getEvidence", cockpitOriginalRequestSchema),
+		peerOperation("listAnnotations", cockpitAnnotationsQuerySchema),
+		peerOperation("listRecentHandlingRequests", z.null()),
+		peerOperation(
+			"handleItem",
+			cockpitHandleSchema.refine((a) => a.channel === "cockpit"),
+		),
+		peerOperation("saveDraft", cockpitDraftSchema),
+		peerOperation("getHandlingResult", cockpitResultRequestSchema),
+	]))();

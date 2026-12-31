@@ -17,7 +17,6 @@ import {
 	readCodexTranscriptSessionMetadata,
 } from "../agent-session-history/codex-transcript-read-source";
 import { extractSubmittedUserPromptFromTranscriptRecord } from "../agent-session-history/submitted-user-prompt-transcript-record-parser";
-import { doesSubmittedPromptTextMatchInitialLaunchPrompt } from "../backlog-task-start-readiness/backlog-task-initial-launch-receipt-reconciliation";
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../core/api-contract";
 import {
 	doesConversationSessionBelongToTask,
@@ -28,6 +27,7 @@ import {
 	type TaskMessageInjectionRecord,
 } from "../core/task-message-injection-ledger";
 import { sha256Hex } from "../user-intent-records/utterance-index";
+import { trialPromptMatches } from "./trial-start";
 
 const time = z.number().nonnegative();
 const key = z.string().min(1);
@@ -193,6 +193,7 @@ function nativeObservation(
 	first: boolean,
 	prompt: string,
 	handed: string | null,
+	revisions?: Map<string, TaskMessageInjectionRecord>,
 ): Observation | null {
 	const native = window.native;
 	const record = parseTranscriptJsonRecord(line);
@@ -225,14 +226,29 @@ function nativeObservation(
 		const initial = first && !native.observedInput;
 		native.observedInput = true;
 		native.accepted = true;
-		if (!initial) return null;
+		if (!initial && !revisions?.size) return null;
 		const submitted = extractSubmittedUserPromptFromTranscriptRecord("codex", {
 			type: "response_item",
 			payload: { type: "message", role: "user", content: item.content },
 		});
-		// 只有第一条原生用户输入能证明原题已收到，后续同文消息不能顶替。
+		if (!initial) {
+			if (!submitted) return null;
+			const r = revisions?.get(sha256Hex(submitted.text));
+			if (!r || !(Date.parse(r.created_at) <= at)) return null;
+			const marker = /^【改口通知 (N-[a-f0-9]{10})】\r?\n/u.exec(submitted.text)?.[1];
+			if (!marker || !r.idempotency_key.startsWith(`user-intent-${marker}-`)) return null;
+			revisions?.delete(r.prompt_sha256);
+			return {
+				kind: "received",
+				label: "instruction",
+				key: JSON.stringify([native.thread, turn, item.id]),
+				delivery: sha256Hex(r.idempotency_key),
+				at,
+			};
+		}
+		// 只认首条。包装回执与签发全文必须同时吻合，后续同文输入不能顶替。
 		if (!submitted) throw new Error("首条原生输入缺少可核实的正文");
-		if (doesSubmittedPromptTextMatchInitialLaunchPrompt(submitted.text, prompt, handed))
+		if (trialPromptMatches(submitted.text, prompt, handed))
 			return { kind: "received", label: "initial", key: JSON.stringify([source, item.id]), at };
 	}
 	if (payload.type === "task_complete") {
@@ -295,6 +311,7 @@ export async function readWindow(
 			at: entry.recordedAt,
 		});
 	}
+	const revisions = new Map<string, TaskMessageInjectionRecord>();
 	for (const record of ledger) {
 		const at = Date.parse(record.created_at);
 		if (
@@ -306,6 +323,13 @@ export async function readWindow(
 			continue;
 		const accepted = resolveTaskMessageNativeAcceptance(record);
 		const op = record.codex_native_prompt_delivery_operation;
+		if (
+			!accepted &&
+			!op &&
+			record.terminal_delivery_status === "delivered_and_submit_confirmed" &&
+			record.idempotency_key.startsWith("user-intent-")
+		)
+			revisions.set(record.prompt_sha256, record);
 		const proof = record.codex_native_prompt_delivery_evidence ?? op?.historicalAcceptanceEvidence;
 		if (
 			accepted?.channel !== "codex_turn_start" ||
@@ -364,7 +388,7 @@ export async function readWindow(
 		}
 		const pending = { ...window, native: { ...native } };
 		for (const line of page.completeLines) {
-			const value = nativeObservation(pending, line, first, prompt, handed);
+			const value = nativeObservation(pending, line, first, prompt, handed, revisions);
 			if (value) observe(value);
 		}
 		window.native = {

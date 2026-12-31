@@ -29,13 +29,22 @@ export async function saveRuntimeConfig(
 	return saved;
 }
 
+export async function fetchCodexChatAvailability(workspaceId: string) {
+	return await getRuntimeTrpcClient(workspaceId).runtime.getCodexNativeChatAvailability.query(undefined, {
+		context: { sendAsIndependentHttpRequest: true },
+	});
+}
 export async function fetchTerminalAgentModelSelectionOptions(
 	workspaceId: string | null,
 	agentId: RuntimeTerminalAgentModelSelectionAgentId,
 	includeCodexStartupPreview?: boolean,
 ): Promise<RuntimeTerminalAgentModelSelectionOptionsResponse> {
 	const trpcClient = getRuntimeTrpcClient(workspaceId);
-	return await trpcClient.runtime.getTerminalAgentModelSelectionOptions.query({ agentId, includeCodexStartupPreview });
+	// 模型探测可能启动 CLI，不能让同轮的分支和关系草稿读取等它一起返回。
+	return await trpcClient.runtime.getTerminalAgentModelSelectionOptions.query(
+		{ agentId, includeCodexStartupPreview },
+		{ context: { sendAsIndependentHttpRequest: true } },
+	);
 }
 
 export async function resetRuntimeDebugState(workspaceId: string | null): Promise<RuntimeDebugResetAllStateResponse> {

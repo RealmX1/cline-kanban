@@ -1,6 +1,7 @@
 import { lstat, mkdir, readFile, realpath, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { createAgentSessionPtyHostDiagnosticsReport } from "../../../src/agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
 import * as runtimeEndpoint from "../../../src/core/runtime-endpoint";
 import { fingerprintLocalDeploymentDistribution } from "../../../src/deployment/local-deployment-distribution-manifest";
 import {
@@ -26,6 +27,7 @@ import {
 import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "../../../src/deployment/local-redeployment-runtime-restart-acceptance";
 import {
 	executeStandardLocalRedeploymentStage,
+	observeLocalRedeploymentRuntimeBaseline,
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 	readCompletedCandidateBuildCommandOriginal,
 	runLocalRedeploymentStandardCommand,
@@ -187,6 +189,60 @@ async function createStandardStageFixture(
 }
 
 describe("标准部署当前代际与恢复语义", () => {
+	it.each(["settings_readable", "interaction_not_allowed", "unknown"] as const)(
+		"Background 下钥匙串状态 %s 不阻断部署和重启，仅明确拒绝时告警",
+		async (loginKeychain) => {
+			const { directory, current, reportPath, handoverInvocationsPath } = await createStandardStageFixture();
+			const report = {
+				...createAgentSessionPtyHostDiagnosticsReport({
+					runtimeIdentity: current.runtimeIdentity,
+					startupDecision: null,
+				}),
+				...current,
+				macOSLoginSession: { manager: "Background", loginKeychain },
+			};
+			await writeFile(reportPath, JSON.stringify(report));
+			const warn = vi.fn();
+			const frozen = await readFrozenLocalRedeploymentRequest(directory);
+			const baseline = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, warn);
+			expect(baseline.state).toBe("verified_online");
+			if (loginKeychain === "interaction_not_allowed")
+				expect(warn).toHaveBeenCalledWith(expect.stringContaining("登录钥匙串不允许交互"));
+			else expect(warn).not.toHaveBeenCalled();
+			// 交接后的新实例可以独立给出警告，旧诊断即使缺少其余字段也不影响本次部署。
+			vi.mocked(queryLocalRedeploymentRuntime).mockImplementation(async () => {
+				const observed = JSON.parse(await readFile(reportPath, "utf8"));
+				return observed.runtimeProcessId === 3003
+					? {
+							...observed,
+							runtimeProcessStatus: "running",
+							generations: [
+								{ readiness: "ready", hostStatus: { hostProcessId: 77, macOSLoginSession: { loginKeychain } } },
+								{ readiness: "ready", hostStatus: { hostLifecycleState: "legacy" } },
+							],
+							macOSLoginSession: { manager: "Background", loginKeychain },
+						}
+					: observed;
+			});
+			const stderr = vi.spyOn(process.stderr, "write");
+			try {
+				await executeStandardLocalRedeploymentStage(directory, "runtime_restart");
+				const warning = expect.stringContaining("登录钥匙串不允许交互");
+				if (loginKeychain === "interaction_not_allowed") {
+					expect(stderr).toHaveBeenCalledWith(expect.stringContaining("运行时的登录钥匙串不允许交互"));
+					expect(stderr).toHaveBeenCalledWith(expect.stringContaining("PTY 宿主 PID 77 的登录钥匙串不允许交互"));
+				} else expect(stderr).not.toHaveBeenCalledWith(warning);
+			} finally {
+				stderr.mockRestore();
+			}
+			expect(await readFile(handoverInvocationsPath, "utf8")).toBe("交接一次\n");
+			expect(
+				JSON.parse(await readFile(join(directory, "runtime-restart-acceptance.json"), "utf8")).runtime
+					.runtimeProcessId,
+			).toBe(3003);
+		},
+	);
+
 	it("目标安装已采用新结案协议时，旧候选在发布和启动前被拒绝且原数据字节不变", async () => {
 		const { directory, request } = await createStandardStageFixture();
 		const runtimeHome = request.runtimeIdentity.runtimeHomeDirectoryPath;

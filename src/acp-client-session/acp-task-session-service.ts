@@ -1,11 +1,14 @@
 // 任务级门面：runtime-api 唯一的 ACP 入口。编排「连接运行时 + 会话账本 + SessionUpdate 适配器」
 // 三者。
 import { randomUUID } from "node:crypto";
+import { CodexNativeInteractionError } from "../agent-conversation/codex-native-chat-decisions";
+import { readBoundCodexThreadForRecovery } from "../agent-conversation/codex-native-chat-owner";
 import type {
 	StructuredAgentConversationTaskConnection as AcpTaskConnection,
 	StructuredAgentConversationBackendDefinition,
 	StructuredAgentConversationConnectionRuntime,
 } from "../agent-conversation/structured-agent-conversation-connection-runtime";
+import { createWorkspaceConversationRuntime } from "../agent-conversation/workspace-conversation-runtime";
 import { submittedPromptSha256 } from "../agent-session-history/codex-prompt-submission-acceptance-reconciliation";
 import { resolveCurrentAgentProcessUserTurnIdleRetentionStarted } from "../core/agent-conversation-activity-observation";
 import {
@@ -39,11 +42,15 @@ import {
 	type ReclaimedTaskSessionDeliveryWakeCause,
 } from "../core/prior-agent-conversation-resumption";
 import {
+	buildTaskInterruptionEvidence,
+	currentTaskInterruptionEvidence,
 	deriveAgentResponseGenerationStopSignalConfidence,
 	isParkedAwaitingDispatchedBackgroundWork,
 	isReclamationDeadlineStillCurrentForSession,
 	resolveSessionFacets,
 } from "../core/session-activity";
+import { CODEX_CHAT_LOGIN_WARNING, taskInterruptionLabels } from "../core/task-interruption";
+import { classifyTaskInterruptionError } from "../core/task-interruption-message";
 import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
 	type TaskPeerInstanceOwnershipTransferExecutionBlock,
@@ -75,6 +82,8 @@ import {
 import { persistHandedToHarnessSystemPromptSnapshot } from "../state/workspace-state";
 import { buildKanbanTaskAgentSessionWorkUnitIdentityEnvironment } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
 import { PreLaunchGateRejectedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
+import { recordTaskInterruptionFailureMessage } from "../terminal/task-interruption-journal";
+import { sanitizeTaskInterruptionMessage } from "../terminal/task-interruption-message";
 import { ensureTaskScratchDirectory } from "../workspace/task-scratch-directory";
 import {
 	AcpClientConnectionRuntime,
@@ -119,6 +128,7 @@ import {
 import { AcpTaskSessionRegistry } from "./acp-task-session-registry";
 
 export interface StartAcpTaskSessionRequest {
+	taskCreatedAt?: number;
 	modelId?: string;
 	taskId: string;
 	workspaceTaskId?: string;
@@ -247,6 +257,10 @@ export class AcpTaskSessionService {
 			);
 			this.decisionMessageIdByDecisionId.set(decision.decisionId, message.id);
 			this.emitMessage(taskId, message);
+			// 本地 Plan 切换不占原生请求，排队的补充输入可以继续在规划模式下投递。
+			const isModeChoice =
+				this.pendingUserDecisionBroker.isLocal(decision.decisionId) &&
+				decision.options.some((option) => option.optionId === "act");
 			// agent 停下来等人了：把卡片翻成「等你处理」，人轴按决策类型区分
 			// （plan 审批 → plan_review，工具授权 → permission）。
 			this.emitSummary(
@@ -255,7 +269,13 @@ export class AcpTaskSessionService {
 						"awaiting_review",
 						"hook",
 						{ pid: entry.summary.pid, agentId: entry.summary.agentId ?? "omp" },
-						decision.kind === "elicitation_form" ? "plan_review" : "permission",
+						isModeChoice
+							? "review"
+							: decision.questions
+								? "question"
+								: decision.kind === "elicitation_form"
+									? "plan_review"
+									: "permission",
 					),
 					reviewReason: "hook",
 				}),
@@ -277,6 +297,7 @@ export class AcpTaskSessionService {
 								...message.meta.userDecision,
 								resolvedOutcome: resolution.outcome,
 								resolvedOptionId: resolution.optionId,
+								...(resolution.answers ? { resolvedAnswers: resolution.answers } : {}),
 							}
 						: null,
 				},
@@ -317,8 +338,53 @@ export class AcpTaskSessionService {
 					if (notification.sessionId === this.connectionRuntime.getConnection(taskId)?.sessionId)
 						this.confirmPromptAcceptedFromProtocolEvidence(taskId);
 				}
+				if (
+					context.entry.projection &&
+					this.promptTurnAwaitingProtocolEvidenceByTaskId.get(taskId)?.cancellationRequested
+				)
+					return;
 				applyAcpSessionUpdate(context, notification);
 			},
+			onNativeDecision: (taskId, request) => this.pendingUserDecisionBroker.requestNative(taskId, request),
+			onNativeMode: (taskId, mode) => {
+				const entry = this.registry.getEntry(taskId);
+				if (entry?.projection)
+					this.emitSummary(updateAcpSummary(entry, { mode: mode === "plan" ? "plan" : "act" }));
+			},
+			onNativeReceipt: (taskId, eventId, sessionId) => {
+				const entry = this.registry.getEntry(taskId);
+				const acceptance = entry?.summary.agentConversationPromptSubmissionAcceptance;
+				if (
+					!entry ||
+					!acceptance ||
+					acceptance.status === "accepted" ||
+					acceptance.eventId !== eventId ||
+					acceptance.nativeSessionId !== sessionId
+				)
+					return;
+				this.emitSummary(
+					updateAcpSummary(entry, {
+						agentConversationPromptSubmissionAcceptance: {
+							...acceptance,
+							status: "accepted",
+							confirmedAtMs: now(),
+							acceptedByHistoricalReconciliation: true,
+						},
+					}),
+				);
+			},
+			onNativeReceiptAbandoned: (taskId, eventId, sessionId) => {
+				const entry = this.registry.getEntry(taskId);
+				const acceptance = entry?.summary.agentConversationPromptSubmissionAcceptance;
+				if (
+					entry &&
+					acceptance?.eventId === eventId &&
+					acceptance.nativeSessionId === sessionId &&
+					acceptance.status !== "accepted"
+				)
+					this.emitSummary(updateAcpSummary(entry, { agentConversationPromptSubmissionAcceptance: null }));
+			},
+			onNativeRequestExpired: (taskId, id) => this.pendingUserDecisionBroker.expireNative(taskId, id),
 			onPermissionRequest: async (taskId, request) => {
 				if (!this.connectionRuntime.isReplayingPersistedConversationHistory(taskId))
 					this.confirmPromptAcceptedFromProtocolEvidence(taskId);
@@ -342,18 +408,24 @@ export class AcpTaskSessionService {
 				if (!context) {
 					return;
 				}
-				this.recordAbnormalSelfExitDiagnosticEvidence(taskId, context, detail);
+				const stderr = sanitizeTaskInterruptionMessage(detail.stderrDiagnostics, "stderr");
+				this.recordAbnormalSelfExitDiagnosticEvidence(taskId, context, detail, stderr);
 				this.registry.emitSummary(
 					applyAcpConnectionClosed(context, {
 						exitCode: detail.exitCode,
-						errorMessage: buildAgentTerminationDiagnostic(detail),
+						errorMessage: buildAgentTerminationDiagnostic(detail, stderr ?? ""),
 					}),
 				);
 			},
 		} satisfies AcpConnectionRuntimeHandlers;
 		this.connectionRuntime = structuredConversationBackend
 			? structuredConversationBackend.createConnectionRuntime(handlers)
-			: new AcpClientConnectionRuntime(handlers);
+			: kanbanWorkspaceIdentityForTaskAgentSessionEnvironment
+				? createWorkspaceConversationRuntime(
+						handlers,
+						kanbanWorkspaceIdentityForTaskAgentSessionEnvironment.workspaceId,
+					)
+				: new AcpClientConnectionRuntime(handlers);
 	}
 
 	// 测试可以换掉决策通道；生产路径用内建的 pendingUserDecisionBroker。
@@ -362,14 +434,43 @@ export class AcpTaskSessionService {
 	}
 
 	// 用户在会话面板上点了某个决策按钮。返回 false 表示该决策已不在等待中（重复点击或已取消）。
+	async answerUserDecision(taskId: string, decisionId: string, resolution: AcpUserDecisionResolution) {
+		this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
+		if (!(await this.pendingUserDecisionBroker.claimNative(taskId, decisionId, resolution))) return false;
+		try {
+			this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
+			const written = this.pendingUserDecisionBroker.submitClaimedReply(taskId, decisionId, resolution);
+			if (written && !(await written))
+				throw new CodexNativeInteractionError("原生交互答复写入未确认，请核验后恢复。");
+			return this.resolveUserDecision(taskId, decisionId, resolution);
+		} catch (error) {
+			// 已认领但执行资格或写出结果无法核验。结束待答，不能显示为已回答。
+			if (this.registry.getEntry(taskId)?.projection && !this.pendingUserDecisionBroker.isLocal(decisionId))
+				this.pendingUserDecisionBroker.resolvePendingDecision(taskId, decisionId, {
+					outcome: "cancelled",
+					optionId: null,
+				});
+			throw error;
+		} finally {
+			this.pendingUserDecisionBroker.releaseClaim(decisionId);
+		}
+	}
 	resolveUserDecision(taskId: string, decisionId: string, resolution: AcpUserDecisionResolution): boolean {
+		const local = this.pendingUserDecisionBroker.isLocal(decisionId);
 		const resolved = this.pendingUserDecisionBroker.resolvePendingDecision(taskId, decisionId, resolution);
 		if (!resolved) {
 			return false;
 		}
 		const entry = this.registry.getEntry(taskId);
 		const connection = this.connectionRuntime.getConnection(taskId);
-		if (entry && connection) {
+		if (local && entry && connection && !this.pendingUserDecisionBroker.hasPending(taskId)) {
+			this.emitSummary(
+				updateAcpSummary(entry, {
+					...deriveAcpFacetPatch("awaiting_review", "hook", { pid: connection.pid, agentId: connection.agentId }),
+					reviewReason: "hook",
+				}),
+			);
+		} else if (entry && connection && !this.pendingUserDecisionBroker.hasPending(taskId)) {
 			// 决策已回给 agent，回合重新归 agent。
 			this.emitSummary(
 				updateAcpSummary(entry, {
@@ -385,6 +486,17 @@ export class AcpTaskSessionService {
 		return this.registry.getSummary(taskId);
 	}
 
+	getChatProjection(taskId: string) {
+		const projection = this.registry.getEntry(taskId)?.projection;
+		return projection ? { ...projection } : undefined;
+	}
+	ownsNativeSession(taskId: string) {
+		return (
+			!this.structuredConversationBackend &&
+			this.getSummary(taskId)?.sessionTransport === "codex_app_server_subprocess" &&
+			this.hasLiveTaskSession(taskId)
+		);
+	}
 	getExecutionBackendCapabilities(): StructuredAgentConversationBackendDefinition["capabilities"] | null {
 		return this.structuredConversationBackend?.capabilities ?? null;
 	}
@@ -415,6 +527,34 @@ export class AcpTaskSessionService {
 
 	async startTaskSession(request: StartAcpTaskSessionRequest): Promise<RuntimeTaskSessionSummary> {
 		assertNotHomeAgentSession(request.taskConversationSessionMetadata?.workspaceTaskId);
+		const owner = this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment;
+		if (
+			owner &&
+			!this.structuredConversationBackend &&
+			request.agentId === "codex" &&
+			request.taskCreatedAt != null &&
+			request.workspaceTaskId === request.taskId &&
+			!request.observedAgentNativeConversationSessionIdentity &&
+			!this.registry.getEntry(request.taskId)?.summary.agentNativeConversationSessionIdentity
+		) {
+			const thread = await readBoundCodexThreadForRecovery(owner.workspaceId, request.taskId, request.taskCreatedAt);
+			if (thread) {
+				request = {
+					...request,
+					prompt: "",
+					images: undefined,
+					priorAgentConversationResumption:
+						request.priorAgentConversationResumption ??
+						createPriorAgentConversationResumption("durable_task_conversation_session_resume"),
+					observedAgentNativeConversationSessionIdentity: {
+						sourceAgentId: "codex",
+						nativeSessionId: thread,
+						transcriptPath: null,
+						observedAt: now(),
+					},
+				};
+			}
+		}
 		// 进程启动的最底层闸，与终端侧 admitTaskProcessLaunch 对位：回收后重新拉起、待答问题答复前的恢复都经过这里。
 		this.assertTaskSessionAdmittedUnderExecutionFence(
 			request.taskId,
@@ -444,6 +584,13 @@ export class AcpTaskSessionService {
 		this.latestStartRequestByTaskId.set(request.taskId, storedStartRequest);
 		const startedAt = now();
 		const runtimeSessionIncarnationId = randomUUID();
+		const nativeChat =
+			!this.structuredConversationBackend &&
+			request.agentId === "codex" &&
+			this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment !== null;
+		const sessionTransportForLaunch =
+			this.structuredConversationBackend?.sessionTransport ??
+			(nativeChat ? "codex_app_server_subprocess" : "acp_stdio_subprocess");
 		const persistedProgressSummary = request.persistedTaskSessionSummaryForProgressRestoration;
 		const priorSummary = entry.summary.sessionSystemPromptSnapshot ? entry.summary : persistedProgressSummary;
 		const shouldResumeWithoutResendingPrompt = isPriorAgentConversationResumptionRequested(request);
@@ -451,23 +598,36 @@ export class AcpTaskSessionService {
 		// 只恢复已核对的旧归属，不提前发布新进程、代际或回合。
 		let provisionalSummary = priorEntry ? undefined : entry.summary;
 		const identity = request.observedAgentNativeConversationSessionIdentity;
+		// 普通主会话冷水合时终端管理器会清空目录，老摘要还可能没有角色元数据。
+		// 仅允许所属结果唤醒按原任务与原生身份预填，工作树实体仍由启动前门禁核实。
+		const ownedResultWake =
+			request.priorAgentConversationResumption?.resumptionCause === "task_owned_command_result_delivery_wake";
 		if (
 			!priorEntry &&
 			request.beforeAgentProcessLaunch &&
 			shouldResumeWithoutResendingPrompt &&
 			persistedProgressSummary?.taskId === request.taskId &&
-			persistedProgressSummary.sessionTransport === "acp_stdio_subprocess" &&
+			persistedProgressSummary.sessionTransport === sessionTransportForLaunch &&
 			persistedProgressSummary.agentId === request.agentId &&
-			persistedProgressSummary.workspacePath === request.cwd &&
+			(persistedProgressSummary.workspacePath === request.cwd ||
+				(ownedResultWake && persistedProgressSummary.workspacePath === null)) &&
 			identity?.sourceAgentId === request.agentId &&
 			persistedProgressSummary.agentNativeConversationSessionIdentity?.sourceAgentId === identity.sourceAgentId &&
 			persistedProgressSummary.agentNativeConversationSessionIdentity.nativeSessionId === identity.nativeSessionId &&
 			request.workspaceTaskId &&
-			persistedProgressSummary.taskConversationSessionMetadata?.taskConversationSessionRole === "main" &&
-			persistedProgressSummary.taskConversationSessionMetadata.workspaceTaskId === request.workspaceTaskId
+			(persistedProgressSummary.taskConversationSessionMetadata
+				? persistedProgressSummary.taskConversationSessionMetadata.taskConversationSessionRole === "main" &&
+					persistedProgressSummary.taskConversationSessionMetadata.workspaceTaskId === request.workspaceTaskId
+				: ownedResultWake && request.taskId === request.workspaceTaskId)
 		) {
 			entry.summary = {
 				...entry.summary,
+				...(ownedResultWake
+					? {
+							runtimeSessionIncarnationId: persistedProgressSummary.runtimeSessionIncarnationId,
+							awaitingDispatchedBackgroundWork: persistedProgressSummary.awaitingDispatchedBackgroundWork,
+						}
+					: {}),
 				workspacePath: persistedProgressSummary.workspacePath,
 				agentNativeConversationSessionIdentity: persistedProgressSummary.agentNativeConversationSessionIdentity,
 				taskConversationSessionMetadata: persistedProgressSummary.taskConversationSessionMetadata,
@@ -484,11 +644,35 @@ export class AcpTaskSessionService {
 		const promptText = shouldResumeWithoutResendingPrompt ? "" : request.prompt.trim();
 		const sessionStateWhileConnectionIsBeingEstablished = "awaiting_review";
 		const reviewReasonWhileConnectionIsBeingEstablished = "hook";
-		const sessionTransportForLaunch = this.structuredConversationBackend?.sessionTransport ?? "acp_stdio_subprocess";
+
 		let hasCommittedOptimisticLaunchState = false;
 		const commitOptimisticLaunchState = (): void => {
 			if (hasCommittedOptimisticLaunchState) return;
 			hasCommittedOptimisticLaunchState = true;
+			if (nativeChat) {
+				const priorAcceptance = persistedProgressSummary?.agentConversationPromptSubmissionAcceptance;
+				if (
+					shouldResumeWithoutResendingPrompt &&
+					persistedProgressSummary?.taskId === request.taskId &&
+					persistedProgressSummary.sessionTransport === sessionTransportForLaunch &&
+					identity?.sourceAgentId === "codex" &&
+					priorAcceptance?.nativeSessionId === identity.nativeSessionId &&
+					!entry.summary.agentConversationPromptSubmissionAcceptance
+				) {
+					updateAcpSummary(entry, { agentConversationPromptSubmissionAcceptance: priorAcceptance });
+				}
+				clearAcpStreamingGrouping(entry);
+				entry.messages = [];
+				entry.toolMessageIdByToolCallId.clear();
+				entry.inFlightToolCallIds.clear();
+				entry.planMessageId = null;
+				entry.projection = {
+					workspaceTaskId: request.workspaceTaskId ?? request.taskId,
+					conversationSessionId: request.taskId,
+					generation: runtimeSessionIncarnationId,
+					sequence: 0,
+				};
+			}
 			if (
 				!isForkingMainContext &&
 				(promptText || (!shouldResumeWithoutResendingPrompt && (request.images?.length ?? 0) > 0))
@@ -624,9 +808,9 @@ export class AcpTaskSessionService {
 					? resumeAddressing.taskAgentSessionInitialization.sourceSessionId
 					: undefined;
 			const inheritsHistory = shouldResumeWithoutResendingPrompt || isForkingMainContext;
-			// 看板 ACP 只注册了 OMP，独立的 Codex 协议对照环境沿用原启动入口。
+			// 生产通道沿用会话级指导和关联卡来源。独立协议比较保持隔离。
 			const resolvedSystemPromptContext =
-				request.agentId === "omp"
+				request.agentId === "omp" || nativeChat
 					? await resolveSessionSystemPromptContext({
 							taskId: request.taskId,
 							agentId: request.agentId,
@@ -642,7 +826,7 @@ export class AcpTaskSessionService {
 			const inheritedSnapshot =
 				inheritsHistory && resolvedSystemPromptContext
 					? await findInheritedSessionSystemPrompt({
-							harness: "omp",
+							harness: nativeChat ? "codex" : "omp",
 							workspaceId,
 							workspaceTaskId,
 							ownSummary: priorSummary,
@@ -659,6 +843,7 @@ export class AcpTaskSessionService {
 				: null;
 			const systemPromptArguments: string[] = [];
 			const usesNativeAppend =
+				!nativeChat &&
 				systemPrompt !== null &&
 				(await applyClaudeOrOmpSystemPromptOptions("omp", systemPromptArguments, systemPrompt, {
 					cwd: request.cwd,
@@ -681,6 +866,7 @@ export class AcpTaskSessionService {
 				}).catch(() => undefined);
 			}
 			const connection = await this.connectionRuntime.startTaskConnection({
+				taskCreatedAt: request.taskCreatedAt,
 				beforeAgentProcessLaunch: request.beforeAgentProcessLaunch
 					? async () => {
 							try {
@@ -717,6 +903,11 @@ export class AcpTaskSessionService {
 							}
 						: undefined,
 				isRuntimeSessionIncarnationCurrent: isCurrentLaunch,
+				assertWriteAllowed: () =>
+					this.assertTaskSessionAdmittedUnderExecutionFence(request.taskId, request.workspaceTaskId),
+				reasoningEffort:
+					request.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings
+						?.codexReasoningEffortOverride,
 				taskId: request.taskId,
 				runtimeSessionIncarnationId,
 				agentId: request.agentId,
@@ -734,7 +925,7 @@ export class AcpTaskSessionService {
 						!request.revalidateExistingMainSessionHandoverTargetBeforeLaunch)
 						? request.modelId
 						: undefined,
-				startInPlanMode: shouldResumeWithoutResendingPrompt ? false : request.startInPlanMode,
+				startInPlanMode: shouldResumeWithoutResendingPrompt && !nativeChat ? false : request.startInPlanMode,
 				priorAgentConversationResumption: request.priorAgentConversationResumption,
 				taskConversationSessionContextForkSourceNativeSessionId: isForkingMainContext
 					? request.taskConversationSessionContextForkSourceNativeSessionId
@@ -783,7 +974,7 @@ export class AcpTaskSessionService {
 					agentNativeConversationSessionIdentity: {
 						sourceAgentId: request.agentId,
 						nativeSessionId: connection.sessionId,
-						transcriptPath: null,
+						transcriptPath: connection.transcriptPath ?? null,
 						observedAt: now(),
 					},
 				}),
@@ -819,6 +1010,7 @@ export class AcpTaskSessionService {
 						reviewReason: "hook",
 					}),
 				);
+				connection.notifyReadyForInput?.();
 			} else if (promptText || (request.images?.length ?? 0) > 0) {
 				void this.runPromptTurn(
 					request.taskId,
@@ -842,7 +1034,9 @@ export class AcpTaskSessionService {
 				restorePreviousStartRequest();
 				throw error;
 			}
-			this.emitSummary(this.recordTaskFailure(request.taskId, request.agentId, error));
+			if (nativeChat && !hasCommittedOptimisticLaunchState)
+				updateAcpSummary(entry, { sessionTransport: sessionTransportForLaunch });
+			this.emitSummary(this.recordTaskFailure(request.taskId, request.agentId, error, "startup_failed"));
 		} finally {
 			if (this.activePreLaunchTokenByTaskId.get(request.taskId) === runtimeSessionIncarnationId) {
 				this.activePreLaunchTokenByTaskId.delete(request.taskId);
@@ -880,6 +1074,7 @@ export class AcpTaskSessionService {
 		programmaticPromptSubmissionIdempotencyKey?: string,
 		onPromptSubmissionNotStarted?: (reason: "connection_unavailable" | "request_busy") => void,
 		owningCommandExecutionId?: string,
+		delivery?: { humanQueuedAt?: number; programmatic: boolean },
 	): Promise<RuntimeTaskSessionSummary | null> {
 		// 输入侧的最底层闸：在登记任何提交之前拒绝，入口层会先给出更易懂的说明。
 		this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
@@ -888,6 +1083,12 @@ export class AcpTaskSessionService {
 		if (!entry || !connection) {
 			onPromptSubmissionNotStarted?.("connection_unavailable");
 			return null;
+		}
+		if (connection.assertCanSubmit) {
+			await connection.assertCanSubmit();
+			this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
+			if (this.connectionRuntime.getConnection(taskId) !== connection)
+				throw new Error("原生会话已更换，请核对后再提交。");
 		}
 		const previousAcceptance = entry.summary.agentConversationPromptSubmissionAcceptance;
 		if (
@@ -920,6 +1121,7 @@ export class AcpTaskSessionService {
 			onPromptAcceptanceSettled,
 			programmaticPromptSubmissionIdempotencyKey,
 			owningCommandExecutionId,
+			delivery,
 		);
 		return cloneAcpSummary(entry.summary);
 	}
@@ -1039,7 +1241,13 @@ export class AcpTaskSessionService {
 		)
 			return this.getSummary(taskId);
 		const summary = updateAcpSummary(entry, {
-			...deriveAcpFacetPatch("interrupted", null, { pid: connection.pid, agentId: connection.agentId }),
+			...deriveAcpFacetPatch(
+				entry.projection ? "awaiting_review" : "interrupted",
+				null,
+				{ pid: connection.pid, agentId: connection.agentId },
+				"interrupted",
+			),
+			interruptionEvidence: buildTaskInterruptionEvidence(entry.summary, "interrupted"),
 			...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 			reviewReason: null,
 		});
@@ -1077,7 +1285,13 @@ export class AcpTaskSessionService {
 		)
 			return this.getSummary(taskId);
 		const summary = updateAcpSummary(entry, {
-			...deriveAcpFacetPatch("interrupted", null, { pid: connection.pid, agentId: connection.agentId }),
+			...deriveAcpFacetPatch(
+				entry.projection ? "awaiting_review" : "interrupted",
+				null,
+				{ pid: connection.pid, agentId: connection.agentId },
+				"interrupted",
+			),
+			interruptionEvidence: buildTaskInterruptionEvidence(entry.summary, "interrupted"),
 			...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 			reviewReason: null,
 		});
@@ -1093,9 +1307,28 @@ export class AcpTaskSessionService {
 			return null;
 		}
 		this.userDecisionBroker.cancelPendingDecisions(taskId);
-		this.connectionRuntime.disposeTaskConnection(taskId);
+		const stoppedGeneration = entry.summary.runtimeSessionIncarnationId;
+		if (entry.projection || (entry.summary.agentId === "codex" && !this.structuredConversationBackend))
+			await this.connectionRuntime.stopTaskConnectionAndConfirmExit(taskId);
+		else this.connectionRuntime.disposeTaskConnection(taskId);
+		if (this.registry.getEntry(taskId) !== entry || entry.summary.runtimeSessionIncarnationId !== stoppedGeneration)
+			return this.getSummary(taskId);
+		// 停止清空进程代次。与冷读快照使用同一代次，保留消息顺序和已结算的待答。
+		if (entry.projection) {
+			entry.projection.generation = "cold";
+			entry.messages = entry.messages.map((message) =>
+				message.projection ? { ...message, projection: { ...message.projection, generation: "cold" } } : message,
+			);
+		}
 		const summary = updateAcpSummary(entry, {
 			...deriveAcpFacetPatch("interrupted", null, { pid: null, agentId: entry.summary.agentId ?? "omp" }),
+			interruptionEvidence: buildTaskInterruptionEvidence(
+				{
+					runtimeSessionIncarnationId: null,
+					agentResponseGenerationTurnSequence: entry.summary.agentResponseGenerationTurnSequence,
+				},
+				"interrupted",
+			),
 			...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 			pid: null,
 			runtimeSessionIncarnationId: null,
@@ -1277,6 +1510,7 @@ export class AcpTaskSessionService {
 							...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 							pid: null,
 							reviewReason: "interrupted",
+							interruptionEvidence: buildTaskInterruptionEvidence(entry.summary, "system_stopped"),
 						}),
 					);
 				}
@@ -1441,6 +1675,7 @@ export class AcpTaskSessionService {
 		onPromptAcceptanceSettled?: (accepted: boolean) => void,
 		programmaticPromptSubmissionIdempotencyKey?: string,
 		owningCommandExecutionId?: string,
+		delivery?: { humanQueuedAt?: number; programmatic: boolean },
 	): Promise<void> {
 		const entry = this.registry.getEntry(taskId);
 		const runtimeSessionIncarnationId = entry?.summary.runtimeSessionIncarnationId;
@@ -1532,6 +1767,7 @@ export class AcpTaskSessionService {
 			const pendingStartup = this.pendingStartupGuidanceByConnection.get(connection);
 			const snapshot = entry.summary.sessionSystemPromptSnapshot;
 			if (pendingStartup && snapshot) {
+				// 原生通道与 ACP 都在接受回执后提交启动指导的来源。
 				// 角色可在连接建立后、首个真实请求前更新。模板与额外追加仍取启动时的配置。
 				const context = {
 					...pendingStartup.context,
@@ -1580,7 +1816,24 @@ export class AcpTaskSessionService {
 				entry.inFlightToolCallIds.clear();
 			}
 			pending.protocolRequestStarted = true;
-			const response = await connection.prompt(blocksForProtocolRequest);
+			const response =
+				connection.agentId === "codex"
+					? await connection.prompt(blocksForProtocolRequest, {
+							eventId: pending.eventId,
+							queued: delivery
+								? delivery.programmatic || delivery.humanQueuedAt !== undefined
+								: !!programmaticPromptSubmissionIdempotencyKey,
+							humanQueuedAt: delivery?.humanQueuedAt,
+							assertCurrent: () => {
+								if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending))
+									throw new Error("原生投递已取消或失效。");
+							},
+							accepted: () => {
+								if (this.isPromptTurnStillCurrent(taskId, pending))
+									this.confirmPromptAcceptedFromProtocolEvidence(taskId);
+							},
+						})
+					: await connection.prompt(blocksForProtocolRequest);
 			if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending)) {
 				// 仅在仍属当前同一连接与代次的显式取消请求收尾时清理工具 ID；旧连接的迟到响应绝不抹掉新连接在途工具。
 				if (
@@ -1629,10 +1882,13 @@ export class AcpTaskSessionService {
 						},
 					}),
 				);
-			this.emitSummary(this.recordTaskFailure(taskId, connection.agentId, error));
+			this.emitSummary(this.recordTaskFailure(taskId, connection.agentId, error, "turn_failed"));
 		} finally {
-			if (this.promptTurnAwaitingProtocolEvidenceByTaskId.get(taskId) === pending)
+			if (this.promptTurnAwaitingProtocolEvidenceByTaskId.get(taskId) === pending) {
 				this.finishTrackingPromptTurn(taskId);
+				if (this.connectionRuntime.getConnection(taskId) === connection && !pending.cancellationRequested)
+					connection.notifyReadyForInput?.();
+			}
 		}
 	}
 
@@ -1673,6 +1929,7 @@ export class AcpTaskSessionService {
 					pid: pending.connection.pid,
 					agentId: pending.connection.agentId,
 				}),
+				...(pending.entry.projection ? { warningMessage: null, interruptionEvidence: null } : {}),
 				...(startupSnapshot ? { sessionSystemPromptSnapshot: startupSnapshot } : {}),
 				reviewReason: null,
 				agentCurrentWorkPhaseGoalInvalidatedAt: confirmedAtMs,
@@ -1790,20 +2047,72 @@ export class AcpTaskSessionService {
 		return this.buildUpdateContext(taskId);
 	}
 
-	private recordTaskFailure(taskId: string, agentId: RuntimeAgentId, error: unknown): RuntimeTaskSessionSummary {
+	private recordTaskFailure(
+		taskId: string,
+		agentId: RuntimeAgentId,
+		error: unknown,
+		fallback: "startup_failed" | "turn_failed",
+	): RuntimeTaskSessionSummary {
 		const entry = this.registry.ensureEntry(taskId, agentId);
 		const message = error instanceof Error ? error.message : String(error);
+		// enrichAcpStartupError 会在固定的启动说明后附上累计 stderr。不要把无关日志当作启动原因。
+		const requiresLogin =
+			fallback === "startup_failed" &&
+			/^[\w./-]+ requires authentication before it can start an ACP session\./u.test(message);
+		const reason = requiresLogin
+			? message.split("\n\n", 1)[0]
+			: fallback === "startup_failed" && /^Failed to start the [\w./-]+ ACP session:/u.test(message)
+				? message.split(/\n\n[\w./-]+ stderr:\n/u, 1)[0]
+				: message;
+		const kind = requiresLogin ? "authentication" : (classifyTaskInterruptionError(reason) ?? fallback);
+		// 失败可能附带整个请求。告警槽会随摘要广播，错误正文只允许在单卡详情中按需查证。
+		const warningMessage =
+			error instanceof CodexNativeInteractionError
+				? error.message
+				: entry.summary.sessionTransport === "codex_app_server_subprocess"
+					? /登录|订阅|路由|API Key|账号/.test(message)
+						? CODEX_CHAT_LOGIN_WARNING
+						: `Codex 对话 ${taskInterruptionLabels[kind]}`
+					: `ACP ${taskInterruptionLabels[kind]}`;
 		this.emitMessage(
 			taskId,
-			appendAcpMessage(entry, createAcpMessage(taskId, "system", message, { messageKind: "error", source: "acp" })),
+			appendAcpMessage(
+				entry,
+				createAcpMessage(taskId, "system", warningMessage, { messageKind: "error", source: "acp" }),
+			),
 		);
-		return updateAcpSummary(entry, {
-			...deriveAcpFacetPatch("failed", "error", { pid: null, agentId }),
+		// 原生回合失败不等于宿主已退出。保留连接与停止入口，真正关闭时另由 onConnectionClosed 交还。
+		const connectedPid =
+			fallback === "turn_failed" && entry.projection
+				? (this.connectionRuntime.getConnection(taskId)?.pid ?? null)
+				: null;
+		const summary = updateAcpSummary(entry, {
+			...deriveAcpFacetPatch(
+				connectedPid === null ? "failed" : "awaiting_review",
+				"error",
+				{ pid: connectedPid, agentId },
+				"error",
+			),
+			...(entry.summary.sessionTransport === "codex_app_server_subprocess" &&
+			fallback === "startup_failed" &&
+			!entry.summary.agentNativeConversationSessionIdentity
+				? { startedAt: null }
+				: {}),
+			interruptionEvidence: buildTaskInterruptionEvidence(entry.summary, kind),
 			...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
-			pid: null,
+			agentId,
+			exitCode: null,
+			agentTurnFailureReportedByHarness: null,
+			pid: connectedPid,
 			reviewReason: "error",
-			warningMessage: message,
+			warningMessage,
 		});
+		recordTaskInterruptionFailureMessage(
+			this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId,
+			summary,
+			reason,
+		);
+		return summary;
 	}
 
 	// ACP 子进程自己退出（非零退出码或被信号杀死）时，把 stderr 尾部写进与 PTY 会话同一个 journal 通道。
@@ -1812,13 +2121,15 @@ export class AcpTaskSessionService {
 		taskId: string,
 		context: AcpSessionUpdateContext,
 		detail: AcpConnectionClosedDetail,
+		stderr: string | null,
 	): void {
 		if (detail.exitCode === 0 && detail.terminationSignal === null) return;
 		const summary = context.entry.summary;
 		appendDiagnosticEventToRotatingJsonlJournal("task-session-abnormal-exit", {
 			taskId,
 			agentId: context.agentId,
-			sessionTransport: "acp_stdio_subprocess",
+			priorInterruptionObservedAtMs: currentTaskInterruptionEvidence(summary)?.observedAtMs ?? null,
+			sessionTransport: summary.sessionTransport ?? "acp_stdio_subprocess",
 			workspaceId: this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId ?? null,
 			workspacePath: summary.workspacePath ?? null,
 			runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
@@ -1828,9 +2139,7 @@ export class AcpTaskSessionService {
 			pid: context.pid ?? null,
 			exitCode: detail.exitCode,
 			signal: detail.terminationSignal,
-			stderrTailText: detail.stderrDiagnostics.trim()
-				? redactSecretShapedSubstringsInCommandLineText(detail.stderrDiagnostics.slice(-16_000))
-				: null,
+			stderrTailText: stderr?.slice(-16_000) ?? null,
 		});
 	}
 
@@ -1861,12 +2170,15 @@ export class AcpTaskSessionService {
 	}
 
 	private emitMessage(taskId: string, message: AcpTaskMessage): void {
-		if (this.structuredConversationBackend?.sessionTransport === "codex_app_server_subprocess") {
+		const current = this.registry.getEntry(taskId);
+		if (current?.projection) current.projection.sequence++;
+		if (current?.projection || current?.summary.sessionTransport === "codex_app_server_subprocess") {
 			const entry = this.registry.getEntry(taskId);
 			if (entry)
 				message =
 					replaceAcpMessage(entry, message.id, (stored) => ({
 						...stored,
+						...(entry.projection ? { projection: { ...entry.projection } } : {}),
 						meta: { ...stored.meta, source: "codex_app_server" },
 					})) ?? message;
 		}
@@ -1891,8 +2203,10 @@ export function buildAcpPromptBlocks(text: string, images?: RuntimeTaskImage[]):
 
 // 只有「退出码 0 且没被信号杀掉」才算正常收场。被信号杀死时退出码是 null，
 // 若只看退出码就会把「进程被外部干掉」读成「agent 正常干完了」。
-function buildAgentTerminationDiagnostic(detail: AcpConnectionClosedDetail): string | null {
-	const trimmedStderrDiagnostics = detail.stderrDiagnostics.trim();
+function buildAgentTerminationDiagnostic(
+	detail: AcpConnectionClosedDetail,
+	trimmedStderrDiagnostics: string,
+): string | null {
 	if (detail.terminationSignal !== null) {
 		return appendStderrDiagnostics(
 			`The agent process was terminated by signal ${detail.terminationSignal}.`,

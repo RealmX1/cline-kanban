@@ -11,7 +11,7 @@ import {
 	readBaseRefTipCommit,
 } from "./effective-task-base-ref-resolution";
 import { computeWorktreeGitChangeToken } from "./git-change-token";
-import { workspaceMetadataGitSpawnConcurrencyLimiter } from "./git-concurrency";
+import { shareInFlightGitProbe, workspaceMetadataGitSpawnConcurrencyLimiter } from "./git-concurrency";
 import { getGitSyncSummary, probeGitWorkspaceState } from "./git-sync";
 import { runGit } from "./git-utils";
 import {
@@ -65,19 +65,36 @@ export const TASK_WORKTREE_GIT_ACTIVITY_RECENCY_WINDOW_AFTER_LAST_OBSERVED_CHANG
  *
  * 参照 `src/workspace/git-concurrency.ts` 的模式：把真正 spawn git 的探针工作钳进一个**跨所有工作区共享的
  * 模块级 p-limit 单例**，使热路径 git spawn 并发恒为常数、不再随任务/工作区数增长。共享是关键——即便多个工作区
- * 各自的定时器 burst 叠加，总并发 git spawn 也被钳成 WORKSPACE_METADATA_GIT_SPAWN_CONCURRENCY_LIMIT。
+ * 各自的定时器 burst 叠加，后台探针也会给工作区身份探测预留至少一个名额。
  * 廉价 fs-stat 门控（computeWorktreeGitChangeToken）留在限流器**之外**，只有门控判定需要真探针后才入队。
  */
 export { workspaceMetadataGitSpawnConcurrencyLimiter } from "./git-concurrency";
+
+// 先合并，再占用后台名额。状态采样后立即复核变更标记，避免排队期间的新 HEAD 给旧采样背书。
+export const probeWorkspaceMetadataState = shareInFlightGitProbe((path: string, _changeToken: string) =>
+	workspaceMetadataGitSpawnConcurrencyLimiter(async () => {
+		const probe = await probeGitWorkspaceState(path, { knownRepoRoot: path });
+		let headReflogChangeToken: string | undefined;
+		const cheapTokenAfterProbe = await computeWorktreeGitChangeToken(path, (token) => {
+			headReflogChangeToken = token;
+		});
+		// 状态未变化时无需 diff。共享本次状态采样的卡片按需共用一次 diff，归属判断仍逐卡执行。
+		let summary: ReturnType<typeof getGitSyncSummary> | undefined;
+		const readSummary = () => {
+			summary ??= workspaceMetadataGitSpawnConcurrencyLimiter(() => getGitSyncSummary(path, { probe }));
+			return summary;
+		};
+		return { probe, cheapTokenAfterProbe, headReflogChangeToken, readSummary };
+	}),
+);
 
 // 探针需要的卡片字段（取自 board 卡片）。
 export interface TaskWorktreeGitMetadataProbeTarget {
 	taskId: string;
 	baseRef: string;
 	worktreeMode?: RuntimeTaskWorktreeMode;
-	// 卡片当前所在列与 auto-review 开关：决定兜底全量刷新走热档还是冷档。
+	// 卡片当前所在列：决定兜底全量刷新走热档还是冷档。
 	taskCardBoardColumnId: RuntimeBoardColumnId;
-	taskCardAutoReviewEnabled: boolean;
 }
 
 export interface CachedTaskWorkspaceMetadata {
@@ -115,7 +132,6 @@ function computeDeterministicFullRefreshJitterForIdleTaskWorktreeMs(taskId: stri
 /**
  * 一个 task worktree 当前该用的兜底全量刷新间隔。热档（10 秒）给可能有人正在改的 worktree：
  *   - 卡在 In Progress 列（agent 在跑）；
- *   - 卡在 Review 列且开了 auto-review（自动提交 / 自动 PR 要及时看到未提交改动）；
  *   - 最近一段时间内观察到过 worktree 变化。
  * 其余为冷档：60 秒 + 按 taskId 的确定性抖动。
  */
@@ -125,17 +141,11 @@ export function resolveGitMetadataFullRefreshIntervalForTaskWorktreeMs(input: {
 	nowMs: number;
 }): number {
 	const isTaskCardWithAgentPossiblyEditingWorktree = input.task.taskCardBoardColumnId === "in_progress";
-	const isAutoReviewTaskCardInReviewColumn =
-		input.task.taskCardBoardColumnId === "review" && input.task.taskCardAutoReviewEnabled;
 	const hasRecentlyObservedTaskWorktreeGitChange =
 		input.lastObservedTaskWorktreeGitChangeAtMs !== null &&
 		input.nowMs - input.lastObservedTaskWorktreeGitChangeAtMs <
 			TASK_WORKTREE_GIT_ACTIVITY_RECENCY_WINDOW_AFTER_LAST_OBSERVED_CHANGE_MS;
-	if (
-		isTaskCardWithAgentPossiblyEditingWorktree ||
-		isAutoReviewTaskCardInReviewColumn ||
-		hasRecentlyObservedTaskWorktreeGitChange
-	) {
+	if (isTaskCardWithAgentPossiblyEditingWorktree || hasRecentlyObservedTaskWorktreeGitChange) {
 		return GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_HOME_REPOSITORY_AND_ACTIVE_TASK_WORKTREE_MS;
 	}
 	return (
@@ -420,46 +430,42 @@ export async function loadTaskWorkspaceMetadata(
 		}
 		const cheapTokenChangedSinceCachedProbe =
 			current !== null && current.cheapChangeToken !== null && current.cheapChangeToken !== cheapTokenBeforeProbe;
-		// 门控放行后才进入限流器：真正 spawn git 的探针工作（probe + getGitSyncSummary +
-		// loadTaskForkPointCommit + loadTaskBaseRefDivergence）钳进共享并发上限。
+		const { probe, cheapTokenAfterProbe, headReflogChangeToken, readSummary } = await probeWorkspaceMetadataState(
+			pathInfo.path,
+			cheapTokenBeforeProbe,
+		);
+		const headReflogStayedStableDuringProbe =
+			task.worktreeMode === "inplace" || headReflogTokenBeforeProbe === headReflogChangeToken;
+		const headReflogUnchangedSinceCachedProbe =
+			task.worktreeMode === "inplace" ||
+			(headReflogStayedStableDuringProbe && current?.headReflogChangeToken === headReflogChangeToken);
+		const lastObservedTaskWorktreeGitChangeAtMs =
+			current === null
+				? null
+				: cheapTokenChangedSinceCachedProbe || current.stateToken !== probe.stateToken
+					? now
+					: current.lastObservedTaskWorktreeGitChangeAtMs;
+		if (
+			current &&
+			headReflogUnchangedSinceCachedProbe &&
+			current.data.workspaceGitStatus.taskCommitIntegrationTrackingStatus !== "git_probe_unavailable" &&
+			current.data.workspaceGitStatus.taskCommitIntegrationTrackingStatus !==
+				"task_commit_ownership_history_incomplete" &&
+			current.stateToken === probe.stateToken &&
+			isResolvedEffectiveBaseRefUnchanged(current, resolvedBase) &&
+			current.data.path === pathInfo.path &&
+			current.data.baseRef === pathInfo.baseRef &&
+			!current.data.taskRetainedCommittedLineChangeSummary?.unavailableReason?.startsWith("commit_statistics_")
+		) {
+			return {
+				...current,
+				cheapChangeToken: cheapTokenAfterProbe,
+				lastFullRefreshAtMs: now,
+				lastObservedTaskWorktreeGitChangeAtMs,
+			};
+		}
+		const summary = await readSummary();
 		return await workspaceMetadataGitSpawnConcurrencyLimiter(async () => {
-			const probe = await probeGitWorkspaceState(pathInfo.path, { knownRepoRoot: pathInfo.path });
-			// 真探针可能刷新 index 的 stat 缓存，故其后重算 token 存下，保证后续跳过判定稳定。
-			let headReflogChangeToken: string | undefined;
-			const cheapTokenAfterProbe = await computeWorktreeGitChangeToken(pathInfo.path, (token) => {
-				headReflogChangeToken = token;
-			});
-			const headReflogStayedStableDuringProbe =
-				task.worktreeMode === "inplace" || headReflogTokenBeforeProbe === headReflogChangeToken;
-			const headReflogUnchangedSinceCachedProbe =
-				task.worktreeMode === "inplace" ||
-				(headReflogStayedStableDuringProbe && current?.headReflogChangeToken === headReflogChangeToken);
-			const lastObservedTaskWorktreeGitChangeAtMs =
-				current === null
-					? null
-					: cheapTokenChangedSinceCachedProbe || current.stateToken !== probe.stateToken
-						? now
-						: current.lastObservedTaskWorktreeGitChangeAtMs;
-			if (
-				current &&
-				headReflogUnchangedSinceCachedProbe &&
-				current.data.workspaceGitStatus.taskCommitIntegrationTrackingStatus !== "git_probe_unavailable" &&
-				current.data.workspaceGitStatus.taskCommitIntegrationTrackingStatus !==
-					"task_commit_ownership_history_incomplete" &&
-				current.stateToken === probe.stateToken &&
-				isResolvedEffectiveBaseRefUnchanged(current, resolvedBase) &&
-				current.data.path === pathInfo.path &&
-				current.data.baseRef === pathInfo.baseRef &&
-				!current.data.taskRetainedCommittedLineChangeSummary?.unavailableReason?.startsWith("commit_statistics_")
-			) {
-				return {
-					...current,
-					cheapChangeToken: cheapTokenAfterProbe,
-					lastFullRefreshAtMs: now,
-					lastObservedTaskWorktreeGitChangeAtMs,
-				};
-			}
-			const summary = await getGitSyncSummary(pathInfo.path, { probe });
 			if (
 				current &&
 				headReflogUnchangedSinceCachedProbe &&

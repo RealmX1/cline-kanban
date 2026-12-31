@@ -36,8 +36,6 @@ function createBoard(taskId: string): BoardData {
 						title: `Prompt ${taskId}`,
 						prompt: `Prompt ${taskId}`,
 						startInPlanMode: false,
-						autoReviewEnabled: false,
-						autoReviewMode: "commit",
 						baseRef: "main",
 						createdAt: 1,
 						updatedAt: 1,
@@ -153,6 +151,7 @@ interface HookSnapshot {
 	board: BoardData;
 	sessions: Record<string, RuntimeTaskSessionSummary>;
 	canPersistWorkspaceState: boolean;
+	workspaceRefreshFailed: boolean;
 	workspaceRevision: number | null;
 	workspaceHydrationNonce: number;
 	latestWorkspaceBoardHydrationFromRuntime: WorkspaceBoardHydrationFromRuntime | null;
@@ -184,6 +183,7 @@ function HookHarness({
 	const [canPersistWorkspaceState, setCanPersistWorkspaceState] = useState(false);
 	const {
 		projectIdOwningHydratedBoard,
+		workspaceRefreshFailed,
 		workspaceRevision,
 		workspaceHydrationNonce,
 		latestWorkspaceBoardHydrationFromRuntime,
@@ -207,6 +207,7 @@ function HookHarness({
 	useEffect(() => {
 		onSnapshot({
 			projectIdOwningHydratedBoard,
+			workspaceRefreshFailed,
 			board,
 			sessions,
 			canPersistWorkspaceState,
@@ -228,6 +229,7 @@ function HookHarness({
 		refreshWorkspaceState,
 		resetWorkspaceSyncState,
 		sessions,
+		workspaceRefreshFailed,
 		workspaceHydrationNonce,
 		workspaceRevision,
 	]);
@@ -308,6 +310,86 @@ describe("useWorkspaceSync", () => {
 		const snapshot: HookSnapshot = latestSnapshot;
 		expect(snapshot.board.columns[0]?.cards[0]?.id).toBe("persisted-task");
 		expect(snapshot.board.columns[0]?.cards[0]?.id).not.toBe("stale-task");
+	});
+
+	it("刷新超时保留已加载的卡片，收到有效快照后清除同步提示", async () => {
+		const onSnapshot = vi.fn();
+		const render = (revision: number) =>
+			act(() =>
+				root.render(
+					<HookHarness
+						streamedWorkspaceState={createWorkspaceState("task-1", revision)}
+						streamedTaskSessionSummariesApplierRef={{ current: null }}
+						onSnapshot={onSnapshot}
+					/>,
+				),
+			);
+		render(1);
+		const initial: HookSnapshot = onSnapshot.mock.lastCall?.[0];
+		fetchWorkspaceStateMock.mockRejectedValueOnce(new Error("timeout"));
+		await act(async () => initial.refreshWorkspaceState());
+		expect(onSnapshot.mock.lastCall?.[0].workspaceRefreshFailed).toBe(true);
+		expect(onSnapshot.mock.lastCall?.[0].board).toBe(initial.board);
+		render(2);
+		expect(onSnapshot.mock.lastCall?.[0].workspaceRefreshFailed).toBe(false);
+	});
+
+	it.each(["project-a", "peer~project-a"])(
+		"仅主动刷新失败时，重读同版本看板即可消除提示（%s）",
+		async (currentProjectId) => {
+			const onSnapshot = vi.fn();
+			const workspace = createWorkspaceState("task-1", 1);
+			act(() =>
+				root.render(
+					<HookHarness
+						currentProjectId={currentProjectId}
+						streamedWorkspaceState={workspace}
+						streamedTaskSessionSummariesApplierRef={{ current: null }}
+						onSnapshot={onSnapshot}
+					/>,
+				),
+			);
+			fetchWorkspaceStateMock.mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce(workspace);
+			const initial: HookSnapshot = onSnapshot.mock.lastCall?.[0];
+			await act(async () => initial.refreshWorkspaceState());
+			expect(onSnapshot.mock.lastCall?.[0].workspaceRefreshFailed).toBe(true);
+			await act(async () => initial.refreshWorkspaceState());
+			expect(fetchWorkspaceStateMock).toHaveBeenLastCalledWith(currentProjectId);
+			expect(onSnapshot.mock.lastCall?.[0].workspaceRefreshFailed).toBe(false);
+			expect(onSnapshot.mock.lastCall?.[0].board).toBe(initial.board);
+		},
+	);
+
+	it("同号卡片删除重建后不能沿用旧会话，即便新快照未携带该卡的会话摘要", () => {
+		const onSnapshot = vi.fn();
+		const render = (workspace: RuntimeWorkspaceStateResponse) =>
+			act(() =>
+				root.render(
+					<HookHarness
+						streamedWorkspaceState={workspace}
+						streamedTaskSessionSummariesApplierRef={{ current: null }}
+						onSnapshot={onSnapshot}
+					/>,
+				),
+			);
+		const shellId = "__detail_terminal__:task-1";
+		render(
+			createWorkspaceStateWithSessions("task-1", 1, {
+				"task-1": createSessionSummary("task-1", 1000, "old"),
+				[shellId]: createSessionSummary(shellId, 1000, "shell"),
+				__home_terminal__: createSessionSummary("__home_terminal__", 1000, "home"),
+			}),
+		);
+		expect(onSnapshot.mock.lastCall?.[0].sessions["task-1"]).toBeDefined();
+		expect(onSnapshot.mock.lastCall?.[0].sessions[shellId]).toBeDefined();
+		const replacement = createWorkspaceState("task-1", 2);
+		const card = replacement.board.columns[0]?.cards[0];
+		if (!card) throw new Error("缺少测试卡片");
+		card.createdAt = 2;
+		render(replacement);
+		expect(onSnapshot.mock.lastCall?.[0].sessions["task-1"]).toBeUndefined();
+		expect(onSnapshot.mock.lastCall?.[0].sessions[shellId]).toBeUndefined();
+		expect(onSnapshot.mock.lastCall?.[0].sessions.__home_terminal__).toBeDefined();
 	});
 
 	it("preserves newer in-memory task session summaries when refreshed workspace state lacks them", async () => {

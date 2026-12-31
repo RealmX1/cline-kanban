@@ -3,6 +3,7 @@
 // 所以每一个 pending 决策必须最终被 resolve —— 取消路径也必须回，否则 agent 侧永远卡住。
 //
 // 决策以聊天消息的形式呈现（meta.userDecision），前端点按钮后经 tRPC 回传 decisionId + 选择。
+import { randomUUID } from "node:crypto";
 import type {
 	RuntimeTaskAgentUserDecision,
 	RuntimeTaskAgentUserDecisionOption,
@@ -33,9 +34,23 @@ export interface AcpPendingUserDecisionBrokerHandlers {
 export interface AcpUserDecisionResolution {
 	outcome: RuntimeTaskAgentUserDecisionOutcome;
 	optionId: string | null;
+	answers?: Record<string, string[]>;
 }
 
+export interface NativeDecision {
+	local?: boolean;
+	replyWritten?: Promise<boolean>;
+	requestId: string;
+	options: RuntimeTaskAgentUserDecisionOption[];
+	questions?: RuntimeTaskAgentUserDecision["questions"];
+	kind: RuntimeTaskAgentUserDecision["kind"];
+	promptMarkdown: string;
+	claim: (resolution: AcpUserDecisionResolution) => Promise<void>;
+}
 interface PendingDecisionRecord {
+	native?: NativeDecision;
+	claiming?: boolean;
+	replySubmitted?: boolean;
 	taskId: string;
 	kind: RuntimeTaskAgentUserDecision["kind"];
 	resolve(resolution: AcpUserDecisionResolution): void;
@@ -43,7 +58,66 @@ interface PendingDecisionRecord {
 
 export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 	private readonly pendingByDecisionId = new Map<string, PendingDecisionRecord>();
-	private nextDecisionSequence = 0;
+	requestNative(taskId: string, native: NativeDecision) {
+		return this.awaitUserResolution({ ...native, taskId, native });
+	}
+	expireNative(taskId: string, requestId: string) {
+		for (const [id, pending] of this.pendingByDecisionId) {
+			if (pending.taskId === taskId && pending.native?.requestId === requestId)
+				this.resolvePendingDecision(taskId, id, { outcome: "cancelled", optionId: null });
+		}
+	}
+	isLocal(decisionId: string) {
+		return this.pendingByDecisionId.get(decisionId)?.native?.local === true;
+	}
+	releaseClaim(decisionId: string) {
+		const pending = this.pendingByDecisionId.get(decisionId);
+		if (pending) pending.claiming = false;
+	}
+	// 唤醒原生请求处理器但保留待答卡，直到 socket 明确报告写出结果。期间仍由原窗口独占认领。
+	submitClaimedReply(taskId: string, decisionId: string, resolution: AcpUserDecisionResolution) {
+		const pending = this.pendingByDecisionId.get(decisionId);
+		if (pending?.taskId !== taskId || !pending.claiming || !pending.native?.replyWritten) return;
+		pending.replySubmitted = true;
+		pending.resolve(resolution);
+		return pending.native.replyWritten;
+	}
+	hasPending(taskId: string) {
+		return Array.from(this.pendingByDecisionId.values()).some((x) => x.taskId === taskId);
+	}
+	async claimNative(taskId: string, decisionId: string, resolution: AcpUserDecisionResolution) {
+		const pending = this.pendingByDecisionId.get(decisionId);
+		if (!pending || pending.taskId !== taskId || pending.claiming) return false;
+		const native = pending.native;
+		if (!native) return true;
+		if (resolution.outcome === "selected") {
+			const answers = resolution.answers;
+			if (native.questions) {
+				if (!answers || resolution.optionId || Object.keys(answers).length !== native.questions.length)
+					return false;
+				for (const q of native.questions) {
+					const list = answers[q.id];
+					if (
+						!Array.isArray(list) ||
+						!list.length ||
+						new Set(list).size !== list.length ||
+						(!q.multiple && list.length !== 1) ||
+						list.some((a) => !a.trim() || (!q.freeText && !q.options.some((o) => o.label === a)))
+					)
+						return false;
+				}
+			} else if (answers || !native.options.some((option) => option.optionId === resolution.optionId)) return false;
+		} else if (resolution.answers || resolution.optionId) return false;
+		pending.claiming = true;
+		try {
+			await native.claim(resolution);
+		} catch (error) {
+			// 认证或写入检查失败不产生任何原生应答。请求继续挂起，直到失效、停止或明确重新提交。
+			pending.claiming = false;
+			throw error;
+		}
+		return this.pendingByDecisionId.get(decisionId) === pending;
+	}
 
 	constructor(private readonly handlers: AcpPendingUserDecisionBrokerHandlers) {}
 
@@ -98,7 +172,7 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 		}
 		this.pendingByDecisionId.delete(decisionId);
 		this.handlers.settleDecision(taskId, decisionId, resolution);
-		pending.resolve(resolution);
+		if (!pending.replySubmitted) pending.resolve(resolution);
 		return true;
 	}
 
@@ -120,15 +194,20 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 	}
 
 	private awaitUserResolution(input: {
+		native?: NativeDecision;
 		taskId: string;
 		kind: RuntimeTaskAgentUserDecision["kind"];
 		options: RuntimeTaskAgentUserDecisionOption[];
 		promptMarkdown: string;
 	}): Promise<AcpUserDecisionResolution> {
-		this.nextDecisionSequence += 1;
-		const decisionId = `${input.taskId}-decision-${this.nextDecisionSequence}`;
+		const decisionId = randomUUID();
 		return new Promise<AcpUserDecisionResolution>((resolve) => {
-			this.pendingByDecisionId.set(decisionId, { taskId: input.taskId, kind: input.kind, resolve });
+			this.pendingByDecisionId.set(decisionId, {
+				taskId: input.taskId,
+				kind: input.kind,
+				native: input.native,
+				resolve,
+			});
 			this.handlers.presentDecision({
 				taskId: input.taskId,
 				promptMarkdown: input.promptMarkdown,
@@ -136,6 +215,7 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 					decisionId,
 					kind: input.kind,
 					options: input.options,
+					...(input.native?.questions ? { questions: input.native.questions } : {}),
 					resolvedOutcome: null,
 					resolvedOptionId: null,
 				},

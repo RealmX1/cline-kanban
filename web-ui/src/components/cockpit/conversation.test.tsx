@@ -2,8 +2,9 @@ import type { CockpitAction, CockpitItem } from "@runtime-contract";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { CockpitActions, clearAnswerDrafts } from "./actions";
-import { ConversationCard } from "./conversation";
+import * as windows from "@/chief-of-staff/agent-window";
+import { CockpitActions, clearAnswerDrafts, hasUnsavedAnswers } from "./actions";
+import { ConversationCard, ConversationDock } from "./conversation";
 
 const api = vi.hoisted(() => ({
 	getInboxBadgeSummary: { mutate: vi.fn() },
@@ -350,6 +351,107 @@ function click(label: string) {
 	if (!button) throw new Error(`缺少按钮 ${label}`);
 	button.click();
 }
+it("旧设备未声明编辑保护时，聚焦不发新请求，填写仍按旧协议保存", async () => {
+	vi.useFakeTimers();
+	api.saveDraft.mutate.mockResolvedValue(true);
+	const legacy = { ...item, source: "ask" as const, owner: "legacy", capabilities: ["answer", "returnQuestion"] };
+	await act(async () =>
+		root.render(
+			<CockpitActions
+				item={legacy}
+				onChange={changed}
+				move={vi.fn()}
+				readonly={false}
+				part={null}
+				closePart={vi.fn()}
+			/>,
+		),
+	);
+	const field = container.querySelector<HTMLInputElement>('input[type="radio"]');
+	if (!field) throw new Error("缺少选项");
+	await act(async () => field.focus());
+	await act(async () => vi.advanceTimersByTimeAsync(61000));
+	expect(api.saveDraft.mutate).not.toHaveBeenCalled();
+	await act(async () => field.click());
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(api.saveDraft.mutate).toHaveBeenCalledOnce();
+	expect(api.saveDraft.mutate.mock.calls[0]?.[0]).toEqual({
+		...itemRef,
+		answerDraftEditVersion: expect.any(Number),
+		orderedQuestionAnswers: expect.any(Array),
+	});
+});
+it("只有退回能力的提问也能保存标注，切走后按服务端草稿恢复且不阻塞离开", async () => {
+	vi.useFakeTimers();
+	api.saveDraft.mutate.mockResolvedValue(true);
+	const current = { ...item, source: "ask" as const, capabilities: ["protectEdit", "returnQuestion"] };
+	const form = (
+		<CockpitActions
+			item={current}
+			onChange={changed}
+			move={vi.fn()}
+			readonly={false}
+			part={null}
+			closePart={vi.fn()}
+		/>
+	);
+	await act(async () => root.render(form));
+	expect(api.saveDraft.mutate).not.toHaveBeenCalled();
+	const field = container.querySelector<HTMLInputElement>("input[aria-label='标注问题']");
+	if (!field) throw new Error("缺少退回标注");
+	await act(async () => field.focus());
+	expect(api.saveDraft.mutate).toHaveBeenCalledWith(
+		expect.objectContaining({ editing: true, orderedQuestionAnswers: [] }),
+	);
+	await act(async () => {
+		Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(field, "请补克重");
+		field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+		field.blur();
+	});
+	expect(api.saveDraft.mutate).toHaveBeenCalledWith(
+		expect.objectContaining({ returnNote: "请补克重", orderedQuestionAnswers: [] }),
+	);
+	expect(hasUnsavedAnswers()).toBe(false);
+	await act(async () => root.render(null));
+	await act(async () => vi.advanceTimersByTimeAsync(61000));
+	current.draft = { savedAt: Date.now(), orderedQuestionAnswers: [], returnNote: { text: "请补克重", version: 1 } };
+	await act(async () => root.render(form));
+	expect(container.querySelector<HTMLInputElement>("input[aria-label='标注问题']")?.value).toBe("请补克重");
+});
+it("支持撤下的题只立即保存首笔，等待远端更新时后续输入仍合并", async () => {
+	vi.useFakeTimers();
+	api.saveDraft.mutate.mockResolvedValue(true);
+	const current = {
+		...item,
+		source: "ask" as const,
+		capabilities: ["protectEdit", "answer"],
+		orderedQuestions: [{ ...item.orderedQuestions[0]!, options: [], allowsFreeformAnswer: true }],
+	};
+	await act(async () =>
+		root.render(
+			<CockpitActions
+				item={current}
+				onChange={changed}
+				move={vi.fn()}
+				readonly={false}
+				part={null}
+				closePart={vi.fn()}
+			/>,
+		),
+	);
+	const field = container.querySelector("textarea");
+	if (!field) throw new Error("缺少答卷");
+	for (const text of ["选", "选哑", "选哑光"]) {
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(field, text);
+			field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+		});
+		expect(api.saveDraft.mutate).toHaveBeenCalledTimes(1);
+	}
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(api.saveDraft.mutate).toHaveBeenCalledTimes(2);
+	expect(api.saveDraft.mutate.mock.calls[1]?.[0].orderedQuestionAnswers[0].freeformText).toBe("选哑光");
+});
 function editCard(id: string) {
 	const target = { ...item, itemId: id };
 	const reference = { inputId: id, itemRef: { ...itemRef, itemId: id } };
@@ -581,4 +683,39 @@ it("重启后原作答被拒只核实会话，不重投答案", async () => {
 	expect(sessionStorage.getItem("cockpit.request.restart.issue.r1")).toBeNull();
 	expect(container.textContent).toContain("本次未受理");
 	expect(container.querySelector("input")?.checked).toBe(true);
+});
+
+it("仅在本机确定未配置时使用来访对话，同号本机事项不能引用，历史只跳转到主持设备", async () => {
+	const dock = vi.spyOn(windows, "AgentWindow").mockImplementation((p) => <>{p.renderReference?.(props.reference)}</>);
+	try {
+		const host = { id: "studio", label: "画室", supportsConversation: true };
+		const render = async (status: "error" | "ready", owner?: string) => {
+			const trial = { view: null, pending: null, error: "", act: vi.fn(), refresh: vi.fn(), left: [], status };
+			await act(async () =>
+				root.render(
+					<ConversationDock
+						{...props}
+						selected={{ ...item, owner }}
+						host={host}
+						trial={trial}
+						part={null}
+						wide
+						open
+						show={vi.fn()}
+						close={vi.fn()}
+						trigger={{ current: null }}
+					/>,
+				),
+			);
+			return dock.mock.calls.at(-1)?.[0];
+		};
+		expect((await render("error", host.id))?.peer).toBeUndefined();
+		expect(await render("ready")).toMatchObject({ foreignItem: true, subject: null });
+		expect(await render("ready", host.id)).toMatchObject({ peer: host, subject: { itemRef } });
+		act(() => container.querySelector("button")?.click());
+		expect(openDetail).toHaveBeenCalledWith(expect.stringContaining("owner=studio"), "message");
+		expect(api.handleItem.mutate).not.toHaveBeenCalled();
+	} finally {
+		dock.mockRestore();
+	}
 });

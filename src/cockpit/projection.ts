@@ -91,6 +91,9 @@ export function row(item: CockpitItem): CockpitRow {
 		missingInstanceId: item.missingInstanceId,
 		conflictId: item.conflictId,
 		eventAt: item.eventAt,
+		askedAt: item.askedAt,
+		questionPurpose: item.questionPurpose,
+		pendingReturn: item.pendingReturn,
 		headline: headline.slice(0, 160),
 		waitingOn,
 		deliveryOutcome,
@@ -125,7 +128,7 @@ const statuses = {
 	closed: "已关闭",
 	unknown: "未知",
 };
-const parties = { user: "你", chief_of_staff: "助理", task_agent: "任务 agent" };
+const parties = { user: "你", chief_of_staff: "全局 Agent", task_agent: "任务 agent" };
 
 export function monitoringItem(p: PendingItem, instanceId: string | null, now: number): CockpitItem {
 	const { workspaceId, taskId, conversationSessionId, taskCreatedAt } = p.subject;
@@ -310,7 +313,7 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 			(!confirmed && original?.handlingVersion) || identity(decision.status, decision.answer?.answeredAt),
 		evidence: [
 			{ partId: "asked", label: "提问时间", text: new Date(askedAt).toISOString() },
-			{ partId: "type", label: "类型", text: decisionKind === "ordinary_user_question" ? "任务提问" : "工具许可" },
+			{ partId: "type", label: "类型", text: decisionKind === "ordinary_user_question" ? "原生提问" : "工具许可" },
 		],
 	};
 }

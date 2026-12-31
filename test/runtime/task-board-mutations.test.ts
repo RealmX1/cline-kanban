@@ -388,6 +388,35 @@ describe("omp session transport pinned at task creation", () => {
 });
 
 describe("per-task agent/model/provider overrides", () => {
+	it("只在未启动 Backlog 卡改用其他 Agent、全局默认或绑定历史时移除 Codex 对话选择", () => {
+		const base = { prompt: "对话", baseRef: "main" };
+		const { board, task } = addTaskToColumn(
+			createBoard(),
+			"backlog",
+			{ ...base, agentId: "codex", initialSessionTransport: "codex_app_server_subprocess" },
+			() => "aaaaa111",
+		);
+		const updatedTransport = (fields: Partial<Parameters<typeof updateTask>[2]>) =>
+			updateTask(board, task.id, { ...base, ...fields }).task?.initialSessionTransport;
+		expect(updatedTransport({ title: "改标题" })).toBe("codex_app_server_subprocess");
+		expect(updatedTransport({ agentId: "codex" })).toBe("codex_app_server_subprocess");
+		expect(updatedTransport({ agentId: "claude" })).toBeUndefined();
+		expect(updatedTransport({ agentId: null })).toBeUndefined();
+		const id = "11111111-2222-4333-8444-555555555555";
+		expect(updatedTransport({ parentSessionId: id })).toBeUndefined();
+		expect(
+			updatedTransport({
+				taskAgentSessionInitialization: {
+					sourceAgentId: "codex",
+					sourceSessionId: id,
+					sourceSessionReuseMode: "fork_existing_session",
+				},
+			}),
+		).toBeUndefined();
+		task.mostRecentlyLaunchedAgentSessionAgentId = "codex";
+		expect(updatedTransport({ parentSessionId: id })).toBe("codex_app_server_subprocess");
+	});
+
 	it("persists agentId on the card when creating a task", () => {
 		const created = addTaskToColumn(
 			createBoard(),

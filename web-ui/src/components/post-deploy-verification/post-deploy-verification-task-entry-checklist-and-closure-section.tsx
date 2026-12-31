@@ -105,6 +105,12 @@ function PostDeployVerificationTaskEntryClosureRecord({
 	postDeployVerificationTask: RuntimePostDeployVerificationTask;
 }): ReactElement | null {
 	const closure = task.postDeployVerificationClosure ?? null;
+	if (task.checklist.length === 0) {
+		const closedAt = closure?.closedAtIso ?? task.verifiedAt;
+		return closedAt ? (
+			<div className="text-[11px] text-text-tertiary">无核对项 · 已结案 · {formatDeployTimestamp(closedAt)}</div>
+		) : null;
+	}
 	if (
 		task.verifiedAt !== null &&
 		(closure === null || closure.postDeployVerificationClosureOutcome === "all_checklist_items_checked")
@@ -196,7 +202,8 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 	const isDropped = task.droppedReason !== null;
 	const isAwaitingVerification = isPostDeployVerificationTaskAwaitingVerification(task);
 	const checkedChecklistItemCount = task.checklist.filter((item) => item.checked).length;
-	const areAllChecklistItemsChecked = checkedChecklistItemCount === task.checklist.length;
+	const hasEmptyChecklist = task.checklist.length === 0;
+	const areAllChecklistItemsChecked = !hasEmptyChecklist && checkedChecklistItemCount === task.checklist.length;
 	// 交互态：活跃组里、仍待核对（未结案未移除）、没被延续到别的组时才可勾选 / 运行 / 加自定义项。
 	const isChecklistInteractive = interactive && isAwaitingVerification && carriedForwardIntoDeploymentId === null;
 	// 清单写操作（勾选 / 增删自定义项 / 跑脚本 / 引导核对）：远端只读模式下关闭，仅保留结案继续入口。
@@ -296,9 +303,11 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 				>
 					{isChecklistExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
 					<span>核对清单</span>
-					<span className={areAllChecklistItemsChecked ? "text-status-green" : "text-text-tertiary"}>
-						{checkedChecklistItemCount}/{task.checklist.length} 已核对
-					</span>
+					{!hasEmptyChecklist ? (
+						<span className={areAllChecklistItemsChecked ? "text-status-green" : "text-text-tertiary"}>
+							{checkedChecklistItemCount}/{task.checklist.length} 已核对
+						</span>
+					) : null}
 				</button>
 				{isChecklistMutationsInteractive && !isSelectingFollowUpContext ? (
 					<Tooltip content="添加自定义核对项">
@@ -412,7 +421,7 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 							/>
 						),
 					)}
-					{task.checklist.length === 0 ? (
+					{hasEmptyChecklist && !task.postDeployVerificationClosure && task.verifiedAt === null ? (
 						<p className="m-0 text-[12px] italic text-text-tertiary">无核对项</p>
 					) : null}
 					{isChecklistMutationsInteractive && isCustomChecklistItemInputExpanded && !isSelectingFollowUpContext ? (
@@ -475,14 +484,16 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 						}
 						onClick={onRequestComplete}
 					>
-						{areAllChecklistItemsChecked
-							? "完成核对并结案"
-							: completionActionRendering === "review_before_move_into_done"
-								? "继续填写未完成原因"
-								: "带原因结案"}
+						{hasEmptyChecklist
+							? "结案"
+							: areAllChecklistItemsChecked
+								? "完成核对并结案"
+								: completionActionRendering === "review_before_move_into_done"
+									? "继续填写未完成原因"
+									: "带原因结案"}
 					</Button>
 					<p className="m-0 mt-1 text-center text-[11px] text-text-tertiary">
-						{areAllChecklistItemsChecked
+						{hasEmptyChecklist || areAllChecklistItemsChecked
 							? "完成后将停止会话并清理 worktree"
 							: `还有 ${task.checklist.length - checkedChecklistItemCount} 项未勾，需逐项给出原因；移入后停止会话并清理 worktree`}
 					</p>

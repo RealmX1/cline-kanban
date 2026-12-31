@@ -829,7 +829,8 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 					await recordTaskWorktreeCreationCommitProvenance({
 						workspaceId: context.workspaceId,
 						taskId,
-						// 缓存未到达时只能记下恢复来源，后续通过换基准路径重新建立远端证据。
+						taskCreatedAt: board.columns.flatMap((column) => column.cards).find((card) => card.id === taskId)
+							?.createdAt, // 缓存未到达时只能记下恢复来源，后续通过换基准路径重新建立远端证据。
 						baseRef:
 							publicRef && !baseRefResult.ok
 								? requestedBaseRef

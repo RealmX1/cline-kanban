@@ -200,7 +200,6 @@ export function createTaskIndexingSupportRuntimeService(deps: TaskIndexingSuppor
 									prompt: item.prompt,
 									baseRef: baseRef.baseRef,
 									startInPlanMode,
-									autoReviewEnabled: false,
 									agentId,
 									workspaceDefaultAgentIdForNewTasks: config.selectedAgentId,
 									ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
@@ -278,8 +277,9 @@ export function createTaskIndexingSupportRuntimeService(deps: TaskIndexingSuppor
 	>();
 	const service = {
 		getTaskAssistanceModelProviderRoutingSettings: readTaskAssistanceModelProviderRoutingSettings,
-		setTaskAssistanceModelProviderRoutingSettings: (settings: TaskAssistanceModelProviderRoutingSettings) =>
-			saveTaskAssistanceModelProviderRoutingSettings(settings),
+		setTaskAssistanceModelProviderRoutingSettings: (
+			settings: TaskAssistanceModelProviderRoutingSettings & { revision?: string },
+		) => saveTaskAssistanceModelProviderRoutingSettings(settings),
 		getGlobalExecutorSettings: () => readTaskIndexingSupportExecutorSettings(null),
 		setGlobalExecutorSettings: (settings: TaskIndexingSupportExecutorSettings) =>
 			saveTaskIndexingSupportExecutorSettings(null, settings),

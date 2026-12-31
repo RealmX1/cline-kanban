@@ -74,6 +74,27 @@ import type {
 	RuntimeTaskCardActionUpdateFieldValuesResponse,
 } from "@/runtime/types";
 
+export async function readInitialPromptRecoveryInWorkspace(
+	workspaceId: string,
+	taskId: string,
+	createdAt: number,
+	prompt: string,
+	signal: AbortSignal,
+) {
+	const result = await getRuntimeTrpcClient(workspaceId).taskCardAction.readTaskCardWithBoardColumn.query(
+		{
+			taskId,
+			expectedTaskIncarnationCreatedAtEpochMs: createdAt,
+			includeInitialPromptRecovery: true,
+		},
+		{ signal, context: { sendAsIndependentHttpRequest: true } },
+	);
+	return result.taskCardLookupOutcome === "task_card_found_on_workspace_board" &&
+		result.taskCardSnapshot.taskCard.prompt === prompt
+		? result.initialPromptRecovery
+		: undefined;
+}
+
 export async function readTaskCardWithBoardColumnInWorkspace(
 	workspaceId: string,
 	taskId: string,

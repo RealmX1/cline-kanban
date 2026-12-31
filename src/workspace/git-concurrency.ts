@@ -1,3 +1,4 @@
+import { type Channel, channel } from "node:diagnostics_channel";
 import pLimit from "p-limit";
 
 // 计算一次 workspace diff 时，会为每个变更文件读取 old/new 内容（`git show <ref>:path` 子进程 +
@@ -12,6 +13,42 @@ const GIT_FILE_READ_CONCURRENCY_LIMIT = 12;
 
 export const gitFileReadConcurrencyLimiter = pLimit(GIT_FILE_READ_CONCURRENCY_LIMIT);
 
-// 元数据探针和工作区身份读取共用预算，异步化不能把同步等待变成无界子进程 burst。
-const WORKSPACE_METADATA_GIT_SPAWN_CONCURRENCY_LIMIT = 4;
-export const workspaceMetadataGitSpawnConcurrencyLimiter = pLimit(WORKSPACE_METADATA_GIT_SPAWN_CONCURRENCY_LIMIT);
+// 后台先拿自己的名额，最多三个请求进入全局队列。反过来会让等后台名额的请求占住前台容量。
+const globalProbeLimit = pLimit(4);
+const metadataProbeLimit = pLimit(globalProbeLimit.concurrency - 1);
+const contextWait = channel("cline-kanban.workspace-context-git-probe-concurrency-wait");
+const metadataWait = channel("cline-kanban.workspace-metadata-git-probe-concurrency-wait");
+
+function observeQueueWait<T>(observation: Channel, probe: () => Promise<T>): () => Promise<T> {
+	if (!observation.hasSubscribers) return probe;
+	const queuedAtMs = performance.now();
+	return () => {
+		observation.publish({ waitDurationMs: performance.now() - queuedAtMs });
+		return probe();
+	};
+}
+
+export function workspaceContextGitSpawnConcurrencyLimiter<T>(probe: () => Promise<T>): Promise<T> {
+	return globalProbeLimit(observeQueueWait(contextWait, probe));
+}
+
+export function workspaceMetadataGitSpawnConcurrencyLimiter<T>(probe: () => Promise<T>): Promise<T> {
+	const measured = observeQueueWait(metadataWait, probe);
+	return metadataProbeLimit(() => globalProbeLimit(measured));
+}
+workspaceMetadataGitSpawnConcurrencyLimiter.concurrency = metadataProbeLimit.concurrency;
+
+// 只合并在途的只读采样。调用方必须提供完整路径、参数和影响结果的版本，不能共享任务归属或写入。
+export function shareInFlightGitProbe<Args extends (string | string[])[], Result>(
+	probe: (...args: Args) => Promise<Result>,
+): (...args: Args) => Promise<Result> {
+	const pending = new Map<string, Promise<Result>>();
+	return (...args) => {
+		const key = JSON.stringify(args);
+		const existing = pending.get(key);
+		if (existing) return existing;
+		const result = probe(...args).finally(() => pending.delete(key));
+		pending.set(key, result);
+		return result;
+	};
+}

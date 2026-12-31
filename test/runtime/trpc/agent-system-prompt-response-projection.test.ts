@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { createDefaultAcpSummary } from "../../../src/acp-client-session/acp-session-state";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { stripRuntimeOnlyTaskSessionSummaryFieldsDeeply } from "../../../src/core/browser-task-session-summary-projection";
+import { mergeSummaryWithFacets } from "../../../src/core/session-activity";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../../../src/trpc/app-router";
 
 vi.mock("../../../src/state/duplicate-project-consolidation-status", () => ({
@@ -40,6 +42,7 @@ const summary: RuntimeTaskSessionSummary = {
 function createTestCaller(
 	recordExplicitTaskConversationSessionStart = vi.fn(async () => {}),
 	claims?: Record<string, string>,
+	cardSession = summary,
 ) {
 	const response = { ok: true, summary };
 	const cardSnapshot = {
@@ -54,8 +57,8 @@ function createTestCaller(
 			updatedAt: 1,
 		},
 		boardColumnIdContainingTaskCard: "in_progress",
-		taskSessionSummaryLiveInRuntimeProcessMemory: summary,
-		taskSessionSummaryPersistedInWorkspaceSessionsFile: summary,
+		taskSessionSummaryLiveInRuntimeProcessMemory: cardSession,
+		taskSessionSummaryPersistedInWorkspaceSessionsFile: cardSession,
 	} as const;
 	const runtimeApi = {
 		recordExplicitTaskConversationSessionStart,
@@ -98,6 +101,16 @@ function createTestCaller(
 		},
 		runtimeApi,
 		taskCardActionApi,
+		workspaceApi: {
+			persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart: async () => ({
+				repoPath: workspaceScope.workspacePath,
+				statePath: "/isolated/state",
+				git: { currentBranch: null, defaultBranch: null, branches: [] },
+				board: { columns: [] },
+				sessions: { [taskId]: cardSession },
+				revision: 1,
+			}),
+		},
 	} as unknown as RuntimeTrpcContext);
 }
 
@@ -125,6 +138,35 @@ describe("旧侧栏的路由门禁", () => {
 			expect((await caller.runtime.listTaskConversationSessions({ taskId })).sessions).toHaveLength(1);
 		},
 	);
+});
+
+it("读卡、建卡整板响应及对端嵌套摘要仅投影旧 ACP 失败分类，不修改原件", async () => {
+	const warningMessage = "Error: request failed\nPrompt: private";
+	const failed = mergeSummaryWithFacets(summary, {
+		turnOwner: "user",
+		liveness: "failed",
+		userTurnKind: "error",
+		reviewReason: "error",
+		warningMessage,
+	});
+	const caller = createTestCaller(undefined, undefined, failed);
+	const card = await caller.taskCardAction.readTaskCardWithBoardColumn({ taskId });
+	if (card.taskCardLookupOutcome !== "task_card_found_on_workspace_board") throw new Error("未返回测试任务。");
+	const board = await caller.workspace.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart({
+		newBacklogTaskCardsCreatedFromWebUi: [{ ...card.taskCardSnapshot.taskCard, id: "other" }],
+		boardMutationInitiatorOfNewBacklogTaskCards: "web_ui_user_gesture",
+	});
+	const peer = stripRuntimeOnlyTaskSessionSummaryFieldsDeeply({ sessions: [failed] });
+	for (const projected of [
+		card.taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory,
+		card.taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+		board.sessions[taskId],
+		peer.sessions[0],
+	]) {
+		expect(projected?.warningMessage).toBe("ACP 原因未知");
+		expect(JSON.stringify(projected)).not.toContain("private");
+	}
+	expect(failed.warningMessage).toBe(warningMessage);
 });
 
 describe("system prompt evidence is scoped to the editor", () => {

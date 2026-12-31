@@ -31,6 +31,7 @@ import { readdirSync } from "node:fs";
 import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { journalDequeued, journalError, journalQueued, journalWritten } from "./performance-window";
 
 import {
 	buildDailySegmentFileName,
@@ -66,6 +67,7 @@ export type DiagnosticEventJournalChannel =
 	| "rvf-late-native-closeout-prompt-acceptance-automatic-recovery"
 	| "event-loop-delay-window-sample"
 	| "runtime-state-broadcast-cost-window-sample"
+	| "network-usage-window"
 	| "terminal-board-mutation-snapshot-compaction"
 	// 当前没有写入方，保留理由同上（post-mortem 引用了这个通道）。
 	| "codex-native-control-socket-request-diagnostic"
@@ -130,6 +132,7 @@ const DIAGNOSTIC_EVENT_JOURNAL_RETENTION_CLASS_OVERRIDES_BY_CHANNEL: Partial<
 	"daily-work-progress-collection-cost-window-sample": "high_frequency_window_sample",
 	"event-loop-delay-window-sample": "high_frequency_window_sample",
 	"runtime-state-broadcast-cost-window-sample": "high_frequency_window_sample",
+	"network-usage-window": "high_frequency_window_sample",
 	"terminal-board-mutation-snapshot-compaction": "high_frequency_window_sample",
 	"process-file-descriptor-count-sample": "high_frequency_window_sample",
 	"model-provider-usage": "statistics",
@@ -150,6 +153,7 @@ const DIAGNOSTIC_EVENT_JOURNAL_CHANNEL_REGISTRY: Readonly<Record<DiagnosticEvent
 	"rvf-late-native-closeout-prompt-acceptance-automatic-recovery": true,
 	"event-loop-delay-window-sample": true,
 	"runtime-state-broadcast-cost-window-sample": true,
+	"network-usage-window": true,
 	"terminal-board-mutation-snapshot-compaction": true,
 	"codex-native-control-socket-request-diagnostic": true,
 	"git-command-failure": true,
@@ -486,6 +490,7 @@ async function appendLineToDiagnosticEventJournalChannel(
 	);
 	await appendWholeLineWithSingleWrite(segmentFilePath, line);
 	writeState.segmentByteSize += lineByteSize;
+	journalWritten(lineByteSize);
 	if (
 		writeState.lastRetentionEnforcedAtEpochMs === null ||
 		nowEpochMs - writeState.lastRetentionEnforcedAtEpochMs >=
@@ -518,12 +523,17 @@ export function appendDiagnosticEventToRotatingJsonlJournal(
 	const line = serializeDiagnosticEventJournalLine(channel, payload, new Date().toISOString());
 	const channelDirectoryPath = getDiagnosticEventJournalChannelDirectoryPath(channel);
 	const writeState = getOrCreateDiagnosticEventJournalWriteState(channelDirectoryPath);
+	const queuedAt = journalQueued();
 	writeState.pendingWriteChain = writeState.pendingWriteChain
-		.then(() => appendLineToDiagnosticEventJournalChannel(channel, channelDirectoryPath, writeState, line))
+		.then(() => {
+			journalDequeued(queuedAt);
+			return appendLineToDiagnosticEventJournalChannel(channel, channelDirectoryPath, writeState, line);
+		})
 		.catch((error: unknown) => {
 			// Best-effort persistence only —— 写失败既不冒泡，也不得中断后续写入链。
 			// 磁盘状态已不可信，清空分段缓存，下次写入重新探测。
 			writeState.segmentDayStamp = null;
+			journalError();
 			reportDiagnosticEventJournalWriteFailure(channel, error);
 		});
 }

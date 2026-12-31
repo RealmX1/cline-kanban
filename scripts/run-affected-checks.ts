@@ -79,6 +79,7 @@ export const DEFAULT_MAX_SCOPED_BIOME_FILES = 150;
 
 export interface AffectedChecksPlan {
 	changedFiles: string[];
+	rootPackageWebInputsUnchanged?: boolean;
 	runWebTypecheck: boolean;
 	webSkipReason: string | null;
 	webTestMode: "skip" | "related" | "full";
@@ -105,7 +106,6 @@ const SERIAL_INTEGRATION_FILE_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_F
 const WEB_UI_FULL_TEST_TRIGGER_PATHS = new Set([
 	"scripts/worktree-write-paths.mjs",
 	"scripts/worktree-write-paths.d.mts",
-	"package.json",
 	"web-ui/package.json",
 	"web-ui/package-lock.json",
 	"web-ui/tsconfig.json",
@@ -115,6 +115,45 @@ const WEB_UI_FULL_TEST_TRIGGER_PATHS = new Set([
 	"test/output-mode/test-output-mode.ts",
 	"test/output-mode/vitest-compact-reporter.ts",
 ]);
+
+// 仅豁免已知与 Web 无关的字段。Vite 与 Vitest 都读取 version，不能把它归为说明文字。
+// 条件导出的键序有意义，比较时保留 JSON 中的顺序。
+const ROOT_PACKAGE_METADATA = new Set([
+	"scripts",
+	"description",
+	"keywords",
+	"author",
+	"contributors",
+	"license",
+	"repository",
+	"homepage",
+	"bugs",
+	"funding",
+	"man",
+	"publishConfig",
+	"private",
+	"files",
+]);
+
+function rootPackageWebInputsUnchanged(root: string, base: string): boolean {
+	try {
+		const before: Record<string, unknown> = JSON.parse(
+			execFileSync("git", ["--no-replace-objects", "show", `${base}:package.json`], {
+				cwd: root,
+				env: createCleanGitEnvironment(),
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			}),
+		);
+		const after: Record<string, unknown> = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+		if ([before, after].some((pkg) => !pkg || typeof pkg !== "object" || Array.isArray(pkg))) return false;
+		return [...Object.keys(before), ...Object.keys(after)].every(
+			(key) => ROOT_PACKAGE_METADATA.has(key) || JSON.stringify(before[key]) === JSON.stringify(after[key]),
+		);
+	} catch {
+		return false;
+	}
+}
 
 const NON_SRC_EXPLICIT_PRECOMMIT_TEST_RULES = EXPLICIT_NON_IMPORT_ROOT_TEST_RULES;
 
@@ -887,6 +926,7 @@ function readProcessEnvKeyAccess(expr: ts.Expression): string | null {
 // Vitest worker / canary / setupFiles 会在实际测试执行期注入或覆盖以下环境变量；
 // 计划进程（run-affected-checks）中的值不能代表 worker 运行时值，必须按 unknown(fail-closed) 处理。
 const WORKER_MUTATED_ENV_VAR_NAMES = new Set([
+	"NODE_OPTIONS",
 	"VITEST",
 	"VITEST_WORKER_ID",
 	"VITEST_POOL_ID",
@@ -1525,6 +1565,7 @@ export function resolveMaxAffectedPrecommitFiles(options: {
 
 export function analyzeAffectedChecksPlan(options: {
 	changedFiles: readonly string[];
+	rootPackageWebInputsUnchanged?: boolean;
 	webUiSharedRuntimePaths?: readonly string[];
 	webUiSharedRuntimeDependencyGraph?: WebUiSharedRuntimeDependencyGraph;
 	webUiRuntimeDependencyGraph?: WebUiSharedRuntimeDependencyGraph;
@@ -1567,7 +1608,10 @@ export function analyzeAffectedChecksPlan(options: {
 		platformSpecificGlobs.some((glob) => globMatchesRelativePath(glob, file)),
 	);
 
-	const touchedWebUiFullTrigger = changedFiles.some((file) => WEB_UI_FULL_TEST_TRIGGER_PATHS.has(file));
+	const rootPackageChanged = changedFiles.includes("package.json");
+	const touchedWebUiFullTrigger =
+		(rootPackageChanged && !options.rootPackageWebInputsUnchanged) ||
+		changedFiles.some((file) => WEB_UI_FULL_TEST_TRIGGER_PATHS.has(file));
 	const touchedWebUiSourceFiles = changedFiles.filter(
 		(file) => file.startsWith("web-ui/src/") && /\.(?:[cm]?[jt]sx?|css)$/u.test(file),
 	);
@@ -1582,6 +1626,7 @@ export function analyzeAffectedChecksPlan(options: {
 	);
 
 	const runWebTypecheck =
+		rootPackageChanged ||
 		touchedWebUiFullTrigger ||
 		touchedWebUiSourceFiles.length > 0 ||
 		touchedWebUiOtherTsFiles.length > 0 ||
@@ -1699,6 +1744,7 @@ export function analyzeAffectedChecksPlan(options: {
 
 	return {
 		changedFiles,
+		...(options.rootPackageWebInputsUnchanged ? { rootPackageWebInputsUnchanged: true } : {}),
 		runWebTypecheck,
 		webSkipReason,
 		webTestMode,
@@ -1992,6 +2038,7 @@ export function planChangedFiles(
 	maxPrecommitFiles: number | null = null,
 	/** 列车影子选测还要遍历集成测试的反向依赖，共用一次构图。 */
 	precomputedRootIndex?: RootReverseImportIndex,
+	mergeBaseCommit?: string | null,
 ) {
 	const webUiTsconfigPath = join(repositoryRootPath, "web-ui", "tsconfig.json");
 	const webUiSharedRuntimeDependencyGraph = existsSync(webUiTsconfigPath)
@@ -2043,6 +2090,11 @@ export function planChangedFiles(
 
 	return analyzeAffectedChecksPlan({
 		changedFiles,
+		rootPackageWebInputsUnchanged: Boolean(
+			mergeBaseCommit &&
+				changedFiles.includes("package.json") &&
+				rootPackageWebInputsUnchanged(repositoryRootPath, mergeBaseCommit),
+		),
 		webUiSharedRuntimeDependencyGraph,
 		webUiRuntimeDependencyGraph,
 		rootReverseDependenciesByTarget: rootReverseImportIndex?.reverseDependenciesByTarget,
@@ -2060,7 +2112,13 @@ async function main(): Promise<void> {
 	const observation =
 		cli.mode === "check" && !cli.jsonPlanOnly ? beginDevelopmentValidation(repositoryRootPath) : undefined;
 	const changedFilesResolution = await resolveCheckTaskChanges(repositoryRootPath, cli.baseRef);
-	const plan = planChangedFiles(repositoryRootPath, changedFilesResolution.changedFiles, cli.maxPrecommitFiles);
+	const plan = planChangedFiles(
+		repositoryRootPath,
+		changedFilesResolution.changedFiles,
+		cli.maxPrecommitFiles,
+		undefined,
+		changedFilesResolution.degraded ? null : changedFilesResolution.mergeBaseCommit,
+	);
 	if (cli.jsonPlanOnly) {
 		if (changedFilesResolution.degraded) throw new Error("Git 影响范围不完整，无法生成交回计划");
 		process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
@@ -2078,16 +2136,8 @@ async function main(): Promise<void> {
 	);
 
 	process.stdout.write(
-		`[check:task] 变更文件 ${plan.changedFiles.length} 个 | highBlastRadius=${plan.highBlastRadiusMatches.length} | trainPolicyEnabled=${String(plan.policyEnabled)}\n`,
+		`[check:task] 变更文件 ${plan.changedFiles.length} 个 | trainPolicyEnabled=${String(plan.policyEnabled)}\n`,
 	);
-	if (plan.highBlastRadiusMatches.length > 0) {
-		process.stdout.write(
-			`[check:task] 高扇出路径影响测试选取：${plan.highBlastRadiusMatches.join(", ")}。交回范围由同步规划器判定。\n`,
-		);
-	}
-	if (plan.platformSpecificMatches.length > 0) {
-		process.stdout.write(`[check:task] ⚠ 命中平台相关路径：${plan.platformSpecificMatches.join(", ")}\n`);
-	}
 
 	const stepResults: StepResult[] = [];
 	const overallStartedAt = Date.now();
@@ -2208,10 +2258,6 @@ async function main(): Promise<void> {
 								],
 								cwd: repositoryRootPath,
 							}),
-							detail:
-								plan.truncatedPrecommitOverflowFiles.length > 0
-									? `${plan.truncatedPrecommitOverflowFiles.length} files deferred to full suite/train`
-									: undefined,
 						}),
 					)) && allPassed;
 			} else {
@@ -2304,10 +2350,6 @@ async function main(): Promise<void> {
 								cwd: repositoryRootPath,
 								env: parallelEnv,
 							}),
-							detail:
-								plan.truncatedIntegrationOverflowFiles.length > 0
-									? `${plan.truncatedIntegrationOverflowFiles.length} files deferred to full suite`
-									: undefined,
 						}),
 					)) && allPassed;
 			}

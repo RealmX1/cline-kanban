@@ -11,6 +11,7 @@ import {
 	type RuntimeProjectSummary,
 	type RuntimeStateStreamMessage,
 	type RuntimeStateStreamSnapshotMessage,
+	runtimeStateEntityUpdateSchema,
 	runtimeWorkspaceStateResponseSchema,
 } from "../../../src/core/api-contract";
 import { applyRuntimeStateEntityUpdate } from "../../../src/core/runtime-state-stream-entity-synchronization";
@@ -65,6 +66,43 @@ async function nextMessage<Type extends RuntimeStateStreamMessage["type"]>(
 		read();
 	});
 }
+
+it("看板快照和增量都剥离旧自动评审设置，保留任务的 Agent 和权限", () => {
+	const active = {
+		id: "old01",
+		title: "旧卡",
+		prompt: "正文",
+		startInPlanMode: false,
+		baseRef: "main",
+		createdAt: 1,
+		updatedAt: 2,
+		agentId: "codex",
+		taskAgentPermissionMode: "ask_for_every_tool_use",
+	};
+	const legacy = { ...active, autoReviewEnabled: true, autoReviewMode: "pr" };
+	const workspace = {
+		repoPath: "/repo",
+		statePath: "/repo",
+		revision: 1,
+		git: { currentBranch: "main", defaultBranch: "main", branches: [] },
+	};
+	const snapshot = runtimeWorkspaceStateResponseSchema.parse({
+		...workspace,
+		board: { columns: [{ id: "review", title: "Review", cards: [legacy] }] },
+		sessions: {},
+	});
+	const empty = { upserts: [], removedKeys: [] };
+	const patch = runtimeStateEntityUpdateSchema.parse({
+		type: "workspace_patch",
+		workspaceId: "workspace",
+		workspace,
+		columns: empty,
+		sessions: empty,
+		cards: { upserts: [legacy], removedKeys: [] },
+	});
+	expect(snapshot.board.columns[0]?.cards).toEqual([active]);
+	expect(patch.type === "workspace_patch" && patch.cards.upserts).toEqual([active]);
+});
 
 describe("状态流 v2 首帧失败的内存传输恢复", () => {
 	it("缺基线请求进入真实 hub，失败后按来源变化恢复且继续订阅原工作区", async () => {

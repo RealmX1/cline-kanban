@@ -46,7 +46,7 @@ export function clampNonModalFloatingFormWindowPosition(
 	};
 }
 
-function readFloatingFormVisualViewport(): FloatingFormVisualViewport {
+export function readFloatingFormVisualViewport(): FloatingFormVisualViewport {
 	const viewport = window.visualViewport;
 	return {
 		left: viewport?.offsetLeft ?? 0,
@@ -244,11 +244,12 @@ export function NonModalFloatingFormWindow({
 		setCollapsed((value) => !value);
 	};
 	useLayoutEffect(() => {
-		if (!collapsed && previousBodyFocus.current?.isConnected) {
-			previousBodyFocus.current.focus({ preventScroll: true });
-			previousBodyFocus.current = null;
-		}
-	}, [collapsed]);
+		if (collapsed) return;
+		const previous = previousBodyFocus.current;
+		previousBodyFocus.current = null;
+		if (previous?.isConnected && (!session?.ownership.taskCreationSession || session.isActive))
+			previous.focus({ preventScroll: true });
+	}, [collapsed, session?.ownership.taskCreationSession, session?.isActive]);
 	const expandedLayoutWidth = Math.min(preferredBounds?.width ?? 620, Math.max(0, viewport.width - 16));
 	const expandedLayoutHeight = Math.min(preferredBounds?.height ?? 520, Math.max(0, viewport.height - 16));
 	const collapsedWidth = Math.min(submissionProgress ? 380 : 320, viewport.width * 0.94, viewport.width - 16);
@@ -324,6 +325,7 @@ export function NonModalFloatingFormWindow({
 						)}
 						data-non-modal-floating-form-window=""
 						data-floating-form-instance-id={session ? String(session.instanceId) : undefined}
+						data-floating-form-active={session?.ownership.taskCreationSession ? session.isActive : undefined}
 						data-collapsed={collapsed}
 						data-state={open ? "open" : "closed"}
 						data-verification-anchor={verificationAnchor}

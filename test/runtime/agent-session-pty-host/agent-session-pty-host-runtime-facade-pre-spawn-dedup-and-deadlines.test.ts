@@ -512,6 +512,7 @@ describe("AgentSessionPtyHostRuntimeFacade 启动前去重与超时预算", () =
 		expect(queryReadOnlySpy).toHaveBeenCalledWith({
 			agentSessionPtyHostSocketPath: currentGenerationSocketPath,
 			responseDeadlineMilliseconds: 1_000,
+			includeMacOSLoginSession: true,
 		});
 		expect(fakeConnection.requestListHostedSessions).toHaveBeenCalledTimes(1);
 		const controllerFallbackDeadlineMs = fakeConnection.requestListHostedSessions.mock.calls[0]?.[0];

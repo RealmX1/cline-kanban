@@ -1,12 +1,14 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import ts from "typescript";
+import { checkPackagedIntegrationSources } from "../packaged-integration-policy";
 
 export type TestGitRepositoryMutationSafetyPolicyViolationCode =
 	| "direct-git-binary-execution"
 	| "raw-parent-environment-spread"
+	| "missing-kernel-lock-preload"
 	| "direct-tmux-execution-outside-owned-fixture"
 	| "tmux-server-wide-cleanup"
 	| "production-git-environment-used-by-test";
@@ -152,13 +154,15 @@ function isWholeProcessEnvironment(node: ts.Node): boolean {
 function findChildProcessEnvironmentInitializer(node: ts.CallExpression): ts.Expression | null {
 	const optionsObject = node.arguments.find(ts.isObjectLiteralExpression);
 	if (!optionsObject) return null;
-	const environmentProperty = optionsObject.properties.find(
-		(property): property is ts.PropertyAssignment =>
-			ts.isPropertyAssignment(property) &&
-			(ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name)) &&
-			property.name.text === "env",
-	);
-	return environmentProperty?.initializer ?? null;
+	for (const property of optionsObject.properties) {
+		if (ts.isShorthandPropertyAssignment(property) && property.name.text === "env") return property.name;
+		if (ts.isPropertyAssignment(property) && propertyName(property) === "env") return property.initializer;
+	}
+	return null;
+}
+
+function propertyName(property: ts.PropertyAssignment): string | undefined {
+	return ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name) ? property.name.text : undefined;
 }
 
 function childProcessCallPassesWholeParentEnvironment(node: ts.CallExpression): boolean {
@@ -171,6 +175,78 @@ function childProcessCallPassesWholeParentEnvironment(node: ts.CallExpression): 
 			(property) => ts.isSpreadAssignment(property) && isWholeProcessEnvironment(property.expression),
 		)
 	);
+}
+
+// 仅展开当前作用域内的直接声明。函数参数和动态返回值由 fixture 的父子进程争锁测试覆盖。
+function localInitializer(value: ts.Expression): ts.Expression {
+	if (!ts.isIdentifier(value)) return value;
+	for (let scope = value.parent; scope; scope = scope.parent) {
+		if (!ts.isBlock(scope) && !ts.isSourceFile(scope)) continue;
+		for (const statement of scope.statements) {
+			if (statement.pos >= value.pos) break;
+			if (!ts.isVariableStatement(statement)) continue;
+			for (const declaration of statement.declarationList.declarations) {
+				if (ts.isIdentifier(declaration.name) && declaration.name.text === value.text)
+					return declaration.initializer ?? value;
+			}
+		}
+	}
+	return value;
+}
+
+function referencesNodeOptions(value: ts.Node): boolean {
+	return (
+		(ts.isPropertyAccessExpression(value) && value.name.text === "NODE_OPTIONS") ||
+		!!ts.forEachChild(value, (child) => referencesNodeOptions(child) || undefined)
+	);
+}
+
+// 按最终赋值判断，保留 fixture 已追加的 PTY 预加载，不能用父进程的原值覆盖它。
+function preservesPreload(env: ts.ObjectLiteralExpression): boolean {
+	let inherited = false;
+	for (const property of env.properties) {
+		if (ts.isPropertyAssignment(property) && propertyName(property) === "NODE_OPTIONS")
+			inherited = referencesNodeOptions(property.initializer);
+		if (!ts.isSpreadAssignment(property)) continue;
+		const source = localInitializer(property.expression);
+		if (ts.isObjectLiteralExpression(source)) {
+			for (const entry of source.properties)
+				if (ts.isPropertyAssignment(entry) && propertyName(entry) === "NODE_OPTIONS")
+					inherited = referencesNodeOptions(entry.initializer);
+		} else if (isWholeProcessEnvironment(source) || ts.isCallExpression(source) || ts.isIdentifier(source)) {
+			inherited = true;
+		}
+	}
+	return inherited;
+}
+
+function missingKernelLockPreload(node: ts.CallExpression): boolean {
+	const [executable, args] = node.arguments;
+	const fork = /(?:^|\.)fork$/u.test(node.expression.getText());
+	if (!fork) {
+		if (
+			!args ||
+			!(
+				executable.getText() === "process.execPath" ||
+				(ts.isStringLiteralLike(executable) && executable.text === "node")
+			)
+		)
+			return false;
+		const argv = localInitializer(args);
+		if (
+			!ts.isArrayLiteralExpression(argv) ||
+			!argv.elements.some(
+				(item) =>
+					(ts.isStringLiteralLike(item) && (item.text === "--input-type=module" || item.text === "tsx")) ||
+					/\bcli\.js\b|(?:^|[A-Z])\w*cliPath\b/iu.test(localInitializer(item).getText()),
+			)
+		)
+			return false;
+	}
+	const env = findChildProcessEnvironmentInitializer(node);
+	if (!env) return false;
+	const initializer = localInitializer(env);
+	return ts.isObjectLiteralExpression(initializer) && !preservesPreload(initializer);
 }
 
 function childProcessCallUsesProductionGitEnvironment(
@@ -218,11 +294,21 @@ export function analyzeTestSourceGitRepositoryMutationSafetyPolicy(options: {
 	function visit(node: ts.Node): void {
 		if (ts.isCallExpression(node)) {
 			const recognizedChildProcessCall = isImportedChildProcessCall(node, childProcessBindings);
-			// 直接 promisify(execFile)(...) 没有具名绑定。只把它纳入 tmux 规则，避免把仓库里已有的
-			// 非 tmux 调用重新判成环境继承违规。
-			const tmuxRelevantCall =
+			// 直接 promisify(execFile)(...) 没有具名绑定，只对它检查 tmux 和锁预加载。
+			const childProcessCall =
 				recognizedChildProcessCall || isDirectPromisifyChildProcessInvocation(node, childProcessBindings);
-			if (tmuxRelevantCall) {
+			if (childProcessCall) {
+				if (missingKernelLockPreload(node)) {
+					violations.push(
+						createViolation(
+							sourceFile,
+							options.filePath,
+							node,
+							"missing-kernel-lock-preload",
+							"Node 测试子进程应保留隔离 fixture 的 NODE_OPTIONS；手写环境须继承预加载，避免写入账号锁目录。",
+						),
+					);
+				}
 				const commandFragments = node.arguments.flatMap((argument) => literalCommandFragments(argument));
 				if (
 					!normalizedFilePath.endsWith(TMUX_FIXTURE_PATH_SUFFIX) &&
@@ -317,20 +403,27 @@ function collectTypeScriptFiles(directoryPath: string): string[] {
 
 export function analyzeRepositoryTestGitRepositoryMutationSafetyPolicy(
 	repositoryRootDirectoryPath: string,
+	integrationSources?: Map<string, string>,
 ): TestGitRepositoryMutationSafetyPolicyViolation[] {
 	const repositoryRoot = resolve(repositoryRootDirectoryPath);
-	return collectTypeScriptFiles(resolve(repositoryRoot, "test")).flatMap((filePath) =>
-		analyzeTestSourceGitRepositoryMutationSafetyPolicy({
-			filePath: normalizePolicyPath(relative(repositoryRoot, filePath)),
-			sourceText: readFileSync(filePath, "utf8"),
-		}),
-	);
+	return collectTypeScriptFiles(resolve(repositoryRoot, "test")).flatMap((path) => {
+		const filePath = normalizePolicyPath(relative(repositoryRoot, path));
+		const sourceText = readFileSync(path, "utf8");
+		if (filePath.startsWith("test/integration/") && filePath.endsWith(".integration.test.ts"))
+			integrationSources?.set(filePath, sourceText);
+		return analyzeTestSourceGitRepositoryMutationSafetyPolicy({ filePath, sourceText });
+	});
 }
 
 function runPolicyCommand(): void {
-	const violations = analyzeRepositoryTestGitRepositoryMutationSafetyPolicy(process.cwd());
-	if (violations.length === 0) {
+	const integrationSources = new Map<string, string>();
+	const violations = analyzeRepositoryTestGitRepositoryMutationSafetyPolicy(process.cwd(), integrationSources);
+	// 部分最小仓库夹具借用宿主的绝对路径运行 Git 安全检查，不能套用宿主的打包清单。
+	const localPolicy = realpathSync(process.cwd()) === realpathSync(resolve(import.meta.dirname, "../.."));
+	const packagedErrors = localPolicy ? checkPackagedIntegrationSources(integrationSources) : [];
+	if (violations.length === 0 && packagedErrors.length === 0) {
 		process.stdout.write("Git 测试安全策略检查通过。\n");
+		if (localPolicy) process.stdout.write("打包集成测试标题和条件文件登记检查通过。\n");
 		return;
 	}
 	for (const violation of violations) {
@@ -338,6 +431,7 @@ function runPolicyCommand(): void {
 			`${violation.filePath}:${violation.line}:${violation.column} [${violation.code}] ${violation.message}\n`,
 		);
 	}
+	for (const error of packagedErrors) process.stderr.write(`[packaged-integration] ${error}\n`);
 	process.exitCode = 1;
 }
 

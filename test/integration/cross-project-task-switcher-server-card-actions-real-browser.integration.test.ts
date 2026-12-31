@@ -330,10 +330,7 @@ setInterval(() => {}, 1000);
 			const singleStartId = await createTask(firstProject.repositoryPath, "单张启动");
 			const allReadyId = await createTask(firstProject.repositoryPath, "全部就绪启动");
 			const dragStartId = await createTask(firstProject.repositoryPath, "拖放启动");
-			const autoActionId = await createTask(firstProject.repositoryPath, "取消自动动作", [
-				"--auto-review-enabled",
-				"true",
-			]);
+			const thirdStartId = await createTask(firstProject.repositoryPath, "批量发起");
 			const { projects } = await runtimeClient().projects.list.query();
 			const alphaWorkspaceId = projects.find((p) => p.path === firstProject.repositoryPath)?.id;
 			const betaWorkspaceId = projects.find((p) => p.path === secondProject.repositoryPath)?.id;
@@ -898,7 +895,7 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			for (const [taskId, title] of [
 				[dragStartId, "拖放启动"],
 				[allReadyId, "全部就绪启动"],
-				[autoActionId, "取消自动动作"],
+				[thirdStartId, "批量发起"],
 			] as const) {
 				await card(taskId)
 					.getByRole("checkbox", { name: `选择「${title}」以便一同发起`, exact: true })
@@ -911,16 +908,10 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 				.click();
 			await assertColumn(dragStartId, "in_progress");
 			await assertColumn(allReadyId, "in_progress");
-			await assertColumn(autoActionId, "in_progress");
+			await assertColumn(thirdStartId, "in_progress");
 			await observeUntil(async () => pendingTaskCardActionRequests.size === 0, "批量启动请求完成");
 			await page.waitForTimeout(300);
 			recordCheck("多选发起三张 Backlog 卡");
-			await clickCardAction(autoActionId, "Cancel Auto-commit");
-			await observeUntil(
-				async () => (await taskState(autoActionId)).card?.autoReviewEnabled !== true,
-				"取消自动动作",
-			);
-			recordCheck("取消自动动作");
 			await markReview(singleStartId);
 			// 行展开的完整卡把改名按钮放在 Portal 动作组里；改名输入框在卡内。
 			await clickCardAction(singleStartId, "Edit task title");

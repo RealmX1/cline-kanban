@@ -9,6 +9,11 @@ import {
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "../../../src/deployment/local-deployment-target-stage-recovery-budget";
+import {
+	matchesRecoveryRequest,
+	readAutomaticTrainWait,
+	readRemovedFollowTime,
+} from "../../../src/deployment/local-redeployment-cancelled-quality-failure";
 import * as preparation from "../../../src/deployment/local-redeployment-preparation";
 import {
 	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
@@ -21,8 +26,10 @@ import {
 import {
 	observeLocalRedeploymentRepairValidationEligibility,
 	prepareLocalRedeploymentRepairContinuation,
+	readFailedAutomaticTrain,
 } from "../../../src/deployment/local-redeployment-repair-continuation";
 import {
+	completedTrainChecks,
 	LocalRedeploymentFullValidationFailure,
 	observeReverifiedTrain,
 } from "../../../src/deployment/local-redeployment-reverified-train";
@@ -32,11 +39,13 @@ import {
 	observeStandardLocalRedeploymentRecoveryEvidence,
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 } from "../../../src/deployment/local-redeployment-standard-execution";
+import * as preservation from "../../../src/deployment/local-redeployment-state-preservation";
 import {
 	type MainlineTrainRunRecord,
 	mainlineTrainStageNameSchema,
 	writeMainlineTrainRunRecord,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import { utteranceRecordSchema } from "../../../src/user-intent-records/utterance-index";
 import { writePackagedBrowserAcceptanceReceipt } from "../../../src/validation-cache/packaged-browser-acceptance-receipt-store";
 import {
 	computeValidationRuntimeEnvironment,
@@ -45,7 +54,7 @@ import {
 } from "../../../src/validation-cache/shared-validation-receipt-store";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
-async function createFailedDeploymentFixture(options?: { symlinkDistribution?: boolean }) {
+async function createFailedDeploymentFixture(options?: { symlinkDistribution?: boolean; automatic?: boolean }) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	onTestFinished(fixture.cleanup);
 	const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "deployment-source" });
@@ -87,7 +96,12 @@ async function createFailedDeploymentFixture(options?: { symlinkDistribution?: b
 				runtimePort: 39884,
 			},
 			serviceLaunch: { command: [process.execPath] },
-			authorization: { sourceReference: "test:isolated-repair", userRequestQuote: "仅隔离部署修复回归" },
+			authorization: {
+				sourceReference: options?.automatic
+					? "kanban.crossDeviceSync.autoDeployAuthorizationQuote"
+					: "test:isolated-repair",
+				userRequestQuote: "仅隔离部署修复回归",
+			},
 		},
 		executor,
 	);
@@ -118,10 +132,205 @@ async function createFailedDeploymentFixture(options?: { symlinkDistribution?: b
 }
 
 describe("部署修复分支接续", () => {
+	it("跨任务恢复须核实失败后本卡主会话的本人原话，拒绝转投、撤回与错代", async () => {
+		const { frozen } = await createFailedDeploymentFixture();
+		const { request } = frozen;
+		const owner = {
+			taskIncarnationCreatedAtEpochMs: 1,
+			conversationSessionId: request.taskId,
+			nativeSessionId: randomUUID(),
+			runtimeSessionIncarnationId: randomUUID(),
+			worktreeIdentity: { realPath: request.originatingTaskWorktreePath, device: 1, inode: 1, createdAtEpochMs: 1 },
+		};
+		const text = request.authorization.userRequestQuote;
+		const message = utteranceRecordSchema.parse({
+			v: 1,
+			recordType: "utterance",
+			utteranceId: request.authorization.sourceReference,
+			device: "fixture",
+			agent: "codex",
+			nativeSessionId: owner.nativeSessionId,
+			messageId: "message",
+			dedupKey: "key",
+			utteredAt: new Date(2000).toISOString(),
+			kind: "typed",
+			channel: "kanban_task_creation",
+			text,
+			textSha256: localRedeploymentSha256(text),
+			spans: [],
+			question: null,
+			kanbanTask: {
+				workspaceId: request.workspaceId,
+				taskId: request.taskId,
+				taskCreatedAt: 1,
+				conversationSessionId: request.taskId,
+			},
+			transcript: { path: "fixture", startLine: 1 },
+			redactionPolicyVersion: "1",
+			classifierVersion: 1,
+			collectedAt: new Date().toISOString(),
+		});
+		const current = { ...frozen, owner };
+		expect(matchesRecoveryRequest(current, message, 1000)).toBe(true);
+		expect(matchesRecoveryRequest(current, message, 2000)).toBe(false);
+		expect(matchesRecoveryRequest(current, { ...message, channel: "kanban_page_message" }, 1000)).toBe(true);
+		const terminal = { ...message, channel: "terminal" as const };
+		expect(matchesRecoveryRequest(current, terminal, 1000)).toBe(false);
+		expect(matchesRecoveryRequest(current, terminal, 1000, "cancelled_train_wait")).toBe(true);
+		const card = {
+			workUnitType: "kanban_board_card",
+			workspaceId: request.workspaceId,
+			taskId: "abcde",
+			taskIncarnationCreatedAtEpochMs: 1,
+		};
+		const previous = { ...current, request: { ...request, taskId: card.taskId } };
+		const deleted = {
+			kanbanBoardCard: card,
+			canonicalKanbanBoardCard: card,
+			workspaceIdsUsedByTaskIncarnation: [request.workspaceId],
+			workspaceRepositoryPath: null,
+			currentTitle: null,
+			promptFirstParagraph: null,
+			lastKnownBoardColumnId: null,
+			movedToTrashColumnAt: null,
+			permanentlyRemovedFromBoardAt: 1700,
+			creationActorKind: null,
+			kanbanBoardCardFirstObservationRoute: "task_card_created",
+			continuedOnOtherKanbanInstanceAfterPeerTaskRelease: null,
+		};
+		const query = vi.spyOn(preservation, "queryLocalRedeploymentRuntime");
+		onTestFinished(() => {
+			query.mockRestore();
+		});
+		const listener = { processId: 123, processStartTimeText: "original" };
+		const readListener = vi.fn(async () => listener);
+		const removed = (...candidates: unknown[]) => {
+			query.mockResolvedValue({ kanbanBoardCardIdentityCandidates: candidates });
+			return readRemovedFollowTime(previous, 1500, 1600, readListener);
+		};
+		expect(await readRemovedFollowTime(previous, 1500, 1600, async () => null)).toBeNull();
+		expect(query).not.toHaveBeenCalled();
+		readListener
+			.mockResolvedValueOnce(listener)
+			.mockResolvedValueOnce({ ...listener, processStartTimeText: "restarted" });
+		expect(await removed(deleted)).toBeNull();
+		const after = await removed(deleted);
+		expect(query).toHaveBeenCalledWith(
+			previous.request,
+			"workUnit.resolveKanbanBoardCardIdentityByBareTaskId",
+			undefined,
+			{ bareTaskId: card.taskId },
+		);
+		expect(after).toBe(1700);
+		if (after === null) throw new Error("未读到原卡删除记录");
+		expect(matchesRecoveryRequest(current, terminal, after, "cancelled_train_wait")).toBe(true);
+		expect(
+			matchesRecoveryRequest(
+				current,
+				{ ...terminal, utteredAt: new Date(1600).toISOString() },
+				after,
+				"cancelled_train_wait",
+			),
+		).toBe(false);
+		expect(await removed()).toBeNull();
+		expect(await removed(deleted, deleted)).toBeNull();
+		const other = { ...card, workspaceId: "unrelated" };
+		expect(
+			await removed(deleted, {
+				...deleted,
+				kanbanBoardCard: other,
+				workspaceIdsUsedByTaskIncarnation: undefined,
+			}),
+		).toBeNull();
+		expect(
+			await removed(deleted, {
+				...deleted,
+				kanbanBoardCard: other,
+				canonicalKanbanBoardCard: other,
+				workspaceIdsUsedByTaskIncarnation: [other.workspaceId],
+			}),
+		).toBe(1700);
+		for (const change of [
+			{ kanbanBoardCard: { ...card, taskIncarnationCreatedAtEpochMs: 2 } },
+			{ canonicalKanbanBoardCard: { ...card, workspaceId: "elsewhere" } },
+			{ workspaceIdsUsedByTaskIncarnation: [request.workspaceId, "elsewhere"] },
+			{ continuedOnOtherKanbanInstanceAfterPeerTaskRelease: undefined },
+			{ permanentlyRemovedFromBoardAt: null },
+			{ permanentlyRemovedFromBoardAt: 1400 },
+			{ permanentlyRemovedFromBoardAt: Date.now() + 60_000 },
+		])
+			expect(await removed({ ...deleted, ...change })).toBeNull();
+		expect(
+			matchesRecoveryRequest(
+				current,
+				{ ...terminal, spans: [{ kind: "program_delivered", start: 0, end: 1 }] },
+				1000,
+				"cancelled_train_wait",
+			),
+		).toBe(false);
+		expect(
+			matchesRecoveryRequest(current, { ...terminal, nativeSessionId: randomUUID() }, 1000, "cancelled_train_wait"),
+		).toBe(false);
+		expect(
+			matchesRecoveryRequest(
+				current,
+				{ ...message, spans: [{ kind: "program_delivered", start: 0, end: 1 }] },
+				1000,
+			),
+		).toBe(false);
+		expect(matchesRecoveryRequest(current, { ...message, supersededBy: "later" }, 1000)).toBe(false);
+		expect(matchesRecoveryRequest(current, { ...message, nativeSessionId: randomUUID() }, 1000)).toBe(false);
+		expect(matchesRecoveryRequest(current, { ...message, kanbanTask: null }, 1000)).toBe(false);
+	});
+	it("自动跟进只承认绑定原请求且每次均未拿到列车的等待记录", async () => {
+		const { parent, frozen, repository } = await createFailedDeploymentFixture({ automatic: true });
+		const record = {
+			schemaVersion: 1,
+			requestSha256: frozen.requestSha256,
+			candidateSourceCommit: frozen.request.candidateSourceCommit,
+			status: "environment_blocked",
+			reason: "列车正被其他运行占用，等待同一提交的完整验证结论",
+			trainRunId: null,
+			trainOutcome: null,
+			remediation: null,
+			updatedAtEpochMs: 1000,
+		};
+		const file = join(parent, "mainline-train-validation.json");
+		const root = join(parent, "mainline-train-validation");
+		await mkdir(root);
+		await writeFile(file, JSON.stringify(record));
+		const read = () => readAutomaticTrainWait(parent, frozen);
+		expect(await read()).toBeNull();
+		const attempt = async (name: string, outcome: string) => {
+			const dir = join(root, name);
+			await mkdir(dir, { recursive: true });
+			await writeFile(join(dir, "stdout.txt"), JSON.stringify({ outcome }));
+		};
+		await attempt("train-100-12345678", "already_running");
+		await attempt("train-200-12345678", "already_running");
+		expect(await read()).toMatchObject({
+			suite: "root-tests",
+			finishedAtEpochMs: 1000,
+			treeOid: repository.runGit(["rev-parse", `${record.candidateSourceCommit}^{tree}`]).stdout.trim(),
+		});
+		for (const change of [
+			{ trainOutcome: "failed" },
+			{ trainRunId: "train-actual" },
+			{ requestSha256: "wrong" },
+			{ candidateSourceCommit: "another" },
+			{ reason: "other" },
+		]) {
+			await writeFile(file, JSON.stringify({ ...record, ...change }));
+			expect(await read()).toBeNull();
+		}
+		await writeFile(file, JSON.stringify(record));
+		await attempt("train-100-12345678", "failed");
+		expect(await read()).toBeNull();
+	});
 	it.each(["root-tests", "typecheck", "packaged-browser-acceptance"] as const)(
 		"完整前验 %s 先于源码报告失败，绑定原件且只解锁一次修复验证",
 		async (failedStage) => {
-			const f = await createFailedDeploymentFixture();
+			const f = await createFailedDeploymentFixture({ automatic: true });
 			const parent = await realpath(f.parent);
 			const directory = join(await realpath(f.fixture.fixtureRootDirectoryPath), "train-repair");
 			const { request, requestSha256 } = f.frozen;
@@ -244,8 +453,27 @@ describe("部署修复分支接续", () => {
 			await expect(prepare()).rejects.toThrow("列车失败阶段");
 			Object.assign(primary, initial);
 			record.receiptPaths = savedPaths;
+			await storeRun();
+			const automatic = () => readFailedAutomaticTrain(parent, f.frozen, originalErrorReference);
+			if (failedStage === "root-tests") {
+				await expect(automatic()).resolves.toMatchObject({ suite: "root-tests", treeOid, finishedAtEpochMs: 2000 });
+				await expect(
+					readFailedAutomaticTrain(
+						parent,
+						{
+							...f.frozen,
+							request: { ...request, authorization: { ...request.authorization, sourceReference: "manual" } },
+						},
+						originalErrorReference,
+					),
+				).resolves.toBeNull();
+			} else {
+				await expect(automatic()).resolves.toBeNull();
+			}
 			if (failedStage === "root-tests") {
 				record.stages.push({ ...initial, receiptPath: null, durationMs: 0, errorSummary: "整轮列车内容指纹漂移" });
+				await storeRun();
+				await expect(automatic()).resolves.toBeNull();
 			}
 			if (failedStage === "typecheck") {
 				const digest = "1".repeat(64);
@@ -559,6 +787,15 @@ describe("部署修复分支接续", () => {
 		await receipt("passed", 1.8, "manual-check");
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 		const pass = await receipt("passed", 2);
+		const verified = { ...pass, receiptPath: await realpath(pass.receiptPath) };
+		const waitCheck = (at: number) =>
+			completedTrainChecks(sourceCheckoutPath, pass.receipt.commitSha, pass.receipt.treeOid, "root-tests", true, {
+				commit: f.frozen.request.candidateSourceCommit,
+				endedAt: at,
+			});
+		// 2000 启动、2500 完成。排队期间已经在跑的列车可以在超时后完成。
+		expect((await waitCheck(2200))(verified)).toBe(true);
+		expect((await waitCheck(2500))(verified)).toBe(false);
 		const proof = await observe();
 		expect(proof.recoveryEvidenceReady).toBe(true);
 		// 只读观察与监督器派发必须得到相同证据，测试范围覆盖开关仍然阻断。
@@ -641,7 +878,13 @@ describe("部署修复分支接续", () => {
 		expect(await observe()).toEqual(reused);
 		const laterRun = await recordTrain(manual, randomUUID(), { failedAt: 5900 });
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
-		await receipt("passed", 6);
+		const laterPass = await receipt("passed", 6);
+		const match = { ...laterPass, receiptPath: await realpath(laterPass.receiptPath) };
+		// 普通复验可凭较新的完整绿灯解除旧红灯，但已有失败的提交不再是单纯的占用等待。
+		expect(
+			(await completedTrainChecks(sourceCheckoutPath, match.receipt.commitSha, match.receipt.treeOid))(match),
+		).toBe(true);
+		expect((await waitCheck(2200))(match)).toBe(false);
 		await writeFile(laterRun, "{");
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 		await unlink(laterRun);

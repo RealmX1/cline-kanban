@@ -29,7 +29,7 @@ import { getWorkspaceTaskExecutionFenceRegistry } from "../state/workspace-task-
 //      到超时，三次之后把一条完全正常的排队意图判死。等下一轮才是「排队」的语义。
 //   ② Cline SDK / ACP 是同步确认的，确认之后 summary 翻成 generating 之前有几十毫秒的空档；没有这条，
 //      sweep 或另一条边沿会把第二条也塞进同一轮，破坏用户选定的「一轮一条」。
-// 这份记账只在进程内：重启之后所有会话都是新 incarnation，轮次键天然不会撞。
+// 轮次记账只在进程内。跨进程防重投依赖持久认领、交付状态和托管权复核。
 //
 // ## 重启盖章是持续屏障，不是启动时的一次性动作
 //
@@ -57,10 +57,12 @@ import { getWorkspaceTaskExecutionFenceRegistry } from "../state/workspace-task-
 //   - 兜底 sweep 额外对一次账：已落定的程序化条目，账本却还 pending 的，补写。
 
 import { randomUUID } from "node:crypto";
+import { readClaudeCodeUsageLimitResetsAtMs } from "../agent-session-history/claude-code-usage-limit-reset-time-reader";
 import {
 	NativeIndependentUserTurnDeliveryError,
 	readCurrentTuiNativeConversationTurns,
 } from "../codex-native-session-protocol/native-independent-user-turn-delivery-gate";
+import { classifyAgentTurnFailureType } from "../core/agent-turn-failure-reported-by-harness";
 import type {
 	QueuedTaskPromptDeliveryEntry,
 	QueuedTaskPromptDispatchBlockReason,
@@ -79,6 +81,7 @@ import {
 	isQueuedTaskPromptDeliveryAwaitingDispatch,
 	isQueuedTaskPromptDeliveryClaimStillCurrentForSession,
 	resolveQueuedPromptDispatchBlockReason,
+	resolveQueuedTaskPromptAgentTurnFailureDeliveryHold,
 	resolveReclaimedAgentSessionWakeAttemptKey,
 	shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead,
 } from "../core/queued-task-prompt-delivery-dispatch-eligibility";
@@ -124,6 +127,7 @@ import {
 import type { RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
 import { reconcileLateClaudeInboxDeliveries } from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
 import { createNativeIndependentUserTurnBeforeSubmissionValidator } from "./native-independent-user-turn-before-submission-validator";
+import { checkResumedProgrammaticDeliveryTarget } from "./resumed-programmatic-delivery-target";
 
 // 发送出口的 source 标记。带 source 即被统一发送出口判为「后台自动注入」（deferWhileUserTurn=true），
 // 于是 agent 停在模态待答时 PTY 侧会让位——这是门控 3 之外的**第二道**保险。
@@ -173,13 +177,21 @@ function isOfflineMonitoringRecipient(entry: QueuedTaskPromptDeliveryEntry, summ
 const offlineMonitoringSettlement: QueuedTaskPromptDeliverySettlement = {
 	outcome: "terminal_failure",
 	failureNote: "监督会话已不在线，工作监控不会唤醒它。",
-	terminalDeliveryReceiptForInjectionLedger: { status: "delivery_failed", reason: "session_ended_before_delivery" },
+	terminalDeliveryReceiptForInjectionLedger: {
+		status: "delivery_failed",
+		reason: "session_ended_before_delivery",
+		submissionMayHaveStarted: false,
+	},
 };
 
 const deferredMonitoringSettlement: QueuedTaskPromptDeliverySettlement = {
 	outcome: "terminal_failure",
 	failureNote: "监督会话当前处于暂停或暂不可核验状态，工作监控已暂缓本次投递。",
-	terminalDeliveryReceiptForInjectionLedger: { status: "delivery_failed", reason: "session_ended_before_delivery" },
+	terminalDeliveryReceiptForInjectionLedger: {
+		status: "delivery_failed",
+		reason: "session_ended_before_delivery",
+		submissionMayHaveStarted: false,
+	},
 };
 
 const unsubscribedMonitoringSettlement: QueuedTaskPromptDeliverySettlement = {
@@ -226,6 +238,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 			otherKanbanDeliveryTexts: readonly string[];
 		},
 	) => NonNullable<QueuedTaskPromptDeliverySettlement["matchedHumanNativeInput"]> | null;
+	ensureResumedDeliveryWorkspace?: (workspaceId: string) => Promise<void>;
 	resolveWorkspaceScope: (workspaceId: string) => RuntimeTrpcWorkspaceScope | null;
 	// 队首是程序化条目、会话被看板空闲回收且记录干净时，唤醒它以便投递（runtime-api 的同名入口，含任务层执行
 	// 资格核对）。缺省（单测或旧装配）时不唤醒，条目照旧等待 session_not_live。
@@ -266,6 +279,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		onProgrammaticTerminalDeliverySettled: TaskChatInputDeliveryOutcomeObserver,
 		injectionLedgerTaskId?: string,
 		validateBeforeTerminalWrite?: TaskChatDeliveryWriteValidator,
+		humanQueuedAt?: number,
 	) => Promise<RuntimeTaskChatSendResponse>;
 	// 既有 cancelTaskChatDelivery（PTY 单飞槽的取消）。
 	cancelProgrammaticTerminalDelivery: (
@@ -280,6 +294,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		projectedEntriesByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
 	) => void;
 	readNativeConversationTurns?: typeof readCurrentTuiNativeConversationTurns;
+	readClaudeCodeUsageLimitResetsAtMs?: typeof readClaudeCodeUsageLimitResetsAtMs;
 	nativeTurnCompletionPollIntervalMs?: number;
 	now?: () => number;
 	createDispatchIdempotencyKey?: () => string;
@@ -292,6 +307,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		thisRuntimeProcessInstanceId: string;
 		runtimeProcessStartedAtEpochMs: number;
 		readLiveRuntimeProcessInstanceIds: () => Promise<ReadonlySet<string>>;
+		readCustodianLiveness?: (id: string) => Promise<"live" | "dead" | "unknown">;
 	};
 }
 
@@ -304,7 +320,7 @@ export interface QueuedTaskPromptDeliveryDispatcher {
 		taskId: string,
 		snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
 	): Promise<void>;
-	// 队列文件被旁路改过（任务离开看板时整条丢弃）之后调用。只刷新缓存与投影，不出队。
+	// 队列文件被旁路改过后刷新缓存与投影。首次接回的程序等待补一次出队检查。
 	notifyQueueRewrittenOutsideDispatcher(
 		workspaceId: string,
 		snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
@@ -399,8 +415,13 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 	const handedOffAtTurnKeyByTaskKey = new Map<string, string>();
 	const inFlightAttemptByTaskKey = new Map<string, Promise<void>>();
 	const rerunRequestedTaskKeys = new Set<string>();
-	const lastObservedHeadBlockReasonByTaskKey = new Map<string, QueuedTaskPromptDispatchBlockReason | null>();
+	// 队首「为什么还没发」的上一次观察：阻塞原因，加上暂扣的错误类型（暂扣借用 agent_still_generating，只比原因看不出变化）。
+	const lastObservedHeadWaitByTaskKey = new Map<string, string>();
+	// 触限的恢复时刻是账号级配额信息，不进会话摘要、投影与推流；只在这里按需从 agent 自己的转录读，留在内存。
+	const usageLimitResetByTaskKey = new Map<string, { failureObservedAtMs: number; resetsAtMs: number | null }>();
 	const lastBroadcastProjectionFingerprintByWorkspaceId = new Map<string, string>();
+	let projectionBroadcastSequence = 0;
+	const lastCompletedProjectionBroadcastSequenceByWorkspaceId = new Map<string, number>();
 	const projectionRebroadcastTimerByWorkspaceId = new Map<string, NodeJS.Timeout>();
 	const programmaticInjectionDeadlineTimerByWorkspaceId = new Map<
 		string,
@@ -448,7 +469,13 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		for (const entries of Object.values(snapshot.entriesByTaskId)) {
 			for (const entry of entries) {
 				if (isReadOnlyHistoricalQueuedDelivery(entry)) continue;
-				if (entry.deliveryState === "queued" && isQueuedTaskPromptDeliveryProgrammaticInjection(entry)) {
+				if (
+					entry.deliveryState === "queued" &&
+					isQueuedTaskPromptDeliveryProgrammaticInjection(entry) &&
+					(!custody ||
+						!entry.custodianRuntimeProcessInstanceId ||
+						entry.custodianRuntimeProcessInstanceId === custody.thisRuntimeProcessInstanceId)
+				) {
 					earliestDeadlineAtEpochMs =
 						earliestDeadlineAtEpochMs === null
 							? entry.expiresAt
@@ -545,6 +572,48 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		return snapshot;
 	};
 
+	const readKnownUsageLimitResetsAtMs = (
+		workspaceId: string,
+		summary: RuntimeTaskSessionSummary | null,
+	): number | null => {
+		const known = summary && usageLimitResetByTaskKey.get(buildTaskKey(workspaceId, summary.taskId));
+		return known && known.failureObservedAtMs === summary.agentTurnFailureReportedByHarness?.observedAtMs
+			? known.resetsAtMs
+			: null;
+	};
+
+	// 每次失败只读一回（读取方自己会等转录落盘）。读到之前、读不到时都按固定上限暂扣。
+	const readUsageLimitResetTimeOnce = (workspaceId: string, summary: RuntimeTaskSessionSummary): void => {
+		const taskKey = buildTaskKey(workspaceId, summary.taskId);
+		const failure = summary.agentTurnFailureReportedByHarness;
+		if (!failure || classifyAgentTurnFailureType(failure.failureType) !== "usage_limit") {
+			usageLimitResetByTaskKey.delete(taskKey);
+			return;
+		}
+		const failureObservedAtMs = failure.observedAtMs;
+		const transcriptPath = summary.agentNativeConversationSessionIdentity?.transcriptPath;
+		if (!transcriptPath || usageLimitResetByTaskKey.get(taskKey)?.failureObservedAtMs === failureObservedAtMs) return;
+		usageLimitResetByTaskKey.set(taskKey, { failureObservedAtMs, resetsAtMs: null });
+		void track(
+			(deps.readClaudeCodeUsageLimitResetsAtMs ?? readClaudeCodeUsageLimitResetsAtMs)({
+				transcriptPath,
+				failureObservedAtMs,
+			}).then((resetsAtMs) => {
+				if (
+					resetsAtMs === null ||
+					usageLimitResetByTaskKey.get(taskKey)?.failureObservedAtMs !== failureObservedAtMs
+				)
+					return;
+				usageLimitResetByTaskKey.set(taskKey, { failureObservedAtMs, resetsAtMs });
+				requestDispatchAttempt(workspaceId, summary.taskId);
+				// 恢复时刻可能已经过了：队首若又被别的原因挡住，投递尝试不会广播，界面会一直说触限。
+				scheduleProjectionRebroadcast(workspaceId);
+			}),
+		).catch((error: unknown) => {
+			warn(`[queued-prompt] usage-limit-reset-time-read-failed workspaceId=${workspaceId} reason=${String(error)}`);
+		});
+	};
+
 	const resolveSessionBlockReasonForEntry = (
 		workspaceId: string,
 		entry: QueuedTaskPromptDeliveryEntry,
@@ -560,12 +629,25 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				entry.taskId,
 			),
 			nowEpochMs: now(),
+			usageLimitResetsAtMs: readKnownUsageLimitResetsAtMs(workspaceId, summary),
 			thisRuntimeProcessInstanceId: custody?.thisRuntimeProcessInstanceId ?? null,
 			isTaskExecutionFencedByPeerInstanceOwnershipTransfer:
 				getWorkspaceTaskExecutionFenceRegistry(workspaceId).readTaskExecutionFence(
 					summary?.taskConversationSessionMetadata?.workspaceTaskId ?? entry.workspaceTaskId ?? entry.taskId,
 				) !== null,
 		});
+
+	const resolveFailureHoldForEntry = (
+		workspaceId: string,
+		entry: QueuedTaskPromptDeliveryEntry,
+		summary: RuntimeTaskSessionSummary | null,
+	) =>
+		resolveQueuedTaskPromptAgentTurnFailureDeliveryHold(
+			entry,
+			summary,
+			now(),
+			readKnownUsageLimitResetsAtMs(workspaceId, summary),
+		);
 
 	const resolveBlockReasonForEntry = (
 		workspaceId: string,
@@ -579,8 +661,12 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			? "session_report_execution_qualification_pending"
 			: null);
 
+	const hasHandedOffDeliveryInTurn = (workspaceId: string, taskId: string, turnKey: string | null): boolean =>
+		turnKey !== null && handedOffAtTurnKeyByTaskKey.get(buildTaskKey(workspaceId, taskId)) === turnKey;
+
 	const expireWaitingEntries = (workspaceId: string, nowEpochMs: number) =>
 		settleExpiredQueuedTaskPromptDeliveries({
+			custodianId: custody?.thisRuntimeProcessInstanceId,
 			workspaceId,
 			nowEpochMs,
 			describeDispatchBlock: (entry) => {
@@ -589,7 +675,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				if (reason) return reason;
 				const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 				if (!turnKey) return "no_turn_boundary";
-				return handedOffAtTurnKeyByTaskKey.get(buildTaskKey(workspaceId, entry.taskId)) === turnKey
+				return hasHandedOffDeliveryInTurn(workspaceId, entry.taskId, turnKey)
 					? "already_dispatched_this_turn"
 					: null;
 			},
@@ -623,6 +709,14 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 							.flatMap((column) => column.cards)
 							.find((card) => card.id === (entry.workspaceTaskId ?? entry.taskId))?.agentId,
 				),
+			resolveAgentTurnFailureDeliveryHoldForQueuedEntry: (entry) =>
+				resolveFailureHoldForEntry(workspaceId, entry, deps.getTaskSessionSummary(workspaceId, entry.taskId)),
+			hasTaskAlreadyHandedOffDeliveryInCurrentAgentTurn: (entry) =>
+				hasHandedOffDeliveryInTurn(
+					workspaceId,
+					entry.taskId,
+					buildAgentResponseGenerationStopEdgeDedupeKey(deps.getTaskSessionSummary(workspaceId, entry.taskId)),
+				),
 			currentPromptLibraryEntryTextSha256ByEntryId: promptLibraryShaByEntryId,
 			nowEpochMs: now(),
 		});
@@ -630,13 +724,24 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 
 	// 投影没变就不发：会话状态的每一次 50ms 刷新都走到这里，绝大多数时候什么都没变。
 	const broadcastProjectionIfChanged = async (workspaceId: string): Promise<void> => {
+		projectionBroadcastSequence += 1;
+		const sequence = projectionBroadcastSequence;
 		const projected = await buildProjectedEntriesByTaskId(workspaceId);
+		// 构建含异步读取，并发时先开始的可能后完成；后开始的已经发出，就不能再用旧快照盖回去。
+		if ((lastCompletedProjectionBroadcastSequenceByWorkspaceId.get(workspaceId) ?? 0) > sequence) return;
+		lastCompletedProjectionBroadcastSequenceByWorkspaceId.set(workspaceId, sequence);
 		const fingerprint = JSON.stringify(projected);
 		if (lastBroadcastProjectionFingerprintByWorkspaceId.get(workspaceId) === fingerprint) {
 			return;
 		}
 		lastBroadcastProjectionFingerprintByWorkspaceId.set(workspaceId, fingerprint);
 		deps.onProjectedQueueChanged(workspaceId, projected);
+	};
+
+	const broadcastProjectionInBackground = (workspaceId: string): void => {
+		void track(broadcastProjectionIfChanged(workspaceId)).catch((error: unknown) => {
+			warn(`[queued-prompt] projection-broadcast-failed workspaceId=${workspaceId} reason=${String(error)}`);
+		});
 	};
 
 	const scheduleProjectionRebroadcast = (workspaceId: string): void => {
@@ -649,9 +754,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 		const timer = setTimeout(() => {
 			projectionRebroadcastTimerByWorkspaceId.delete(workspaceId);
-			void track(broadcastProjectionIfChanged(workspaceId)).catch((error: unknown) => {
-				warn(`[queued-prompt] projection-broadcast-failed workspaceId=${workspaceId} reason=${String(error)}`);
-			});
+			broadcastProjectionInBackground(workspaceId);
 		}, PROJECTION_REBROADCAST_DEBOUNCE_MS);
 		timer.unref?.();
 		projectionRebroadcastTimerByWorkspaceId.set(workspaceId, timer);
@@ -708,6 +811,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			]),
 			nowEpochMs: now(),
 			custodianLivenessObservationAvailable,
+			readCustodianLiveness: custody.readCustodianLiveness,
 			currentTaskSessionSummariesByTaskId: new Map(
 				Object.keys((await loadSnapshot(workspaceId)).entriesByTaskId).map((taskId) => [
 					taskId,
@@ -718,7 +822,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		if (
 			stamped.stampedCount > 0 ||
 			stamped.settledProgrammaticInjectionCount > 0 ||
-			stamped.recoveredPreflightQueryCustodyCount > 0
+			stamped.recoveredProgrammaticInjectionCount > 0
 		) {
 			await commitSnapshotAndBroadcast(workspaceId, stamped.snapshot);
 		}
@@ -816,6 +920,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const settled = await settleQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt({
 			...attemptIdentity,
 			outcome: outcome.outcome,
+			wokenSummary: outcome.outcome === "woken" ? deps.getTaskSessionSummary(workspaceId, taskId) : null,
 			nowEpochMs: now(),
 		});
 		await commitSnapshotAndBroadcast(workspaceId, settled);
@@ -843,9 +948,21 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				return;
 			}
 		}
-		const summary = deps.getTaskSessionSummary(workspaceId, taskId);
-		const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 		const headEntry = awaitingEntries[0];
+		if (
+			custody &&
+			headEntry?.custodianRuntimeProcessInstanceId &&
+			headEntry.custodianRuntimeProcessInstanceId !== custody.thisRuntimeProcessInstanceId
+		)
+			return;
+		const resumed = headEntry?.programmaticInjectionLedgerReceiptLink?.resumedAfterRuntimeRestartAt !== undefined;
+		if (resumed && (!deps.resolveWorkspaceScope(workspaceId) || !deps.getTaskSessionSummary(workspaceId, taskId))) {
+			await deps.ensureResumedDeliveryWorkspace?.(workspaceId);
+			if (stopped || newDispatchAttemptsArePausedForRuntimeHandover) return;
+		}
+		const summary = deps.getTaskSessionSummary(workspaceId, taskId);
+		if (summary) readUsageLimitResetTimeOnce(workspaceId, summary);
+		const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 		let deliveryLock: (() => void) | undefined;
 		let deliveryFinished = false;
 		let trialDelivery = false;
@@ -980,22 +1097,75 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			if (next && next.queueEntryId !== headEntry.queueEntryId) requestDispatchAttempt(workspaceId, taskId);
 			return;
 		}
-		// 没有运行代际（还没有「轮」）的会话里，只有认领导入、本机尚未首次启动的主会话值得为程序化队首唤醒。
-		// 先做不读盘的判断（从没启动过的卡排了空闲投递时，每次派发都会走到这里），最后才读卡核对认领记录。
-		if (summary !== null && turnKey === null && headEntry !== undefined) {
+		// 无运行代次时只有卡上确有认领导入记录，才能按本机首次启动唤醒。目标核验和唤醒共用结论。
+		const mayWakeImportedSession = !!(
+			summary &&
+			turnKey === null &&
+			headEntry &&
+			deps.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery &&
+			deps.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch &&
+			shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
+				headEntry,
+				sessionSummary: summary,
+				dispatchBlockReason: resolveBlockReasonForEntry(workspaceId, headEntry, summary),
+				peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
+			}) &&
+			(await deps.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(workspaceId, summary))
+		);
+		if (resumed && headEntry) {
+			const block = resolveSessionBlockReasonForEntry(workspaceId, headEntry, summary);
 			if (
-				deps.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery &&
-				deps.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch &&
+				block === "agent_still_generating" ||
+				block === "waking_inactivity_reclaimed_agent_session" ||
+				block === "agent_awaiting_modal_user_decision" ||
+				block === "session_parked_awaiting_dispatched_background_work"
+			)
+				return;
+			const scope = deps.resolveWorkspaceScope(workspaceId);
+			if (!scope || block === "task_execution_fenced_by_peer_instance_ownership_transfer") return;
+			const mayWake =
+				!!deps.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery &&
 				shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
 					headEntry,
 					sessionSummary: summary,
-					dispatchBlockReason: resolveBlockReasonForEntry(workspaceId, headEntry, summary),
-					peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
-				}) &&
-				(await deps.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(workspaceId, summary)) &&
-				!stopped &&
-				!newDispatchAttemptsArePausedForRuntimeHandover
-			) {
+					dispatchBlockReason: block,
+					peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: mayWakeImportedSession,
+				});
+			const target = await checkResumedProgrammaticDeliveryTarget(
+				scope,
+				headEntry,
+				() => deps.getTaskSessionSummary(workspaceId, taskId),
+				mayWake,
+			);
+			if (target === "waiting") return;
+			if (target !== "ready") {
+				const settled = await settleHandedOffRun(
+					workspaceId,
+					taskId,
+					[headEntry.queueEntryId],
+					{
+						outcome: "terminal_failure",
+						failureNote: target.failureNote,
+						terminalDeliveryReceiptForInjectionLedger: {
+							status: "delivery_failed",
+							reason: "session_ended_before_delivery",
+							failureNote: target.failureNote,
+							submissionMayHaveStarted: false,
+						},
+					},
+					(entry) =>
+						!stopped &&
+						!newDispatchAttemptsArePausedForRuntimeHandover &&
+						entry.deliveryState === "queued" &&
+						entry.custodianRuntimeProcessInstanceId === headEntry.custodianRuntimeProcessInstanceId,
+				);
+				const next = listAwaitingDispatchEntries(settled, taskId, now())[0];
+				if (next && next.queueEntryId !== headEntry.queueEntryId) requestDispatchAttempt(workspaceId, taskId);
+				return;
+			}
+		}
+		if (summary !== null && turnKey === null && headEntry !== undefined) {
+			if (mayWakeImportedSession && !stopped && !newDispatchAttemptsArePausedForRuntimeHandover) {
 				if (
 					headEntry.taskConversationSessionReportOrigin &&
 					!(await refreshReportExecutionQualification(workspaceId, headEntry))
@@ -1039,7 +1209,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 		// 一轮至多交出一次（见文件头）。
-		if (handedOffAtTurnKeyByTaskKey.get(taskKey) === turnKey) {
+		if (hasHandedOffDeliveryInTurn(workspaceId, taskId, turnKey)) {
 			return;
 		}
 		// 锁外的廉价预判：绝大多数触发都会在这里被挡下（agent 还在干活），不值得为它抢文件锁。
@@ -1127,6 +1297,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 
 		if (stopped || newDispatchAttemptsArePausedForRuntimeHandover) return;
 		const claimed = await claimNextQueuedTaskPromptDeliveryRunForDispatch({
+			expectedCustodianRuntimeProcessInstanceId: headEntry.custodianRuntimeProcessInstanceId ?? null,
 			expectedQueueHeadEntryId: headEntry.queueEntryId,
 			workspaceId,
 			taskId,
@@ -1146,6 +1317,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		// 认领 IO 可能跨过 pause：尚未进入投递链，一个字节都没发，释放回 queued，不能拿迟到的认领继续 send。
 		if (stopped || newDispatchAttemptsArePausedForRuntimeHandover) {
 			const released = await releaseQueuedTaskPromptDeliveryClaim({
+				expectedCustodianRuntimeProcessInstanceId: claimedHead.custodianRuntimeProcessInstanceId ?? null,
 				workspaceId,
 				taskId,
 				queueEntryIds: claimedQueueEntryIds,
@@ -1194,8 +1366,14 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 
 		// 认领之后、send 之前的陈旧复核：重读 summary，认领说的还是不是这个活体的这一轮、门控是否仍放行。
-		const summaryAtSend = deps.getTaskSessionSummary(workspaceId, taskId);
 		const scope = deps.resolveWorkspaceScope(workspaceId);
+		const claimedTarget =
+			resumed && scope
+				? await checkResumedProgrammaticDeliveryTarget(scope, claimedHead, () =>
+						deps.getTaskSessionSummary(workspaceId, taskId),
+					).catch(() => "waiting" as const)
+				: "ready";
+		const summaryAtSend = deps.getTaskSessionSummary(workspaceId, taskId);
 		const claimedMonitoringAuth =
 			isQuestionReply(claimedHead) || isMonitoringNotificationEntry(claimedHead) || isChairEntry(claimedHead)
 				? await checkMonitoringEntryAuthorization(claimedHead)
@@ -1203,12 +1381,14 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		if (
 			scope === null ||
 			stopped ||
+			claimedTarget !== "ready" ||
 			summaryAtSend === null ||
 			!isQueuedTaskPromptDeliveryClaimStillCurrentForSession(claimedHead, summaryAtSend) ||
 			resolveBlockReasonForEntry(workspaceId, claimedHead, summaryAtSend) !== null ||
 			claimedMonitoringAuth !== "authorized"
 		) {
 			const released = await releaseQueuedTaskPromptDeliveryClaim({
+				expectedCustodianRuntimeProcessInstanceId: claimedHead.custodianRuntimeProcessInstanceId ?? null,
 				workspaceId,
 				taskId,
 				queueEntryIds: claimedQueueEntryIds,
@@ -1217,6 +1397,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			await commitSnapshotAndBroadcast(workspaceId, released);
 			if (
 				isOfflineMonitoringRecipient(claimedHead, deps.getTaskSessionSummary(workspaceId, taskId)) ||
+				typeof claimedTarget === "object" ||
 				claimedMonitoringAuth === "unauthorized" ||
 				claimedMonitoringAuth === "deferred"
 			)
@@ -1229,6 +1410,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const dispatchIdempotencyKey =
 			programmaticInjectionLink?.injectionLedgerIdempotencyKey ?? createDispatchIdempotencyKey();
 		const handedOff = await markQueuedTaskPromptDeliveryHandedToTransport({
+			expectedCustodianRuntimeProcessInstanceId: claimedHead.custodianRuntimeProcessInstanceId ?? null,
 			workspaceId,
 			taskId,
 			queueEntryIds: claimedQueueEntryIds,
@@ -1243,6 +1425,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const handedOffEntries = (handedOff.entriesByTaskId[taskId] ?? []).filter(
 			(entry) =>
 				claimedQueueEntryIds.includes(entry.queueEntryId) &&
+				entry.custodianRuntimeProcessInstanceId === claimedHead.custodianRuntimeProcessInstanceId &&
 				entry.deliveryState === "handed_to_transport" &&
 				entry.dispatchIdempotencyKey === dispatchIdempotencyKey,
 		);
@@ -1262,7 +1445,11 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 		// 所有 transport 都过这道门；mark / 广播都是异步边界，hard stop 不能只靠严格 native 分支的 validator。
 		if (stopped) {
-			const receipt = { status: "delivery_failed", reason: "session_ended_before_delivery" } as const;
+			const receipt = {
+				status: "delivery_failed",
+				reason: "session_ended_before_delivery",
+				submissionMayHaveStarted: false,
+			} as const;
 			await settleHandedOffRun(workspaceId, taskId, claimedQueueEntryIds, {
 				...routeQueuedTaskPromptDeliveryTerminalOutcome(receipt),
 				terminalDeliveryReceiptForInjectionLedger: receipt,
@@ -1270,6 +1457,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 
+		let resumedDeliveryBlockedBeforeWrite: string | undefined;
 		let blockedOfflineBeforeWrite = false;
 		let blockedUnsubscribedBeforeWrite = false;
 		let blockedDeferredBeforeWrite = false;
@@ -1287,6 +1475,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				stopped ||
 				!current ||
 				current.deliveryState !== "handed_to_transport" ||
+				current.custodianRuntimeProcessInstanceId !== claimedHead.custodianRuntimeProcessInstanceId ||
 				current.dispatchIdempotencyKey !== dispatchIdempotencyKey
 			)
 				throw new Error("排队投递已取消或失效，未继续写入终端。");
@@ -1315,6 +1504,16 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				if (preWriteAuth === "deferred" || preWriteAuth === "indeterminate") {
 					blockedDeferredBeforeWrite = true;
 					throw new Error("监控摘要写入前监督会话暂停或订阅状态暂不可读，已暂缓写入终端。");
+				}
+			}
+			if (phase !== "after_transport_write" && resumed) {
+				const target = await checkResumedProgrammaticDeliveryTarget(scope, current, () =>
+					deps.getTaskSessionSummary(workspaceId, taskId),
+				).catch(() => "waiting" as const);
+				if (target !== "ready") {
+					resumedDeliveryBlockedBeforeWrite =
+						target === "waiting" ? "写入前暂时无法核实目标资格，未继续投递。" : target.failureNote;
+					throw new Error(resumedDeliveryBlockedBeforeWrite);
 				}
 			}
 			const latest = deps.getTaskSessionSummary(workspaceId, taskId);
@@ -1367,18 +1566,32 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 										claimedHead,
 										deps.getTaskSessionSummary(workspaceId, taskId),
 									))))));
-			const settlement =
-				unsubscribedBlocked && isQuestionReply(claimedHead)
-					? invalidQuestionSettlement
-					: unsubscribedBlocked
-						? isChairEntry(claimedHead)
-							? invalidChairSettlement
-							: unsubscribedMonitoringSettlement
-						: deferredByAuth
-							? deferredMonitoringSettlement
-							: deferred
-								? offlineMonitoringSettlement
-								: outcome;
+			const settlement: QueuedTaskPromptDeliverySettlement =
+				resumedDeliveryBlockedBeforeWrite &&
+				result?.status === "delivery_failed" &&
+				!result.submissionMayHaveStarted &&
+				(result.reason === "cancelled_before_delivery" || result.reason === "no_active_terminal_session")
+					? {
+							outcome: "terminal_failure",
+							failureNote: resumedDeliveryBlockedBeforeWrite,
+							terminalDeliveryReceiptForInjectionLedger: {
+								...result,
+								reason: "session_ended_before_delivery",
+								failureNote: resumedDeliveryBlockedBeforeWrite,
+								submissionMayHaveStarted: false,
+							},
+						}
+					: unsubscribedBlocked && isQuestionReply(claimedHead)
+						? invalidQuestionSettlement
+						: unsubscribedBlocked
+							? isChairEntry(claimedHead)
+								? invalidChairSettlement
+								: unsubscribedMonitoringSettlement
+							: deferredByAuth
+								? deferredMonitoringSettlement
+								: deferred
+									? offlineMonitoringSettlement
+									: outcome;
 			const settled = await settleHandedOffRun(
 				workspaceId,
 				taskId,
@@ -1412,10 +1625,13 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				handedOffAtTurnKeyByTaskKey.get(taskKey) === turnKey
 			) {
 				handedOffAtTurnKeyByTaskKey.delete(taskKey);
+				broadcastProjectionInBackground(workspaceId);
 				requestDispatchAttempt(workspaceId, taskId);
 			}
 		};
 		handedOffAtTurnKeyByTaskKey.set(taskKey, turnKey);
+		// 记账晚于交付广播：补一次，后面的条目才会说明在等下一轮。
+		broadcastProjectionInBackground(workspaceId);
 		const waiter = createProgrammaticTerminalDeliveryOutcomeWaiter();
 		const dispatchedText = buildMergedQueuedTaskPromptDeliveryText(claimed.claimedEntries);
 		const validateNativeIndependentUserTurnBeforeTerminalWrite = nativePredecessorTurnId
@@ -1464,6 +1680,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					// 旧的程序队列有 link 但未单列账本任务 ID，仍须用原任务查证；人工队列才没有 link。
 					programmaticInjectionLink ? (programmaticInjectionLink.injectionLedgerTaskId ?? taskId) : undefined,
 					validate,
+					programmaticInjectionLink ? undefined : claimedHead.enqueuedAt,
 				);
 			} catch (error) {
 				if (stopped) return;
@@ -1530,6 +1747,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 							terminalDeliveryReceiptForInjectionLedger: {
 								status: settledOutcome.status,
 								reason: settledOutcome.reason,
+								submissionMayHaveStarted: settledOutcome.submissionMayHaveStarted,
 								...(settledOutcome.failureNote ? { failureNote: settledOutcome.failureNote } : {}),
 								...(settledOutcome.codexNativePromptDeliveryEvidence
 									? { codexNativePromptDeliveryEvidence: settledOutcome.codexNativePromptDeliveryEvidence }
@@ -1601,15 +1819,19 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 		const head = listAwaitingDispatchEntries(cached, summary.taskId, now())[0];
 		if (!head) {
-			lastObservedHeadBlockReasonByTaskKey.delete(taskKey);
+			lastObservedHeadWaitByTaskKey.delete(taskKey);
 			return;
 		}
 		const headBlockReason = resolveBlockReasonForEntry(workspaceId, head, summary);
 		// 用户回合内被回收时没有新的交棒，模态待答甚至不会改变阻塞原因。
 		if (isOfflineMonitoringRecipient(head, summary)) requestDispatchAttempt(workspaceId, summary.taskId);
-		const previousHeadBlockReason = lastObservedHeadBlockReasonByTaskKey.get(taskKey);
-		if (previousHeadBlockReason !== headBlockReason) {
-			lastObservedHeadBlockReasonByTaskKey.set(taskKey, headBlockReason);
+		const headWait = `${headBlockReason}:${
+			headBlockReason === "agent_still_generating"
+				? resolveFailureHoldForEntry(workspaceId, head, summary)?.failureType
+				: undefined
+		}`;
+		if (lastObservedHeadWaitByTaskKey.get(taskKey) !== headWait) {
+			lastObservedHeadWaitByTaskKey.set(taskKey, headWait);
 			scheduleProjectionRebroadcast(workspaceId);
 			// 同一用户回合内阻塞解除（例：Claude 中断后模态待答被交还为普通用户回合）没有新的停止边沿，
 			// 这里补一次出队尝试，不必等兜底巡检；「一轮至多交出一次」仍由 runDispatchAttempt 把关。
@@ -1645,6 +1867,9 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 							!isReadOnlyHistoricalQueuedDelivery(entry) &&
 							entry.deliveryState === "queued" &&
 							isQueuedTaskPromptDeliveryProgrammaticInjection(entry) &&
+							(!custody ||
+								!entry.custodianRuntimeProcessInstanceId ||
+								entry.custodianRuntimeProcessInstanceId === custody.thisRuntimeProcessInstanceId) &&
 							sweepNowEpochMs >= entry.expiresAt,
 					),
 				);
@@ -1665,6 +1890,28 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					}`,
 				);
 			}
+		}
+	};
+
+	// 接回时可能已经空闲，不能等下一次交棒或一分钟巡检才发现。启动清扫和 start() 谁先完成都要覆盖。
+	const requestResumedDeliveries = (
+		workspaceId: string,
+		snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
+		previous?: WorkspaceQueuedTaskPromptDeliverySnapshot,
+	) => {
+		for (const taskId of Object.keys(snapshot.entriesByTaskId)) {
+			const head = listAwaitingDispatchEntries(snapshot, taskId, now())[0];
+			if (
+				head?.programmaticInjectionLedgerReceiptLink?.resumedAfterRuntimeRestartAt === undefined ||
+				head.custodianRuntimeProcessInstanceId !== custody?.thisRuntimeProcessInstanceId
+			)
+				continue;
+			const prior = previous && listAwaitingDispatchEntries(previous, taskId, now())[0];
+			if (
+				prior?.queueEntryId !== head.queueEntryId ||
+				prior.custodianRuntimeProcessInstanceId !== head.custodianRuntimeProcessInstanceId
+			)
+				requestDispatchAttempt(workspaceId, taskId);
 		}
 	};
 
@@ -1689,7 +1936,9 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			requestDispatchAttempt(workspaceId, taskId);
 		},
 		notifyQueueRewrittenOutsideDispatcher: async (workspaceId, snapshot) => {
+			const previous = cachedSnapshotByWorkspaceId.get(workspaceId);
 			await commitSnapshotAndBroadcast(workspaceId, snapshot);
+			if (fallbackSweepTimer) requestResumedDeliveries(workspaceId, snapshot, previous);
 		},
 		cancelInFlightQueuedPromptDelivery: async (workspaceId, taskId, queueEntryId) => {
 			const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
@@ -1747,7 +1996,11 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					nativeTurnPollTimerByTaskKey.delete(key);
 				}
 			}
-			for (const map of [previousStopEventIdentityByTaskKey, lastObservedHeadBlockReasonByTaskKey]) {
+			for (const map of [
+				previousStopEventIdentityByTaskKey,
+				lastObservedHeadWaitByTaskKey,
+				usageLimitResetByTaskKey,
+			]) {
 				for (const key of map.keys()) {
 					if (key.startsWith(prefix)) {
 						map.delete(key);
@@ -1763,6 +2016,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				void track(runFallbackSweep());
 			}, fallbackSweepIntervalMs);
 			fallbackSweepTimer.unref?.();
+			for (const [workspaceId, snapshot] of cachedSnapshotByWorkspaceId)
+				requestResumedDeliveries(workspaceId, snapshot);
 		},
 		pauseNewDispatchAttemptsForRuntimeHandover: () => {
 			newDispatchAttemptsArePausedForRuntimeHandover = true;

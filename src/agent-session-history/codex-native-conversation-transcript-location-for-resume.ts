@@ -18,6 +18,15 @@ export async function listKnownCodexTranscriptSegmentPaths(
 	sessionId: string,
 	options: { includeCompressedTranscripts?: boolean } = {},
 ): Promise<string[]> {
+	return listCodexTranscriptFiles(root, sessionId, options.includeCompressedTranscripts === true);
+}
+
+/** 批量核对前只枚举路径，未指定会话时任何枚举错误都必须传播。 */
+export async function listCodexTranscriptFiles(
+	root: string,
+	sessionId: string | null = null,
+	includeCompressedTranscripts = true,
+): Promise<string[]> {
 	const paths: string[] = [];
 	const directories = [root];
 	while (directories.length > 0) {
@@ -29,18 +38,20 @@ export async function listKnownCodexTranscriptSegmentPaths(
 				const path = join(directory, entry.name);
 				// 写入/迁移消费者保留 JSONL 默认；共享只读消费者显式包含压缩格式。
 				const transcriptName =
-					options.includeCompressedTranscripts && entry.name.endsWith(".jsonl.zst")
-						? entry.name.slice(0, -4)
-						: entry.name;
+					includeCompressedTranscripts && entry.name.endsWith(".jsonl.zst") ? entry.name.slice(0, -4) : entry.name;
 				if (entry.isDirectory()) directories.push(path);
 				else if (
 					entry.isFile() &&
-					(transcriptName.endsWith(`${sessionId}.jsonl`) ||
-						(transcriptName.includes(`${sessionId}_`) && transcriptName.endsWith(".jsonl")))
+					(sessionId === null
+						? transcriptName.endsWith(".jsonl")
+						: transcriptName.endsWith(`${sessionId}.jsonl`) ||
+							(transcriptName.includes(`${sessionId}_`) && transcriptName.endsWith(".jsonl")))
 				)
 					paths.push(path);
 			}
-		} catch {
+		} catch (error) {
+			// 批量收录需要知道枚举是否完整，不能将不可读目录当作没有分片。
+			if (sessionId === null) throw error;
 			/* 无法读取的目录不构成任何会话存在的证据。 */
 		}
 	}

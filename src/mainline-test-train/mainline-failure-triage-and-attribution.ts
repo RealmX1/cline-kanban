@@ -7,6 +7,7 @@ import { z } from "zod";
 import { trainHostRepositoryRoot } from "../../scripts/train-controller.mjs";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../../test/runtime-integration-serial-files";
 import {
+	clearTestRunIdentity,
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
 	HOST_TEST_LOW_PRIORITY_ENV_VAR,
 	normalizeTestColorEnvironment,
@@ -20,11 +21,13 @@ import {
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 } from "../validation-cache/shared-validation-receipt-store";
 import { createCleanGitEnv, runGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
+import { parseKanbanOriginTrailersFromCommitMessage } from "../workspace/kanban-origin-trailers";
 import {
 	type MainlineTrainRunRecord,
 	type MainlineTrainStageName,
 	resolveMainlineTestTrainRepoStateDirectory,
 } from "./mainline-test-train-watermark-store";
+import { runPackagedIntegration } from "./packaged-integration";
 import {
 	attributeCommitByDeployImpactEvidence,
 	collectDeployImpactEvidenceIntroducedByCommit,
@@ -183,23 +186,7 @@ function checkCommitAncestry(
 	return "unreadable";
 }
 
-export function parseKanbanOriginTrailersFromCommitMessage(commitMessage: string): CrossMachineKanbanOriginTrailer {
-	let originInstanceId: string | null = null;
-	let originWorkspaceId: string | null = null;
-	let originTaskId: string | null = null;
-	for (const rawLine of commitMessage.split(/\r?\n/u)) {
-		const match = /^Kanban-Origin-(Instance-Id|Workspace-Id|Task-Id)\s*:\s*(.+)$/iu.exec(rawLine.trim());
-		if (!match) continue;
-		const key = match[1]?.toLowerCase();
-		const value = match[2]?.trim() || null;
-		if (!value) continue;
-		if (key === "instance-id") originInstanceId = value;
-		else if (key === "workspace-id") originWorkspaceId = value;
-		else if (key === "task-id") originTaskId = value;
-	}
-	return { originInstanceId, originWorkspaceId, originTaskId };
-}
-
+export { parseKanbanOriginTrailersFromCommitMessage };
 export function computeCommitStablePatchId(
 	repositoryPath: string,
 	commitSha: string,
@@ -313,6 +300,7 @@ async function runProcessCollectingOutput(
 	args: readonly string[],
 	cwd: string,
 	envOverrides?: NodeJS.ProcessEnv,
+	isolatedEnvironment = false,
 ): Promise<{ passed: boolean; errorExcerpt: string | null; infraOrSignalFailure: boolean }> {
 	return await new Promise((resolvePromise) => {
 		let stdout = "";
@@ -323,7 +311,9 @@ async function runProcessCollectingOutput(
 			settled = true;
 			resolvePromise(outcome);
 		};
-		const env = { ...process.env, ...envOverrides };
+		const env = isolatedEnvironment ? {} : { ...process.env };
+		clearTestRunIdentity(env);
+		Object.assign(env, envOverrides);
 		normalizeTestColorEnvironment(env);
 		const child = spawn(command, args, {
 			cwd,
@@ -367,14 +357,17 @@ const TRAIN_CHILD_ENV: NodeJS.ProcessEnv = {
 	[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
 };
 
-async function defaultIsolatedTestRunner(input: { worktreePath: string; testFile: string }): Promise<ProbeOutcome> {
+async function defaultIsolatedTestRunner(
+	input: { worktreePath: string; testFile: string },
+	env = TRAIN_CHILD_ENV,
+): Promise<ProbeOutcome> {
 	const normalized = input.testFile.replaceAll("\\", "/");
 	if (normalized.startsWith("web-ui/")) {
 		return runProcessCollectingOutput(
 			"npm",
 			["run", "web:test", "--", normalized.slice("web-ui/".length)],
 			input.worktreePath,
-			TRAIN_CHILD_ENV,
+			env,
 		);
 	}
 	const project = /\.integration\.test\.ts$/u.test(normalized)
@@ -386,15 +379,61 @@ async function defaultIsolatedTestRunner(input: { worktreePath: string; testFile
 		"npm",
 		["run", "test:guarded", "--", "--project", project, normalized],
 		input.worktreePath,
-		TRAIN_CHILD_ENV,
+		env,
 	);
 }
 
-async function defaultStageBisectProbeRunner(input: {
-	worktreePath: string;
-	stage: MainlineTrainStageName;
-}): Promise<ProbeOutcome> {
+/** 打包文件裸跑可能全跳过。两次复验、前序基线及二分都随当前检出的提交重新构建。 */
+export function isolatedRunnerForTrain(record: MainlineTrainRunRecord, env = TRAIN_CHILD_ENV): IsolatedTestFileRunner {
+	const packaged = new Set(
+		record.stages.find((stage) => stage.stage === "packaged-browser-acceptance")?.failingTestFiles,
+	);
+	return async (input) => {
+		if (!packaged.has(input.testFile)) return defaultIsolatedTestRunner(input, env);
+		const root = await mkdtemp(join(tmpdir(), "kanban-packaged-probe-"));
+		try {
+			const build = await runProcessCollectingOutput("npm", ["run", "build"], input.worktreePath, {
+				...TRAIN_CHILD_ENV,
+				KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY: join(root, "web-ui-dist"),
+				KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: join(root, "dist"),
+			});
+			if (!build.passed) return { ...build, infraOrSignalFailure: true };
+			const stats = await runPackagedIntegration({
+				root,
+				worktreePath: input.worktreePath,
+				testFile: input.testFile,
+				env,
+				execute: async ({ argv, env }) => {
+					const result = await runProcessCollectingOutput(argv[0], argv.slice(1), input.worktreePath, env, true);
+					return {
+						exitCode: result.passed ? 0 : result.infraOrSignalFailure ? 2 : 1,
+						stderr: result.errorExcerpt ?? "",
+					};
+				},
+			});
+			const problem = stats.problems[0] ?? stats.missing[0];
+			return {
+				passed: !problem && !stats.failingTestFiles.length,
+				infraOrSignalFailure: Boolean(problem),
+				errorExcerpt: problem ?? stats.failures[0]?.message ?? stats.failingTestFiles[0] ?? null,
+			};
+		} catch (error) {
+			return { passed: false, infraOrSignalFailure: true, errorExcerpt: String(error).slice(0, 800) };
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	};
+}
+
+async function defaultStageBisectProbeRunner(
+	input: {
+		worktreePath: string;
+		stage: MainlineTrainStageName;
+	},
+	env = TRAIN_CHILD_ENV,
+): Promise<ProbeOutcome> {
 	if (input.stage === "packaged-browser-acceptance") {
+		// 构建与浏览器验收不经测试闸门，不能把观测标识注入打包产物或收据环境。
 		const tempRoot = await mkdtemp(join(tmpdir(), "kanban-train-bisect-pba-"));
 		const webUiDistDir = join(tempRoot, "web-ui-dist");
 		const distDir = join(tempRoot, "dist");
@@ -450,7 +489,7 @@ async function defaultStageBisectProbeRunner(input: {
 	}
 	const scriptName =
 		input.stage === "web:test" ? "web:test:full" : input.stage === "root-tests" ? "test:full" : input.stage;
-	return runProcessCollectingOutput("npm", ["run", scriptName], input.worktreePath, TRAIN_CHILD_ENV);
+	return runProcessCollectingOutput("npm", ["run", scriptName], input.worktreePath, env);
 }
 
 export async function triageFailingTestFilesTwoOfTwo(options: {
@@ -823,6 +862,8 @@ export async function readPersistedProvenanceSnapshotFromPath(
 }
 
 export async function triageAndAttributeMainlineFailure(options: {
+	/** 仅随车自动归因传入，手动分析历史失败不占用原车身份。 */
+	observedTrainId?: string;
 	repositoryPath: string;
 	isolatedWorktreePath: string;
 	runRecord: MainlineTrainRunRecord;
@@ -844,12 +885,16 @@ export async function triageAndAttributeMainlineFailure(options: {
 	resetIsolatedWorktreeToCommit(options.isolatedWorktreePath, options.runRecord.targetCommitSha, options.env);
 
 	const failedStageOutcome = options.runRecord.stages.find((stage) => stage.status === "failed") ?? null;
+	const probeEnv = options.observedTrainId
+		? { ...TRAIN_CHILD_ENV, KANBAN_OBSERVED_TRAIN_ID: options.observedTrainId, KANBAN_TEST_STAGE: "triage" }
+		: TRAIN_CHILD_ENV;
+	const isolatedRunner = options.isolatedRunner ?? isolatedRunnerForTrain(options.runRecord, probeEnv);
 	const isolationTriages =
 		options.runRecord.failingTestFiles.length > 0
 			? await triageFailingTestFilesTwoOfTwo({
 					worktreePath: options.isolatedWorktreePath,
 					failingTestFiles: options.runRecord.failingTestFiles,
-					isolatedRunner: options.isolatedRunner,
+					isolatedRunner,
 				})
 			: [];
 
@@ -881,7 +926,6 @@ export async function triageAndAttributeMainlineFailure(options: {
 		unreproducedOrInfraReason = "隔离复跑遇到信号终止或基础设施故障，保留归因未知并暂停自动处置";
 	} else if (!allIsolatedNonDeterministic) {
 		if (deterministicTests.length > 0) {
-			const isolatedRunner = options.isolatedRunner ?? defaultIsolatedTestRunner;
 			const baselineSha = options.runRecord.previousWatermarkCommitSha;
 
 			// 与静态阶段失败对称：缺少独立且位于目标提交祖先链上的前序绿基线时，无法证明失败由本次提交引入，直接保留未知。
@@ -962,7 +1006,7 @@ export async function triageAndAttributeMainlineFailure(options: {
 						isolatedWorktreePath: options.isolatedWorktreePath,
 						batchedCommitShas: options.runRecord.batchedCommitShas,
 						failingTestFile: attributionTestFile,
-						isolatedRunner: options.isolatedRunner,
+						isolatedRunner,
 						env: options.env,
 					});
 					bisectSteps = bisectResult.steps;
@@ -977,7 +1021,8 @@ export async function triageAndAttributeMainlineFailure(options: {
 				}
 			}
 		} else if (failedStageOutcome) {
-			const stageProbeRunner = options.stageBisectRunner ?? defaultStageBisectProbeRunner;
+			const stageProbeRunner: StageBisectProbeRunner =
+				options.stageBisectRunner ?? ((input) => defaultStageBisectProbeRunner(input, probeEnv));
 			const targetRepro = await stageProbeRunner({
 				worktreePath: options.isolatedWorktreePath,
 				stage: failedStageOutcome.stage,

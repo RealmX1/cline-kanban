@@ -33,7 +33,7 @@ export function describeSameRepositoryMemberProjectAccess(project: RuntimeProjec
 	return { isReadable, isReadOnly, isAccessRevoked };
 }
 
-function projectEntriesFromBoard(
+export function projectEntriesFromBoard(
 	board: BoardData,
 	sessions: Readonly<Record<string, RuntimeTaskSessionSummary>>,
 	projectSummary: RuntimeProjectSummary | undefined,

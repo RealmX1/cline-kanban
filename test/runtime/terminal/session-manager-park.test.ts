@@ -340,6 +340,27 @@ describe("TerminalSessionManager idle-live 自愈（scanForStalls → transition
 		expect(tuiFreezeWarnings.filter((m) => m.includes("stall-auto-review"))).toHaveLength(1);
 	});
 
+	it("上次活动在很久以前，但这一轮刚开始 → 从本轮开始起算，不翻转；本轮也静默超阈值后才翻转", async () => {
+		const manager = new TerminalSessionManager();
+		const entry = makeEntry({
+			state: "running",
+			lastOutputAt: Date.now(),
+			lastSubstantiveOutputAt: 1,
+			startedAt: 1,
+			agentResponseGenerationTurnStarted: { turnSequence: 0, startedAt: Date.now() - 60_000 },
+		});
+		entry.terminalStateMirror = fakeMirror(CLAUDE_READY_PROMPT);
+		injectEntry(manager, entry);
+
+		await scanForStalls(manager);
+		expect(resolveSessionFacets(entry.summary).turnOwner).toBe("agent");
+
+		if (entry.summary.agentResponseGenerationTurnStarted)
+			entry.summary.agentResponseGenerationTurnStarted.startedAt = Date.now() - 6 * 60_000;
+		await scanForStalls(manager);
+		expect(entry.summary.reviewReason).toBe("idle_stall");
+	});
+
 	it("lastSubstantiveOutputAt 仍新鲜（未超阈值）→ 不翻转", async () => {
 		const manager = new TerminalSessionManager();
 		const entry = makeEntry({

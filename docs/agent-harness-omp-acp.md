@@ -1,32 +1,32 @@
 # oh-my-pi（omp）与 ACP 接入层指南
 
-oh-my-pi（`omp`）是仓库里第一个「非 PTY、非 Cline SDK」的 agent：它经 **ACP（Agent Client Protocol，JSON-RPC over stdio）** 与 Kanban 通话。本文记录 ACP 层的骨架对位、接入 omp 时实测踩出的坑（读协议文档发现不了），以及协议冒烟脚本的用法。
+oh-my-pi（`omp`）新任务默认通过 **ACP（Agent Client Protocol，JSON-RPC over stdio）** 与 Kanban 通信。可在设置中改回终端，已保存的终端偏好继续生效。本文介绍 ACP 接入、协议兼容问题与冒烟脚本。
 
 > 补充形态事实：omp 另有一条 PTY TUI 通道（`src/terminal/agent-session-adapters.ts` 的 `ompAdapter`，模板是 cursorAdapter——omp 根命令吃**位置 prompt** 并自动提交，不需要 `deferredStartupPromptText`）。两条通道共用 omp 的同一份磁盘会话存储（omp 的 SessionManager 按 cwd 建库），可随时互相切换；走哪条由 `src/core/agent-session-transport-selection.ts` 决定。本文只覆盖 ACP 通道。
 
-## 1. 三种会话传输形态与能力谓词
+## 1. 两种会话传输方式与能力判定
 
-三种 session transport 由 `src/core/agent-catalog.ts` 的 `sessionTransport` 字段**单点声明**（:23；`pty_terminal` / `in_process_cline_sdk` / `acp_stdio_subprocess`）。历史教训：omp 之前，「是不是 Cline」的分叉散在 `runtime-api.ts` 的 `useClinePath`、`card-detail-view.tsx` 的面板分流、`persistent-terminal-manager.ts` 的续跑守卫等多处硬编码 `agentId === "cline"`，新增非 PTY agent 极易漏改其中一处。**一律改用能力谓词**：`isRuntimeAgentSessionRenderedAsConversationPanel` / `isRuntimeAgentSessionDrivenByAcpProtocol`，不要再新增按 agentId 的分叉。
+`src/core/agent-catalog.ts` 声明默认通道，当前可执行的通道有 `pty_terminal` 和 `acp_stdio_subprocess`。[Cline 已退役](cline-agent-retirement.md)，历史身份和存储字段只读保留，所有执行入口必须拒绝。
+
+按通道选择面板、投递或停止方式时，已有会话用 `isRuntimeAgentSessionSummaryRenderedAsConversationPanel` 和 `isRuntimeAgentSessionSummaryDrivenByAcpProtocol` 读取 summary 中的实际通道。仅查询目录默认能力时才用 `isRuntimeAgentSessionRenderedAsConversationPanel` 和 `isRuntimeAgentSessionDrivenByAcpProtocol`，不要按 agentId 分支。
 
 ## 2. ACP 层骨架（`src/acp-client-session/`）
 
-与 `src/cline-sdk/` 的三层骨架 1:1 对位：
+| 文件 | 职责 |
+| --- | --- |
+| `acp-protocol-boundary.ts` | **唯一允许 import `@agentclientprotocol/sdk` 的模块**；类型 re-export、`buildKanbanAcpClientCapabilities`、NDJSON stream 接线、`connectKanbanAcpClient` |
+| `acp-client-connection-runtime.ts` | 每任务一个子进程 + 握手 + `taskId ↔ sessionId` 双向 Map |
+| `acp-session-update-adapter.ts` | SessionUpdate → facet/消息的**单一入口** |
+| `acp-session-state.ts` | **唯一 summary 写漏斗**（`updateAcpSummary`） |
+| `acp-task-session-registry.ts` + `acp-task-session-service.ts` | 账本与门面 |
+| `acp-pending-user-decision-broker.ts` | 「等人拍板」通道（permission / elicitation 的挂起-决议） |
+| `acp-agent-launch-catalog.ts` / `acp-session-update-rendering.ts` | agent 启动目录 / 更新渲染 |
 
-| 文件 | 职责 | cline-sdk 对位 |
-| --- | --- | --- |
-| `acp-protocol-boundary.ts` | **唯一允许 import `@agentclientprotocol/sdk` 的模块**；类型 re-export、`buildKanbanAcpClientCapabilities`、NDJSON stream 接线、`connectKanbanAcpClient` | `sdk-runtime-boundary.ts` |
-| `acp-client-connection-runtime.ts` | 每任务一个子进程 + 握手 + `taskId ↔ sessionId` 双向 Map | SDK host 连接层 |
-| `acp-session-update-adapter.ts` | SessionUpdate → facet/消息的**单一入口** | `cline-event-adapter.ts` |
-| `acp-session-state.ts` | **唯一 summary 写漏斗**（`updateAcpSummary`） | `cline-session-state.ts` |
-| `acp-task-session-registry.ts` + `acp-task-session-service.ts` | 账本与门面 | task-session registry/service |
-| `acp-pending-user-decision-broker.ts` | 「等人拍板」通道（permission / elicitation 的挂起-决议） | （Cline 侧无对应物） |
-| `acp-agent-launch-catalog.ts` / `acp-session-update-rendering.ts` | agent 启动目录 / 更新渲染 | — |
+协议 SDK 的版本升级、方法重命名、废弃 API 迁移都应只波及 `acp-protocol-boundary.ts`（`acp-protocol-boundary.ts:1-3`）。
 
-边界约束同 cline-sdk：协议 SDK 的版本升级、方法重命名、废弃 API 迁移都应只波及 `acp-protocol-boundary.ts`（`acp-protocol-boundary.ts:1-3`）。
+**facet 铁律逐字适用**（详见 `docs/session-facet-model.md`）：绝不裸写单个 `userTurnKind`、entry 构造必过 `applySessionFacets`、只推存活度的事件必须显式带当前实质戳。ACP 子进程的真实 pid 由 `deriveAcpFacetPatch` 传入，供 `session-activity.ts` 区分进程存活与退出。
 
-**facet 铁律逐字适用**（详见 `docs/session-facet-model.md`）：绝不裸写单个 `userTurnKind`、entry 构造必过 `applySessionFacets`、只推存活度的事件必须显式带当前实质戳。**唯一差别是 pid**：ACP agent 是真子进程，`deriveAcpFacetPatch` 如实传 pid（`acp-session-state.ts:39-49`；不像 Cline 写死 null），于是 `session-activity.ts` 既有的 `pid !== null ? live : exited` 判定自动正确——进程崩了，卡片如实显示 exited。
-
-**推流复用**：Cline 与 ACP 共用 hub 里泛化出的 `trackConversationTaskSessionService`（同一段 summary 批量广播 + 等人回合边沿通知 + 聊天消息转发），按 `${workspaceId}::${sourceKind}` 复合键登记订阅，二者不会互相顶掉。
+`src/server/runtime-state-hub.ts` 通过 `trackConversationTaskSessionService` 订阅 ACP 服务，按工作区与来源登记，负责批量广播摘要、待答通知和聊天消息转发。
 
 ## 3. 接 omp 实测踩出的坑
 

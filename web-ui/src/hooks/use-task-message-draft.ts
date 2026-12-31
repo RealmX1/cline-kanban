@@ -16,7 +16,7 @@ export interface TaskMessageDraftTarget extends TaskMessageDraftKey {
 }
 
 export interface TaskMessageDraftController extends TaskMessageDraftView {
-	setText: (text: string) => void;
+	setText: (text: string, original?: string, typed?: boolean) => void;
 	send: (strategy: TaskMessageDraftOutgoingMessage["strategy"]) => boolean;
 	cancelDelivery: (deliveryRequestId: string) => Promise<TaskMessageCancelOutcome>;
 	confirmDelivered: (deliveryRequestId: string) => void;
@@ -50,8 +50,8 @@ export function useTaskMessageDraft(target: TaskMessageDraftTarget | null): Task
 	return useMemo(
 		() => ({
 			...view,
-			setText: (text) => {
-				if (key) taskMessageDraftSession.setText(key, taskTitle, text);
+			setText: (text, original, typed) => {
+				if (key) taskMessageDraftSession.setText(key, taskTitle, text, original, typed);
 			},
 			send: (strategy) => key !== null && taskMessageDraftDelivery.send(key, strategy),
 			cancelDelivery: async (deliveryRequestId) =>

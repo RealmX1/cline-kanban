@@ -220,7 +220,7 @@ process.stdout.write(JSON.stringify(publication));
 			const child = spawnedStagingProcesses.register(
 				spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", childSource], {
 					cwd: fileURLToPath(new URL("../../../", import.meta.url)),
-					env: { PATH: process.env.PATH, HOME: testRootDirectoryPath },
+					env: { PATH: process.env.PATH, HOME: testRootDirectoryPath, NODE_OPTIONS: process.env.NODE_OPTIONS },
 					stdio: ["ignore", "pipe", "pipe"],
 				}),
 			);

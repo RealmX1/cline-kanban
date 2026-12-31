@@ -589,6 +589,7 @@ export async function computePortableFileSetArchiveContentFingerprint(archivePat
 export async function extractPortableFileSetArchive(input: {
 	archivePath: string;
 	targetRootDirectoryPath: string;
+	signal?: AbortSignal;
 	// 只落位这些路径（缺省全部）；调用方据此把不同子树放到不同目录。
 	selectRelativePath?: (relativePath: string) => boolean;
 	mapRelativePath?: (relativePath: string) => string;
@@ -601,6 +602,7 @@ export async function extractPortableFileSetArchive(input: {
 	alreadyPresentRelativePaths: string[];
 	skippedDifferentRelativePaths: string[];
 }> {
+	input.signal?.throwIfAborted();
 	const { dataOffset, entries } = await readPortableFileSetArchiveHeader(input.archivePath);
 	const maxTotalExtractedBytes = input.maximumTotalExtractedBytes ?? DEFAULT_MAXIMUM_PORTABLE_ARCHIVE_EXTRACTED_BYTES;
 	if (!Number.isSafeInteger(maxTotalExtractedBytes) || maxTotalExtractedBytes < 0) {
@@ -622,6 +624,7 @@ export async function extractPortableFileSetArchive(input: {
 	let totalExtractedPlaintextBytes = 0;
 	let offset = dataOffset;
 	for (const file of entries) {
+		input.signal?.throwIfAborted();
 		const start = offset;
 		offset += file.storedByteLength;
 		if (input.selectRelativePath && !input.selectRelativePath(file.relativePath)) continue;
@@ -676,14 +679,17 @@ export async function extractPortableFileSetArchive(input: {
 					end: start + file.storedByteLength - 1,
 				});
 				if (file.encoding === "identity") {
-					await pipeline(readStream, verifyTransform, sink);
+					await pipeline(readStream, verifyTransform, sink, { signal: input.signal });
 				} else {
-					await pipeline(readStream, createDecompressorStream(file.encoding), verifyTransform, sink);
+					await pipeline(readStream, createDecompressorStream(file.encoding), verifyTransform, sink, {
+						signal: input.signal,
+					});
 				}
 			} else if (file.encoding !== "identity" || file.byteLength !== 0) {
 				throw new Error(`文件集条目为空但声明长度或编码不一致：${file.relativePath}`);
 			}
 			await output.sync();
+			input.signal?.throwIfAborted();
 		} catch (error) {
 			await output.close().catch(() => undefined);
 			await rm(pendingPath, { force: true });

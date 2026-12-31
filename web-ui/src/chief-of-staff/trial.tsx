@@ -2,6 +2,7 @@ import { AlertCircle, Check, CircleStop, Pause, Play, RotateCcw } from "lucide-r
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cockpitClient } from "@/components/cockpit/entry";
 import { Button } from "@/components/ui/button";
+import { usePageActive } from "@/hooks/use-page-activity";
 import type { TaskMessageDraftTarget } from "@/hooks/use-task-message-draft";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 
@@ -12,7 +13,9 @@ type Action = Parameters<Api["act"]["mutate"]>[0]["action"];
 type Target = Pick<TaskMessageDraftTarget, "taskId" | "workspaceId" | "taskCreatedAtEpochMs">;
 
 const changed = "chief-trial-changed";
-function useTrial(target?: Target) {
+export function useTrial(target?: Target) {
+	const pageActive = usePageActive();
+	const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
 	const [view, setView] = useState<View | null>(null);
 	const [pending, setPending] = useState<Action | null>(null);
 	const [left, setLeft] = useState<string[]>([]);
@@ -43,6 +46,7 @@ function useTrial(target?: Target) {
 				return read();
 			});
 			if (id !== serial.current) return false;
+			setStatus("ready");
 			failures.current = 0;
 			watching.current = next !== null;
 			if (taskId && next?.mode === "ended") {
@@ -55,11 +59,14 @@ function useTrial(target?: Target) {
 			return next !== null;
 		} catch {
 			// 失联保留当前画面。只恢复读取，不自动重试写请求。
+			if (id !== serial.current) return false;
+			setStatus("error");
 			failures.current++;
 			return watching.current || failures.current <= 3;
 		}
 	}, [taskId, workspaceId, taskCreatedAtEpochMs]);
 	useEffect(() => {
+		if (!pageActive) return;
 		let disposed = false;
 		let timer: number | undefined;
 		const again = () => {
@@ -86,7 +93,7 @@ function useTrial(target?: Target) {
 			window.removeEventListener("online", again);
 			document.removeEventListener("visibilitychange", again);
 		};
-	}, [refresh]);
+	}, [pageActive, refresh]);
 	const act = async (action: Action) => {
 		if (!view) return;
 		setPending(action);
@@ -113,14 +120,19 @@ function useTrial(target?: Target) {
 			window.dispatchEvent(new Event(changed));
 		}
 	};
-	return { view, pending, error, act, refresh, left };
+	return { view, pending, error, act, refresh, left, status };
 }
 
+export const trialManaged = "这张卡由全局 Agent 管理";
+const trialBlocked = `${trialManaged}。要直接给执行卡发消息，请先结束试用。`;
+export function isTrialNotice(text?: string | null) {
+	return !!text && text.includes(trialManaged);
+}
 /** 保留草稿和终端。仅阻止任务页直接派送，用户可在原位拿回这张卡。 */
 export function useTrialMessageGuard(target: TaskMessageDraftTarget, notice?: string) {
 	const { view, pending, error, act, refresh, left } = useTrial(target);
 	useEffect(() => {
-		if (notice?.includes("这张卡现在由助理管")) void refresh();
+		if (isTrialNotice(notice)) void refresh();
 	}, [notice, refresh]);
 	if (!view)
 		return {
@@ -138,7 +150,7 @@ export function useTrialMessageGuard(target: TaskMessageDraftTarget, notice?: st
 				role="status"
 				className="flex flex-wrap items-center gap-2 rounded-md border border-status-orange/30 bg-surface-2 px-3 py-2 text-xs text-text-primary"
 			>
-				<span className="min-w-0 flex-1">这张卡现在由助理管，要直接跟它说话，先结束试用。</span>
+				<span className="min-w-0 flex-1">{trialBlocked}</span>
 				<Button size="sm" variant="default" disabled={pending === "end"} onClick={() => void act("end")}>
 					结束试用
 				</Button>
@@ -153,8 +165,12 @@ export function TrialTaskNotice({ target }: { target: TaskMessageDraftTarget }) 
 }
 
 export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
-	const { view, pending, error, act } = useTrial();
-	if (!view) return expanded ? <p className="px-4 py-2 text-sm text-text-secondary">暂未接入助理试用</p> : null;
+	return <TrialControls trial={useTrial()} expanded={expanded} />;
+}
+
+export function TrialControls({ trial, expanded }: { trial: ReturnType<typeof useTrial>; expanded?: boolean }) {
+	const { view, pending, error, act } = trial;
+	if (!view) return expanded ? <p className="px-4 py-2 text-sm text-text-secondary">暂未接入全局 Agent 试用</p> : null;
 	const { mode } = view;
 	const paused = mode === "paused";
 	const active = mode === "active";
@@ -174,7 +190,7 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 		return null;
 	return (
 		<section
-			aria-label="助理试用"
+			aria-label="全局 Agent 试用"
 			data-testid="chief-trial"
 			className="max-h-[45dvh] shrink-0 overflow-y-auto border-b border-border bg-surface-1 px-3 py-2 text-sm text-text-primary"
 		>
@@ -189,7 +205,7 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 						{paused
 							? "试用已暂停，需要你重新确认"
 							: active
-								? "助理正在跟进"
+								? "全局 Agent 正在跟进"
 								: mode === "ending"
 									? "正在归还这张卡"
 									: mode === "ended"
@@ -197,8 +213,10 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 										: mode === "readOnly"
 											? "仅查看，不会发消息或派活"
 											: mode === "chat"
-												? "可以聊天，尚未允许派活"
-												: "助理试用尚未启动"}
+												? view.questionsOnly
+													? "现在只能问答，还不能派活"
+													: "可以聊天，尚未允许派活"
+												: "全局 Agent 试用尚未启动"}
 					</div>
 					{managed || view.basis ? (
 						<div className="break-words text-xs text-text-secondary">
@@ -231,13 +249,13 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 				{(mode === "off" || mode === "readOnly" || mode === "ended") && !view.retryFreeze && (
 					<Button size="sm" disabled={operating} onClick={() => void act("start")}>
 						<Play className="size-3.5" />
-						启动助理
+						启动全局 Agent
 					</Button>
 				)}
 				{!stopped && mode !== "ending" && (
 					<Button size="sm" variant="ghost" disabled={pending === "stop"} onClick={() => void act("stop")}>
 						<CircleStop className="size-3.5" />
-						停止助理
+						停止全局 Agent
 					</Button>
 				)}
 			</div>
@@ -275,7 +293,7 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 				</div>
 			)}
 			{view.deliveries.length > 0 && (
-				<details className="mt-1 text-xs text-status-orange" open>
+				<details className="mt-1 text-xs text-status-orange" open={expanded}>
 					<summary>未送出或待核对的消息（{view.deliveries.length}）</summary>
 					<ul>
 						{view.deliveries.map((message, i) => (

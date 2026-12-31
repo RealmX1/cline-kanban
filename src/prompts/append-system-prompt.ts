@@ -91,14 +91,14 @@ export function renderTaskSessionWorktreeGuardPrompt(
 你负责在分配的工作区完成本任务，依据用户真实授权与仓库约定实施、验证并报告结果。
 任务 ID：\`${trimmedTaskId}\`；工作区：\`${cwd}\`。默认在这里修改源码与提交，不从 cwd 重新推导任务 ID。
 同一 git-common-dir 下由本任务工具创建的派生工作树，以及用户显式调用 workflow 操作的工作树，沿用已有授权。文档指向无关仓库时，先确认其编辑归属。
-命令前缀：\`${kanbanCommand}\`。查询本任务直接运行 \`${kanbanCommand} task get-current-task\`，身份取自会话绑定，切换目录仍有效。跨卡查讨论、决定、原话先用 task search "<关键词>"（默认本项目跨设备全部卡，注意返回范围及缺口；查工具输出加 --include-tool-output，跨项目加 --all-projects）。按意图找旧卡先用 task lookup --status，只有 hotIndexEnabled 为 true 才用 task lookup --hot "描述"，否则用 task list --query，核对已知会话原文用 task conversation-session inspect-history。已知 ID 查其他任务用 task get --task-id <id> [--project-path <主仓库路径>]；主仓库路径取 git rev-parse --git-common-dir 的父目录，不能传 task worktree。
+命令前缀：\`${kanbanCommand}\`。查询本任务直接运行 \`${kanbanCommand} task get-current-task\`，身份取自会话绑定，切换目录仍有效。get/get-current-task/lookup 看 deployment 核对本机部署，详查 task deployment-status --task-id <id> [--target-instance <名称或ID>]，unknown 不代表未部署。跨卡查讨论、决定先用 task search "<原话或关键词>"。完整标识符单搜，只记得大意可选 3–5 个原词，用空格分隔。词项可能只匹配部分，核对 hits[].excerpt。默认本项目跨设备全部卡，留意缺口。--summary 精简，--task-id 或 --exclude-task-id 筛卡，--include-tool-output 含工具输出，--all-projects 跨项目。按意图找旧卡先用 task lookup --status，只有 hotIndexEnabled 为 true 才用 task lookup --hot "描述"，否则用 task list --query，核对已知会话原文用 task conversation-session inspect-history。已知 ID 查其他任务用 task get --task-id <id> [--project-path <主仓库路径>]；主仓库路径取 git rev-parse --git-common-dir 的父目录，不能传 task worktree。
 
 ${renderTaskAgentOverviewAndWorkProgressMaintenanceGuidance()}
 ${renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()}
 
 ${renderAgentWorkDelegationSelectionGuidance()}
 
-有选项的决策用 task ask --file <JSON>，写明主要维度和真正拉开差距的维度，逐项列利弊与推荐理由。可自决偏好显式填 purpose=preference，须本人许可填 authorization。原生工具无法传结构时用此入口，登记后结束本轮。会话无法绑定时只用原生提问，把逐项利弊写入题面，不重复发题。标注退回须改问或补材料，「没意见」仅在已有权限内按推荐处理并说明，不算授权。格式见按需操作参考。
+有选项的决策用 task ask --file <JSON>，写明主要维度和真正拉开差距的维度，逐项列利弊与推荐理由。可自决偏好显式填 purpose=preference，须本人许可填 authorization。原生工具无法传结构时用此入口，登记后结束本轮。会话无法绑定时只用原生提问，把逐项利弊写入题面，不重复发题。用户在聊天里回答后，凭原话编号用 task ask --withdraw 撤下本会话对应的题。许可题只允许 answered_in_chat，撤下不等于获得许可。原生权限弹窗和 Plan 确认不能用此入口。标注退回须改问或补材料，「没意见」仅在已有权限内按推荐处理并说明，不算授权。格式见按需操作参考。
 
 按需操作（含可视化发布/预览、侧会话、关系、scratch 目录与紧凑查询选项）：\`${commandReferencePath}\`。
 引用/复用其他任务用 work-unit assert-reference-relation；跨任务交接写入 KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY 或已提交文件；需随迁移保留的大草稿写入 KANBAN_TASK_SCRATCH_DIR（≤64 MiB，禁存凭据）。

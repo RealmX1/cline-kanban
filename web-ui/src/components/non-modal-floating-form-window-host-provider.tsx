@@ -2,6 +2,7 @@ import { createContext, type ReactNode, useCallback, useContext, useMemo, useRef
 
 export interface NonModalFloatingFormOwnershipSnapshot {
 	workspaceId?: string | null;
+	taskCreationSession?: { id: string; workspaceId?: string | null; isSubmitting: () => boolean };
 	taskId?: string | null;
 	taskIncarnationCreatedAtEpochMs?: number;
 	/** 同一世任务迁移过的项目。只用于收起/复用匹配，不写入窗口身份。 */
@@ -61,6 +62,7 @@ interface HostedNonModalFloatingFormWindow extends NonModalFloatingFormOpenReque
 export interface NonModalFloatingFormWindowHost {
 	openWindow: (request: NonModalFloatingFormOpenRequest) => symbol;
 	hasOpenWindows: boolean;
+	getTaskCreationSessions?: () => NonNullable<NonModalFloatingFormOwnershipSnapshot["taskCreationSession"]>[];
 	hasOpenWindow: (formKind: string, instanceIdentity: string) => boolean;
 	closeWindow: (instanceId: symbol) => void;
 	collapseTaskEditorWindowsExcept: (identity?: NonModalFloatingFormOwnershipSnapshot) => void;
@@ -151,9 +153,12 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 			focusedFloatingForm?.getAttribute("data-floating-form-instance-id") === String(instanceId);
 		windowsRef.current = windowsRef.current.filter((entry) => entry.instanceId !== instanceId);
 		setWindows(windowsRef.current);
-		setActiveInstanceId((active) =>
-			active === instanceId ? (windowsRef.current.at(-1)?.instanceId ?? null) : active,
-		);
+		setActiveInstanceId((active) => {
+			if (active !== instanceId) return active;
+			const remaining = windowsRef.current.at(-1);
+			// 关闭前窗不表示用户切回了待确认项目归属的创建窗。
+			return remaining?.ownership.taskCreationSession ? null : (remaining?.instanceId ?? null);
+		});
 		const focusReturnTarget = closing.focusReturnElementCapturedAtOpeningRequest?.isConnected
 			? closing.focusReturnElementCapturedAtOpeningRequest
 			: closing.focusReturnFallbackAncestorCapturedAtOpeningRequest;
@@ -206,12 +211,17 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 			windowsRef.current.some((entry) => entry.formKind === formKind && entry.instanceIdentity === instanceIdentity),
 		[],
 	);
+	const getTaskCreationSessions = useCallback(
+		() => windowsRef.current.flatMap(({ ownership }) => ownership.taskCreationSession ?? []),
+		[],
+	);
 	const hasOpenWindows = windows.length > 0;
 	const host = useMemo(
 		() => ({
 			openWindow,
 			closeWindow,
 			hasOpenWindows,
+			getTaskCreationSessions,
 			hasOpenWindow,
 			collapseTaskEditorWindowsExcept,
 			revealTaskEditorPreservingEarlierWorkspace,
@@ -221,6 +231,7 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 			openWindow,
 			closeWindow,
 			hasOpenWindows,
+			getTaskCreationSessions,
 			hasOpenWindow,
 			collapseTaskEditorWindowsExcept,
 			revealTaskEditorPreservingEarlierWorkspace,

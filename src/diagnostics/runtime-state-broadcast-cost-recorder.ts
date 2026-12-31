@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { performance } from "node:perf_hooks";
 import { appendDiagnosticEventToRotatingJsonlJournal } from "./rotating-jsonl-diagnostic-event-journal";
 
@@ -7,6 +8,14 @@ const BROADCAST_OPERATION_KINDS = ["projects_updated", "workspace_state_updated"
 const BROADCAST_COST_STAGES = [
 	"projects_payload_build",
 	"workspace_payload_build",
+	"workspace_context",
+	"snapshot_read",
+	"snapshot_retry",
+	"board_file_read_and_parse",
+	"sessions_file_read_and_parse",
+	"session_recovery",
+	"browser_projection",
+	"notification_feed_build",
 	"payload_json_stringify",
 	"projects_fingerprint_compare",
 	"websocket_send_loop",
@@ -66,6 +75,16 @@ interface BroadcastOperationWindow extends BroadcastOperationCost {
 	slowestCompletedOperationSample: BroadcastOperationSample | null;
 }
 
+const contextWait = channel("cline-kanban.workspace-context-git-probe-concurrency-wait");
+const metadataWait = channel("cline-kanban.workspace-metadata-git-probe-concurrency-wait");
+
+function createGitQueueWaitCosts() {
+	return {
+		context: { count: 0, totalDurationMs: 0, maximumDurationMs: 0 },
+		metadata: { count: 0, totalDurationMs: 0, maximumDurationMs: 0 },
+	};
+}
+
 export interface RuntimeStateBroadcastCostWindowSample {
 	schemaVersion: "runtime-state-broadcast-cost-window/v2";
 	runtimeStateHubInstanceId: string;
@@ -73,6 +92,7 @@ export interface RuntimeStateBroadcastCostWindowSample {
 	windowEndedAtIso: string;
 	observedWindowDurationMs: number;
 	flushReason: "interval" | "hub_closed";
+	processGitQueueWait: ReturnType<typeof createGitQueueWaitCosts>;
 	operations: Record<BroadcastOperationKind, BroadcastOperationWindow>;
 }
 
@@ -136,7 +156,7 @@ function createWindowOperations(): RuntimeStateBroadcastCostWindowSample["operat
 	};
 }
 
-// 只累计固定的三类操作、六个阶段，每类最多两个数值样本；不持有业务 payload 或按工作区增长的 Map。
+// 只累计固定的操作和阶段，每类最多两个数值样本；不持有业务 payload 或按工作区增长的 Map。
 // 阶段成本归入操作完成的窗口；跨窗未完成项由 started / completed / inFlight 三项显式表示。
 export function createRuntimeStateBroadcastCostRecorder(
 	dependencies: {
@@ -155,6 +175,19 @@ export function createRuntimeStateBroadcastCostRecorder(
 	let windowStartedAtIso = new Date(epochNowMs()).toISOString();
 	let windowStartedAtMonotonicMs = monotonicNowMs();
 	let operations = createWindowOperations();
+	// 同一进程中的所有工作区共享探测预算。只按前后台分别累计，避免按路径或任务增长。
+	let processGitQueueWait = createGitQueueWaitCosts();
+	const onGitQueueWait = (message: unknown, name: string | symbol) => {
+		if (!message || typeof message !== "object" || !("waitDurationMs" in message)) return;
+		const { waitDurationMs } = message;
+		if (typeof waitDurationMs !== "number" || !Number.isFinite(waitDurationMs) || waitDurationMs < 0) return;
+		const cost = name === contextWait.name ? processGitQueueWait.context : processGitQueueWait.metadata;
+		cost.count += 1;
+		cost.totalDurationMs += waitDurationMs;
+		cost.maximumDurationMs = Math.max(cost.maximumDurationMs, waitDurationMs);
+	};
+	contextWait.subscribe(onGitQueueWait);
+	metadataWait.subscribe(onGitQueueWait);
 	let operationSequenceNumber = 0;
 	let closed = false;
 	const inFlightOperationCounts: Record<BroadcastOperationKind, number> = {
@@ -177,9 +210,11 @@ export function createRuntimeStateBroadcastCostRecorder(
 			windowEndedAtIso,
 			observedWindowDurationMs: Math.max(0, endedAtMonotonicMs - windowStartedAtMonotonicMs),
 			flushReason,
+			processGitQueueWait,
 			operations,
 		};
 		operations = createWindowOperations();
+		processGitQueueWait = createGitQueueWaitCosts();
 		windowStartedAtIso = windowEndedAtIso;
 		windowStartedAtMonotonicMs = endedAtMonotonicMs;
 		try {
@@ -332,6 +367,8 @@ export function createRuntimeStateBroadcastCostRecorder(
 		flushWindow: () => flushWindow("interval"),
 		close: () => {
 			clearInterval(timer);
+			contextWait.unsubscribe(onGitQueueWait);
+			metadataWait.unsubscribe(onGitQueueWait);
 			flushWindow("hub_closed");
 			closed = true;
 		},

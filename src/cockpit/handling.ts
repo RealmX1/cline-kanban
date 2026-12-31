@@ -38,7 +38,15 @@ import {
 	validOptionComments,
 } from "../state/agent-raised-pending-user-decision-store";
 import { identity, nativeItem } from "./projection";
-import { enqueueReply, questionOwner, type ReplyEnqueue, reconcileReplies, saveQuestionDraft } from "./questions";
+import {
+	enqueueReply,
+	protectQuestionEdit,
+	questionOwner,
+	type ReplyEnqueue,
+	reconcileReplies,
+	saveQuestionDraft,
+	withPendingQuestionWrite,
+} from "./questions";
 import { assertRegisteredRevision } from "./registry";
 
 export type AnswerNative = (
@@ -51,6 +59,7 @@ function conflict(): never {
 }
 
 export function applyHandling(item: CockpitItem, records: readonly CockpitEvidence[], now: number) {
+	let pendingReturn: CockpitItem["pendingReturn"];
 	const relevant = records.filter(
 		(r) =>
 			r.receipt.itemId === item.itemId &&
@@ -110,20 +119,28 @@ export function applyHandling(item: CockpitItem, records: readonly CockpitEviden
 			}
 			item.handlingVersion = receipt.handlingVersion;
 			item.revisitAt = "revisitAt" in action ? action.revisitAt : null;
+			if (action.kind === "resume") {
+				pendingReturn = {
+					at: receipt.recordedAt,
+					reason: item.source === "ask" && receipt.seenStatus ? "reopen" : "resume",
+				};
+			}
 		}
 	}
 	if (item.section !== "pending") item.revisitAt = null;
 	if (item.revisitAt !== null && item.revisitAt <= now) {
+		pendingReturn = { at: item.revisitAt, reason: "due" };
 		item.handlingVersion = identity("due", item.handlingVersion);
 		item.revisitAt = null;
 	}
 	if (item.section === "pending" && item.revisitAt !== null) {
 		item.section = "held";
 		item.capabilities = item.capabilities.filter(
-			(c) => c !== "answer" && c !== "hold" && c !== "noOpinion" && c !== "returnQuestion",
+			(c) => c !== "answer" && c !== "hold" && c !== "noOpinion" && c !== "returnQuestion" && c !== "protectEdit",
 		);
 		item.capabilities.push("resume", "reschedule");
 	}
+	if (item.section === "pending" && pendingReturn) item.pendingReturn = pendingReturn;
 	return item;
 }
 
@@ -256,7 +273,11 @@ export function createHandling(
 		if (!decision) return record.committed ? receipt : null;
 		return displayReceipt(nativeReceipt(decision), record.evidence.actor.instanceId);
 	}
-	async function handleItem(action: CockpitAction, sessionId: string): Promise<CockpitReceipt> {
+	async function handleItem(
+		action: CockpitAction,
+		sessionId: string,
+		openedFromInstanceId?: string,
+	): Promise<CockpitReceipt> {
 		// 本进程调用可带显式 undefined，持久化与线上 JSON 均省略它，按同一种表示核对原号。
 		const serializedAction: CockpitAction = JSON.parse(JSON.stringify(action));
 		// 先按本人请求号查询，不依赖该事项仍出现在清单。锁只覆盖本机检查和提交，绝不覆盖恢复或投递。
@@ -343,13 +364,17 @@ export function createHandling(
 				channel: action.channel,
 				recordedAt,
 				result: "recorded",
-				seenStatus: item.source === "decision" ? item.sourceStatus : undefined,
+				seenStatus:
+					item.source === "decision" ||
+					(action.kind === "resume" && item.source === "ask" && item.section === "handled")
+						? item.sourceStatus
+						: undefined,
 				deliveryOutcome: action.kind === "answer" ? "pending" : "not_applicable",
 			};
 			const evidence: CockpitEvidence = {
 				receipt,
 				action,
-				actor: { sessionId, instanceId, kind: "browser" },
+				actor: { sessionId, instanceId, openedFromInstanceId, kind: "browser" },
 				question: item.question,
 				answers:
 					action.kind === "answer"
@@ -459,14 +484,25 @@ export function createHandling(
 	async function saveDraft(input: CockpitDraft) {
 		if (!scanOutboundWorkingAgentPromptForQuotaLeakage(JSON.stringify(input)).allowed)
 			throw new TRPCError({ code: "BAD_REQUEST", message: "草稿包含不能在这里保存的信息。" });
+		const note = input.returnNote !== undefined;
+		if (input.editing) {
+			if (note || input.orderedQuestionAnswers.length || !protectQuestionEdit(input)) conflict();
+			return true;
+		}
 		const item = await current(input.itemId);
 		if (
-			!item.capabilities.includes("answer") ||
+			!(note
+				? item.capabilities.includes("protectEdit") && item.capabilities.includes("returnQuestion")
+				: item.capabilities.includes("answer")) ||
 			input.revision !== item.revision ||
 			input.occurrenceId !== item.occurrenceId ||
 			input.questionId !== item.questionId
 		)
 			conflict();
+		if (note) {
+			if (item.source !== "ask" || input.orderedQuestionAnswers.length) conflict();
+			return withRecordLock(async () => saveQuestionDraft(input));
+		}
 		if (item.source === "ask") {
 			const q = item.orderedQuestions[0],
 				a = input.orderedQuestionAnswers[0];
@@ -494,8 +530,15 @@ export function createHandling(
 		return saved?.pendingAnswerDraft?.answerDraftEditVersion === input.answerDraftEditVersion;
 	}
 	return {
-		handleItem,
-		saveDraft,
+		handleItem(...args: Parameters<typeof handleItem>) {
+			const [action] = args;
+			return action.kind === "answer" || action.kind === "returnQuestion" || action.kind === "noOpinion"
+				? withPendingQuestionWrite(action.itemId, () => handleItem(...args))
+				: handleItem(...args);
+		},
+		saveDraft(input: CockpitDraft) {
+			return input.editing ? saveDraft(input) : withPendingQuestionWrite(input.itemId, () => saveDraft(input));
+		},
 		async listRecentHandlingRequests() {
 			await recoverHandlingRecords();
 			const rows = recentReceiptEntries();

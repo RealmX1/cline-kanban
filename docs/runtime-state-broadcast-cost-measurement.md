@@ -63,3 +63,5 @@ npm run test:guarded -- --project runtime-integration \
 每个场景预热三次，执行五组交替 AB／BA 对照。无连接每组 200 次，其余每组 12 次。原始行追加到 `raw-measurements.jsonl`，以 `measurementRunId` 区分运行；同目录保留诊断 journal。循环墙钟和本进程 CPU 单列，窗口写盘耗时另测；没有把子进程 CPU、浏览器消费或网络送达计入本进程 CPU。
 
 T9 判断须结合实际自然广播频率、重复构建／序列化成本和事件循环影响。这个实验可证明阶段分账及本语料中的成本，不能单独证明生产环境需要增量协议；all-projects 多 watcher 的证据闸仍须独立完成。
+
+日常定位实际连接、跨设备及托管 Agent 流量，见[网络消耗与增长归因](network-usage.md)。

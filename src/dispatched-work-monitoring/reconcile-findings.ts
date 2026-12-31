@@ -12,6 +12,8 @@ export interface EvaluatedRule {
 	ruleId: string;
 	originIncidentCode: string;
 	requiredScopes: readonly ObservationScope[];
+	/** 独立于任务快照的外部观察，只能对本轮确认过的项目消警。 */
+	coversMergeKey?: (mergeKey: string) => boolean;
 	/** 求值抛了异常为 false：它名下的条目这一拍不动。 */
 	succeeded: boolean;
 	/**
@@ -307,14 +309,16 @@ export function reconcileFindingsIntoPendingItems(input: ReconcileInput): Reconc
 		const subjectWorkspaceId = item.subject.workspaceId;
 		// 约定登记放在创建方所在的项目里，创建方可以在另一个项目：这类缺口不按条目所在的项目匹配，
 		// 任何一个项目的登记没读到，依赖它的条目都按未知处理。
-		const unreadable = input.gaps.some(
-			(gap) =>
-				rule.requiredScopes.includes(gap.scope) &&
-				(subjectWorkspaceId === null ||
-					gap.workspaceId === subjectWorkspaceId ||
-					gap.scope === "expected_models" ||
-					(gap.workspaceId === "outbound" && item.facts.variant === "outbound")),
-		);
+		const unreadable =
+			rule.coversMergeKey?.(item.mergeKey) === false ||
+			input.gaps.some(
+				(gap) =>
+					rule.requiredScopes.includes(gap.scope) &&
+					(subjectWorkspaceId === null ||
+						gap.workspaceId === subjectWorkspaceId ||
+						gap.scope === "expected_models" ||
+						(gap.workspaceId === "outbound" && item.facts.variant === "outbound")),
+			);
 		if (unreadable) {
 			if (item.status === "open") {
 				items[index] = { ...item, status: "unknown" };

@@ -68,6 +68,28 @@ describe("Antigravity 设备用量", () => {
 		home.cleanup();
 	});
 
+	it("后台已采样时被动读不重复执行命令，切号后立即失效", async () => {
+		signIn("alice@example.com");
+		const read = reader();
+		await probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: read.observe,
+		});
+		expect((await read(false))[0]?.poolLabel).toBe("Gemini Models");
+		now += 60_000;
+		const latest = await read(false);
+		expect(latest[0]?.sevenDay?.utilizationPercent).toBe(28);
+		expect(latest[1]?.fiveHour).toBeNull();
+		command.mockResolvedValueOnce({ stdout: "", stderr: "usage unavailable" });
+		const failure = await read(true);
+		expect(failure[0]?.antigravityStatus).not.toBe("signed_in");
+		expect(await read(false)).toEqual(failure);
+		signIn("bob@example.com");
+		expect((await read(false))[0]?.antigravityStatus).toBe("unknown");
+		expect(command).toHaveBeenCalledTimes(2);
+	});
 	it("优先采信原生身份，保留分组、真实零值、缺失和独立的重置时间，仅允许脱敏字段", async () => {
 		signIn("Alice@Example.com");
 		writeFileSync(join(dir, "auth.json"), JSON.stringify({ email: "old@example.com" }));

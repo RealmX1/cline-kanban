@@ -1,5 +1,6 @@
 // 必须先于 workspace registry 和任何 PTY：启动偏好只读一次，保存设置不自动切换存量进程。
 import { loadGlobalRuntimeConfig } from "../../config/runtime-config";
+import { macOSLoginSessionWarnings } from "../../core/agent-session-pty-host-diagnostics-contract";
 import { getKanbanRuntimePort, isKanbanRemoteHost } from "../../core/runtime-endpoint";
 import { readPosixProcessResourceTable } from "../../diagnostics/posix-process-table-with-resource-columns-reader";
 import { getRuntimeHomePath } from "../../state/runtime-home-path";
@@ -86,7 +87,9 @@ export async function startAgentSessionPtyHostRuntimeFacadeWhenEnabled(input: {
 	registerAgentSessionPtyHostRuntimeDiagnosticsProvider(async () =>
 		facade ? facade.queryDiagnostics() : { ...baseline, reportGeneratedAtEpochMs: Date.now() },
 	);
-	await persistAgentSessionPtyHostDiagnostics(await queryCurrentRuntimeAgentSessionPtyHostDiagnostics());
+	const report = await queryCurrentRuntimeAgentSessionPtyHostDiagnostics();
+	await persistAgentSessionPtyHostDiagnostics(report);
+	for (const warning of macOSLoginSessionWarnings(report)) input.warn(warning);
 	return facade;
 }
 

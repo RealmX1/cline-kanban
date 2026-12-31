@@ -55,8 +55,14 @@ import {
 	useBacklogTaskCardBatchStartSelectionStateOfCard,
 	useToggleBacklogTaskCardBatchStartSelection,
 } from "@/components/backlog-task-card-batch-start-selection";
+import { BacklogTaskCreationTime } from "@/components/backlog-task-creation-time";
 import { BacklogTaskDescriptionLastUpdatedPill } from "@/components/backlog-task-description-last-updated-pill";
 import { BacklogTaskStartReadinessReviewNotice } from "@/components/backlog-task-start-readiness-review";
+import {
+	resolveTaskCardInterruptionNotice,
+	TaskInterruptionNotice,
+	type TaskInterruptionNoticeSource,
+} from "@/components/detail-panels/task-interruption-notice";
 import {
 	TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE,
 	useIsTaskOwnedByAnotherKanbanInstance,
@@ -97,6 +103,7 @@ import { resolveSessionActivityDotBreathingOpacityAtSharedFineClockTimestamp } f
 import { useSharedCoarseClockTimestampMs } from "@/hooks/use-shared-coarse-clock";
 import { useSharedFineClockTimestampMs } from "@/hooks/use-shared-fine-clock";
 import { resolveTaskStickerOverlayExplicitActivationSource, useTaskCardStickers } from "@/hooks/use-task-card-stickers";
+import { selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry } from "@/hooks/use-task-worktree-git-metadata-for-cross-project-task-switcher-entry";
 import { summarizeQueuedTaskPromptDeliveryCountIndicator } from "@/runtime/queued-task-prompt-delivery-status-wording";
 import type {
 	PermanentlyDeletedTaskCardEntry,
@@ -114,7 +121,6 @@ import { useQueuedTaskPromptDeliveryProjectionsForTask } from "@/stores/queued-t
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
 import type { BoardCard as BoardCardModel, BoardColumnId, ReviewTaskWorkspaceSnapshot } from "@/types";
-import { getTaskAutoReviewCancelButtonLabel } from "@/types";
 import type { TaskCardMoveIntoDoneRequestHandler } from "@/types/task-card-move-into-done-request";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { formatPathForDisplay } from "@/utils/path-display";
@@ -182,7 +188,6 @@ export interface TaskCardBusinessProps {
 	onDeleteTask?: (taskId: string) => void;
 	onSaveTitle?: (taskId: string, title: string) => void;
 	onOpenTaskEditor?: (card: BoardCardModel) => void;
-	onCancelAutomaticAction?: (taskId: string) => void;
 	// Task Pinboard（置顶板）：请求置顶（由上层弹原因对话框，确认后才真正写盘）与直接取消置顶。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
@@ -231,8 +236,9 @@ export interface TaskCardBodyCrossProjectTaskSwitcherRowElements {
 	projectName: string | null;
 	/** 精简行和展开行复用同一摘要，避免快照或资源药丸改变分组宽度。 */
 	summaryMetadata?: ReactNode;
-	/** 启动准备与恢复提示放在标题下，与其他状态共用提示区。 */
-	agentStartupProgressStatusNotice?: ReactNode;
+	/** 启动、恢复与中断提示放在标题下，与其他状态共用提示区。 */
+	statusNotices?: ReactNode;
+	interruptionNotice?: TaskInterruptionNoticeSource;
 	isKeptExpandedInList?: boolean;
 	/** 元信息行右侧药丸组最前，对应精简行摘要右侧。 */
 	promptCacheWarmthPill: ReactNode;
@@ -267,6 +273,8 @@ type TaskCardBodyLivePresentationProps = TaskCardBusinessProps & {
 	taskCardWorkspaceIdForCrossProjectGitMetadataPolling?: string | null;
 	/** 完整关联预览只消费已核对创建时间的局部快照；null 或缺省均表示未知，不回退到共享 store。 */
 	relatedTaskPreviewWorktreeGitMetadataSnapshot?: ReviewTaskWorkspaceSnapshot | null;
+	/** 仅限关联预览已核实主会话只存在于落盘快照的情形。 */
+	relatedPreviewHasNoLiveSummary?: boolean;
 	/** 仅 All projects 切换面板的行副本，见 TaskCardBodyCrossProjectTaskSwitcherRowElements。其他角色下忽略。 */
 	crossProjectTaskSwitcherRowElementsMergedIntoCardCopy?: TaskCardBodyCrossProjectTaskSwitcherRowElements | null;
 };
@@ -317,7 +325,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 		onDeleteTask,
 		onSaveTitle,
 		onOpenTaskEditor,
-		onCancelAutomaticAction,
 		onRequestPinToTaskPinboard,
 		onUnpinFromTaskPinboard,
 		initiatives,
@@ -333,6 +340,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 		taskCardOwnedByOtherProjectWorkspaceId = null,
 		taskCardWorkspaceIdForCrossProjectGitMetadataPolling = null,
 		relatedTaskPreviewWorktreeGitMetadataSnapshot = null,
+		relatedPreviewHasNoLiveSummary = false,
 		crossProjectTaskSwitcherRowElementsMergedIntoCardCopy = null,
 	} = presentation;
 
@@ -364,16 +372,21 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const polledReviewWorkspaceSnapshot = useCrossProjectTaskWorktreeGitMetadataSnapshotValue(
 		taskWorkspaceId ?? "",
 		card.id,
-		!usesIdentityBoundRelatedTaskPreviewGitMetadata &&
-			taskWorkspaceId != null &&
-			(isTaskCardOwnedByOtherProject || currentProjectReviewWorkspaceSnapshot == null),
+		!usesIdentityBoundRelatedTaskPreviewGitMetadata && taskWorkspaceId != null,
 	);
+	const currentProjectWorkspaceInfo = useTaskWorkspaceInfoValue(isTaskCardOwnedByOtherProject ? null : card.id);
 	const reviewWorkspaceSnapshot = usesIdentityBoundRelatedTaskPreviewGitMetadata
 		? relatedTaskPreviewWorktreeGitMetadataSnapshot
 		: isTaskCardOwnedByOtherProject
 			? polledReviewWorkspaceSnapshot
-			: (currentProjectReviewWorkspaceSnapshot ?? polledReviewWorkspaceSnapshot);
-	const taskWorkspaceInfo = useTaskWorkspaceInfoValue(isTaskCardOwnedByOtherProject ? null : card.id, card.baseRef);
+			: (selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry({
+					currentProjectSnapshot: currentProjectReviewWorkspaceSnapshot ?? null,
+					currentProjectWorktreeExists: currentProjectWorkspaceInfo?.exists ?? null,
+					polledSnapshot: polledReviewWorkspaceSnapshot,
+				}).snapshot ?? currentProjectReviewWorkspaceSnapshot);
+	// 展示时不能漏掉已删除的工作树，启动历史证据仍只接受与卡片基准匹配的信息。
+	const taskWorkspaceInfo =
+		card.baseRef && currentProjectWorkspaceInfo?.baseRef !== card.baseRef ? null : currentProjectWorkspaceInfo;
 	const polledTaskWorktreeExists = useCrossProjectTaskWorktreeExistsValue(
 		taskWorkspaceId ?? "",
 		card.id,
@@ -450,12 +463,27 @@ export const TaskCardBody = memo(function TaskCardBody(
 		readOnly: Boolean(historicalContext) || isOwnedByReadOnlyOrDisconnectedPeerInstance,
 	});
 
-	const recoveryNowMs = useSharedFineClockTimestampMs(
-		isAutomaticAgentFailureContinuationWaiting(sessionSummary?.automaticAgentFailureContinuation),
-	);
+	const notice = isCrossProjectTaskSwitcherRowCopy
+		? crossProjectTaskSwitcherRowElements?.interruptionNotice
+		: historicalContext || !columnId
+			? null
+			: resolveTaskCardInterruptionNotice(
+					owningWorkspaceIdOfTaskCard,
+					card,
+					columnId,
+					sessionSummary,
+					isRelatedTaskPreviewCopy && relatedPreviewHasNoLiveSummary,
+				);
+	const interruption = notice?.entry.interruption;
+	// 旧端只有回合分类也能给出标签；失联条目的显示状态要沿用列表降级后的回合，不能回读磁盘上的活会话。
+	const showsInterruptionNotice = !!notice;
+	const unclaimed = interruption?.kind === "runtime_lost";
+	const runtimeSummary = unclaimed ? undefined : sessionSummary;
+	const recovery = runtimeSummary?.automaticAgentFailureContinuation;
+	const recoveryNowMs = useSharedFineClockTimestampMs(isAutomaticAgentFailureContinuationWaiting(recovery));
 	const rawSessionActivity = useMemo(
-		() => deriveCardSessionActivity(sessionSummary, recoveryNowMs),
-		[sessionSummary, recoveryNowMs],
+		() => (unclaimed ? null : deriveCardSessionActivity(sessionSummary, recoveryNowMs, showsInterruptionNotice)),
+		[sessionSummary, recoveryNowMs, showsInterruptionNotice, unclaimed],
 	);
 	const lastSessionActivityRef = useRef<CardSessionActivity | null>(null);
 	const lastSessionActivityCardIdRef = useRef<string | null>(null);
@@ -463,14 +491,16 @@ export const TaskCardBody = memo(function TaskCardBody(
 		lastSessionActivityCardIdRef.current = card.id;
 		lastSessionActivityRef.current = null;
 	}
-	if (rawSessionActivity) {
+	if (rawSessionActivity || showsInterruptionNotice) {
 		lastSessionActivityRef.current = rawSessionActivity;
 	}
 	const sessionActivity = rawSessionActivity ?? lastSessionActivityRef.current;
+	const activityDotColor =
+		interruption?.kind === "idle_reclaimed" ? SESSION_ACTIVITY_COLOR.secondary : sessionActivity?.dotColor;
 	// 状态点脉动只表示最近有可信有效活动；静默不代表模型停算或回合结束。
-	const sessionFacets = sessionSummary ? resolveSessionFacets(sessionSummary) : null;
+	const sessionFacets = notice?.entry ?? (sessionSummary ? resolveSessionFacets(sessionSummary) : null);
 	// 已派发后台工作期间保留等待徽标，不以屏幕重绘制造活动脉冲。
-	const isParkedAwaitingBackgroundWork = isParkedAwaitingDispatchedBackgroundWork(sessionSummary);
+	const isParkedAwaitingBackgroundWork = isParkedAwaitingDispatchedBackgroundWork(runtimeSummary);
 	// 程序化投递正等着这张卡的终端输入框腾出来（计划 §4.4）：在看板上就要看得见，否则又是一次「机器在等、屏幕不说」。
 	// 排队 prompt（主会话的队列；by-the-way 子会话的队列只在详情视图里看）。按 taskId 订阅 store，
 	// 只有这张卡自己的队列变了才重渲。
@@ -482,7 +512,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 		[queuedPromptProjections],
 	);
 	const terminalDeliveryContentionNotice = describeTerminalDeliveryContention(
-		sessionSummary?.terminalDeliveryContention ?? null,
+		runtimeSummary?.terminalDeliveryContention ?? null,
 	);
 	const isLiveAgentTurn = sessionFacets?.turnOwner === "agent" && sessionFacets.liveness === "live";
 	// channel B（distinction ②）：终端 agent 进程已退、任务仍等你审 → liveness==="exited"（Cline SDK 在
@@ -660,8 +690,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 		card.taskInitiativeId &&
 			!(initiatives ?? []).some((initiative) => initiative.initiativeId === card.taskInitiativeId),
 	);
-	const cancelAutomaticActionLabel =
-		!isTrashCard && card.autoReviewEnabled ? getTaskAutoReviewCancelButtonLabel(card.autoReviewMode) : null;
 	// 首启失败不锁定 Agent，已有对话的卡回到 Backlog 后仍显示会话 Agent。
 	const awaitingFirstLaunch =
 		columnId === "backlog" && isTaskCardMainSessionNeverSuccessfullyLaunched(card, sessionSummary);
@@ -982,7 +1010,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 					else if (obj.status === "blocked") activeBlocked += 1;
 				}
 			}
-			const autoCont = sessionSummary?.automaticAgentFailureContinuation;
+			const autoCont = recovery;
 			const isBlocked =
 				activeBlocked > 0 ||
 				autoCont?.phase === "failed" ||
@@ -995,7 +1023,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 					sessionFacets?.userTurnKind === "plan_review" ||
 					sessionFacets?.userTurnKind === "question" ||
 					sessionFacets?.userTurnKind === "needs_input");
-			const isWaiting = !isBlocked && !isWarning && Boolean(sessionSummary?.awaitingDispatchedBackgroundWork);
+			const isWaiting = !isBlocked && !isWarning && Boolean(runtimeSummary?.awaitingDispatchedBackgroundWork);
 			if (activeTotal === 0 && archivedPhases === 0 && !isBlocked && !isWarning && !isWaiting) return null;
 			return {
 				t: activeTotal,
@@ -1003,7 +1031,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 				o: activeOpen,
 				b: activeBlocked,
 				ar: archivedPhases,
-				bg: sessionSummary?.awaitingDispatchedBackgroundWork?.owningCommandExecutionIds?.length ?? 0,
+				bg: runtimeSummary?.awaitingDispatchedBackgroundWork?.owningCommandExecutionIds?.length ?? 0,
 				dv: 0,
 				s: isBlocked ? "blocked" : isWarning ? "warning" : isWaiting ? "waiting" : "none",
 				h: null,
@@ -1214,7 +1242,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 						taskId={card.id}
 						workspaceId={taskWorkspaceId ?? null}
 						columnId={columnId}
-						sessionSummary={sessionSummary}
+						sessionSummary={runtimeSummary}
 					/>
 				)}
 				<div className={cn(!usesInFlowActionToolbar && "min-w-0 [@media(hover:none),(pointer:coarse)]:pr-11")}>
@@ -1663,7 +1691,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 							taskCreatedAtEpochMs={card.createdAt}
 						/>
 					)}
-					{crossProjectTaskSwitcherRowElements?.agentStartupProgressStatusNotice}
+					{crossProjectTaskSwitcherRowElements?.statusNotices}
+					{notice ? <TaskInterruptionNotice entryInProject={notice} /> : null}
 					{submissionStatusNotices}
 					{machineWaitingBadges.map(({ machineWaitingBadgeKey, machineWaitingBadgeElement }) => (
 						<span key={machineWaitingBadgeKey} className="inline-flex min-w-0">
@@ -1671,7 +1700,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 						</span>
 					))}
 					<AutomaticAgentFailureContinuationNotice
-						summary={sessionSummary}
+						summary={runtimeSummary}
 						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
 						executionForbidden={isTrashCard || !!card.taskShelvingState?.isShelved}
 					/>
@@ -1682,6 +1711,9 @@ export const TaskCardBody = memo(function TaskCardBody(
 					/>
 				</div>
 				<div data-task-card-expandable-details="" className="contents">
+					{isCrossProjectTaskSwitcherRowCopy && columnId === "backlog" ? (
+						<BacklogTaskCreationTime createdAt={card.createdAt} />
+					) : null}
 					{historicalSnapshot ? (
 						<div
 							className="mt-1 flex flex-col gap-1 text-xs text-text-secondary"
@@ -1749,7 +1781,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 								}
 								title={
 									!isTrashCard && isExitedAwaiting
-										? "Agent process exited — still awaiting your review"
+										? (interruption?.label ?? "Agent process exited — still awaiting your review")
 										: isAgentRecentlyActive
 											? "近期有效活动（不能推断模型是否正在计算）"
 											: undefined
@@ -1764,9 +1796,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 											? isTrashCard
 												? SESSION_ACTIVITY_COLOR.muted
 												: "transparent"
-											: sessionActivity.dotColor,
-									border:
-										!isTrashCard && isExitedAwaiting ? `1.5px solid ${sessionActivity.dotColor}` : undefined,
+											: activityDotColor,
+									border: !isTrashCard && isExitedAwaiting ? `1.5px solid ${activityDotColor}` : undefined,
 									marginTop: 4,
 									opacity: sessionActivityDotBreathingOpacity,
 								}}
@@ -1791,19 +1822,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
 						isClosed={isTrashCard}
 					/>
-					{cancelAutomaticActionLabel && onCancelAutomaticAction ? (
-						<Button
-							size="sm"
-							className="mt-2 self-start text-accent"
-							onMouseDown={stopEvent}
-							onClick={(event) => {
-								stopEvent(event);
-								onCancelAutomaticAction(card.id);
-							}}
-						>
-							{cancelAutomaticActionLabel}
-						</Button>
-					) : null}
 				</div>
 			</div>
 			{!historicalContext ? (

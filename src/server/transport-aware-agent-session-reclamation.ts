@@ -148,7 +148,7 @@ export function createTransportAwareAgentSessionReclamationExecutor(
 	const reclaimAcpSubprocessSession = async (
 		request: AgentSessionReclamationRequest,
 	): Promise<RuntimeAgentSessionReclamationOutcome> => {
-		const outcome = buildBaseOutcome(request, "acp_stdio_subprocess");
+		const outcome = buildBaseOutcome(request, request.record.sessionTransport);
 		const service = dependencies.getAcpTaskSessionService(request.workspaceId);
 		if (!service) {
 			return {
@@ -203,6 +203,17 @@ export function createTransportAwareAgentSessionReclamationExecutor(
 			case "acp_stdio_subprocess":
 				return await reclaimAcpSubprocessSession(request);
 			case "codex_app_server_subprocess":
+				{
+					const owner = dependencies.getAcpTaskSessionService(request.workspaceId);
+					const current = owner?.getSummary?.(request.record.taskId);
+					if (
+						owner?.ownsNativeSession?.(request.record.taskId) &&
+						current?.runtimeSessionIncarnationId &&
+						current.runtimeSessionIncarnationId === request.summary.runtimeSessionIncarnationId &&
+						current.pid === request.summary.pid
+					)
+						return await reclaimAcpSubprocessSession(request);
+				}
 				return {
 					...buildBaseOutcome(request, "codex_app_server_subprocess"),
 					completedAt: now(),

@@ -1,3 +1,5 @@
+import { withoutRetiredAutoReview } from "./retired-auto-review";
+
 export * from "./agent-session-pty-host-diagnostics-contract";
 export * from "./claude-account-usage-monitor-contract";
 export * from "./device-account-usage-contract";
@@ -65,6 +67,7 @@ import {
 	peerKanbanInstanceReachabilityFailureReasonCodeSchema,
 	peerKanbanInstanceStateTransportSchema,
 	peerKanbanInstanceTransportSecurityModeSchema,
+	persistentKanbanInstanceIdSchema,
 } from "./peer-kanban-instance-access-contract";
 import { runtimeTaskPeerInstanceOwnershipTransferSchema } from "./peer-task-claim-contract";
 import {
@@ -468,7 +471,7 @@ export const runtimeAgentSessionTransportSchema = z.enum([
 	"in_process_cline_sdk",
 	// spawn 一个子进程，用 ACP（JSON-RPC over stdio）通话，状态由 SessionUpdate 驱动。
 	"acp_stdio_subprocess",
-	// 显式隔离原型；不改变 Agent catalog 的生产默认通道。
+	// 新建 Codex 主会话可选，保留 catalog 的终端默认值。
 	"codex_app_server_subprocess",
 ]);
 export type RuntimeAgentSessionTransport = z.infer<typeof runtimeAgentSessionTransportSchema>;
@@ -613,6 +616,7 @@ export const runtimeBoardCardSchema = z
 		// 显式选择「沿用 Codex 配置」后为 true。字段缺省仍表示尚未做选择，续跑可以沿用归档档位。
 		codexReasoningEffortFollowsNativeConfiguration: z.literal(true).optional(),
 		codexConfigurationPermissionSelectionSource: z.enum(["profile", "task_local"]).optional(),
+		// 仅为已冻结的创建请求和历史记录保留；进入活动看板时剥离。
 		autoReviewEnabled: z.boolean().optional(),
 		autoReviewMode: runtimeTaskAutoReviewModeSchema.optional(),
 		images: z.array(runtimeTaskImageSchema).optional(),
@@ -632,10 +636,8 @@ export const runtimeBoardCardSchema = z
 		// omp 这张卡「下次启动该用哪条通道」。与 startInPlanMode / taskAgentPermissionMode 同为
 		// **建卡时固化**的快照：建卡那一刻把全局默认写死在卡上，之后改全局默认不追溯已有卡片。
 		// 只在 spawn 那一刻被消费；活会话实际用的通道读 summary.sessionTransport，不读这里。
-		// 老卡片没有这个字段 ⇒ 回退到当时的全局默认（即 TUI），这会把现存 omp 卡片从 ACP 翻到 TUI，
-		// 是本次有意为之的默认切换（ACP 会话纯内存不落盘，无数据损失）。
-		// 注意：本字段落在**卡**上，隐含「一张 omp 卡只有一条 agent 会话」。omp 一旦获得 By the way
-		// 支持（一个 task 会有多条会话），必须改成按会话 id 的映射。
+		// 本机新建的 Codex 对话单独固化，缺值时沿用原终端路径。
+		initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
 		ompAgentSessionTransport: runtimeAgentSessionTransportSchema.optional(),
 		// 这张卡的会话模式声明（探索/操作，蓝图 §A.1）：用户建卡/编辑卡片时声明；缺省 =
 		// operational，legacy 卡片零迁移。与 ompAgentSessionTransport 同为**建卡时固化**的快照——
@@ -715,10 +717,16 @@ export type RuntimeBoardCard = z.infer<typeof runtimeBoardCardSchema>;
 // 编辑器创建提交单独定义，避免与关系草稿的值契约形成初始化环。
 export type { TaskEditorCreationSubmissionRequest } from "./task-editor-creation-submission-contract";
 
+// 全量快照与增量推流共用活动卡片语义。显式限定类型，避免状态流联合类型反复展开卡片解析管线。
+const activeBoardCardSchema: z.ZodType<
+	RuntimeBoardCard,
+	z.input<typeof runtimeBoardCardSchema>
+> = runtimeBoardCardSchema.transform(withoutRetiredAutoReview);
+
 export const runtimeBoardColumnSchema = z.object({
 	id: runtimeBoardColumnIdSchema,
 	title: z.string(),
-	cards: z.array(runtimeBoardCardSchema),
+	cards: z.array(activeBoardCardSchema),
 });
 export type RuntimeBoardColumn = z.infer<typeof runtimeBoardColumnSchema>;
 
@@ -1258,6 +1266,62 @@ export const runtimeAutomaticAgentFailureContinuationSchema: z.ZodType<RuntimeAu
 		blockingReason: z.string().nullable(),
 	});
 
+// harness 明确报告「这一回合因错误结束」（目前只有 Claude Code 的 StopFailure hook）。与 userTurnKind=error 同一次写入
+// 落定，开始新的 agent 回合即清除；随 sessions.json 与 PTY 接管记录跨看板重启。判据见 agent-turn-failure-reported-by-harness.ts。
+export const runtimeAgentTurnFailureReportedByHarnessSchema = z.object({
+	// harness 给出的错误类型原文（Claude：rate_limit / authentication_failed / billing_error / server_error …）。
+	// 存字符串而不是枚举：harness 会新增取值，枚举会让整份 summary 解析失败。
+	failureType: z.string().min(1).max(64),
+	observedAtMs: z.number(),
+	// 报告失败的那个活体与回合。Claude 等待限制解除只发生在这个活体里，换代后等待已经不存在。
+	runtimeSessionIncarnationId: z.string().nullable(),
+	turnSequence: z.number().int().nonnegative(),
+	// 刻意不记触限的恢复时刻：摘要会经推流、CLI 与跨实例读取带给别的 agent，而它是账号级配额信息（quota-blind 隔离）。
+});
+export type RuntimeAgentTurnFailureReportedByHarness = z.infer<typeof runtimeAgentTurnFailureReportedByHarnessSchema>;
+
+// 原文仅由当前任务的详情查询按需返回，常驻摘要与跨项目广播只携带结构化分类。
+export const runtimeTaskInterruptionKindSchema = z.enum([
+	"rate_limit",
+	"model_capacity",
+	"authentication",
+	"billing",
+	"server_error",
+	"startup_failed",
+	"startup_exit",
+	"resume_timeout",
+	"routing_timeout",
+	"routing_failed",
+	"connection_timeout",
+	"connection_lost",
+	"session_missing",
+	"user_interrupted",
+	"system_stopped",
+	"interrupted",
+	"process_exit",
+	"runtime_lost",
+	"turn_failed",
+	"idle_reclaimed",
+	"reclamation_unverified",
+	"reclamation_failed",
+	"unknown",
+]);
+export type RuntimeTaskInterruptionKind = z.infer<typeof runtimeTaskInterruptionKindSchema>;
+export const runtimeTaskInterruptionEvidenceSchema = z.object({
+	kind: runtimeTaskInterruptionKindSchema,
+	observedAtMs: z.number(),
+	runtimeSessionIncarnationId: z.string().nullable(),
+	turnSequence: z.number().int().nonnegative(),
+});
+export type RuntimeTaskInterruptionEvidence = z.infer<typeof runtimeTaskInterruptionEvidenceSchema>;
+export const runtimeTaskInterruptionSchema = runtimeTaskInterruptionEvidenceSchema.extend({
+	conversationSessionId: z.string(),
+	observedAtMs: z.number().nullable(),
+	exitCode: z.number().nullable(),
+	label: z.string(),
+});
+export type RuntimeTaskInterruption = z.infer<typeof runtimeTaskInterruptionSchema>;
+
 // 恢复一个落盘会话只负责重建上下文，绝不等价于开始新一轮生成。PTY agent 恢复期间用这条
 // 加性 sidecar 把「恢复历史」与「用户显式继续」分开：只有 UserPromptSubmit / BeforeAgent 这类
 // 货真价实的用户提交才能解除守卫。旧 sessions.json 缺字段时按 inactive 处理。
@@ -1668,7 +1732,7 @@ export const runtimeAgentWorkProgressEntrySchema = z.object({
 export type RuntimeAgentWorkProgressEntry = z.infer<typeof runtimeAgentWorkProgressEntrySchema>;
 export const runtimeRecordCurrentTaskProgressRequestSchema = z
 	.object({
-		progressEntryId: z.string().trim().min(1).max(200),
+		progressEntryId: z.string().trim().min(1).max(200).optional(),
 		progressText: z.string().trim().min(1).max(160),
 		progressEntryOutcome: z.enum(["in_progress", "completed", "abandoned"]).optional(),
 		previousProgressEntryId: z.string().min(1).max(200).optional(),
@@ -1713,6 +1777,22 @@ export const runtimeSetCurrentWorkPhaseGoalRequestSchema = z
 	.object({ goal: z.string().trim().min(1).max(160).nullable() })
 	.strict();
 export type RuntimeSetCurrentWorkPhaseGoalRequest = z.infer<typeof runtimeSetCurrentWorkPhaseGoalRequestSchema>;
+
+export const runtimeAntigravityObservedCycleModeValueSchema = z.enum([
+	"default",
+	"plan",
+	"accept-edits",
+	"auto",
+	"other",
+]);
+export type RuntimeAntigravityObservedCycleModeValue = z.infer<typeof runtimeAntigravityObservedCycleModeValueSchema>;
+
+export const runtimeAntigravityObservedCycleModeSchema = z.object({
+	nativeSessionId: z.string().min(1),
+	cycleMode: runtimeAntigravityObservedCycleModeValueSchema,
+	observedAtMs: z.number(),
+});
+export type RuntimeAntigravityObservedCycleMode = z.infer<typeof runtimeAntigravityObservedCycleModeSchema>;
 
 // 公开的单次主会话用量。不得包含转录位置、回复片段或累计计费数据。
 const runtimeConversationContextUsageSchema = z.object({
@@ -1783,6 +1863,8 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	previousTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
 	connectionRetry: runtimeTaskConnectionRetrySchema.nullable().optional(),
 	automaticAgentFailureContinuation: runtimeAutomaticAgentFailureContinuationSchema.nullable().optional(),
+	agentTurnFailureReportedByHarness: runtimeAgentTurnFailureReportedByHarnessSchema.nullable().optional(),
+	interruptionEvidence: runtimeTaskInterruptionEvidenceSchema.nullable().optional(),
 	restorationContinuationGuardState: runtimeTaskSessionRestorationContinuationGuardStateSchema.optional(),
 	// 程序化投递被人类输入框占用而挂起时的可见性 sidecar（加性、nullable + optional，仅内存态）。
 	// present = 此刻确实有投递在等这个终端的输入框；null = 没有任何投递在等（绝大多数时刻）。
@@ -1824,6 +1906,8 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// 加性可选：Cline / ACP 会话与旧盘数据缺它 ⇒ undefined；同一活体内 harness 换了 session id
 	// （--fork-session / 续接）时整体替换，只保留最新观测。
 	agentNativeConversationSessionIdentity: runtimeAgentNativeConversationSessionIdentitySchema.nullable().optional(),
+	// Antigravity 实时 title 回调上报的最近一次 cycle_mode（绑定 nativeSessionId，随会话摘要持久化以便续跑恢复 Plan Mode）。
+	antigravityObservedCycleMode: runtimeAntigravityObservedCycleModeSchema.nullable().optional(),
 	// Codex 主会话与空侧会话的身份补证及等待恢复。预算跨重启保留；证据变化或可信 hook 后自动重验。
 	taskConversationSessionNativeIdentityRecovery: z
 		.object({
@@ -1919,7 +2003,16 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 // 护栏直接挂在 canonical schema 上，故持久化加载 / 保存请求 / 广播 / tRPC 响应所有校验边界自动硬化。
 const LIVENESS_FOR_AGENT_TURN: readonly RuntimeTaskSessionLiveness[] = ["starting", "live", "retrying"];
 const LIVENESS_FOR_USER_TURN: readonly RuntimeTaskSessionLiveness[] = ["live", "exited", "failed", "interrupted"];
-export const runtimeTaskSessionSummarySchema = runtimeTaskSessionSummaryObjectSchema
+// 输出类型写成具名接口：摘要在推流消息的类型里出现很多次，逐份展开会让 runtimeStateStreamMessageSchema 超出编译器能
+// 序列化的长度（TS7056），给摘要多加几个字段就会编译不过。
+export interface RuntimeTaskSessionSummary
+	extends Omit<z.output<typeof runtimeTaskSessionSummaryObjectSchema>, "state"> {
+	state: z.output<typeof runtimeTaskSessionStateSchema>;
+}
+export const runtimeTaskSessionSummarySchema: z.ZodType<
+	RuntimeTaskSessionSummary,
+	z.input<typeof runtimeTaskSessionSummaryObjectSchema>
+> = runtimeTaskSessionSummaryObjectSchema
 	.superRefine((summary, ctx) => {
 		const allFacetsPresent =
 			summary.turnOwner !== undefined && summary.liveness !== undefined && summary.userTurnKind !== undefined;
@@ -1996,7 +2089,6 @@ export const runtimeTaskSessionSummarySchema = runtimeTaskSessionSummaryObjectSc
 			});
 		return { ...summary, state };
 	});
-export type RuntimeTaskSessionSummary = z.infer<typeof runtimeTaskSessionSummarySchema>;
 
 export const runtimeWorkspaceStateResponseSchema = z.object({
 	repoPath: z.string(),
@@ -2137,8 +2229,6 @@ export const runtimeKanbanCliBacklogTaskCardFieldValuesResolvedByKanbanCliSchema
 	prompt: z.string(),
 	startInPlanMode: z.boolean(),
 	taskAgentPermissionMode: runtimeTaskAgentPermissionModeSchema,
-	autoReviewEnabled: z.boolean().optional(),
-	autoReviewMode: runtimeTaskAutoReviewModeSchema.optional(),
 	agentId: runtimeAgentIdSchema.optional(),
 	taskAgentSessionInitialization: runtimeTaskAgentSessionInitializationSchema.optional(),
 	baseRef: z.string(),
@@ -2303,10 +2393,8 @@ export const runtimeTaskEstimatedCostSessionRoleSchema = z.enum([
 ]);
 export type RuntimeTaskEstimatedCostSessionRole = z.infer<typeof runtimeTaskEstimatedCostSessionRoleSchema>;
 
-export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
-	conversationSessionId: z.string(),
-	role: runtimeTaskEstimatedCostSessionRoleSchema,
-	agentId: z.string(),
+/** 一组用量的成本与计数。费用为 null 表示该范围内没有可定价的用量。 */
+export const runtimeTaskEstimatedCostUsageSchema = z.object({
 	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
 	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
 	totalTokens: estimatedCostNonNegativeIntSchema,
@@ -2316,8 +2404,17 @@ export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
 	totalRequestCount: estimatedCostNonNegativeIntSchema,
 	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
 	lastUsageObservedAtEpochMs: z.number().nullable(),
-	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
 	unpricedModelIds: z.array(z.string()),
+});
+export type RuntimeTaskEstimatedCostUsage = z.infer<typeof runtimeTaskEstimatedCostUsageSchema>;
+
+export const runtimeTaskEstimatedCostSessionBreakdownSchema = runtimeTaskEstimatedCostUsageSchema.extend({
+	conversationSessionId: z.string(),
+	role: runtimeTaskEstimatedCostSessionRoleSchema,
+	agentId: z.string(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	/** 本会话自发子代理的用量，不含在同级字段内；缺失表示来自尚不提供该字段的旧版对端。 */
+	agentSpawnedSubagentUsage: runtimeTaskEstimatedCostUsageSchema.optional(),
 });
 export type RuntimeTaskEstimatedCostSessionBreakdown = z.infer<typeof runtimeTaskEstimatedCostSessionBreakdownSchema>;
 
@@ -2352,6 +2449,11 @@ export const runtimeTaskEstimatedCostSummarySchema = z.object({
 	lastUsageObservedAtEpochMs: z.number().nullable(),
 	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
 	coverage: runtimeTaskEstimatedCostCoverageSchema,
+	/**
+	 * Agent 自发子代理的用量小计。同级费用、请求数与 coverage 仍只统计直接管理会话，任务合计由读取方相加。
+	 * 新版运行时始终返回（无子代理时为零值）；缺失表示来自旧版对端。
+	 */
+	agentSpawnedSubagentUsage: runtimeTaskEstimatedCostUsageSchema.optional(),
 	sessions: z.array(runtimeTaskEstimatedCostSessionBreakdownSchema).optional(),
 });
 export type RuntimeTaskEstimatedCostSummary = z.infer<typeof runtimeTaskEstimatedCostSummarySchema>;
@@ -2395,7 +2497,16 @@ export const runtimeTaskEstimatedCostDetailResponseSchema = z.object({
 });
 export type RuntimeTaskEstimatedCostDetailResponse = z.infer<typeof runtimeTaskEstimatedCostDetailResponseSchema>;
 
+const initialPromptRecoverySchema = z.object({
+	runtimeSessionIncarnationId: z.string().min(1),
+	startFingerprint: z.string().length(64),
+	appendedReadinessNotice: z.string().max(2048).optional(),
+	delivery: z.enum(["not_delivered", "unknown"]),
+});
+export type InitialPromptRecovery = z.infer<typeof initialPromptRecoverySchema>;
+
 export const runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema = z.object({
+	includeInitialPromptRecovery: z.boolean().optional(),
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
 	includeEstimatedCost: z.boolean().optional(),
@@ -2409,6 +2520,7 @@ export const runtimeTaskCardActionReadTaskCardWithBoardColumnResponseSchema = z.
 	[
 		z.object({
 			taskCardLookupOutcome: z.literal("task_card_found_on_workspace_board"),
+			initialPromptRecovery: initialPromptRecoverySchema.optional(),
 			taskCardSnapshot: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
 			estimatedCost: runtimeTaskEstimatedCostSummarySchema.nullable().optional(),
 			estimatedCostUnavailableReason: z.string().optional(),
@@ -2440,6 +2552,8 @@ export const runtimeTaskCardActionStartAgentSessionRequestSchema = z.object({
 	// 显式放弃既往对话、以 Initial Prompt 全新开局（CLI `task start --discard-prior-conversation`）。只给旧对话确实
 	// 接不上（例如转录已不在）且用户同意时用；缺省时已有对话的卡一律拒绝（agent_session_has_prior_conversation_…）。
 	discardPriorAgentConversationAndStartFresh: z.literal(true).optional(),
+	// 仅授权本代未确认首发的人工重开，不得存入后台启动请求。
+	confirmInitialPromptRecovery: initialPromptRecoverySchema.optional(),
 });
 export type RuntimeTaskCardActionStartAgentSessionRequest = z.infer<
 	typeof runtimeTaskCardActionStartAgentSessionRequestSchema
@@ -2601,7 +2715,7 @@ export type RuntimeTaskCardActionMoveIntoDoneResponse = z.infer<typeof runtimeTa
 
 // --- restoreTaskCardFromDoneIntoReviewResumingAgentSession ---
 // 只允许 Done 里的卡。移回 review → ensure worktree → 以 reopen_task_from_done 成因续跑会话；任一步失败都把卡移回 Done
-// 并如实回传失败。成功后关掉卡片的自动 review 动作（与浏览器一致：恢复出来的卡不该被自动提交再次带走）。
+// 并如实回传失败。
 export const runtimeTaskCardActionRestoreFromDoneRequestSchema = z.object({
 	taskId: z.string().min(1),
 	reopeningRequestId: z.string().uuid().optional(),
@@ -2684,8 +2798,6 @@ export const runtimeKanbanCliTaskCardFieldUpdateRawInputSchema = z.object({
 	baseRef: z.string().optional(),
 	startInPlanMode: z.boolean().optional(),
 	taskAgentPermissionMode: runtimeTaskAgentPermissionModeSchema.optional(),
-	autoReviewEnabled: z.boolean().optional(),
-	autoReviewMode: runtimeTaskAutoReviewModeSchema.optional(),
 	agentId: runtimeAgentIdSchema.nullable().optional(),
 	taskAgentSessionInitializationId: z.string().nullable().optional(),
 	taskAgentSessionInitializationMode: runtimeTaskAgentSessionInitializationReuseModeSchema.optional(),
@@ -2712,8 +2824,6 @@ export const runtimeTaskCardFieldValuePatchSchema = z.object({
 	images: z.array(runtimeTaskImageSchema).nullable().optional(),
 	startInPlanMode: z.boolean().optional(),
 	taskAgentPermissionMode: runtimeTaskAgentPermissionModeSchema.nullable().optional(),
-	autoReviewEnabled: z.boolean().optional(),
-	autoReviewMode: runtimeTaskAutoReviewModeSchema.optional(),
 	taskCommentEntries: z.array(runtimeTaskCommentEntrySchema).nullable().optional(),
 	agentId: runtimeAgentIdSchema.nullable().optional(),
 	ompAgentSessionTransport: runtimeAgentSessionTransportSchema.nullable().optional(),
@@ -2883,6 +2993,9 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	columnId: runtimeBoardColumnIdSchema,
 	// 第三个 facet。缓存倒计时区的判据 isNotifiableUserTurn 要用完整三元组。
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
+	// 上一轮因错误停下时 harness 报告的错误类型原文（agentTurnFailureReportedByHarness.failureType）。
+	agentTurnFailureType: z.string().optional(),
+	interruption: runtimeTaskInterruptionSchema.optional(),
 	// 停止证明和所属执行处置齐备时，投影独立的后台等待分组。
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
 	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
@@ -3017,9 +3130,15 @@ export const runtimeProjectSummarySchema = z.object({
 			acceptsNewTasksFromPeerInstances: z.boolean().nullable().optional(),
 			// 是否允许本实例把它的任务认领过来（跨实例认领），与档位独立。
 			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
+			// 是否允许本实例向该对端推送文件（Task Inbox / Workspace Inbox），与档位独立。
+			acceptsPeerFileTransfers: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
 			supportsTaskVisualizationRead: z.boolean().optional(),
+			supportsTaskWorkspaceFiles: z.boolean().optional(),
+			supportsTaskInterruptionDetails: z.boolean().optional(),
 			supportsTaskEvidenceSearch: z.boolean().optional(),
+			supportsTaskEvidenceFilter: z.boolean().optional(),
+			supportsTaskDeployment: z.boolean().optional(),
 			// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时为 null/undefined）。
 			defaultAgentId: runtimeAgentIdSchema.nullable().optional(),
 			installedAgentIds: z.array(runtimeAgentIdSchema).optional(),
@@ -3153,6 +3272,72 @@ export type RuntimeTaskCommitCoverageInCurrentDeployment = z.infer<
 	typeof runtimeTaskCommitCoverageInCurrentDeploymentSchema
 >;
 
+const deploymentTaskRef = z.object({
+	workspaceId: z.string().min(1),
+	taskId: z.string().min(1),
+	createdAt: z.number().finite(),
+});
+const deploymentSha = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
+export const taskDeploymentRequest = z.object({
+	tasks: z.array(deploymentTaskRef).min(1).max(100),
+	targetInstance: z.string().trim().min(1).optional(),
+	detail: z.boolean().optional(),
+});
+export const taskDeploymentResult = deploymentTaskRef.extend({
+	deployment: z.object({
+		targetInstance: z.string(),
+		targetInstanceId: z.string().nullable(),
+		targetWorkspaceId: z.string().optional(),
+		status: z.enum(["all", "partial", "none", "no_commits", "unknown"]),
+		matchedCommits: z.number().int().nonnegative().nullable(),
+		knownCommits: z.number().int().nonnegative().nullable(),
+		deployedSourceCommit: deploymentSha.optional(),
+		deployedAt: z.string().optional(),
+		deploymentId: z.string().optional(),
+		unmatchedCommits: z.array(deploymentSha).optional(),
+		unavailableReason: z.string().optional(),
+	}),
+});
+export type TaskDeploymentRequest = z.infer<typeof taskDeploymentRequest>;
+export type TaskDeploymentResult = z.infer<typeof taskDeploymentResult>;
+const deploymentVersion = z.object({
+	deploymentId: z.string(),
+	deployedSourceCommit: deploymentSha,
+	deployedAt: z.string(),
+});
+export const deploymentEvidenceRequest = z.object({
+	workspaceId: z.string().min(1),
+	repository: z.string().length(64).nullable(),
+	compare: z
+		.object({
+			version: deploymentVersion.nullable(),
+			tasks: z
+				.array(deploymentTaskRef.pick({ taskId: true, createdAt: true }))
+				.min(1)
+				.max(100),
+			detail: z.boolean(),
+		})
+		.optional(),
+});
+export const deploymentEvidenceResult = z.object({
+	workspaceId: z.string(),
+	repository: z.string().nullable(),
+	version: deploymentVersion.nullable(),
+	matches: z
+		.array(
+			z.object({
+				taskId: z.string(),
+				createdAt: z.number(),
+				known: z.number().int().nonnegative().nullable(),
+				matched: z.number().int().nonnegative().nullable(),
+				unmatched: z.array(deploymentSha).optional(),
+				reason: z.string().optional(),
+			}),
+		)
+		.max(100),
+});
+export type DeploymentEvidenceRequest = z.infer<typeof deploymentEvidenceRequest>;
+export type DeploymentEvidenceResult = z.infer<typeof deploymentEvidenceResult>;
 export const runtimeTaskWorkspaceMetadataSchema = z.object({
 	taskId: z.string(),
 	path: z.string(),
@@ -3297,6 +3482,12 @@ export type RuntimeStateStreamTaskReadyForReviewMessage = z.infer<
 	typeof runtimeStateStreamTaskReadyForReviewMessageSchema
 >;
 
+const chatProjectionSchema = z.object({
+	workspaceTaskId: z.string(),
+	conversationSessionId: z.string(),
+	generation: z.string(),
+	sequence: z.number().int().nonnegative(),
+});
 export const runtimeStateStreamTaskChatMessageSchema = z.object({
 	type: z.literal("task_chat_message"),
 	workspaceId: z.string(),
@@ -3307,6 +3498,7 @@ export type RuntimeStateStreamTaskChatMessage = z.infer<typeof runtimeStateStrea
 
 export const runtimeStateStreamTaskChatClearedMessageSchema = z.object({
 	type: z.literal("task_chat_cleared"),
+	projection: chatProjectionSchema.optional(),
 	workspaceId: z.string(),
 	taskId: z.string(),
 });
@@ -3771,6 +3963,7 @@ export type ManagedTaskPromptDeliveryMessageType = z.infer<typeof managedTaskPro
 
 // 显示来源与 source 的后台让位语义独立，人工消息的标签不改变投递权限。
 export const managedTaskPromptDeliveryOriginSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	messageType: managedTaskPromptDeliveryMessageTypeSchema,
 	sourceLabel: z.string().optional(),
 });
@@ -3823,6 +4016,7 @@ export const taskConversationSessionReportDeliveryOriginSchema = z.object({
 });
 
 export const queuedTaskPromptDeliveryEntrySchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	taskConversationSessionReportOrigin: taskConversationSessionReportDeliveryOriginSchema.optional(),
 	// 旧条目缺省是等待队列，即时及启动消息不进入 idle 调度。
 	managedDelivery: managedTaskPromptDeliveryMetadataSchema.optional(),
@@ -3897,13 +4091,16 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 	workspaceTaskId: z.string().nullable().optional(),
 	// 非 null = 这条是**程序化投递**（`kanban task message --deliver-when-agent-idle`，例：RVF 决策点边界标记），
 	// 在注入账本（task-message-injections.json，跨仓契约）里有一条同 key 的四态回执记录。null / 缺省 = 人排的。
-	// 语义与人排的条目有三处刻意不同（详见 .plan/docs/queued-task-prompt-delivery-semantics.md 的程序化一节）：
+	// 语义与人排的条目有三处刻意不同（详见 docs/queued-task-prompt-delivery-semantics.md 的程序化一节）：
 	//   - 一次定终身：交给终端投递之后的回执就是终态，**绝不**回队首等下一轮（调用方有自己的重试与 key）；
-	//   - 不跨重启：托管实例死了就落 settled_failed，不盖「等人确认」的章（那是给人看的）；
+	//   - 重启后尚未交给传输层的消息保留原截止，核实原会话和资格后继续等待，无需人工确认；
 	//   - 永不合并：正文要逐字发出，合并开关在它两侧都不生效。
 	// expiresAt 对它而言就是调用方给的「最多等 agent 空闲多久」的截止时刻。
 	requiredNativeIndependentUserTurnSessionId: z.string().min(1).optional(),
 	requiredNativeIndependentUserTurnSessionIncarnationId: z.string().min(1).optional(),
+	// 用户在触限、登录或账单错误暂扣期间明确要求「现在就发」的时刻。只对这一刻之前的失败有效：发出去之后再次触限，
+	// 剩下的条目照样暂扣。optional（加字段规约）：缺省即没有放行过。
+	agentTurnFailureHoldReleasedByUserAtEpochMs: z.number().nullable().optional(),
 	// 仅程序化条目：为投递它而唤醒「被看板空闲回收、记录干净」的会话的尝试。唤醒前先落盘一条 outcome=null 的
 	// 记录，结束后补写结果。同一个被回收的活体至多唤醒一次、每条至多两次，防止「唤醒 → 投不出 → 再被回收
 	// → 再唤醒」循环。optional（加字段规约）：旧条目缺省即没有尝试过。
@@ -3929,6 +4126,16 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 			// 只用于 Queue 显示的来源标签（例：来自其他实例的消息显示来源设备与发起方）。
 			// 与 injectionSource 分开：后者承载后台让位语义，不能拿显示文字去改它。缺省时显示 injectionSource。
 			injectionSourceDisplayLabel: z.string().optional(),
+			// 入队时的投递目标。重启接管后须重新核对，兼容没有快照的旧条目。
+			waitTarget: z
+				.object({
+					taskCreatedAt: z.number().optional(),
+					addressedMainSession: z.boolean(),
+					runtimeSessionIncarnationId: z.string().optional(),
+					nativeSessionId: z.string().optional(),
+				})
+				.optional(),
+			resumedAfterRuntimeRestartAt: z.number().optional(),
 			// 条目落终态那一刻要镜像进账本的回执。只有出队引擎拿到真实终端回执时才写；其余落定路径
 			// （取消 / 过期 / 重启 / 撂下）的回执由落定后的 deliveryState 推出来，见
 			// src/core/queued-programmatic-injection-ledger-receipt-mirroring.ts。
@@ -3954,6 +4161,7 @@ export type WorkspaceQueuedTaskPromptDeliverySnapshot = z.infer<typeof workspace
 export const queuedTaskPromptDeliveryMutationSchema = z.discriminatedUnion("kind", [
 	z.object({
 		kind: z.literal("enqueue_prompt_for_delivery_after_current_turn"),
+		voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 		taskId: z.string(),
 		queueEntryId: z.string(),
 		text: z.string(),
@@ -4000,6 +4208,13 @@ export const queuedTaskPromptDeliveryMutationSchema = z.discriminatedUnion("kind
 		taskId: z.string(),
 		queueEntryIds: z.array(z.string()),
 	}),
+	// 用户明确要求不再等待恢复、现在就发。只写 agentTurnFailureHoldReleasedByUserAtEpochMs，不改顺序与正文；与它合并
+	// 投递的后续条目一并放行。
+	z.object({
+		kind: z.literal("release_queued_prompt_deliveries_held_after_agent_turn_failure"),
+		taskId: z.string(),
+		queueEntryIds: z.array(z.string()),
+	}),
 ]);
 export type QueuedTaskPromptDeliveryMutation = z.infer<typeof queuedTaskPromptDeliveryMutationSchema>;
 
@@ -4025,6 +4240,13 @@ export const runtimeQueuedTaskPromptDeliveryProjectionSchema = z.object({
 	deliverTogetherWithNextQueuedEntry: z.boolean(),
 	// 仅对 queued 条目有意义：此刻是什么挡着它。null = 此刻可以出队（下一个边沿就发）。
 	dispatchBlockReason: queuedTaskPromptDispatchBlockReasonSchema.nullable(),
+	// 非空 = 真正的原因是上一轮触限、登录或账单错误，消息暂扣；此时 dispatchBlockReason 给的是 agent_still_generating。
+	// 不为它新增枚举值：来访的旧版实例按严格枚举解析整个项目的队列推流，多一个值会丢掉整条更新，多一个字段则只是看不到。
+	// 只给错误类型，不给最迟放行的时刻：触限时它就是限额的恢复时刻，不能进共享推流。
+	agentTurnFailureDeliveryHold: z.object({ failureType: z.string() }).nullable().optional(),
+	// true = 会话本身没有阻塞，但本轮已经交出过一条（不论送达还是失败），这条要等 agent 再完成一轮。
+	// 此时 dispatchBlockReason 为 null；同样因旧实例的严格枚举而用字段下发，不新增枚举值。
+	waitsForNextAgentTurnAfterEarlierDeliveryAttempt: z.boolean().optional(),
 	// 前端靠它决定要不要播 5s 高亮、要不要发确认 mutation。
 	awaitsHumanReconfirmationAfterRuntimeRestart: z.boolean(),
 	deliveryAttemptCount: z.number().int().nonnegative(),
@@ -4309,7 +4531,7 @@ export const runtimeStateEntityUpdateSchema = z.discriminatedUnion("type", [
 		type: z.literal("workspace_patch"),
 		workspaceId: z.string(),
 		workspace: runtimeWorkspaceStateResponseSchema.omit({ board: true, sessions: true }),
-		cards: runtimeEntityCollectionPatchSchema(runtimeBoardCardSchema),
+		cards: runtimeEntityCollectionPatchSchema(activeBoardCardSchema),
 		columns: runtimeEntityCollectionPatchSchema(runtimeBoardColumnForStateSyncSchema),
 		sessions: runtimeEntityCollectionPatchSchema(runtimeTaskSessionSummarySchema),
 	}),
@@ -4400,7 +4622,7 @@ export const runtimeWorkspaceMetadataProbeScopeDeclaredByStreamClientSchema = z.
 	[
 		z.object({ workspaceMetadataProbeScopeKind: z.literal("all_tracked_task_worktrees_of_workspace") }),
 		z.object({
-			// 服务端自动并上 Review 列里开了 auto-review 的卡：自动提交 / 自动 PR 要看它们有没有未提交改动。
+			// 保留旧协议字面值，实际只使用 focusedTaskIds。
 			workspaceMetadataProbeScopeKind: z.literal("focused_task_worktrees_plus_auto_review_tasks_in_review_column"),
 			focusedTaskIds: z.array(z.string()).max(50),
 		}),
@@ -4916,6 +5138,8 @@ export const runtimeDebugResetAllStateResponseSchema = z.object({
 });
 export type RuntimeDebugResetAllStateResponse = z.infer<typeof runtimeDebugResetAllStateResponseSchema>;
 
+export const runtimeBackupStatusSchema = z.object({ summary: z.string().max(400), warning: z.boolean() });
+
 export const runtimeUpdateStatusResponseSchema = z.object({
 	currentVersion: z.string(),
 	latestVersion: z.string().nullable(),
@@ -4967,6 +5191,7 @@ export const authorizedUnretainableHandoverSessionSchema = z.object({
 		"runtime_process_pty",
 		"ownership_unknown_pty",
 		"acp_stdio_subprocess",
+		"codex_app_server_subprocess",
 		"in_process_cline_sdk",
 	]),
 });
@@ -5071,8 +5296,6 @@ export const runtimeUserInterfacePreferencesSharedAcrossBrowserOriginsSchema = z
 	taskEditorSettingPresentationBySettingKey: z
 		.record(z.string().max(100), z.enum(["expanded", "collapsed_in_group", "hidden"]))
 		.optional(),
-	newTaskAutoReviewEnabled: z.boolean().nullable(),
-	newTaskAutoReviewMode: runtimeTaskAutoReviewModeSchema.nullable(),
 	taskCreateDialogPrimaryStartAction: runtimeTaskCreateDialogPrimaryStartActionSchema.nullable(),
 	// 键是 JSON.stringify([projectId ?? "global", terminalAgentId])，值是该组合上次选定的 modelId。
 	taskCreateTerminalAgentModelSelectionsByProjectAndAgentKey: z.record(z.string(), z.string()),
@@ -5955,7 +6178,17 @@ export type RuntimeTaskAgentUserDecisionKind = z.infer<typeof runtimeTaskAgentUs
 export const runtimeTaskAgentUserDecisionOutcomeSchema = z.enum(["selected", "cancelled", "declined"]);
 export type RuntimeTaskAgentUserDecisionOutcome = z.infer<typeof runtimeTaskAgentUserDecisionOutcomeSchema>;
 
+const nativeQuestionSchema = z.object({
+	id: z.string().min(1),
+	question: z.string().min(1),
+	options: z.array(z.object({ label: z.string(), description: z.string().optional() })),
+	multiple: z.boolean(),
+	freeText: z.boolean(),
+});
+const nativeAnswersSchema = z.record(z.string().min(1), z.array(z.string().trim().min(1).max(16000)).min(1).max(50));
 export const runtimeTaskAgentUserDecisionSchema = z.object({
+	questions: z.array(nativeQuestionSchema).optional(),
+	resolvedAnswers: nativeAnswersSchema.optional(),
 	decisionId: z.string(),
 	kind: runtimeTaskAgentUserDecisionKindSchema,
 	options: z.array(runtimeTaskAgentUserDecisionOptionSchema),
@@ -5968,6 +6201,7 @@ export type RuntimeTaskAgentUserDecision = z.infer<typeof runtimeTaskAgentUserDe
 export const runtimeTaskAgentUserDecisionResolveRequestSchema = z.object({
 	taskId: z.string(),
 	decisionId: z.string(),
+	answers: nativeAnswersSchema.optional(),
 	outcome: runtimeTaskAgentUserDecisionOutcomeSchema,
 	optionId: z.string().optional(),
 });
@@ -6123,6 +6357,7 @@ export type RuntimeTaskChatMessageIntentEvidenceSignal = z.infer<
 >;
 
 export const runtimeTaskChatMessageSchema = z.object({
+	projection: chatProjectionSchema.optional(),
 	id: z.string(),
 	role: z.enum(["user", "assistant", "system", "tool", "reasoning", "status"]),
 	content: z.string(),
@@ -6176,23 +6411,24 @@ export const runtimeTaskChatMessagesRequestSchema = z.object({
 });
 export type RuntimeTaskChatMessagesRequest = z.infer<typeof runtimeTaskChatMessagesRequestSchema>;
 
+export const runtimeStructuredConversationExecutionCapabilitiesSchema = z.object({
+	runningTurnInput: z.enum(["interrupt_then_send_only", "after_agent_turn"]),
+	exactRewind: z.enum(["owned_native_app_server_required", "unavailable"]),
+	runtimeRestartRecovery: z.literal("resume_history_after_confirmed_exit"),
+	freeTextQuestionForms: z.boolean(),
+});
+export type RuntimeStructuredConversationExecutionCapabilities = z.infer<
+	typeof runtimeStructuredConversationExecutionCapabilitiesSchema
+>;
 export const runtimeTaskChatMessagesResponseSchema = z.object({
+	projection: chatProjectionSchema.optional(),
+	capabilities: runtimeStructuredConversationExecutionCapabilitiesSchema.optional(),
 	ok: z.boolean(),
 	messages: z.array(runtimeTaskChatMessageSchema),
 	error: z.string().optional(),
 });
 export type RuntimeTaskChatMessagesResponse = z.infer<typeof runtimeTaskChatMessagesResponseSchema>;
 
-// 显式隔离比较入口复用生产会话投影；它不属于生产任务控制 procedure。
-export const runtimeStructuredConversationExecutionCapabilitiesSchema = z.object({
-	runningTurnInput: z.literal("interrupt_then_send_only"),
-	exactRewind: z.literal("owned_native_app_server_required"),
-	runtimeRestartRecovery: z.literal("resume_history_after_confirmed_exit"),
-	freeTextQuestionForms: z.literal(false),
-});
-export type RuntimeStructuredConversationExecutionCapabilities = z.infer<
-	typeof runtimeStructuredConversationExecutionCapabilitiesSchema
->;
 export const runtimeCodexProtocolComparisonSnapshotSchema = z.object({
 	modelId: z.string(),
 	workingDirectory: z.string(),
@@ -6432,6 +6668,96 @@ export type RuntimeTaskConversationHistoryCacheClearSessionResponse = z.infer<
 >;
 
 // EXPERIMENT_NODE: 本轮侧会话不接收独立探索模式；未来按用户需求和底层会话能力重新评估开放边界。
+const externalSessionIdentifier = z.string().trim().min(1).max(200);
+export const externalSessionOwner = z.object({ taskId: externalSessionIdentifier, incarnation: z.number().optional() });
+const externalSessionSelected = externalSessionOwner.extend({
+	id: externalSessionIdentifier,
+	nativeId: externalSessionIdentifier.optional(),
+});
+export const externalSessionLaunch = externalSessionOwner.extend({
+	key: externalSessionIdentifier,
+	name: z.string().trim().min(1).max(80).optional(),
+	expectedCwd: z.string().min(1).optional(),
+	executionInstance: externalSessionIdentifier,
+	agent: z.enum(["claude", "codex", "agy", "kimi"]),
+	model: externalSessionIdentifier.optional(),
+	prompt: z.string().trim().min(1).max(1_000_000),
+	materials: z.array(z.string().max(4096)).max(100).optional(),
+	role: z.enum(["task_collaborator", "by_the_way", "read", "isolated-write"]),
+	plan: z.boolean(),
+	permission: runtimeTaskAgentPermissionModeSchema.optional(),
+	context: z.enum(["fresh", "extracted_from_main", "extracted_from_creator"]).default("fresh"),
+	source: externalSessionIdentifier.optional(),
+	creator: externalSessionIdentifier.optional(),
+});
+export const externalSessionQuery = z.discriminatedUnion("action", [
+	externalSessionOwner.extend({ action: z.literal("targets") }),
+	externalSessionOwner.extend({ action: z.literal("hosts"), executionInstance: externalSessionIdentifier }),
+	externalSessionOwner.extend({ action: z.literal("list") }),
+	externalSessionLaunch.extend({ action: z.literal("preview") }),
+	externalSessionLaunch.extend({ action: z.literal("lookup") }),
+]);
+export const externalSessionAction = z.discriminatedUnion("action", [
+	externalSessionLaunch.extend({ action: z.literal("create") }),
+	externalSessionSelected.extend({ action: z.literal("continue"), prompt: z.string().trim().min(1).max(1_000_000) }),
+	externalSessionSelected.extend({ action: z.literal("cancel"), turn: z.number().int().positive().optional() }),
+	externalSessionSelected.extend({ action: z.literal("release") }),
+	externalSessionSelected.extend({
+		action: z.literal("approve"),
+		callId: externalSessionIdentifier,
+		allow: z.boolean(),
+	}),
+	externalSessionSelected.extend({ action: z.literal("report") }),
+]);
+
+const externalSessionRecord = z.object({
+	released: z.boolean().optional(),
+	id: z.string(),
+	status: z.enum(["running", "completed", "failed", "cancelled"]),
+	agent: z.enum(["claude", "codex", "agy", "kimi"]),
+	executionInstance: z.string().optional(),
+	prompt: z.string(),
+	access: z.enum(["read", "isolated-write", "discussion", "peer"]).optional(),
+	history: z.array(z.object({ prompt: z.string(), report: z.string().optional(), error: z.string().optional() })),
+	nativeId: z.string().optional(),
+	report: z.string().optional(),
+	error: z.string().optional(),
+	approval: z.object({ callId: z.string(), command: z.string() }).optional(),
+	model: z.string().optional(),
+	name: z.string().optional(),
+	createdAt: z.number().optional(),
+	patchFile: z.string().optional(),
+});
+export const externalSessionResponse = z.discriminatedUnion("action", [
+	z.object({
+		action: z.literal("targets"),
+		targets: z.array(z.object({ id: z.string(), name: z.string() })),
+		defaultTarget: z.string().optional(),
+	}),
+	z.object({
+		action: z.literal("hosts"),
+		hosts: z.array(
+			z.object({
+				agent: z.enum(["claude", "codex", "agy", "kimi"]),
+				available: z.boolean(),
+				models: z.array(z.string()),
+				reason: z.string().optional(),
+			}),
+		),
+	}),
+	z.object({ action: z.literal("list"), records: z.array(externalSessionRecord), cwd: z.string() }),
+	z.object({ action: z.literal("lookup"), record: externalSessionRecord.optional() }),
+	z.object({
+		action: z.enum(["create", "preview"]),
+		id: z.string(),
+		access: externalSessionRecord.shape.access,
+		executionInstance: z.string().optional(),
+	}),
+	z.object({ action: z.literal("cancel"), record: externalSessionRecord }),
+	z.object({ action: z.literal("release"), record: externalSessionRecord }),
+	z.object({ action: z.enum(["continue", "approve", "report"]), id: z.string() }),
+]);
+
 export const runtimeTaskConversationSessionCreateRequestSchema = runtimeCreationStartupSettingsRequestSchema.extend({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().optional(),
@@ -6585,6 +6911,8 @@ export const runtimeTaskConversationSessionGetResponseSchema = z.object({
 export type RuntimeTaskConversationSessionGetResponse = z.infer<typeof runtimeTaskConversationSessionGetResponseSchema>;
 
 export const runtimeTaskChatSendRequestSchema = z.object({
+	// 仅新版手动快捷操作携带，不能用作授权证据。
+	manualGitAction: z.enum(["commit", "pr"]).optional(),
 	deliveryRequestId: z.string().min(1).optional(),
 	deliveryOrigin: managedTaskPromptDeliveryOriginSchema.optional(),
 	taskId: z.string(),
@@ -6663,6 +6991,23 @@ export const runtimeTaskIncidentHistoryResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimeTaskIncidentHistoryResponse = z.infer<typeof runtimeTaskIncidentHistoryResponseSchema>;
+
+export const runtimeTaskInterruptionDetailsRequestSchema = runtimeTaskInterruptionSchema
+	.pick({ conversationSessionId: true, runtimeSessionIncarnationId: true, turnSequence: true })
+	.extend({ taskId: z.string().min(1), createdAt: z.number(), observedAtMs: z.number().nullable().optional() });
+export type RuntimeTaskInterruptionDetailsRequest = z.infer<typeof runtimeTaskInterruptionDetailsRequestSchema>;
+export const runtimeTaskInterruptionDetailsSchema = runtimeTaskInterruptionSchema
+	.pick({ label: true, observedAtMs: true, exitCode: true })
+	.extend({
+		explanation: z.string(),
+		signal: z.string().nullable(),
+		phase: z.string().nullable(),
+		raw: z.string().nullable(),
+		source: z.string().nullable(),
+		truncated: z.boolean(),
+		unavailableReason: z.string().nullable(),
+	});
+export type RuntimeTaskInterruptionDetails = z.infer<typeof runtimeTaskInterruptionDetailsSchema>;
 
 // 运行时进程内的诊断留存计数：`kanban diagnostics retention` 跑在独立 CLI 进程里，读不到运行时的内存，
 // 因此由运行时经本机只读 procedure 交出。只对本机开放（不进对端分类表）。计数随进程重启清零。
@@ -6875,6 +7220,7 @@ export type TaskMessageDraftKey = z.infer<typeof taskMessageDraftKeySchema>;
 // 用户已点发送、尚未确认送达的消息。deliveryRequestId 同时是投递标识：立即发送时是 deliveryRequestId，
 // 本轮结束后发时是 queueEntryId。重试沿用它，所属实例按它去重。
 export const taskMessageDraftOutgoingMessageSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	deliveryRequestId: z.string().min(1).max(200),
 	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
 	strategy: z.enum(["immediate", "after_agent_turn"]),
@@ -6894,6 +7240,7 @@ export const taskMessageDraftLastDispatchSchema = z.object({
 export type TaskMessageDraftLastDispatch = z.infer<typeof taskMessageDraftLastDispatchSchema>;
 
 export const taskMessageDraftContentSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	// 找回入口在卡片不在当前取景时仍要显示名称，所以随草稿留一份快照。
 	taskTitle: z.string().max(TASK_MESSAGE_DRAFT_TITLE_MAX_LENGTH),
 	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
@@ -7104,6 +7451,7 @@ export type RuntimePromptLibraryMutateRequest = z.infer<typeof runtimePromptLibr
 // **不进 board.json**：草稿带内联 base64 图片，而 board.json 是每次看板改动都整体读写 + 广播的最热
 // 路径，把易膨胀数据塞进去等于把膨胀直接打在那条链上。
 export const runtimeTaskEditDraftSchema = z.object({
+	initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
 	codexReasoningEffortOverride: z.string().trim().min(1).optional(),
 	taskTitleOverride: z.string().optional(),
 	taskDescription: z.string().max(4000).optional(),
@@ -7116,8 +7464,6 @@ export const runtimeTaskEditDraftSchema = z.object({
 	taskAgentPermissionMode: runtimeTaskAgentPermissionModeSchema.optional(),
 	taskAgentPermissionModeExplicitlySelected: z.boolean().optional(),
 	startupFieldsBeforeEdit: taskStartupFieldsBeforeEditSchema.optional(),
-	autoReviewEnabled: z.boolean(),
-	autoReviewMode: runtimeTaskAutoReviewModeSchema,
 	branchRef: z.string(),
 	agentId: runtimeAgentIdSchema.optional(),
 	clineSettings: runtimeTaskClineSettingsSchema.optional(),
@@ -7143,6 +7489,29 @@ export const workspaceTaskEditDraftsSnapshotSchema = z.object({
 	supersededDraftCopies: z.array(runtimeSupersededTaskEditDraftCopySchema),
 });
 export type WorkspaceTaskEditDraftsSnapshot = z.infer<typeof workspaceTaskEditDraftsSnapshotSchema>;
+
+// 旧网页和运行时逐条校验草稿再整份回写。序列化时补两个必填的关闭值，避免丢弃整条草稿。
+// 更早版本仍会剥离当时未知的启动快照和显式权限标记。不能将此转换用于冻结的建卡请求。
+export function serializeTaskEditDraft(draft: RuntimeTaskEditDraft) {
+	return { ...draft, autoReviewEnabled: false as const, autoReviewMode: "commit" as const };
+}
+
+export function serializeTaskEditDraftsByKey(drafts: Record<string, RuntimeTaskEditDraft>) {
+	return Object.fromEntries(Object.entries(drafts).map(([key, draft]) => [key, serializeTaskEditDraft(draft)]));
+}
+
+export function serializeWorkspaceTaskEditDrafts(
+	snapshot: WorkspaceTaskEditDraftsSnapshot,
+): WorkspaceTaskEditDraftsSnapshot {
+	return {
+		...snapshot,
+		draftsByTaskId: serializeTaskEditDraftsByKey(snapshot.draftsByTaskId),
+		supersededDraftCopies: snapshot.supersededDraftCopies.map((copy) => ({
+			...copy,
+			draft: serializeTaskEditDraft(copy.draft),
+		})),
+	};
+}
 
 // 与 prompt library 同理：写的是意图而不是整份 PUT，多标签页并发写才能在服务端的文件锁内自然合并。
 export const workspaceTaskEditDraftMutationSchema = z.discriminatedUnion("kind", [
@@ -7195,7 +7564,7 @@ export type RuntimeTaskEditDraftsReadRequest = z.infer<typeof runtimeTaskEditDra
 
 export const runtimeTaskEditDraftsResponseSchema = z.object({
 	ok: z.boolean(),
-	drafts: workspaceTaskEditDraftsSnapshotSchema.nullable(),
+	drafts: workspaceTaskEditDraftsSnapshotSchema.transform(serializeWorkspaceTaskEditDrafts).nullable(),
 	error: z.string().optional(),
 });
 export type RuntimeTaskEditDraftsResponse = z.infer<typeof runtimeTaskEditDraftsResponseSchema>;
@@ -7754,10 +8123,15 @@ export const taskAskFileSchema = /* @__PURE__ */ (() =>
 				ctx.addIssue({ code: "custom", message: "问题过长，请拆成更小的问题。" });
 		}))();
 export type TaskAskFile = z.infer<typeof taskAskFileSchema>;
+export const questionWithdrawalSchema = z.discriminatedUnion("reason", [
+	z.strictObject({ reason: z.literal("answered_in_chat"), utteranceId: z.string().trim().min(1).max(512) }),
+	z.strictObject({ reason: z.literal("obsolete"), note: z.string().trim().min(1).max(500) }),
+]);
 export const taskAskRequestSchema = /* @__PURE__ */ (() =>
 	z.union([
 		z.object({ ask: taskAskFileSchema }).strict(),
 		z.object({ result: z.string().min(1).max(120) }).strict(),
+		z.strictObject({ withdraw: askRequestId, withdrawal: questionWithdrawalSchema }),
 	]))();
 export const taskAskResultSchema = /* @__PURE__ */ (() =>
 	z.object({
@@ -7765,7 +8139,8 @@ export const taskAskResultSchema = /* @__PURE__ */ (() =>
 		itemId: z.string(),
 		revision: z.string(),
 		href: z.string(),
-		outcome: z.enum(["pending", "answer", "noOpinion", "returnQuestion", "superseded"]),
+		outcome: z.enum(["pending", "answer", "noOpinion", "returnQuestion", "superseded", "withdrawn"]),
+		withdrawal: questionWithdrawalSchema.optional(),
 		response: z.string().nullable(),
 	}))();
 export const runtimeAgentRaisedUserQuestionPayloadSchema = z.object({
@@ -7862,6 +8237,8 @@ export const runtimeHookIngestRequestSchema = z.object({
 	// 仅 PostToolUse / PostToolUseFailure(AskUserQuestion) 携带：问题已在终端里了结。
 	agentRaisedUserQuestionResolvedInAgentTerminal:
 		runtimeAgentRaisedUserQuestionResolvedInAgentTerminalPayloadSchema.optional(),
+	// 仅 Claude 的 StopFailure 携带：hook stdin 的 `error` 原文（见 runtimeAgentTurnFailureReportedByHarnessSchema）。
+	agentTurnFailureTypeReportedByHarness: runtimeAgentTurnFailureReportedByHarnessSchema.shape.failureType.optional(),
 	// UserPromptSubmit 的 prompt 只在同步 hook 请求内短暂流转，用于区分真人输入与 harness 在恢复时
 	// 自动塞入的任务通知；普通诊断日志与 session summary 均不得记录它。
 	submittedPromptText: z.string().optional(),
@@ -7957,7 +8334,11 @@ export type RuntimeAgentRaisedPendingUserDecisionAnswerDraft = z.infer<
 
 export const cockpitItemSchema = cockpitRowSchema.extend({
 	comments: z.array(cockpitCommentSchema),
-	draft: runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema.nullable(),
+	draft: runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema
+		.extend({
+			returnNote: z.object({ text: z.string().max(4000), version: z.number().int().nonnegative() }).optional(),
+		})
+		.nullable(),
 	sourceRef: z.object({
 		decisionReferences: z.array(z.string()).optional(),
 		candidate: z.string().optional(),
@@ -8011,6 +8392,25 @@ export const cockpitItemSchema = cockpitRowSchema.extend({
 });
 export type CockpitItem = z.infer<typeof cockpitItemSchema>;
 
+export const cockpitDeviceChangeSchema = z.strictObject({
+	owner: persistentKanbanInstanceIdSchema,
+	disabled: z.boolean(),
+});
+
+// 空串代表本机。各端只接收自己的失效号。
+export const cockpitSourcesWaitSchema = z.strictObject({
+	revision: z.number().int().nonnegative(),
+	sources: z
+		.array(
+			z.strictObject({
+				owner: z.union([z.literal(""), persistentKanbanInstanceIdSchema]),
+				generation: z.string().min(1).max(100),
+			}),
+		)
+		.min(1)
+		.refine((sources) => new Set(sources.map((s) => s.owner)).size === sources.length),
+});
+
 export interface CockpitService {
 	getInboxBadgeSummary(): Promise<Pick<CockpitList, "counts" | "complete" | "version">>;
 	listItems(request: CockpitRead): Promise<CockpitList>;
@@ -8019,13 +8419,14 @@ export interface CockpitService {
 	getEvidence(input: CockpitOriginalRequest): Promise<CockpitOriginal>;
 	listRecentHandlingRequests(): Promise<CockpitReceipt[]>;
 	listAnnotations?(input: CockpitAnnotationsQuery): Promise<CockpitAnnotations>;
-	handleItem(input: CockpitAction, sessionId: string): Promise<CockpitReceipt>;
+	handleItem(input: CockpitAction, sessionId: string, openedFromInstanceId?: string): Promise<CockpitReceipt>;
 	getHandlingResult(target: { itemId: string; requestId: string }): Promise<CockpitReceipt | null>;
 	saveDraft(input: CockpitDraft): Promise<boolean>;
 	waitForChange(version: string, signal?: AbortSignal): Promise<string>;
 }
 
 export const runtimeAgentRaisedPendingUserDecisionSchema = z.object({
+	nativeConversationSessionId: z.string().nullable().optional(),
 	nativeToolCallOutcome: z.enum(["interrupted_without_answer", "failed_without_answer"]).optional(),
 	decisionId: z.string(),
 	taskId: z.string(),
@@ -8199,6 +8600,8 @@ export type RuntimeAnswerAgentRaisedPendingUserDecisionRequest = z.infer<
 >;
 
 export const runtimeAnswerAgentRaisedPendingUserDecisionResponseSchema = z.object({
+	answerDeliveryState: runtimeAgentRaisedPendingUserDecisionSchema.shape.answerDeliveryState.optional(),
+	lastAnswerDeliveryFailureReason: z.string().nullable().optional(),
 	ok: z.boolean(),
 	// 答案是否已经真正送进（恢复出来的）agent 会话。false 且 ok=true = 已 durable 记下，
 	// 但会话还没起来，稍后由重试送达——绝不会重复送。
@@ -8258,12 +8661,54 @@ export type RuntimeConfirmAgentRaisedPendingUserDecisionAnswerHandledResponse = 
 // ==========================================================================
 
 const deploymentCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const commitDistanceSchema = z
+	.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() })
+	.nullable();
+
+const deploymentPairSchema = z.enum(["deploymentGreen", "greenOrigin", "deploymentOrigin"]);
+export const localDeploymentComparisonRequestSchema = z.strictObject({
+	pair: deploymentPairSchema,
+	left: deploymentCommitSchema,
+	right: deploymentCommitSchema,
+});
+export type LocalDeploymentComparisonRequest = z.infer<typeof localDeploymentComparisonRequestSchema>;
+const comparisonSideSchema = z.object({
+	tasks: z.array(
+		z.object({
+			instanceId: z.string(),
+			workspaceId: z.string(),
+			taskId: z.string(),
+			device: z.string(),
+			title: z.string(),
+			count: z.number().int().positive(),
+		}),
+	),
+	unconfirmed: z.number().int().nonnegative(),
+});
+export const localDeploymentComparisonTasksSchema = z
+	.object({ left: comparisonSideSchema, right: comparisonSideSchema })
+	.nullable();
+export type LocalDeploymentComparisonTasks = z.infer<typeof localDeploymentComparisonTasksSchema>;
 export const localDeploymentStatusSchema = z.object({
+	commitTimes: z.record(deploymentCommitSchema, z.string()).optional(),
+	comparisons: z
+		.array(
+			localDeploymentComparisonRequestSchema.extend({
+				relation: z.enum(["same", "ahead", "behind", "diverged", "unknown"]),
+				effective: commitDistanceSchema,
+			}),
+		)
+		.optional(),
+	originMain: z
+		.object({ commit: deploymentCommitSchema, observedAtIso: z.string(), stale: z.boolean() })
+		.nullable()
+		.optional(),
+	greenDistance: commitDistanceSchema.optional(),
 	packageVersion: z.string(),
 	platformKey: z.string(),
 	deployment: z.object({ commit: deploymentCommitSchema, deployedAtIso: z.string() }).nullable(),
 	green: z.object({ commit: deploymentCommitSchema, verifiedAtIso: z.string() }).nullable(),
-	distance: z.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() }).nullable(),
+	distance: commitDistanceSchema,
 });
 export type LocalDeploymentStatusSnapshot = z.infer<typeof localDeploymentStatusSchema>;
 
@@ -9388,3 +9833,14 @@ export type RuntimeAutomaticAgentFailureContinuationActionRequest = z.infer<
 	typeof runtimeAutomaticAgentFailureContinuationActionRequestSchema
 >;
 export const runtimeAutomaticAgentFailureContinuationActionResponseSchema = z.object({ ok: z.boolean() });
+
+export type {
+	DeviceActivity,
+	DeviceActivityResult,
+	FullTestActivity,
+	TrainActivity,
+	TrainEvent,
+	TrainNode,
+} from "./device-activity-contract";
+
+export type { CreationRequest, CreationResult, ProjectDraft } from "./project-creation";

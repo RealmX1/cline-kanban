@@ -8,6 +8,7 @@
 import pLimit from "p-limit";
 import { isCrossDeviceAutoRefreshDisabledByEnvironment, readCrossDeviceSyncConfig } from "./config";
 import { fetchAllCoordinationRefs } from "./coordination";
+import type { MaintenanceSnapshot } from "./dependency-maintenance";
 import { type DeployFollowEvaluation, type DeployFollowTaskDispatcher, evaluateDeployFollow } from "./deploy-follow";
 import { resolveRepositoryGitIdentity } from "./git-refs";
 import {
@@ -16,7 +17,7 @@ import {
 	type NotesSyncOutcome,
 	syncNotesWithCoordinationRemote,
 } from "./notes";
-import { publicMainRef } from "./public-first";
+import { digest, publicMainRef } from "./public-first";
 import { type BaseRefreshResult, refreshLocalBaseFromPublicRemote } from "./refresh";
 import { type LocalTrainGreenRepublication, republishLocalTrainGreenWatermarks } from "./train-integration";
 
@@ -25,6 +26,9 @@ export const CROSS_DEVICE_PERIODIC_REFRESH_INTERVAL_MS = 5 * 60_000;
 export const CROSS_DEVICE_PERIODIC_REFRESH_INITIAL_DELAY_MS = 90_000;
 
 export interface CrossDeviceRefreshRecord {
+	repositoryKey: string;
+	autoDeployDisabled?: boolean;
+	maintenance?: MaintenanceSnapshot;
 	workspaceId: string;
 	checkedAtEpochMs: number;
 	result: BaseRefreshResult | null;
@@ -33,6 +37,25 @@ export interface CrossDeviceRefreshRecord {
 	coordination: CoordinationSyncResult | null;
 	/** 协调状态取回成功时：deploy-ready 与当前部署的比较及跟进派发结果。 */
 	deployFollow: DeployFollowEvaluation | null;
+}
+
+/** 区分已停用、已移除与暂时读不到。缺证提醒只依据同一轮的仓库集合和跟进结果。 */
+export function observedDeployFollow(records: readonly CrossDeviceRefreshRecord[], now: number) {
+	return records.map(
+		({ repositoryKey, workspaceId, checkedAtEpochMs, maintenance, deployFollow, autoDeployDisabled, error }) => ({
+			repositoryKey,
+			workspaceId,
+			checkedAtEpochMs,
+			maintenance: now - checkedAtEpochMs > 2 * CROSS_DEVICE_PERIODIC_REFRESH_INTERVAL_MS ? undefined : maintenance,
+			candidate: deployFollow?.deployReadyOid ?? null,
+			missing:
+				error || now - checkedAtEpochMs > 2 * CROSS_DEVICE_PERIODIC_REFRESH_INTERVAL_MS
+					? null
+					: autoDeployDisabled
+						? []
+						: (deployFollow?.missingPeerEvidence ?? null),
+		}),
+	);
 }
 
 export interface CoordinationSyncResult {
@@ -98,6 +121,8 @@ function describeRecordAlert(record: CrossDeviceRefreshRecord): string | null {
 		parts.push(`deploy-ready 重算 ${republished.deployReady.outcome}`);
 	}
 	const dispatch = record.deployFollow?.dispatch;
+	if (dispatch?.outcome === "disabled" && record.deployFollow?.missingPeerEvidence?.length)
+		parts.push(`自动部署暂停 ${record.deployFollow.deployReadyOid?.slice(0, 12)}，${dispatch.reason}`);
 	if (record.deployFollow?.planError) parts.push(`部署计划失败：${record.deployFollow.planError}`);
 	if (dispatch?.outcome === "failed") parts.push(`跟进部署派发失败：${dispatch.detail}`);
 	if (dispatch?.outcome === "dispatched" && !dispatch.started) {
@@ -111,11 +136,13 @@ export interface CrossDevicePeriodicRefreshService {
 	/** 立即跑一轮（已有一轮在跑时等它结束并返回它的结果）。 */
 	runOnce(): Promise<CrossDeviceRefreshRecord[]>;
 	listLatestRecords(): CrossDeviceRefreshRecord[];
+	observeDeployFollow(now: number): { complete: boolean; records: ReturnType<typeof observedDeployFollow> };
 	close(): Promise<void>;
 }
 
 export function createCrossDevicePeriodicRefreshService(deps: {
 	listRepositories: () => Promise<Array<{ workspaceId: string; repoPath: string }>>;
+	checkDependencies?: (repo: string, groupIds: string[]) => Promise<MaintenanceSnapshot | undefined>;
 	checkConfiguration?: (repo: string, workspaceId: string, groupIds: string[]) => Promise<string | null>;
 	onRecord?: (record: CrossDeviceRefreshRecord) => void;
 	/** 读该项目当前部署的源提交（跟进 deploy-ready 用）；不提供时不评估跟进部署。 */
@@ -126,7 +153,9 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 	intervalMs?: number;
 	initialDelayMs?: number;
 }): CrossDevicePeriodicRefreshService {
-	const latestRecordByWorkspaceId = new Map<string, CrossDeviceRefreshRecord>();
+	let lastRound: CrossDeviceRefreshRecord[] = [];
+	let disabled: CrossDeviceRefreshRecord[] = [];
+	let registryComplete = false;
 	const configurationAlerts = new Map<string, string | null>();
 	const lastAlertByWorkspaceId = new Map<string, string | null>();
 	let inFlightRound: Promise<CrossDeviceRefreshRecord[]> | null = null;
@@ -136,31 +165,38 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 
 	const runRound = async (): Promise<CrossDeviceRefreshRecord[]> => {
 		const records: CrossDeviceRefreshRecord[] = [];
+		const skipped: CrossDeviceRefreshRecord[] = [];
 		let repositories: Array<{ workspaceId: string; repoPath: string }>;
 		try {
 			repositories = await deps.listRepositories();
 		} catch (error) {
+			registryComplete = false;
 			deps.warn(`跨设备定时拉取读取项目列表失败：${error instanceof Error ? error.message : String(error)}`);
 			return records;
 		}
 		// 同一 git common dir 的多个登记目录合为一组：只拉一次（以主工作树为锚，没有时取第一个），
 		// 部署记录在组内任一 workspace 上即可。
 		const groups = new Map<string, Array<{ workspaceId: string; repoPath: string; isMainWorktree: boolean }>>();
+		let complete = true;
 		for (const repository of repositories) {
 			const identity = await resolveRepositoryGitIdentity(repository.repoPath).catch(() => null);
-			if (!identity) continue;
+			if (!identity) {
+				complete = false;
+				continue;
+			}
 			const group = groups.get(identity.commonDirectory) ?? [];
 			group.push({ ...repository, isMainWorktree: identity.isMainWorktree });
 			groups.set(identity.commonDirectory, group);
 		}
 		const checks: Promise<void>[] = [];
 		const limit = pLimit(2);
-		for (const group of groups.values()) {
+		for (const [commonDirectory, group] of groups) {
 			if (closed) break;
 			const anchor = group.find((member) => member.isMainWorktree) ?? group[0];
 			if (!anchor) continue;
 			const { workspaceId, repoPath } = anchor;
 			const record: CrossDeviceRefreshRecord = {
+				repositoryKey: digest(commonDirectory),
 				workspaceId,
 				checkedAtEpochMs: Date.now(),
 				result: null,
@@ -169,9 +205,31 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 				deployFollow: null,
 			};
 			try {
-				const config = await readCrossDeviceSyncConfig(repoPath);
-				if (!config.autoRefresh) continue;
-				record.result = await refreshLocalBaseFromPublicRemote({ repoPath, ownerLabel: "periodic-refresh" });
+				const config = await readCrossDeviceSyncConfig(repoPath, { requireReadable: true });
+				if (!config.autoRefresh) {
+					lastAlertByWorkspaceId.delete(workspaceId);
+					skipped.push({
+						...record,
+						autoDeployDisabled: true,
+						maintenance: { root: null, "web-ui": null, train: null },
+					});
+					continue;
+				}
+				record.autoDeployDisabled = !config.coordinationRemote || !config.autoDeploy;
+				try {
+					record.result = await refreshLocalBaseFromPublicRemote({ repoPath, ownerLabel: "periodic-refresh" });
+				} finally {
+					// 拉取失败也须对账，交回和手工补装都可能独立改变现状。
+					record.maintenance = await deps
+						.checkDependencies?.(
+							repoPath,
+							group.map((member) => member.workspaceId),
+						)
+						.catch(() => {
+							deps.warn(`主仓依赖检查暂不可用 ${workspaceId}`);
+							return undefined;
+						});
+				}
 				if (config.coordinationRemote && (record.result.remoteTip || !(await publicMainRef(repoPath)))) {
 					record.coordination = await syncCoordinationState(repoPath, record.result.baseRef);
 					if (record.coordination.refs === "fetched" && record.result.baseRef && deps.readDeployedOid) {
@@ -216,11 +274,16 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 				deps.warn(`[cross-device-sync] ${repoPath}：${alert}`);
 			}
 			lastAlertByWorkspaceId.set(workspaceId, alert);
-			latestRecordByWorkspaceId.set(workspaceId, record);
+
 			records.push(record);
 			deps.onRecord?.(record);
 		}
 		await Promise.all(checks);
+		if (!closed) {
+			lastRound = records;
+			disabled = skipped;
+			registryComplete = complete;
+		}
 		return records;
 	};
 
@@ -247,7 +310,11 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 			initialTimer.unref();
 		},
 		runOnce,
-		listLatestRecords: () => [...latestRecordByWorkspaceId.values()],
+		listLatestRecords: () => [...lastRound],
+		observeDeployFollow: (now) => ({
+			complete: registryComplete,
+			records: observedDeployFollow([...lastRound, ...disabled], now),
+		}),
 		close: async () => {
 			closed = true;
 			if (initialTimer) clearTimeout(initialTimer);

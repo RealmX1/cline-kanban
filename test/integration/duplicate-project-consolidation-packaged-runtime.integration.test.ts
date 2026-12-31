@@ -11,9 +11,11 @@ import {
 	duplicateProjectConsolidationDirectory,
 	duplicateProjectConsolidationReceiptPath,
 } from "../../src/state/duplicate-project-consolidation-status";
+import { getRuntimeHomePath } from "../../src/state/runtime-home-path";
 import {
 	getWorkspaceDirectoryLockRequest,
 	loadWorkspaceContext,
+	readRegisteredWorkspaceBoardAndSessionsReadOnly,
 	saveWorkspaceState,
 } from "../../src/state/workspace-state";
 import { createTaskConversationSessionOperationStore } from "../../src/task-conversation-sessions/task-conversation-session-operation-store";
@@ -110,9 +112,8 @@ it.skipIf(!existsSync(packagedCliPath))(
 				},
 			);
 		}
-		// 两个会话都已交棒。以自动移列后的稳定列作为初始位置，避免启动移列与合并捕获竞争。
 		await saveWorkspaceState(source.repoPath, intent, {
-			board: { columns: [{ id: "review", title: "Review", cards }] },
+			board: { columns: [{ id: "in_progress", title: "In Progress", cards }] },
 			sessions,
 		});
 		await writeFile(join(linked.worktreePath, "uncommitted-investigation.md"), "保留未提交调查成果\n");
@@ -154,6 +155,16 @@ it.skipIf(!existsSync(packagedCliPath))(
 		let targetLockPromise: Promise<void> | undefined;
 		try {
 			let runtime = await runtimeFixture.startRuntime(target.repoPath);
+			// 启动补移会改变来源看板指纹。先等两张交棒卡落到 Review，避免合并时预览已过期。
+			await waitUntil("预览前两张交棒卡均已进入 Review", async () => {
+				const { board, kind } = await readRegisteredWorkspaceBoardAndSessionsReadOnly(
+					getRuntimeHomePath(),
+					source.workspaceId,
+				);
+				if (kind !== "projection" || !board) return false;
+				const moved = board.columns.find((column) => column.id === "review")?.cards;
+				return cards.every((card) => moved?.some((entry) => entry.id === card.id));
+			});
 			const preview = await client().projects.previewDuplicateConsolidation.query({
 				sourceWorkspaceId: source.workspaceId,
 				targetWorkspaceId: target.workspaceId,
@@ -172,14 +183,22 @@ it.skipIf(!existsSync(packagedCliPath))(
 				},
 			);
 			await targetLocked;
+			let requestError: Error | undefined;
 			const acceptedRequest = client()
 				.projects.consolidateDuplicate.mutate(preview)
 				.then(
-					() => true,
-					() => false,
+					() => {
+						requestError = new Error("合并未等待目标锁即提前完成");
+						return true;
+					},
+					(error: unknown) => {
+						requestError = error instanceof Error ? error : new Error(String(error));
+						return false;
+					},
 				);
 			const receiptPath = duplicateProjectConsolidationReceiptPath(source.workspaceId);
 			await waitUntil("合并已捕获来源并等待目标锁", async () => {
+				if (requestError) throw requestError;
 				try {
 					return JSON.parse(await readFile(receiptPath, "utf8")).status === "captured";
 				} catch (error) {
@@ -201,13 +220,24 @@ it.skipIf(!existsSync(packagedCliPath))(
 				"新runtime从捕获回执自动完成合并",
 				async () => JSON.parse(await readFile(receiptPath, "utf8")).status === "completed",
 			);
-			const state = await client(target.workspaceId).workspace.getState.query();
-			expect(
-				state.board.columns
-					.find((column) => column.id === "review")
-					?.cards.map((card) => ({ id: card.id, createdAt: card.createdAt })),
-			).toEqual(cards.map((card) => ({ id: card.id, createdAt: card.createdAt })));
+			// 两张卡均已交棒，进入 Review 时会置顶并刷新更新时间。恢复后须保持该状态。
+			const targetClient = client(target.workspaceId);
+			await waitUntil("合并后的两张交棒卡均已进入 Review", async () => {
+				const { board } = await targetClient.workspace.getState.query();
+				return board.columns.find((column) => column.id === "review")?.cards.length === cards.length;
+			});
+			const state = await targetClient.workspace.getState.query();
+			const reviewCards = state.board.columns.find((column) => column.id === "review")?.cards;
+			expect(state.board.columns.flatMap((column) => column.cards)).toHaveLength(cards.length);
 			for (const card of cards) {
+				const { updatedAt: _updatedAt, ...preserved } = card;
+				expect(reviewCards?.find((item) => item.id === card.id)).toMatchObject(preserved);
+				expect(state.sessions[card.id]).toMatchObject({
+					taskId: card.id,
+					turnOwner: "user",
+					liveness: "exited",
+					userTurnKind: sessions[card.id]?.userTurnKind,
+				});
 				expect(state.sessions[card.id]?.agentNativeConversationSessionIdentity).toEqual(
 					sessions[card.id]?.agentNativeConversationSessionIdentity,
 				);

@@ -1,7 +1,6 @@
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import {
 	type PeerKanbanInstanceRecoveryEvent,
 	subscribeToPeerKanbanInstanceRecovery,
@@ -25,6 +24,7 @@ import {
 	resetWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,
 	writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,
 } from "@/stores/workspace-metadata-probe-scope-declaration-inputs-of-browser-tab-store";
+import { browserPerformanceSnapshot } from "./browser-performance";
 
 const reloadBrowserIfServedBuildAssetsChangedMock = vi.hoisted(() => vi.fn());
 const readClaudeSnapshot = vi.hoisted(() => vi.fn().mockRejectedValue(new Error("监测服务不可用")));
@@ -223,6 +223,7 @@ describe("useRuntimeStateStream", () => {
 	});
 
 	it("缺字段项目增量保留 Initiative 缓存但撤销权威标记", async () => {
+		const before = browserPerformanceSnapshot().operations.initialSnapshot?.count ?? 0;
 		const onSnapshot = vi.fn();
 		act(() => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
 		const socket = MockRuntimeStateWebSocket.instances[0];
@@ -234,6 +235,7 @@ describe("useRuntimeStateStream", () => {
 				snapshot: { ...emptyRuntimeSnapshot.snapshot, initiatives: [] },
 			});
 		});
+		expect(browserPerformanceSnapshot().operations.initialSnapshot?.count).toBe(before + 1);
 		expect(onSnapshot.mock.lastCall?.[0].hasAuthoritativeInitiativeSnapshot).toBe(true);
 		await act(async () => {
 			socket.triggerMessage({
@@ -360,6 +362,74 @@ describe("useRuntimeStateStream", () => {
 		expect(snapshots.at(-1)?.streamError).toBeNull();
 	});
 
+	it("静默工作区收到匹配的版本确认时清除服务端错误，无需等待增量", async () => {
+		const onSnapshot = vi.fn();
+		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		const socket = MockRuntimeStateWebSocket.instances[0];
+		if (!socket) throw new Error("缺少初始连接");
+		act(() => {
+			socket.triggerOpen();
+			socket.triggerMessage(emptyRuntimeSnapshot);
+			socket.triggerMessage({ type: "error", message: "读取暂时失败" });
+		});
+		expect(onSnapshot.mock.lastCall?.[0].streamServerError).toBe("读取暂时失败");
+		act(() =>
+			socket.triggerMessage({
+				type: "state_version_v2",
+				workspaceId: null,
+				runtimeGenerationId: emptyRuntimeSnapshot.runtimeGenerationId,
+				sequenceNumber: 1,
+			}),
+		);
+		expect(onSnapshot.mock.lastCall?.[0].streamError).toBeNull();
+		expect(countSnapshotRequests(socket)).toBe(0);
+	});
+
+	it.each(["legacy", "v2"])("首帧后服务端错误保留原文，后续有效更新清除提示（%s）", async (protocol) => {
+		const onSnapshot = vi.fn();
+		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		const socket = MockRuntimeStateWebSocket.instances[0];
+		if (!socket) throw new Error("缺少初始连接");
+		act(() => {
+			socket.triggerOpen();
+			socket.triggerMessage(
+				protocol === "v2"
+					? emptyRuntimeSnapshot
+					: {
+							type: "snapshot",
+							currentProjectId: "a",
+							projects: [{ id: "a" }],
+							workspaceState: emptyWorkspaceState("a"),
+							workspaceMetadata: null,
+						},
+			);
+			socket.triggerMessage({ type: "error", message: "元数据读取暂时失败" });
+		});
+		expect(onSnapshot.mock.lastCall?.[0].streamServerError).toBe("元数据读取暂时失败");
+		expect(countSnapshotRequests(socket)).toBe(0);
+		act(() =>
+			socket.triggerMessage(
+				protocol === "v2"
+					? {
+							type: "state_delta_v2",
+							runtimeGenerationId: emptyRuntimeSnapshot.runtimeGenerationId,
+							workspaceId: null,
+							previousSequenceNumber: 1,
+							sequenceNumber: 2,
+							update: {
+								type: "projects_patch",
+								currentProjectId: null,
+								projects: { upserts: [], removedKeys: [] },
+								projectDetails: [],
+							},
+						}
+					: { type: "workspace_state_updated", workspaceId: "a", workspaceState: emptyWorkspaceState("a") },
+			),
+		);
+		expect(onSnapshot.mock.lastCall?.[0].streamError).toBeNull();
+		expect(onSnapshot.mock.lastCall?.[0].streamServerError).toBeNull();
+	});
+
 	it("首帧报错后立即断开时，重连沿用三次补证预算", async () => {
 		const onSnapshot = vi.fn();
 		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
@@ -389,6 +459,72 @@ describe("useRuntimeStateStream", () => {
 		});
 		expect(onSnapshot.mock.lastCall?.[0].hasReceivedSnapshot).toBe(true);
 		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(false);
+	});
+
+	it("重连握手不清除已有内容的同步状态，联网后开启一轮有界恢复", async () => {
+		const onSnapshot = vi.fn();
+		await act(async () =>
+			root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} requestedWorkspaceId="a" />),
+		);
+		const initial = MockRuntimeStateWebSocket.instances[0];
+		if (!initial) throw new Error("缺少初始状态流");
+		const frame = {
+			type: "snapshot",
+			currentProjectId: "a",
+			projects: [{ id: "a" }],
+			workspaceState: emptyWorkspaceState("a"),
+			workspaceMetadata: null,
+		};
+		act(() => {
+			initial.triggerOpen();
+			initial.triggerMessage(frame);
+		});
+		const board = onSnapshot.mock.lastCall?.[0].workspaceState.board;
+		act(() => {
+			initial.triggerClose();
+			vi.advanceTimersByTime(500);
+		});
+		const socket = MockRuntimeStateWebSocket.instances[1];
+		if (!socket) throw new Error("缺少重连的状态流");
+		act(() => socket.triggerOpen());
+		expect(onSnapshot.mock.lastCall?.[0].streamError).not.toBeNull();
+		act(() => vi.advanceTimersByTime(20_000));
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(true);
+		expect(onSnapshot.mock.lastCall?.[0].workspaceState.board).toBe(board);
+		expect(countSnapshotRequests(socket)).toBe(3);
+		act(() => {
+			window.dispatchEvent(new Event("online"));
+			window.dispatchEvent(new Event("online"));
+		});
+		expect(countSnapshotRequests(socket)).toBe(4);
+		act(() => vi.advanceTimersByTime(20_000));
+		expect(countSnapshotRequests(socket)).toBe(6);
+		act(() => socket.triggerMessage(frame));
+		expect(onSnapshot.mock.lastCall?.[0].streamError).toBeNull();
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(false);
+	});
+
+	it("三次首帧失败后 WS 已关闭，回到前台只重连一次", async () => {
+		const onSnapshot = vi.fn();
+		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		const initial = MockRuntimeStateWebSocket.instances[0];
+		if (!initial) throw new Error("缺少初始状态流");
+		act(() => {
+			initial.triggerOpen();
+			vi.advanceTimersByTime(20_000);
+			initial.triggerClose();
+		});
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(true);
+		const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+		try {
+			act(() => {
+				document.dispatchEvent(new Event("visibilitychange"));
+				window.dispatchEvent(new Event("online"));
+			});
+			expect(MockRuntimeStateWebSocket.instances).toHaveLength(2);
+		} finally {
+			visibility.mockRestore();
+		}
 	});
 
 	it.each(["switch", "disconnect"])("离开状态流后旧补证计时器失效（%s）", async (leave) => {
@@ -776,6 +912,109 @@ describe("useRuntimeStateStream", () => {
 		});
 		expect(captured.current?.streamSnapshotGeneration).toBe(2);
 		expect(captured.current?.exploratoryFindings).toHaveLength(1);
+	});
+
+	it("合并前检测聊天原始帧断档，旧代和清空前的迟到事件不能覆盖当前消息", async () => {
+		const captured: { current: UseRuntimeStateStreamResult | null } = { current: null };
+		await act(async () =>
+			root.render(
+				<RuntimeStateStreamHarness
+					onSnapshot={(result) => {
+						captured.current = result;
+					}}
+				/>,
+			),
+		);
+		const socket = MockRuntimeStateWebSocket.instances[0]!;
+		const taskId = "task-1";
+		const workspaceId = "ws-a";
+		const projection = (generation: string, sequence: number) => ({
+			generation,
+			sequence,
+			conversationSessionId: taskId,
+			workspaceTaskId: taskId,
+		});
+		const message = (generation: string, sequence: number) =>
+			socket.triggerMessage({
+				type: "task_chat_message",
+				workspaceId,
+				taskId,
+				message: {
+					id: "answer",
+					role: "assistant",
+					createdAt: 1,
+					content: String(sequence),
+					projection: projection(generation, sequence),
+				},
+			});
+		const clear = (generation: string, sequence: number) =>
+			socket.triggerMessage({
+				type: "task_chat_cleared",
+				workspaceId,
+				taskId,
+				projection: projection(generation, sequence),
+			});
+		act(() => {
+			socket.triggerOpen();
+			socket.triggerMessage({
+				type: "snapshot",
+				currentProjectId: workspaceId,
+				projects: [],
+				workspaceState: emptyWorkspaceState(workspaceId),
+				workspaceMetadata: null,
+				notificationLog: [],
+			});
+			for (const n of [10, 11, 12]) message("new", n);
+			message("old", 70);
+			clear("old", 99);
+			clear("new", 11);
+		});
+		expect(captured.current?.taskChatMessagesByTaskId[taskId]?.map((m) => m.content)).toEqual(["12"]);
+		expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBeUndefined();
+		act(() => {
+			message("new", 15);
+			message("new", 16);
+		});
+		expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(1);
+		act(() => {
+			clear("new", 16);
+			message("new", 15);
+			message("old", 100);
+		});
+		expect(captured.current?.taskChatMessagesByTaskId[taskId]).toEqual([]);
+		const summary = (generation: string, updatedAt: number) =>
+			socket.triggerMessage({
+				type: "task_sessions_updated",
+				workspaceId,
+				summaries: [
+					{
+						taskId,
+						updatedAt,
+						runtimeSessionIncarnationId: generation,
+						sessionTransport: "codex_app_server_subprocess",
+					},
+				],
+			});
+		act(() => {
+			message("new", 17);
+			// 重启首条比批量摘要早到，错代时不显示。
+			message("next", 1);
+		});
+		expect(captured.current?.taskChatMessagesByTaskId[taskId]?.[0]?.content).toBe("17");
+		act(() => summary("next", 30));
+		// 无需等待第二帧即可重查，且不以旧代消息或空数组干扰在途新快照。
+		expect(captured.current?.taskChatMessagesByTaskId[taskId]).toBeUndefined();
+		expect(captured.current?.latestTaskChatMessage).toBeNull();
+		expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(2);
+		act(() => {
+			message("next", 2);
+			summary("next", 31);
+			summary("new", 29);
+			message("new", 18);
+			clear("new", 19);
+		});
+		expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(2);
+		expect(captured.current?.taskChatMessagesByTaskId[taskId]?.[0]?.content).toBe("2");
 	});
 
 	it("queued_task_prompt_deliveries_updated 整份替换落 store、按 workspace 过滤；快照保留 last-known", async () => {
@@ -1173,6 +1412,34 @@ describe("useRuntimeStateStream", () => {
 				{ persistentKanbanInstanceId: "kimqcvgglqm5", kind: "terminal_permission_granted" },
 			]);
 
+			// 权限撤销必须在项目更新帧立即清空，后续旧工作区推送也不得重建。
+			act(() =>
+				socket.triggerMessage({
+					type: "exploratory_findings_updated",
+					workspaceId: "kimqcvgglqm5~cline-kanban",
+					findings: [{ findingId: "old" }],
+				}),
+			);
+			expect(captured.current?.exploratoryFindings).toHaveLength(1);
+			act(() => {
+				socket.triggerMessage({
+					type: "projects_updated",
+					currentProjectId: "kimqcvgglqm5~cline-kanban",
+					projects: [
+						{
+							...peerProject("unreachable", "read"),
+							availability: { status: "unavailable", reason: "owning_peer_kanban_instance_access_denied" },
+						},
+					],
+				});
+				socket.triggerMessage({
+					type: "workspace_state_updated",
+					workspaceId: "kimqcvgglqm5~cline-kanban",
+					workspaceState: emptyWorkspaceState("kimqcvgglqm5~cline-kanban"),
+				});
+			});
+			expect(captured.current?.workspaceState).toBeNull();
+			expect(captured.current?.exploratoryFindings).toBeNull();
 			// 撤权（access_denied）的离线 snapshot 不应原地保留旧看板。
 			await act(async () => {
 				socket.triggerMessage({

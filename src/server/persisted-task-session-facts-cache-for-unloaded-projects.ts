@@ -15,6 +15,8 @@ import {
 	resolveCurrentMainConversationTaskSessionFactsWithVerifiedCardOwnership,
 	type TaskSessionFactsForCrossProjectTaskViews,
 } from "../core/in-progress-task-detail-projection";
+import { resolveSessionFacets } from "../core/session-activity";
+import { unclaimedAgentTurnInterruption } from "../core/task-interruption";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
@@ -83,8 +85,9 @@ const EMPTY_TASK_SESSION_FACTS: PersistedTaskSessionFacts = {
 
 function demoteUnclaimableAgentTurnForProjectWithoutLiveRuntime(
 	sessionFacts: TaskSessionFactsForCrossProjectTaskViews,
+	persisted: RuntimeTaskSessionSummary,
 ): TaskSessionFactsForCrossProjectTaskViews {
-	if (sessionFacts.turnOwner !== "agent") {
+	if (resolveSessionFacets(persisted).turnOwner !== "agent") {
 		return sessionFacts;
 	}
 	return {
@@ -92,7 +95,10 @@ function demoteUnclaimableAgentTurnForProjectWithoutLiveRuntime(
 		turnOwner: "user",
 		liveness: "interrupted",
 		userTurnKind: "interrupted",
+		interruption: unclaimedAgentTurnInterruption(persisted),
 		activeBackgroundWork: null,
+		// 当前没有运行时负责续跑，旧进程的倒计时不能遮住失联原因。
+		automaticAgentFailureContinuation: null,
 	};
 }
 
@@ -129,6 +135,7 @@ export function createPersistedTaskSessionFactsCacheForUnloadedProjects(
 				summary.taskId,
 				demoteUnclaimableAgentTurnForProjectWithoutLiveRuntime(
 					extractTaskSessionFactsForCrossProjectTaskViews(reconstructed),
+					summary,
 				),
 			);
 		}

@@ -5,7 +5,7 @@ import type {
 	RuntimePostDeployVerificationWorkspaceOverview,
 } from "../core/api-contract";
 import {
-	isPostDeployVerificationTaskAwaitingVerification,
+	hasPendingPostDeployVerificationItems,
 	isPostDeployVerificationTaskClosed,
 } from "../core/post-deploy-verification-task-closed-and-awaiting-verification-predicates";
 
@@ -21,12 +21,14 @@ export function summarizePostDeployVerificationDeploymentGroup(
 	const { tasks, ...deployment } = group;
 	const requiringVerification = tasks.filter(
 		(task) =>
-			task.droppedReason === null && !task.includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded,
+			task.checklist.length > 0 &&
+			task.droppedReason === null &&
+			!task.includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded,
 	);
 	return {
 		...deployment,
 		contentVersion: postDeployVerificationDeploymentGroupContentVersion(group),
-		pendingVerificationTaskCount: tasks.filter(isPostDeployVerificationTaskAwaitingVerification).length,
+		pendingVerificationTaskCount: tasks.filter(hasPendingPostDeployVerificationItems).length,
 		closedTaskCount: requiringVerification.filter(isPostDeployVerificationTaskClosed).length,
 		taskCountRequiringVerification: requiringVerification.length,
 		carriedForwardTaskCount: requiringVerification.filter((task) => task.carriedForwardIntoDeploymentId !== null)

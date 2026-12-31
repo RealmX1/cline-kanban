@@ -42,6 +42,7 @@ it("默认展示 Relations 与独立 Queue；模块换格、隐藏再显示和�
 					task_progress: <span>任务进度内容</span>,
 					prompt_tools: <span>提示词内容</span>,
 					task_files: <span>文件内容</span>,
+					file_exchange: null,
 					exploration_map: <span>地图内容</span>,
 					task_visualizations: <span>可视化内容</span>,
 				}}
@@ -167,6 +168,7 @@ it("区域选择进入内容标题行，布局变化保留模块和 iframe 身�
 				prompt_tools: null,
 				task_visualizations: () => null,
 				task_files: null,
+				file_exchange: null,
 			}}
 		/>
 	);

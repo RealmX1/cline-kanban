@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentNativeConversationPersistenceRecoveryNotice } from "@/components/detail-panels/agent-native-conversation-persistence-recovery-notice";
 import type { RuntimeTaskAgentSessionInitialization, RuntimeTaskSessionSummary } from "@/runtime/types";
 
+const readRecovery = vi.hoisted(() => vi.fn());
+vi.mock("@/runtime/task-card-action-query", () => ({ readInitialPromptRecoveryInWorkspace: readRecovery }));
+
 const conversationFromTaskAChosenForAdoption: RuntimeTaskAgentSessionInitialization = {
 	sourceAgentId: "cursor",
 	sourceSessionId: "11111111-1111-4111-8111-111111111111",
@@ -193,6 +196,54 @@ describe("AgentNativeConversationPersistenceRecoveryNotice", () => {
 			findButtonInDocumentByLabel("模拟恢复有效UUID")?.click();
 		});
 		expect(findButtonInDocumentByLabel("迁入并续跑")?.disabled).toBe(false);
+	});
+
+	it.each(["not_delivered", "unknown"])("Codex 首发 %s 只在预览确认后重开，换代关闭旧弹窗", async (delivery) => {
+		const start = vi.fn(async () => {});
+		const render = async (generation: string) => {
+			readRecovery.mockResolvedValue({
+				runtimeSessionIncarnationId: generation,
+				delivery,
+				startFingerprint: "a".repeat(64),
+			});
+			await act(async () =>
+				root.render(
+					<AgentNativeConversationPersistenceRecoveryNotice
+						summary={{
+							...createSummaryWithConversationNeverEstablishedInAgentNativeStore("task-codex"),
+							agentId: "codex",
+							runtimeSessionIncarnationId: generation,
+							agentNativeConversationPersistenceObservation: null,
+						}}
+						workspaceId="ws-1"
+						taskCreatedAt={12}
+						taskColumnId="in_progress"
+						originalTaskPromptForFreshStart="原始需求内容"
+						isRestartingAgentSession={false}
+						onStartFreshAgentSessionWithOriginalTaskPrompt={start}
+						onAdoptExistingAgentConversationAndResume={adoptExistingAgentConversationAndResume}
+					/>,
+				),
+			);
+		};
+		await render("one");
+		expect(container.textContent).toContain(delivery === "unknown" ? "首条需求送达情况未知" : "首条需求未送达");
+		await act(async () => findButtonInDocumentByLabel("用原 prompt 全新开局")?.click());
+		expect(document.body.textContent).toContain("原始需求内容");
+		await render("two");
+		const updated = {
+			runtimeSessionIncarnationId: "two",
+			delivery: delivery === "unknown" ? "not_delivered" : "unknown",
+			appendedReadinessNotice: "\n\n复核提示追加文本",
+			startFingerprint: "b".repeat(64),
+		};
+		readRecovery.mockResolvedValue(updated);
+		expect(findButtonInDocumentByLabel("全新开局")).toBeNull();
+		expect(start).not.toHaveBeenCalled();
+		await act(async () => findButtonInDocumentByLabel("用原 prompt 全新开局")?.click());
+		expect(document.body.textContent).toContain("复核提示追加文本");
+		await act(async () => findButtonInDocumentByLabel("全新开局")?.click());
+		expect(start).toHaveBeenCalledExactlyOnceWith(updated);
 	});
 
 	it("Antigravity 对话未建立时不展示仅支持 Cursor 的迁入按钮，且按所在列与主会话交接状态决定是否展示全新开局", () => {

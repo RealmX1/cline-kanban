@@ -50,6 +50,16 @@ const entries: RuntimeCrossProjectTaskSwitcherEntry[] = taskCards.map((card, ind
 	isParkedAwaitingDispatchedBackgroundWork: false, taskDescriptionLastUpdatedAt: now - index,
 	lastOpenedByUserAt: null, pinnedToTaskPinboardAt: card.pinnedToTaskPinboardAt ?? null, taskPinboardPinReason: null,
 }));
+if (query.has("interruption")) {
+	entries[0] = {
+		...entries[0]!,
+		turnOwner: "user", liveness: "exited", userTurnKind: "error",
+		interruption: {
+			kind: "process_exit", label: "异常退出", observedAtMs: 1_700_000_000_000, exitCode: 9,
+			conversationSessionId: "hover-0", runtimeSessionIncarnationId: "process-1", turnSequence: 5,
+		},
+	};
+}
 const projects: RuntimeProjectSummary[] = [{
 	id: "project-a", name: "project-a", path: "/isolated/project-a", availability: { status: "available" },
 	taskCounts: { backlog: 0, in_progress: 0, review: 35, validation: 0, trash: 0 }, inProgressTaskDetails: [], crossProjectTaskSwitcherEntries: entries,
@@ -79,8 +89,17 @@ function Harness() {
 			...completeReviewCardActionHandlers,
 		},
 	};
+	const otherProject = query.get("otherProject");
 	const host = {
-		projects, notificationLogByWorkspaceId: {}, currentProjectId: "project-a",
+		projects: otherProject ? projects.map(project => ({
+			...project, id: otherProject,
+			owningPeerKanbanInstance: otherProject.includes("~") ? {
+				persistentKanbanInstanceId: "wsaaaaaaaaaa", displayName: "WS-A", reachabilityStatus: "reachable" as const,
+				grantedPermissionLevel: "operate" as const, lastSuccessfulReadAtEpochMs: now,
+			} : undefined,
+			crossProjectTaskSwitcherEntries: entries.map(entry => ({ ...entry, title: entry.title + (fullCardTitleSuffix ? " 已更新" : "") })),
+		})) : projects,
+		notificationLogByWorkspaceId: {}, currentProjectId: otherProject ? "project-b" : "project-a",
 		focusedTaskInProject: null,
 		onOpenTaskInProject: (_workspaceId: string, taskId: string) => setActionResult(`open:${taskId}`),
 		onRequestPinCurrentProjectTaskToTaskPinboard: () => {},

@@ -12,7 +12,7 @@ export function Original({
 	mark,
 	onChange,
 }: {
-	item: CockpitItem;
+	item: CockpitItem & { owner?: string };
 	partId: string;
 	mark?: (m: Mark) => void;
 	onChange: OnChange;
@@ -24,7 +24,11 @@ export function Original({
 		const { itemId, revision, occurrenceId } = item;
 		try {
 			setPreview(
-				await readCockpit((client) => client.getEvidence.mutate({ itemId, revision, occurrenceId, partId })),
+				await readCockpit(
+					(client) => client.getEvidence.mutate({ itemId, revision, occurrenceId, partId }),
+					false,
+					item.owner,
+				),
 			);
 		} catch (error) {
 			if (accessLost(error)) {
@@ -51,7 +55,9 @@ export function Original({
 				icon={<FileText size={14} />}
 				onClick={() => (preview ? setPreview(undefined) : void open())}
 			>
-				{busy ? "读取中…" : preview ? "收起原件" : "查看原件"}
+				{busy
+					? "读取中…"
+					: `${preview ? "收起" : "查看"}${item.source === "ask" && partId === "chat-answer" ? "原话" : "原件"}`}
 			</Button>
 			{preview?.kind === "unavailable" && (
 				<p role="status" className="text-status-orange">
@@ -103,17 +109,20 @@ export function Original({
 	);
 }
 
-function localHref(href: string) {
-	return location.pathname + new URL(href, location.origin).search;
+export function localHref(href: string, owner?: string) {
+	const url = new URL(href, location.origin);
+	if (owner) url.searchParams.set("owner", owner);
+	else url.searchParams.delete("owner");
+	return location.pathname + url.search;
 }
-export function Context({ item, move }: { item: CockpitItem; move: (href: string) => void }) {
+export function Context({ item, move }: { item: CockpitItem & { owner?: string }; move: (href: string) => void }) {
 	function navigate(href: string) {
 		return {
-			href: localHref(href),
+			href: localHref(href, item.owner),
 			onClick: (e: React.MouseEvent<HTMLAnchorElement>) => {
 				if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
 				e.preventDefault();
-				move(localHref(href));
+				move(localHref(href, item.owner));
 			},
 		};
 	}

@@ -40,7 +40,10 @@ const answeredInAgentTerminalEntry: RuntimeAgentRaisedUserDecisionHistoryEntry =
 			headerMarkdown: "交付终态",
 			questionMarkdown: "这个任务交付到哪一步？",
 			selectionMode: "single",
-			options: [{ optionId: "question-0-option-0", label: "实测 + 修确凿缺陷" }],
+			options: [
+				{ optionId: "question-0-option-0", label: "实测 + 修确凿缺陷" },
+				{ optionId: "no", label: "仅验证", description: "无需修改" },
+			],
 			allowsFreeformAnswer: true,
 		},
 	],
@@ -166,6 +169,12 @@ describe("AgentRaisedUserDecisionHistoryPanel", () => {
 		expect(host.textContent).toContain("在终端作答");
 		expect(host.textContent).toContain("这个任务交付到哪一步？");
 		expect(host.textContent).toContain("选择实测 + 修确凿缺陷");
+		act(() =>
+			Array.from(host.querySelectorAll("button"))
+				.find((button) => button.textContent === "展开完整题干")
+				?.click(),
+		);
+		expect(host.textContent).toContain("未选仅验证无需修改");
 		expect(host.textContent).toContain("备注");
 		expect(host.querySelector("strong")?.textContent).toBe("不进行修复");
 		expect(host.textContent).toContain("在面板作答");

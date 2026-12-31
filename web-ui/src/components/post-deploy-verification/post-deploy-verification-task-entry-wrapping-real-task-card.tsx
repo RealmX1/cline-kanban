@@ -91,7 +91,7 @@ const SPOTLIGHT_AFTER_NAVIGATION_DELAY_MS = 80;
 // TaskCardBody 有几颗按钮只按列渲染、不看 handler 在不在（Done：review / validation；Start：backlog；
 // Move to validation：review；Move to review：in_progress 且是终端 agent 会话；Restore：trash），不给 handler 就是
 // 「画出来了、点了没反应」。所以这几颗一律接上：Done 在条目可交互时走完成核对，其余（含不可交互历史组的 Done）
-// 都改为在所属项目打开任务，到那边再做。其他按钮（改标题、置顶、Delete、取消自动动作）按 handler 门控，这里不给就不画。
+// 都改为在所属项目打开任务，到那边再做。其他按钮（改标题、置顶、Delete）按 handler 门控，这里不给就不画。
 // 接上 onStartTask 后 in_progress 卡在「从没起过会话」时也会画出 Retry 按钮，与看板上那张卡一致，点了同样去所属项目。
 function buildTaskCardActionHandlersForRuntimeBoardSnapshotTaskCardCopy(input: {
 	card: BoardCard;

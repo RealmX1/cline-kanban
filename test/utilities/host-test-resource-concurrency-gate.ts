@@ -11,8 +11,12 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { setPriority, tmpdir } from "node:os";
+import { setPriority } from "node:os";
 import { basename, join } from "node:path";
+
+import { reserveDependencies, resolveHostTestResourceGateRootDirectory } from "../../scripts/dependency-gate.mjs";
+import type { CleanCandidateTreeSnapshot } from "../../src/validation-cache/shared-validation-receipt-store";
+export { resolveHostTestResourceGateRootDirectory };
 
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
 
@@ -25,7 +29,17 @@ export const ALL_HOST_TEST_RESOURCE_POOLS: readonly HostTestResourcePool[] = [
 ];
 export type HostTestResourcePriority = "high" | "train_recovery" | "normal";
 
+export type TestRunIdentity = {
+	runId: string;
+	suite: "root" | "web" | "incremental" | "train";
+	stage: string;
+	started?: number;
+	projectPath?: string;
+	taskId?: string;
+};
 export interface HostTestResourceWaitEventRecord {
+	wasQueued?: boolean;
+	testRun?: TestRunIdentity | null;
 	schemaVersion: 1;
 	pool: HostTestResourcePool;
 	priority: HostTestResourcePriority;
@@ -61,6 +75,15 @@ export interface HostTestResourceGateActivitySnapshot {
 }
 
 export interface InspectHostTestResourceGateActivityDeps {
+	/** 仅用于提示观测不完整。损坏的文件不证明进程存活，不能改变调度判忙。 */
+	onMalformedEntry?: () => void;
+	onLiveEntry?: (entry: {
+		pool: HostTestResourcePool;
+		testRun?: TestRunIdentity | null;
+		since: string;
+		enqueuedAtIso?: string;
+		position: number | null;
+	}) => void;
 	isProcessAlive?: (pid: number) => boolean;
 	readProcessStartedAtSignature?: (pid: number) => string | null;
 	observeProcesses?: (
@@ -69,6 +92,8 @@ export interface InspectHostTestResourceGateActivityDeps {
 }
 
 export interface HostTestResourceLeaseRecord {
+	enqueuedAtIso?: string;
+	testRun?: TestRunIdentity | null;
 	leaseToken: string;
 	pid: number;
 	processStartedAt: string | null;
@@ -81,6 +106,7 @@ export interface HostTestResourceLeaseRecord {
 }
 
 interface HostTestResourceQueueTicket {
+	testRun?: TestRunIdentity | null;
 	pid: number;
 	processStartedAt: string | null;
 	worktreePath: string;
@@ -100,6 +126,7 @@ interface ProcessRuntimeObservation {
 }
 
 export interface AcquireHostTestResourceSlotOptions {
+	testRun?: TestRunIdentity | null;
 	pool: HostTestResourcePool;
 	commandLabel: string;
 	priority?: HostTestResourcePriority;
@@ -169,6 +196,16 @@ const ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES = [
 ] as const;
 
 export type InvokingRepositoryMutationCategory = (typeof ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES)[number];
+
+// 只读契约与可执行入口分离。打包 CLI 也读取列车状态，不能在其依赖图中加载 canary 的命令入口。
+export const CANARY_OUTCOME_FILE_ENV_VAR = "KANBAN_TEST_CANARY_OUTCOME_FILE";
+export const CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT";
+export const CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_ENVIRONMENT_KEY";
+export const CANARY_PACKAGED_TEST_ENV_VAR = "KANBAN_TEST_CANARY_PACKAGED_TEST";
+
+export function formatCleanTreeBaselineFingerprint(snapshot: CleanCandidateTreeSnapshot): string {
+	return `${snapshot.commitSha}:${snapshot.treeOid}:${snapshot.contentManifestSha256}`;
+}
 
 export interface CanaryStructuredOutcome {
 	toolUnavailable?: true;
@@ -394,15 +431,6 @@ function parsePositiveIntegerEnv(value: string | undefined, fallback: number): n
 	return Number.isFinite(parsed) && parsed >= 1 ? parsed : fallback;
 }
 
-export function resolveHostTestResourceGateRootDirectory(env: NodeJS.ProcessEnv = process.env): string {
-	const explicitDir = env[HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]?.trim();
-	if (explicitDir) return explicitDir;
-	const uid = typeof process.getuid === "function" ? String(process.getuid()) : "default";
-	// 在 POSIX 上固定落到 /tmp，确保同一物理机上不同 $HOME / $TMPDIR 的多 Kanban 实例与全部 worktree 共享同一闸门。
-	const baseTempDirectory = process.platform === "win32" ? tmpdir() : "/tmp";
-	return join(baseTempDirectory, `cline-kanban-host-test-gate-${uid}`);
-}
-
 export function resolveHostTestResourcePoolLimit(
 	pool: HostTestResourcePool,
 	env: NodeJS.ProcessEnv = process.env,
@@ -622,6 +650,54 @@ function isTruthyEnvironmentFlag(value: string | undefined): boolean {
 
 export function isRvfReviewerSession(env: NodeJS.ProcessEnv = process.env): boolean {
 	return isTruthyEnvironmentFlag(env[HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]);
+}
+
+// 闸门元数据只属于本次获槽。传给实际测试会污染收据安全检查，也会让嵌套命令继承错误归属。
+export function clearTestRunIdentity(env: NodeJS.ProcessEnv) {
+	for (const key of [
+		"KANBAN_FULL_TEST_RUN_ID",
+		"KANBAN_FULL_TEST_STARTED_AT",
+		"KANBAN_INCREMENTAL_FULL_SUITE",
+		"KANBAN_TEST_STAGE",
+		"KANBAN_OBSERVED_TRAIN_ID",
+	])
+		delete env[key];
+}
+
+/** 仅在全量入口或列车显式标记时归属。普通带路径的定向调用即使占用 heavy 也不入列。 */
+export function identifyTestRun(
+	suite: "root" | "web",
+	args: readonly string[],
+	env: NodeJS.ProcessEnv = process.env,
+): TestRunIdentity | undefined {
+	const parsed = parseVitestArguments(args);
+	const train = env.KANBAN_OBSERVED_TRAIN_ID;
+	const runId = env.KANBAN_FULL_TEST_RUN_ID;
+	const incremental = env.KANBAN_INCREMENTAL_FULL_SUITE === "1";
+	const stage = env.KANBAN_TEST_STAGE ?? (suite === "web" ? "web:test" : "root-tests");
+	if (train) return { runId: train, suite: "train", stage };
+	if (
+		!incremental &&
+		!(runId && stage === "packaged") &&
+		(parsed.subcommand !== "run" ||
+			parsed.hasHelpFlag ||
+			parsed.hasVersionFlag ||
+			(parsed.positionalArguments.length > 0 &&
+				!parsed.positionalArguments.some(isBroadUnfilteredPositionalTarget)) ||
+			(!runId &&
+				parsed.projects.length > 0 &&
+				!STAGED_FULL_ROOT_TEST_PROJECTS.every((name) => parsed.projects.includes(name))) ||
+			args.some((arg) => /^(?:--(?:shard|changed|related|testNamePattern)|-t)(?:=|$)/u.test(arg)))
+	)
+		return;
+	return {
+		runId: runId ?? randomBytes(16).toString("hex"),
+		suite: incremental ? "incremental" : suite,
+		stage,
+		started: Number(env.KANBAN_FULL_TEST_STARTED_AT) || Date.now(),
+		projectPath: env.KANBAN_PROJECT_PATH,
+		taskId: env.KANBAN_TASK_ID,
+	};
 }
 
 export function evaluateFullTestSuiteExecutionGuard(options: {
@@ -1374,6 +1450,7 @@ export async function acquireHostTestResourceSlot(
 		pid: selfPid,
 		processStartedAt: selfStartedAt,
 		worktreePath,
+		testRun: options.testRun ?? null,
 		commandLabel: options.commandLabel,
 		enqueuedAtIso: new Date(waitStartedAtMs).toISOString(),
 		priority: myPriority,
@@ -1381,10 +1458,13 @@ export async function acquireHostTestResourceSlot(
 	writeJsonAtomically(ticketFilePath, ticketRecord);
 
 	let released = false;
+	let releaseDependencies: (() => void) | undefined;
 	let acquiredSlotDirectoryPath: string | null = null;
 	let acquiredSlotIndex: number | null = null;
 	let acquiredAtMs: number | null = null;
 	let recordedWaitedMs = 0;
+	// 写票和进程检查也会耗时。只有实际未能获槽才算排队。
+	let wasQueued = false;
 	let activeLeaseRecord: HostTestResourceLeaseRecord | null = null;
 	let printedWaitNotice = false;
 	let lastNoticeAtMs = 0;
@@ -1397,6 +1477,7 @@ export async function acquireHostTestResourceSlot(
 			schemaVersion: 1,
 			pool: options.pool,
 			priority: myPriority,
+			testRun: options.testRun ?? null,
 			commandLabel: options.commandLabel,
 			worktreePath,
 			pid: selfPid,
@@ -1404,6 +1485,7 @@ export async function acquireHostTestResourceSlot(
 			enqueuedAtIso: ticketRecord.enqueuedAtIso,
 			acquiredAtIso: acquiredAtMs !== null ? new Date(acquiredAtMs).toISOString() : null,
 			releasedAtIso: new Date(releasedAtMs).toISOString(),
+			wasQueued,
 			waitedMs: effectiveWaitedMs,
 			heldMs,
 			outcome,
@@ -1462,6 +1544,7 @@ export async function acquireHostTestResourceSlot(
 			}
 		}
 		recordWaitEventOnce(outcome);
+		releaseDependencies?.();
 	};
 
 	const release = () => {
@@ -1474,6 +1557,7 @@ export async function acquireHostTestResourceSlot(
 	process.on("exit", exitCleanupHandler);
 
 	try {
+		releaseDependencies = await reserveDependencies("read", gateRootDirectoryPath, options.signal);
 		while (true) {
 			if (options.signal?.aborted) {
 				throw new Error("Aborted while waiting for host test resource slot");
@@ -1510,7 +1594,9 @@ export async function acquireHostTestResourceSlot(
 						childProcessStartedAt: null,
 						worktreePath,
 						pool: options.pool,
+						testRun: options.testRun ?? null,
 						commandLabel: options.commandLabel,
+						enqueuedAtIso: wasQueued ? ticketRecord.enqueuedAtIso : undefined,
 						acquiredAtIso: new Date().toISOString(),
 					};
 					mkdirSync(slotDirectoryPath, { mode: 0o700 });
@@ -1573,6 +1659,7 @@ export async function acquireHostTestResourceSlot(
 				};
 			}
 
+			wasQueued = true;
 			const nowMs = Date.now();
 			const waitedMs = nowMs - waitStartedAtMs;
 			if (
@@ -1736,7 +1823,7 @@ export function inspectHostTestResourceGateActivity(
 
 		// 1) 先扫 queue 再扫 slots，与 acquire「先落盘 lease.json 再删 queue 票据」逆序，防止获槽瞬间两端双漏。
 		try {
-			for (const entry of readdirSync(queueDir)) {
+			for (const entry of readdirSync(queueDir).sort()) {
 				if (!entry.endsWith(".json")) continue;
 				const ticketPath = join(queueDir, entry);
 				const readResult = readJsonFileForGateInspection(ticketPath);
@@ -1747,7 +1834,11 @@ export function inspectHostTestResourceGateActivity(
 					);
 					continue;
 				}
-				if (readResult.status !== "ok" || !isValidQueueTicket(readResult.value)) continue;
+				if (readResult.status === "missing") continue;
+				if (readResult.status === "malformed" || !isValidQueueTicket(readResult.value)) {
+					deps?.onMalformedEntry?.();
+					continue;
+				}
 				tickets.push(readResult.value);
 				candidatePids.push(readResult.value.pid);
 			}
@@ -1771,7 +1862,11 @@ export function inspectHostTestResourceGateActivity(
 					);
 					continue;
 				}
-				if (readResult.status !== "ok" || !isValidLeaseRecord(readResult.value)) continue;
+				if (readResult.status === "missing") continue;
+				if (readResult.status === "malformed" || !isValidLeaseRecord(readResult.value)) {
+					deps?.onMalformedEntry?.();
+					continue;
+				}
 				leases.push(readResult.value);
 				candidatePids.push(readResult.value.pid);
 				if (
@@ -1810,6 +1905,13 @@ export function inspectHostTestResourceGateActivity(
 			if (!live) continue;
 			activeSlots += 1;
 			activeLeasePids.add(lease.pid);
+			deps?.onLiveEntry?.({
+				pool,
+				testRun: lease.testRun,
+				since: lease.acquiredAtIso,
+				enqueuedAtIso: lease.enqueuedAtIso,
+				position: null,
+			});
 			if (lease.childPid && Number.isInteger(lease.childPid) && lease.childPid > 0) {
 				activeLeasePids.add(lease.childPid);
 			}
@@ -1819,6 +1921,7 @@ export function inspectHostTestResourceGateActivity(
 		}
 
 		const seenQueuedPids = new Set<number>();
+		const liveTickets: HostTestResourceQueueTicket[] = [];
 		const queuedCommands: string[] = [];
 		let queuedWaiters = 0;
 
@@ -1828,12 +1931,28 @@ export function inspectHostTestResourceGateActivity(
 				continue;
 			}
 			seenQueuedPids.add(ticket.pid);
+			liveTickets.push(ticket);
 			queuedWaiters += 1;
 			if (typeof ticket.commandLabel === "string" && ticket.commandLabel.trim().length > 0) {
 				queuedCommands.push(ticket.commandLabel.trim());
 			}
 		}
 
+		if (deps?.onLiveEntry && liveTickets.length) {
+			const state = readJsonFileOrNull<HostTestResourcePriorityState>(
+				join(gateRootDirectory, pool, "priority-state.json"),
+			);
+			const ordered = orderQueueTicketsWithStarvationGuard(
+				liveTickets.map((ticket, index) => ({ name: String(index), priority: ticket.priority ?? "normal" })),
+				state?.consecutiveHighAcquisitions ?? 0,
+				HOST_TEST_PRIORITY_MAX_CONSECUTIVE_HIGH_ACQUISITIONS,
+			);
+			for (const [position, key] of ordered.entries()) {
+				const ticket = liveTickets[Number(key)];
+				if (ticket)
+					deps.onLiveEntry({ pool, testRun: ticket.testRun, since: ticket.enqueuedAtIso, position: position + 1 });
+			}
+		}
 		totalActiveSlots += activeSlots;
 		totalQueuedWaiters += queuedWaiters;
 		pools[pool] = {

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -14,6 +14,7 @@ import {
 	extractWebUiRuntimeAliasPathsFromVitestConfig,
 	extractWebUiSharedRuntimeSourcePaths,
 	type MainlineTestTrainPolicy,
+	planChangedFiles,
 	resolveBiomeCheckPlan,
 	resolveChangedFilesInWorktree,
 	resolveMaxAffectedPrecommitFiles,
@@ -23,6 +24,7 @@ import {
 } from "../../scripts/run-affected-checks";
 import { isIncrementalTscDisabled } from "../../scripts/run-resource-gated-command";
 import { globMatchesRelativePath, selectAffectedIntegrationTests } from "../affected-integration-test-mapping";
+import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
 
 const SAMPLE_POLICY: MainlineTestTrainPolicy = {
@@ -51,6 +53,43 @@ const SAMPLE_INTEGRATION_FILES = [
 ];
 
 describe("run-affected-checks", () => {
+	it("根清单对比固定基准与工作树：脚本不触发 Web 全量，依赖、引擎、条件解析或缺证仍触发", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "web-inputs" });
+		const root = repo.repositoryPath;
+		mkdirSync(join(root, "test"));
+		const file = join(root, "package.json");
+		const manifest = {
+			scripts: { check: "old" },
+			dependencies: { lib: "1" },
+			exports: { node: "./node.js", default: "./index.js" },
+		};
+		writeFileSync(file, JSON.stringify(manifest));
+		const base = repo.commitAllRepositoryFilesAtDate({
+			message: "base",
+			authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
+		});
+		const plan = (...extra: string[]) => planChangedFiles(root, ["package.json", ...extra], null, undefined, base);
+		writeFileSync(file, JSON.stringify({ ...manifest, scripts: { check: "new" } }));
+		expect(plan()).toMatchObject({ webTestMode: "skip", runWebTypecheck: true, rootPackageWebInputsUnchanged: true });
+		expect(plan("web-ui/src/a.ts").webTestMode).toBe("related");
+		expect(plan("web-ui/package.json").webTestMode).toBe("full");
+		expect(planChangedFiles(root, ["package.json"]).webTestMode).toBe("full");
+		for (const change of [
+			{ dependencies: { lib: "2" } },
+			{ engines: { node: ">=22" } },
+			{ exports: { default: "./index.js", node: "./node.js" } },
+			{ type: "module" },
+			{ version: "1.0.0" },
+			{ browserslist: ["last 2 versions"] },
+		]) {
+			writeFileSync(file, JSON.stringify({ ...manifest, ...change }));
+			expect(plan().webTestMode).toBe("full");
+		}
+		writeFileSync(file, "{");
+		expect(plan().webTestMode).toBe("full");
+	});
+
 	it("extractWebUiSharedRuntimeSourcePaths 安全解析含 @/* 字面量、注释与 **/ glob 的 tsconfig", () => {
 		const realTsconfigText = readFileSync(resolve(process.cwd(), "web-ui", "tsconfig.json"), "utf8");
 		const sharedPaths = extractWebUiSharedRuntimeSourcePaths(realTsconfigText);

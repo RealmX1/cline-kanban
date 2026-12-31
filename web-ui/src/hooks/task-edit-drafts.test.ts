@@ -1,6 +1,7 @@
+import { runtimeTaskEditDraftSchema } from "@runtime-contract";
 import { describe, expect, it } from "vitest";
 
-import { areTaskImagesEqual } from "@/hooks/task-edit-drafts";
+import { areTaskEditDraftFormValuesEqual, areTaskImagesEqual } from "@/hooks/task-edit-drafts";
 import type { TaskImage } from "@/types";
 
 // 字段顺序与 runtimeTaskImageSchema / fileToTaskImage 一致（id, data, mimeType, name?）。
@@ -10,6 +11,23 @@ function createImage(id: string, data: string, overrides: Partial<TaskImage> = {
 }
 
 const LARGE_IMAGE_DATA = `data:image/png;base64,${"a".repeat(1_000_000)}`;
+
+it("草稿保存与迟到快照比较都保留 Codex 对话选择", () => {
+	const draft = {
+		taskId: "new01",
+		prompt: "同文",
+		agentId: "codex" as const,
+		images: [],
+		startInPlanMode: false,
+		branchRef: "main",
+		savedAt: 9,
+	};
+	const selected = { ...draft, initialSessionTransport: "codex_app_server_subprocess" as const };
+	const parsed = runtimeTaskEditDraftSchema.parse(selected);
+	expect(parsed).toEqual(selected);
+	expect(areTaskEditDraftFormValuesEqual(parsed, draft)).toBe(false);
+	expect(areTaskEditDraftFormValuesEqual(parsed, selected)).toBe(true);
+});
 
 describe("areTaskImagesEqual", () => {
 	it("treats the same array reference as equal", () => {

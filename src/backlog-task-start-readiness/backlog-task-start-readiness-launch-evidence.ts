@@ -1,4 +1,4 @@
-import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
+import { isStructuredConversationSession } from "../core/agent-catalog";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
 import type { RecoverableHookReviewLifecycleEventDeliveries } from "../state/recoverable-hook-review-lifecycle-event-deliveries";
@@ -50,7 +50,7 @@ export async function hasOriginalBacklogTaskLaunchOccurred(
 		(operation.agentProcessLaunchConfirmedAtEpochMs ?? -Infinity) >= launchBoundary
 	)
 		return true;
-	// ACP 在实际创建子进程之前就填 startedAt，还需要进程或原生会话证据。
+	// 结构化会话在实际创建子进程之前就填 startedAt，还需要进程或原生会话证据。
 	if (
 		launchBoundary != null &&
 		launch?.runtimeSessionIncarnationId &&
@@ -66,7 +66,7 @@ export async function hasOriginalBacklogTaskLaunchOccurred(
 				original?.taskId === launch.taskId &&
 				original.runtimeSessionIncarnationId === launch.runtimeSessionIncarnationId &&
 				original.startedAt != null &&
-				(resolveRuntimeAgentSessionTransportFromSummary(original) !== "acp_stdio_subprocess" ||
+				(!isStructuredConversationSession(original) ||
 					original.pid !== null ||
 					nativeIdentityWasObservedAfterLaunch) &&
 				doesConversationSessionBelongToTask(original, operation.taskId)

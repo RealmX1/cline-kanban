@@ -82,6 +82,7 @@ beforeEach(() => {
 		defaultLabel: "Agent 默认配置",
 		options: [{ modelId: "explicit-model", label: "显式模型" }],
 	}));
+	vi.spyOn(creationQueries, "getDefaultClaudeExecutionDevice").mockResolvedValue(undefined);
 	vi.spyOn(creationQueries, "submitOrRecoverTaskConversationSessionCreation").mockResolvedValue({
 		ok: false,
 		creation: null,

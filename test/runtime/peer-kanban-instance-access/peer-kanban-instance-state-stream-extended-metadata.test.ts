@@ -155,6 +155,7 @@ describe("peer-kanban-instance-state-stream-client 扩展元数据消息（P2 �
 				grantedPermissionLevel: "operate",
 				acceptsNewTasksFromPeerInstances: true,
 				releasesTasksToPeerInstances: false,
+				acceptsPeerFileTransfers: false,
 				peerProtocolVersionCompatible: true,
 				defaultAgentId: "codex",
 			},

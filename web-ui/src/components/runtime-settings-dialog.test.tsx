@@ -2507,6 +2507,81 @@ describe("RuntimeSettingsDialog", () => {
 		expect(onOpenChange).toHaveBeenCalledWith(false);
 	});
 
+	it.each(["settings_readable", "interaction_not_allowed", "unknown"] as const)(
+		"后台会话类型仅展示，宿主钥匙串状态 %s 仅明确拒绝时提示",
+		async (loginKeychain) => {
+			const host: NonNullable<AgentSessionPtyHostDiagnostics["generations"][number]["hostStatus"]> = {
+				hostProcessId: 42,
+				hostStartedAtEpochMs: 1,
+				hostProcessInstanceId: null,
+				hostBuildIdentity: "old",
+				hostLifecycleState: "retiring_when_drained",
+				controllerProcessId: 40,
+				hostedSessions: [],
+			};
+			const generation: AgentSessionPtyHostDiagnostics["generations"][number] = {
+				socketPath: "old.sock",
+				observationSource: "readonly_host_query",
+				readiness: "ready",
+				failureMessage: null,
+				hostStatus: host,
+			};
+			ptyHostDiagnosticsMock.data = {
+				reportGeneratedAtEpochMs: 1,
+				runtimeIdentity: { runtimeHomeDirectoryPath: "/isolated", runtimePort: 3484 },
+				runtimeProcessId: 40,
+				runtimeProcessStartTimeText: null,
+				runtimeProcessStatus: "running",
+				startupDecision: {
+					agentSessionPtyHostModeEnabled: true,
+					canAdoptExistingHostedSessions: true,
+					disabledReason: null,
+					enablementPreferenceSource: "default_enabled",
+					effectiveStartupIntent: "enabled",
+					persistentPreference: null,
+					environmentOverride: null,
+				},
+				configurationReadError: null,
+				configuredPersistentPreference: null,
+				configuredPreferenceSource: "default_enabled",
+				currentGenerationSocketPath: "current.sock",
+				nextReadOnlyHostProbeAtEpochMs: null,
+				recoveryProgress: null,
+				nonPtyAgentSessionsPreventingContinuity: [],
+				pendingHostedSessionSpawnOwnership: [],
+				newSessionHostingMode: "independent_host",
+				runtimePtySessions: [],
+				macOSLoginSession: { manager: "Background", loginKeychain: "settings_readable" },
+				generations: [
+					{
+						...generation,
+						socketPath: "previous.sock",
+						hostStatus: {
+							...host,
+							hostProcessId: 41,
+							macOSLoginSession: { manager: "Background", loginKeychain },
+						},
+					},
+					generation,
+				],
+			};
+			await renderSettings();
+			const diagnostics = document.querySelector(
+				'[data-verification-anchor="runtime-settings-pty-host-diagnostics"]',
+			);
+			expect(diagnostics?.textContent).toContain("运行时的 macOS 会话类型为 Background");
+			expect(diagnostics?.textContent).toContain("PTY 宿主 PID 41 的 macOS 会话类型为 Background");
+			expect(diagnostics?.textContent).not.toContain("PID 42");
+			if (loginKeychain === "interaction_not_allowed") {
+				expect(diagnostics?.textContent).toContain("PTY 宿主 PID 41 的登录钥匙串不允许交互");
+				expect(diagnostics?.textContent).not.toContain("运行时的登录钥匙串不允许交互");
+			} else {
+				expect(diagnostics?.textContent).not.toContain("登录钥匙串");
+				expect(diagnostics?.querySelector(".text-status-orange")).toBeNull();
+			}
+		},
+	);
+
 	it("热接管开关保存持久选择并提示下次启动生效，其他设置保存不补写缺省偏好", async () => {
 		const onOpenChange = vi.fn();
 		await renderSettings(true, onOpenChange);

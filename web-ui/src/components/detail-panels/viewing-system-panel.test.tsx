@@ -13,7 +13,10 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
 import type { SelectedBoardOrSingleProjectScope } from "@/hooks/use-selected-board-or-single-project-scope";
 import type { UseStageHeaderPinLayoutOptions } from "@/hooks/use-stage-header-pin-layout";
-import { resetLastLoadedOtherProjectTaskCardSnapshotCache } from "@/hooks/use-task-card-snapshot-of-other-project-for-cross-project-task-switcher-row-expansion";
+import {
+	resetLastLoadedOtherProjectTaskCardSnapshotCache,
+	useTaskCardSnapshotOfOtherProjectForCrossProjectTaskSwitcherRowExpansion,
+} from "@/hooks/use-task-card-snapshot-of-other-project-for-cross-project-task-switcher-row-expansion";
 import {
 	collectUnreadHandoffEntryKeysFromNotificationLog,
 	collectViewingSystemEntriesInProjects,
@@ -336,7 +339,8 @@ function clickTaskCardBodyTitle(scope: ParentNode | null | undefined): void {
 
 function makeOtherProjectTaskCardSnapshot(
 	taskId: string,
-	boardColumnIdContainingTaskCard: "backlog" | "in_progress" | "review" | "trash",
+	boardColumnIdContainingTaskCard: "backlog" | "in_progress" | "review" | "validation" | "trash",
+	createdAt = NOW_MS - 60 * 60_000,
 ) {
 	return {
 		taskCardLookupOutcome: "task_card_found_on_workspace_board",
@@ -347,8 +351,8 @@ function makeOtherProjectTaskCardSnapshot(
 				prompt: `Prompt ${taskId}`,
 				startInPlanMode: false,
 				baseRef: "main",
-				createdAt: NOW_MS - DAY_MS,
-				updatedAt: NOW_MS - DAY_MS,
+				createdAt,
+				updatedAt: createdAt,
 			},
 			boardColumnIdContainingTaskCard,
 			taskSessionSummaryLiveInRuntimeProcessMemory: null,
@@ -433,7 +437,7 @@ describe("ViewingSystemPanel", () => {
 				readTaskCardWithBoardColumnInWorkspace.mockReturnValue(new Promise(() => {}));
 			} else {
 				readTaskCardWithBoardColumnInWorkspace.mockResolvedValue(
-					makeOtherProjectTaskCardSnapshot("start", "backlog"),
+					makeOtherProjectTaskCardSnapshot("start", "backlog", 123),
 				);
 			}
 			presetSectionExpanded({ running: true });
@@ -734,8 +738,12 @@ describe("ViewingSystemPanel", () => {
 								prompt: "搜索命中的完整任务需求",
 								baseRef: "main",
 								startInPlanMode: false,
-								createdAt: NOW_MS - 60 * DAY_MS,
-								updatedAt: NOW_MS - 60 * DAY_MS,
+								createdAt:
+									host.projects
+										.find((project) => project.id === host.currentProjectId)
+										?.crossProjectTaskSwitcherEntries?.find((entry) => entry.taskId === taskId)?.createdAt ??
+									NOW_MS - 60 * DAY_MS,
+								updatedAt: NOW_MS,
 							},
 						],
 					},
@@ -1187,6 +1195,7 @@ describe("ViewingSystemPanel", () => {
 			}
 			const targetEntry = makeEntry(targetTaskId, {
 				title: "目标项目的定位任务",
+				createdAt: NOW_MS - 60 * DAY_MS,
 				taskDescriptionLastUpdatedAt: NOW_MS - 60 * DAY_MS,
 				columnId: targetColumnId,
 				pinnedToTaskPinboardAt: 1,
@@ -1559,7 +1568,7 @@ describe("ViewingSystemPanel", () => {
 		expect(gitMetadataOf("backlog-task")).toBeNull();
 	});
 
-	it.each(["上下文未水合", "卡片不在看板", "服务端未找到卡片", "服务端读取失败", "服务端已加载卡片"])(
+	it.each(["上下文未水合", "卡片不在看板", "同号已重建", "服务端未找到卡片", "服务端读取失败", "服务端已加载卡片"])(
 		"当前项目展开时保留推流 Git、dirty 和部署覆盖摘要：%s",
 		async (currentProjectTaskCardAvailability) => {
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -1606,9 +1615,23 @@ describe("ViewingSystemPanel", () => {
 				focusedTaskInProject: null,
 			});
 			const currentProjectTaskCards: CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion | null =
-				currentProjectTaskCardAvailability === "卡片不在看板"
+				currentProjectTaskCardAvailability === "卡片不在看板" || currentProjectTaskCardAvailability === "同号已重建"
 					? {
-							currentProjectDisplayedBoard: { columns: [] },
+							currentProjectDisplayedBoard: {
+								columns:
+									currentProjectTaskCardAvailability === "卡片不在看板"
+										? []
+										: [
+												{
+													id: "review",
+													title: "Review",
+													cards: [
+														makeOtherProjectTaskCardSnapshot("streamed-git", "review", 123)
+															.taskCardSnapshot.taskCard,
+													],
+												},
+											],
+							},
 							currentProjectTaskSessions: {},
 							currentProjectTaskCardActionHandlers: {},
 							currentProjectWorkspacePath: "/repos/project-a",
@@ -1649,6 +1672,17 @@ describe("ViewingSystemPanel", () => {
 							"[data-cross-project-task-switcher-full-task-card-unavailable-fallback]",
 						),
 					).not.toBeNull();
+				}
+				if (currentProjectTaskCardAvailability !== "服务端已加载卡片") {
+					expect(expandedTaskCard?.textContent).toContain(
+						{
+							上下文未水合: "Loading task…",
+							卡片不在看板: "This task is no longer on the board.",
+							同号已重建: "This task is no longer on the board.",
+							服务端未找到卡片: "This task is no longer on its board.",
+							服务端读取失败: "Could not load the task: 快照暂不可读",
+						}[currentProjectTaskCardAvailability],
+					);
 				}
 				const expandedGitMetadata = expandedTaskCard?.querySelector("[data-task-directory]");
 				expect(expandedGitMetadata?.textContent).toBe(compactGitMetadata?.textContent);
@@ -1808,6 +1842,106 @@ describe("ViewingSystemPanel", () => {
 		expect(host.onOpenTaskInProject).toHaveBeenCalledWith("project-b", "recent");
 	});
 
+	it("当前项目 Backlog 卡固定展开后，编辑描述只更新描述时长，创建时间不变", async () => {
+		vi.useFakeTimers({ toFake: ["Date"], now: NOW_MS });
+		const createdAt = NOW_MS - DAY_MS;
+		const renderCard = (prompt: string, updatedAt: number) => {
+			const entry = makeEntry("local", {
+				columnId: "backlog",
+				createdAt,
+				taskDescriptionLastUpdatedAt: updatedAt,
+				pinnedToTaskPinboardAt: 1,
+			});
+			const host = makeHost({ projects: [makeProject("project-a", [entry])] });
+			const card = {
+				id: entry.taskId,
+				title: entry.title,
+				prompt,
+				baseRef: "main",
+				startInPlanMode: false,
+				createdAt,
+				updatedAt,
+				taskDescriptionLastUpdatedAt: updatedAt,
+			};
+			act(() =>
+				root.render(
+					<ViewingSystemPanel
+						host={host}
+						currentProjectTaskCards={{
+							currentProjectDisplayedBoard: { columns: [{ id: "backlog", title: "Backlog", cards: [card] }] },
+							currentProjectTaskSessions: {},
+							currentProjectTaskCardActionHandlers: {},
+							currentProjectWorkspacePath: "/repos/project-a",
+						}}
+					/>,
+				),
+			);
+		};
+		const row = () =>
+			section("pinned").querySelector<HTMLElement>('[data-cross-project-task-switcher-task-id="local"]');
+		renderCard("初始描述", createdAt);
+		await act(async () => queryInListExpansionToggle(row())?.click());
+		const creationTime = () => row()?.querySelector("[data-task-card-expandable-details] time")?.textContent;
+		const descriptionAge = () =>
+			row()?.querySelector("[data-backlog-task-description-last-updated-pill]")?.textContent;
+		expect(creationTime()).toBe(new Date(createdAt).toLocaleString());
+		const initialAge = descriptionAge();
+		expect(initialAge).toBeTruthy();
+		renderCard("编辑后的描述", NOW_MS - 60_000);
+		expect(descriptionAge()).toBe("1.0m");
+		expect(descriptionAge()).not.toBe(initialAge);
+		expect(row()?.querySelector("[data-task-created-at-pill]")?.textContent).toBe(initialAge);
+		expect(creationTime()).toBe(new Date(createdAt).toLocaleString());
+		expect(readTaskCardWithBoardColumnInWorkspace).not.toHaveBeenCalled();
+	});
+
+	it("触屏展开 Backlog 后从加载到固定展开只显示一次原始创建时间，收起后隐藏", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		let resolveSnapshot: (snapshot: unknown) => void = () => {};
+		readTaskCardWithBoardColumnInWorkspace.mockReturnValue(
+			new Promise((resolve) => {
+				resolveSnapshot = resolve;
+			}),
+		);
+		const createdAt = NOW_MS - DAY_MS;
+		const entry = makeEntry("backlog-task", { columnId: "backlog", createdAt });
+		const host = makeHost({ projects: [makeProject("project-a", []), makeProject("project-b", [entry])] });
+		act(() => root.render(<ViewingSystemPanel host={host} />));
+		const recentFilters = recentFilterPanel();
+		act(() =>
+			[...recentFilters.querySelectorAll<HTMLButtonElement>('[aria-label="Filter recent tasks by stage"] button')]
+				.find((button) => button.textContent === "All")
+				?.click(),
+		);
+		const row = () =>
+			section("remaining").querySelector<HTMLElement>('[data-cross-project-task-switcher-task-id="backlog-task"]');
+		const expectCreationTime = () => {
+			expect(row()?.textContent?.match(/任务创建于/g)).toHaveLength(1);
+			expect(row()?.querySelector("time")?.dateTime).toBe(new Date(createdAt).toISOString());
+			expect(row()?.querySelector("time")?.textContent).toBe(new Date(createdAt).toLocaleString());
+		};
+		expect(row()?.textContent).not.toContain("任务创建于");
+		await longPressRowByTouchUntilExpandedInPlace(row()?.querySelector("button"));
+		expect(
+			row()?.querySelector("[data-cross-project-task-switcher-full-task-card-unavailable-fallback]"),
+		).toBeTruthy();
+		expectCreationTime();
+		// 长按抬手后浏览器派发的 click 会被吞掉，随后才是手动固定展开。
+		act(() => row()?.querySelector<HTMLElement>("[data-cross-project-task-switcher-row-title]")?.click());
+		await act(async () => queryInListExpansionToggle(row())?.click());
+		expect(rowInPlaceExpansionState(row())).toBe("kept_expanded_in_list");
+		const snapshot = makeOtherProjectTaskCardSnapshot(entry.taskId, "backlog", createdAt);
+		snapshot.taskCardSnapshot.taskCard.updatedAt = NOW_MS;
+		await act(async () => {
+			resolveSnapshot(snapshot);
+		});
+		expect(row()?.textContent).toContain("Card title backlog-task");
+		expectCreationTime();
+		await act(async () => queryInListExpansionToggle(row())?.click());
+		expect(rowInPlaceExpansionState(row())).toBe("compact_row");
+		expect(row()?.textContent).not.toContain("任务创建于");
+	});
+
 	it("点 backlog 行原地打开编辑对话框（不切项目、不打开任务）", () => {
 		const host = makeHost({
 			projects: [
@@ -1924,6 +2058,212 @@ describe("ViewingSystemPanel", () => {
 		expect(host.onOpenBacklogTaskEditorInProject).not.toHaveBeenCalled();
 	});
 
+	it("多个副本共享读取，临时断线保留旧卡，身份冲突清缓存，跨设备同号独立", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		function Copy({ workspaceId, version }: { workspaceId: string; version: string }) {
+			const state = useTaskCardSnapshotOfOtherProjectForCrossProjectTaskSwitcherRowExpansion({
+				workspaceId,
+				taskId: "recent",
+				createdAt: 123,
+				entryRefreshKey: version,
+			});
+			return <span>{state.otherProjectTaskCardSnapshotLoadStatus}</span>;
+		}
+		const render = (version: string, duplicate: boolean) =>
+			root.render(
+				<>
+					<Copy workspaceId="project-a" version={version} />
+					{duplicate ? <Copy workspaceId="project-a" version={version} /> : null}
+					<Copy workspaceId="wsaaaaaaaaaa~project-a" version="original" />
+				</>,
+			);
+		const snapshot = makeOtherProjectTaskCardSnapshot("recent", "review", 123);
+		readTaskCardWithBoardColumnInWorkspace
+			.mockResolvedValueOnce(snapshot)
+			.mockReturnValueOnce(new Promise(() => {}))
+			.mockRejectedValueOnce(new Error("offline"))
+			.mockRejectedValueOnce({ data: { code: "CONFLICT" } })
+			.mockReturnValue(new Promise(() => {}));
+		await act(async () => render("1", true));
+		expect(readTaskCardWithBoardColumnInWorkspace).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toBe("loadedloadedloading");
+		act(() => render("2", false));
+		await act(async () => {
+			vi.advanceTimersByTime(500);
+		});
+		expect(container.textContent).toBe("loadedloading");
+		act(() => render("3", false));
+		await act(async () => {
+			vi.advanceTimersByTime(2999);
+		});
+		expect(readTaskCardWithBoardColumnInWorkspace).toHaveBeenCalledTimes(3);
+		await act(async () => {
+			vi.advanceTimersByTime(1);
+		});
+		expect(container.textContent).toBe("task_card_not_foundloading");
+		act(() => root.render(null));
+		act(() => render("4", false));
+		expect(container.textContent).toBe("loadingloading");
+	});
+
+	it("等待期间阶段变化不显示旧操作，补读失败后联网可恢复", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		let resolveFirst: (value: unknown) => void = () => {};
+		readTaskCardWithBoardColumnInWorkspace
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveFirst = resolve;
+				}),
+			)
+			.mockRejectedValueOnce(new Error("offline"))
+			.mockRejectedValueOnce(new Error("offline"))
+			.mockResolvedValue(makeOtherProjectTaskCardSnapshot("recent", "validation"));
+		const render = (columnId: "review" | "validation") =>
+			root.render(
+				<ViewingSystemPanel
+					host={makeHost({
+						projects: [makeProject("project-b", [makeEntry("recent", { columnId, pinnedToTaskPinboardAt: 1 })])],
+					})}
+				/>,
+			);
+		const row = () =>
+			section("pinned").querySelector<HTMLElement>('[data-cross-project-task-switcher-task-id="recent"]');
+		presetSectionExpanded({ pinned: true });
+		act(() => render("review"));
+		await hoverRowUntilExpandedInPlace(row());
+		act(() => render("validation"));
+		await act(async () => resolveFirst(makeOtherProjectTaskCardSnapshot("recent", "review")));
+		expect(row()?.textContent).toContain("Loading task");
+		await act(async () => {
+			vi.advanceTimersByTime(500);
+		});
+		expect(
+			queryTaskCardElementIncludingPortalledActionToolbars(row(), '[aria-label="Move task to validation"]'),
+		).toBeNull();
+		await act(async () => {
+			vi.advanceTimersByTime(3000);
+		});
+		expect(row()?.textContent).toContain("Could not load the task: offline");
+		await act(async () => {
+			window.dispatchEvent(new Event("online"));
+		});
+		expect(row()?.textContent).toContain("Card title recent");
+	});
+
+	it("远端首读挂起时超时取消，静止条目重试失败后第二个副本可恢复", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		function Copy() {
+			const state = useTaskCardSnapshotOfOtherProjectForCrossProjectTaskSwitcherRowExpansion({
+				workspaceId: "wsaaaaaaaaaa~project-a",
+				taskId: "recent",
+				createdAt: 123,
+				entryRefreshKey: "same",
+			});
+			return <span>{state.otherProjectTaskCardSnapshotLoadStatus}</span>;
+		}
+		const render = (duplicate: boolean) =>
+			root.render(
+				<>
+					<Copy />
+					{duplicate ? <Copy /> : null}
+				</>,
+			);
+		readTaskCardWithBoardColumnInWorkspace
+			.mockReturnValueOnce(new Promise(() => {}))
+			.mockRejectedValueOnce(new Error("offline"))
+			.mockResolvedValue(makeOtherProjectTaskCardSnapshot("recent", "review", 123));
+		act(() => render(false));
+		await act(async () => {
+			vi.advanceTimersByTime(25_000);
+		});
+		expect(readTaskCardWithBoardColumnInWorkspace.mock.calls[0]![3].aborted).toBe(true);
+		expect(container.textContent).toBe("failed");
+		await act(async () => {
+			vi.advanceTimersByTime(3000);
+		});
+		await act(async () => {
+			vi.advanceTimersByTime(60000);
+		});
+		expect(readTaskCardWithBoardColumnInWorkspace).toHaveBeenCalledTimes(2);
+		await act(async () => render(true));
+		expect(container.textContent).toBe("loadedloaded");
+	});
+	it("悬停首读跨过连续广播后仍展示完整操作，合并补读并在离开时取消", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		let resolveFirst: (value: unknown) => void = () => {};
+		readTaskCardWithBoardColumnInWorkspace
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveFirst = resolve;
+				}),
+			)
+			.mockReturnValue(new Promise(() => {}));
+		const render = (version: number) =>
+			root.render(
+				<ViewingSystemPanel
+					host={makeHost({
+						projects: [makeProject("project-b", [makeEntry("recent", { title: String(version) })])],
+					})}
+				/>,
+			);
+		const row = () =>
+			section("remaining").querySelector<HTMLElement>('[data-cross-project-task-switcher-task-id="recent"]');
+		act(() => render(0));
+		await hoverRowUntilExpandedInPlace(row());
+		for (let i = 1; i <= 7; i++) {
+			await act(async () => {
+				vi.advanceTimersByTime(300);
+				render(i);
+			});
+		}
+		expect(readTaskCardWithBoardColumnInWorkspace).toHaveBeenCalledTimes(1);
+		await act(async () => resolveFirst(makeOtherProjectTaskCardSnapshot("recent", "review")));
+		expect(
+			queryTaskCardElementIncludingPortalledActionToolbars(row(), '[aria-label="View original prompt"]'),
+		).toBeTruthy();
+		await act(async () => {
+			vi.advanceTimersByTime(500);
+		});
+		expect(readTaskCardWithBoardColumnInWorkspace).toHaveBeenCalledTimes(2);
+		const signal = readTaskCardWithBoardColumnInWorkspace.mock.calls[1]![3];
+		expect(signal.aborted).toBe(false);
+		act(() => root.render(null));
+		expect(signal.aborted).toBe(true);
+	});
+
+	it("同号任务重建后不沿用旧缓存，旧请求晚到也不能替换新卡", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		let resolveOld: (value: unknown) => void = () => {};
+		readTaskCardWithBoardColumnInWorkspace
+			.mockResolvedValueOnce(makeOtherProjectTaskCardSnapshot("recent", "review"))
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				}),
+			)
+			.mockReturnValue(new Promise(() => {}));
+		const render = (createdAt: number, title: string) =>
+			root.render(
+				<ViewingSystemPanel
+					host={makeHost({ projects: [makeProject("project-b", [makeEntry("recent", { createdAt, title })])] })}
+				/>,
+			);
+		const row = () =>
+			section("remaining").querySelector<HTMLElement>('[data-cross-project-task-switcher-task-id="recent"]');
+		const original = NOW_MS - 60 * 60_000;
+		act(() => render(original, "before"));
+		await hoverRowUntilExpandedInPlace(row());
+		expect(row()?.textContent).toContain("Card title recent");
+		act(() => render(original, "update"));
+		await act(async () => {
+			vi.advanceTimersByTime(500);
+		});
+		act(() => render(original + 1, "after"));
+		expect(readTaskCardWithBoardColumnInWorkspace.mock.calls[1]![3].aborted).toBe(true);
+		await act(async () => resolveOld(makeOtherProjectTaskCardSnapshot("recent", "review")));
+		expect(row()?.textContent).toContain("Loading task");
+		expect(row()?.textContent).not.toContain("Card title recent");
+	});
 	it("其他项目的行 hover：复用预取卡体作为悬浮层，精简行隐藏且不可交互但保留占位；固定展开与卡片动作沿用原链路", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		readTaskCardWithBoardColumnInWorkspace.mockResolvedValue({
@@ -1935,8 +2275,8 @@ describe("ViewingSystemPanel", () => {
 					prompt: "Do the recent thing",
 					startInPlanMode: false,
 					baseRef: "main",
-					createdAt: NOW_MS - DAY_MS,
-					updatedAt: NOW_MS - DAY_MS,
+					createdAt: NOW_MS - 60 * 60_000,
+					updatedAt: NOW_MS - 60 * 60_000,
 				},
 				boardColumnIdContainingTaskCard: "review",
 				taskSessionSummaryLiveInRuntimeProcessMemory: null,
@@ -1959,7 +2299,12 @@ describe("ViewingSystemPanel", () => {
 		).toBeNull();
 		await act(async () => dispatchPointerMoveAtFreshCoordinates(queryRecentRow()?.querySelector("button")));
 		// 还没到 hover 意图的延时：完整卡片已隐藏挂载在这一行里（预取），行仍是精简行。
-		expect(readTaskCardWithBoardColumnInWorkspace).toHaveBeenCalledWith("project-b", "recent");
+		expect(readTaskCardWithBoardColumnInWorkspace).toHaveBeenCalledWith(
+			"project-b",
+			"recent",
+			NOW_MS - 60 * 60_000,
+			expect.any(AbortSignal),
+		);
 		expect(rowInPlaceExpansionState(queryRecentRow())).toBe("compact_row");
 		expect(
 			queryRecentRow()
@@ -2051,7 +2396,7 @@ describe("ViewingSystemPanel", () => {
 			taskId: "recent",
 			targetBoardColumnId: "validation",
 			boardMutationInitiator: "web_ui_user_gesture",
-			expectedTaskIncarnationCreatedAtEpochMs: NOW_MS - DAY_MS,
+			expectedTaskIncarnationCreatedAtEpochMs: NOW_MS - 60 * 60_000,
 		});
 		expect(host.onOpenTaskInProject).not.toHaveBeenCalled();
 
@@ -2455,13 +2800,15 @@ describe("ViewingSystemPanel", () => {
 
 	it("点完整卡片（hover 展开 / 固定展开）的卡体 = 点精简行：立即打开不延迟、不接双击改标题；Pinned 行照样跳到下方区那一行；置顶的 Done 卡也能点开；Backlog 原地打开编辑框；点完不收起（收起会让列表在指针下移动）", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		readTaskCardWithBoardColumnInWorkspace.mockImplementation((_workspaceId: string, taskId: string) =>
-			Promise.resolve(
-				makeOtherProjectTaskCardSnapshot(
-					taskId,
-					taskId === "done-pinned" ? "trash" : taskId === "backlog-task" ? "backlog" : "in_progress",
+		readTaskCardWithBoardColumnInWorkspace.mockImplementation(
+			(_workspaceId: string, taskId: string, createdAt: number) =>
+				Promise.resolve(
+					makeOtherProjectTaskCardSnapshot(
+						taskId,
+						taskId === "done-pinned" ? "trash" : taskId === "backlog-task" ? "backlog" : "in_progress",
+						createdAt,
+					),
 				),
-			),
 		);
 		const host = makeHost({
 			projects: [
@@ -2475,7 +2822,7 @@ describe("ViewingSystemPanel", () => {
 						pinnedToTaskPinboardAt: 2,
 					}),
 					makeEntry("done-pinned", { columnId: "trash", pinnedToTaskPinboardAt: 1 }),
-					makeEntry("backlog-task", { columnId: "backlog" }),
+					makeEntry("backlog-task", { columnId: "backlog", createdAt: NOW_MS - DAY_MS }),
 				]),
 			],
 			onOpenBacklogTaskEditorInProject: vi.fn(),
@@ -2490,6 +2837,7 @@ describe("ViewingSystemPanel", () => {
 		const pinnedRunningRow = queryRow("pinned", "running-pinned");
 		expect(rowInPlaceExpansionState(pinnedRunningRow)).toBe("expanded_in_place_by_hover");
 		expect(pinnedRunningRow?.textContent).toContain("Card title running-pinned");
+		expect(pinnedRunningRow?.textContent).not.toContain("任务创建于");
 		// Pinned 副本也按任务实际状态显示运行角标，标题内不再画 In progress 标记。
 		expect(pinnedRunningRow?.querySelector('[data-task-card-corner-status-indicator="running"]')).not.toBeNull();
 		expect(pinnedRunningRow?.querySelector("[data-task-card-in-progress-column-status-marker]")).toBeNull();
@@ -2528,12 +2876,11 @@ describe("ViewingSystemPanel", () => {
 		await act(async () => {
 			vi.advanceTimersByTime(400);
 		});
-		act(() => clickTaskCardBodyTitle(queryRow("remaining", "backlog-task")));
-		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
-			"project-b",
-			"backlog-task",
-			NOW_MS - 60 * 60_000,
+		expect(queryRow("remaining", "backlog-task")?.querySelector("time")?.dateTime).toBe(
+			new Date(NOW_MS - DAY_MS).toISOString(),
 		);
+		act(() => clickTaskCardBodyTitle(queryRow("remaining", "backlog-task")));
+		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith("project-b", "backlog-task", NOW_MS - DAY_MS);
 		expect(host.onOpenTaskInProject).not.toHaveBeenCalledWith("project-b", "backlog-task");
 
 		// 固定展开的卡同样：单击立即打开；双击不进改标题（改标题走铅笔）。
@@ -2693,8 +3040,8 @@ describe("ViewingSystemPanel", () => {
 											prompt: "warm",
 											startInPlanMode: false,
 											baseRef: "main",
-											createdAt: NOW_MS - DAY_MS,
-											updatedAt: NOW_MS - DAY_MS,
+											createdAt: NOW_MS - 60 * 60_000,
+											updatedAt: NOW_MS - 60 * 60_000,
 										},
 									],
 								},
@@ -2747,8 +3094,8 @@ describe("ViewingSystemPanel", () => {
 												prompt: "Original prompt of the warm task",
 												startInPlanMode: false,
 												baseRef: "main",
-												createdAt: NOW_MS - DAY_MS,
-												updatedAt: NOW_MS - DAY_MS,
+												createdAt: NOW_MS - 60 * 60_000,
+												updatedAt: NOW_MS - 60 * 60_000,
 											},
 										],
 									},

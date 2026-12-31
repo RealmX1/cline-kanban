@@ -14,6 +14,10 @@ import { isReadOnlyHistoricalQueuedDelivery } from "./retired-message-delivery-h
 // 本仓铁律。三条 transport 的 summary 由同一个漏斗写出，facet 是它们唯一对等的语言。
 
 import { resolveLastAgentConversationUserHandoffObservation } from "./agent-conversation-activity-observation";
+import {
+	type AgentTurnFailureDeliveryHold,
+	resolveAgentTurnFailureDeliveryHold,
+} from "./agent-turn-failure-reported-by-harness";
 import type {
 	QueuedTaskPromptDeliveryEntry,
 	QueuedTaskPromptDispatchBlockReason,
@@ -69,6 +73,8 @@ export interface QueuedTaskPromptDispatchEligibilityInput {
 	thisRuntimeProcessInstanceId?: string | null;
 	// 任务此刻是否在跨实例认领的执行围栏里（同步登记读出，见 task-peer-instance-ownership-transfer-execution-gate.ts）。
 	isTaskExecutionFencedByPeerInstanceOwnershipTransfer?: boolean;
+	// 上一轮触限的恢复时刻。缺省 / null = 不知道，暂扣按固定上限解除。
+	usageLimitResetsAtMs?: number | null;
 }
 
 // 返回 null = 此刻可以出队。返回枚举值 = 被这条挡住了。
@@ -139,6 +145,20 @@ export function resolveQueuedPromptDispatchBlockReason(
 		return "agent_awaiting_modal_user_decision";
 	}
 
+	// 3.5 上一轮因触限、登录或账单错误停下：现在发只会再失败一次，还会取代 Claude 自己的等待。四种放行条件见
+	// resolveAgentTurnFailureDeliveryHold。排在「会话不在跑」之前，免得暂扣期间为投递白白唤醒已回收的会话。
+	// 对外借用 agent_still_generating，具体原因随投影的 agentTurnFailureDeliveryHold 下发（为什么不新增枚举值见契约注释）。
+	if (
+		resolveQueuedTaskPromptAgentTurnFailureDeliveryHold(
+			headEntry,
+			sessionSummary,
+			input.nowEpochMs,
+			input.usageLimitResetsAtMs,
+		)
+	) {
+		return "agent_still_generating";
+	}
+
 	// 4. 会话不在跑（liveness !== "live"）。runtime 重启后水合出来的历史会话全部落在这里。
 	// 程序化队首正在唤醒被看板空闲回收的会话时单独显示（唤醒由 dispatcher 发起，见
 	// shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead）。
@@ -186,8 +206,13 @@ export function resolveQueuedPromptDispatchBlockReason(
 	// hook 注入」。确认那一刻 agent 往往已经闲着（Cline SDK / ACP 没有恢复守卫，停止事件是重启前留下的），
 	// 不设这道门，确认一落地队列就会在那个旧停止事件上立刻发出——5 秒高亮还没播完，prompt 已经发了。
 	// 排在最后：确认之后 agent 在干活 / 在问问题 / 在恢复时，那些更具体的原因更值得显示。
+	// 例外：确认之后用户又在暂扣中点了「现在发送」。那是对「什么时候发」的明确答复，不再等下一次停止。
 	const humanReconfirmedAfterRuntimeRestartAtEpochMs = headEntry.humanReconfirmedAfterRuntimeRestartAtEpochMs;
-	if (headEntry.survivedRuntimeRestartAtEpochMs !== null && humanReconfirmedAfterRuntimeRestartAtEpochMs !== null) {
+	if (
+		headEntry.survivedRuntimeRestartAtEpochMs !== null &&
+		humanReconfirmedAfterRuntimeRestartAtEpochMs !== null &&
+		(headEntry.agentTurnFailureHoldReleasedByUserAtEpochMs ?? 0) < humanReconfirmedAfterRuntimeRestartAtEpochMs
+	) {
 		const stoppedAt = resolveLastAgentConversationUserHandoffObservation(sessionSummary)?.observedAtMs ?? null;
 		if (stoppedAt === null || stoppedAt <= humanReconfirmedAfterRuntimeRestartAtEpochMs) {
 			return "awaiting_first_agent_turn_end_after_restart_reconfirmation";
@@ -195,6 +220,24 @@ export function resolveQueuedPromptDispatchBlockReason(
 	}
 
 	return null;
+}
+
+export function resolveQueuedTaskPromptAgentTurnFailureDeliveryHold(
+	entry: QueuedTaskPromptDeliveryEntry,
+	summary: RuntimeTaskSessionSummary | null | undefined,
+	nowEpochMs: number,
+	usageLimitResetsAtMs: number | null = null,
+): AgentTurnFailureDeliveryHold | null {
+	if (!summary) return null;
+	// 人排的条目不会唤醒会话，会话不在时要如实说「不在跑」——那才是用户要先处理的事。
+	if (!hasReclaimableAgentSessionRuntime(resolveSessionFacets(summary)) && !isQueuedProgrammaticInjectionEntry(entry))
+		return null;
+	return resolveAgentTurnFailureDeliveryHold({
+		summary,
+		releasedByUserAtEpochMs: entry.agentTurnFailureHoldReleasedByUserAtEpochMs,
+		usageLimitResetsAtMs,
+		nowEpochMs,
+	});
 }
 
 // 程序化条目（带注入账本回执）。与 store 的 isQueuedTaskPromptDeliveryProgrammaticInjection 同口径；

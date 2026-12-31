@@ -1,4 +1,6 @@
+import { runtimeTaskAutoReviewModeSchema, runtimeTaskEditDraftSchema } from "@runtime-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 import type {
 	RuntimeTaskEditDraft,
@@ -38,8 +40,6 @@ function createDraft(
 		prompt: "",
 		images: [],
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		branchRef: "main",
 		savedAt: 0,
 		...overrides,
@@ -321,6 +321,67 @@ describe("任务编辑草稿 store", () => {
 	});
 
 	describe("镜像读取", () => {
+		it("识别启动快照的旧页面按必填契约整份重写时保留其他项目和新草稿", () => {
+			mutateWorkspaceTaskEditDraftsMock.mockRejectedValue(new Error("offline"));
+			const oldSchema = runtimeTaskEditDraftSchema.extend({
+				autoReviewEnabled: z.boolean(),
+				autoReviewMode: runtimeTaskAutoReviewModeSchema,
+			});
+			const a = createDraft({ taskId: "a", prompt: "旧页 A", savedAt: 1 });
+			const b = createDraft({
+				taskId: "b",
+				prompt: "新页 B",
+				savedAt: 2,
+				images: [{ id: "img", data: "YQ==", mimeType: "image/png" }],
+				agentId: "codex",
+				taskAgentPermissionMode: "ask_for_every_tool_use",
+				taskAgentPermissionModeExplicitlySelected: true,
+				startupFieldsBeforeEdit: {
+					agentId: null,
+					terminalAgentModelOverrideSettings: null,
+					codexReasoningEffortOverride: "high",
+				},
+				terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "test" },
+			});
+			seedBrowserLocalStorageMirror("other", { ...a, ...{ autoReviewEnabled: true, autoReviewMode: "pr" } });
+			saveTaskEditDraftToStore(WORKSPACE_ID, b);
+			const mirror = JSON.parse(localStorage.getItem(TASK_EDIT_DRAFTS_MIRROR_KEY) ?? "null");
+			// fc30fbf0 的草稿契约缺少这两个字段。它可以保留正文和附件，但不会回写后来新增的启动选择。
+			const earlySchema = oldSchema.omit({
+				startupFieldsBeforeEdit: true,
+				taskAgentPermissionModeExplicitlySelected: true,
+			});
+			const earlyDraft = earlySchema.parse(mirror.drafts[JSON.stringify([WORKSPACE_ID, "b"])]);
+			expect(earlyDraft).toMatchObject({ prompt: b.prompt, images: b.images, autoReviewEnabled: false });
+			expect(earlyDraft).not.toHaveProperty("startupFieldsBeforeEdit");
+			expect(earlyDraft).not.toHaveProperty("taskAgentPermissionModeExplicitlySelected");
+			// 旧页面只保留能通过逐条校验的草稿，再将改动和其余项目一起写回。
+			const retained = Object.fromEntries(
+				Object.entries(mirror.drafts).map(([key, value]) => [key, oldSchema.parse(value)]),
+			);
+			expect(retained[JSON.stringify(["other", "a"])]).toEqual({
+				...a,
+				autoReviewEnabled: false,
+				autoReviewMode: "commit",
+			});
+			const c = createDraft({ taskId: "c", prompt: "旧页 C", savedAt: 3 });
+			retained[JSON.stringify([WORKSPACE_ID, "c"])] = oldSchema.parse({
+				...c,
+				autoReviewEnabled: true,
+				autoReviewMode: "pr",
+			});
+			localStorage.setItem(TASK_EDIT_DRAFTS_MIRROR_KEY, JSON.stringify({ drafts: retained }));
+			expect(readTaskEditDraftsFromBrowserLocalStorage("other")).toEqual([a]);
+			expect(readTaskEditDraftsFromBrowserLocalStorage(WORKSPACE_ID)).toEqual([b, c]);
+			clearTaskEditDraftInStore(WORKSPACE_ID, "c");
+			expect(
+				oldSchema.parse(
+					JSON.parse(localStorage.getItem(TASK_EDIT_DRAFTS_MIRROR_KEY) ?? "null").drafts[
+						JSON.stringify([WORKSPACE_ID, "b"])
+					],
+				),
+			).toEqual({ ...b, autoReviewEnabled: false, autoReviewMode: "commit" });
+		});
 		it("只返回属于该 workspace 的草稿", () => {
 			localStorage.setItem(
 				TASK_EDIT_DRAFTS_MIRROR_KEY,

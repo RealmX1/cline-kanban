@@ -26,7 +26,7 @@
 
 ## 仓库形态与命令
 
-单仓内**三个独立 npm 项目**（各自 `package.json`/tsconfig/vitest）：运行时（根 `src/`）、Web UI（`web-ui/`）、Electron 壳（`packages/desktop/`）。根 vitest 排除 `packages/**` 与 `web-ui/**`——**`packages/` 下新增 workspace 须同步补 `.github/workflows/test.yml`**。Node 下限 `engines >= 22`（CI 当前仅跑 macOS Node 22；Linux 与 Windows 适配及对应 CI 管线暂缓冻结）。
+运行时 `src/`、`web-ui/`、Electron 壳 `packages/desktop/` 各有 npm 项目、tsconfig、vitest。根 vitest 排除后两者，新增 `packages/` workspace 必补 `.github/workflows/test.yml`。Node ≥22，CI 仅 macOS Node 22，Linux/Windows 适配与 CI 暂缓。
 
 ```bash
 npm run dev:full         # 首选：运行时 watch + Vite 同开，自动挑空闲端口
@@ -38,9 +38,9 @@ npm run web:typecheck    # web-ui 独立 tsconfig，改前端/共享契约必跑
 npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打包态行为
 ```
 
-- `npm test` 是 `test:guarded`（AST 策略 + mutation canary + 宿主并发闸门），**禁直接 `npx vitest`**。日常优先 `check:task` / `test:affected`；`KANBAN_TASK_ID` 会话默认拦无文件过滤的全量套件（确需全量用 `check:full`/`test:full`/`web:test:full`），RVF 审核席（`KANBAN_RVF_REVIEWER_SESSION=1`）硬禁全量。默认紧凑输出（`KANBAN_TEST_OUTPUT=compact`，查通过日志用 `full`）。web-ui：`npm run web:test` / `npm --prefix web-ui run e2e`；桌面壳：`npm --prefix packages/desktop run typecheck|test`。分档细则见 `test/README.md` 与 `docs/mainline-test-train-and-resource-gated-testing.md`。
-- **写前查 realpath**：验证构建须隔离 `dist`、`web-ui/dist` 并设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`。装依赖前跑 `node scripts/check-worktree-write-paths.mjs install . web-ui packages/desktop`，隔离 `node_modules`、包（含 `@scope`）、`.bin` 及入口外链，防 npm 改写或清空主仓依赖。
-- **主仓 `node_modules` 不随快进更新**：把改动 `package.json`/lockfile（根/`web-ui`/`packages/desktop`）的提交合进本机 main 的一方，随即在主仓跑增量 `npm install`（不用 `npm ci`）并核对 lockfile 未改写；同步 main 发现落后时有授权就去主仓补装，否则在任务目录独立安装并汇报。同版本号的 Git 依赖换 SHA 时，直接增量安装可能只更新隐藏锁文件、不换包内容，列车的依赖预检也认不出。须先确认安装授权与软链归属，将该包及其对应的 `.bin` 入口移至工作树外备份，再增量安装、核对锁文件与入口执行权限并复测，失败还原，通过后清理备份。
+- `npm test` 走 `test:guarded`，**禁直接 `npx vitest`**。优先 `check:task`/`test:affected`，任务会话默认拦无过滤全量，RVF 审核席禁全量 → `test/README.md`、`docs/mainline-test-train-and-resource-gated-testing.md`。
+- **先查软链 realpath**：验证构建须隔离 `dist`、`web-ui/dist` 并设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`。装依赖前跑 `node scripts/check-worktree-write-paths.mjs install . web-ui packages/desktop`，隔离 `node_modules`、包（含 `@scope`）、`.bin` 及入口外链 → `installation.md`。
+- **主仓依赖**。已部署主仓自动跟进时空闲补装根和 `web-ui` 普通包，风险或失败看工作监控。其余由合入方随即补装。先核授权和软链，经 `node scripts/use-dependencies.mjs write npm install` 增量装并核锁；Git 换 SHA 先备份包和入口 → `installation.md`。
 - 测试隔离：真实 git 测试只经 `test/git-repository-mutation-safety/isolated-git-test-workspace-fixture.ts`；tmux 测试只经 `isolated-test-owned-tmux-server.ts`（禁 `kill-server`，派生 env 须清 `TMUX/TMUX_PANE`）；runtime 子进程在 `afterEach` 显式回收；计时/资源阈值按 `test/README.md` 用两档等待，不用宿主 CPU 争用放过失败。
 - pre-commit（husky）为纯静态：`biome check --staged`；涉 `test/` TS 跑 `test:policy`；涉根代码/配置跑 `typecheck`。
 
@@ -61,11 +61,11 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 
 - **三层职责**：浏览器是控制面；本地运行时是长驻唯一真相源；执行层是 agent 本体。session/board 摘要经 `src/server/runtime-state-hub.ts` 推流至 `use-runtime-state-stream.ts` → `App.tsx`，**但 workspace diff 仍是定时轮询**。
 - **外部工作流只存引用与观察快照**：`task external-workflow bind/get` 绑定原 Run，业务阶段与资格由所属 Plugin 判断 → `docs/task-external-workflow-run-references.md`。
-- **两种可执行 transport**（`src/core/agent-catalog.ts`）：`pty_terminal`（`src/terminal/`）与 `acp_stdio_subprocess`（`src/acp-client-session/`，omp 可切换默认 PTY）；活会话读 summary 实际通道。
+- **会话通道**：本机桌面新建 Codex 主会话探测通过默认 App Server，OMP 新任务默认 ACP（可切终端），其他沿用 PTY。既有会话读 summary 实际通道。原生对话暂不支持交接、复刻或跨机迁出 → `docs/research/structured-chat-and-ag-ui.md`。
 - **Cline 已彻底退役**：历史身份/存储字段只读保留，所有执行入口必须拒绝 → `docs/cline-agent-retirement.md`。**Droid 与 Kiro 保留接入、停更专属适配**，除非用户明确要求。
 - **契约双点**：zod schema 在 `src/core/api-contract.ts`，procedure 绑定在 `src/trpc/app-router.ts`。web-ui 直接 import 运行时源码：纯类型加 `web-ui/tsconfig.json`；**有值引用须 tsconfig + vite.config + vitest.config 三处同步**。
 - **续跑只用 `priorAgentConversationResumption`**：字段在场即续跑机制，`resumptionCause` 经 `src/core/prior-agent-conversation-resumption.ts` 策略表决定附带效果，不另加布尔。
-- **Queue 是统一投递观察面**：主动消息先经 `managed-task-prompt-delivery-coordinator.ts` 登记，仅 `after_agent_turn` 进等待；显示元数据不写 `source`，受理≠送达 → `.plan/docs/queued-task-prompt-delivery-semantics.md` §12。
+- **Queue 是统一投递观察面**：主动消息先经 `managed-task-prompt-delivery-coordinator.ts` 登记，仅 `after_agent_turn` 进等待；显示元数据不写 `source`，受理≠送达 → `docs/queued-task-prompt-delivery-semantics.md` §12。
 - **所属后台结果独立接续**：核验归属后其他等待不拦当前结果，只解除本执行等待，恢复指纹排除自身 park 时间戳 → `docs/task-owned-command-execution-and-result-delivery.md`。
 - **前端与浮窗**：`web-ui/src/App.tsx` 是组合根，行为先查 `web-ui/src/hooks/`；独立填写窗由页面级宿主持有，保存绑定打开时归属 → `docs/non-modal-floating-form-windows-and-retained-sessions.md`。
 - **任务概况与进展分开**：独立 `taskDescription` 不盖 Initial Prompt，更新带读取版本；Progress 增量记阶段结果，不因换阶段推断成功 → `docs/task-description-and-work-progress.md`。
@@ -90,13 +90,13 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **卡片动作双 handler 链**：当前项目（App 单点组装）与其他项目（`use-task-card-action-handlers-for-other-project-cards-…`）门控走 `buildTaskCardBusinessProps`；新增/改 per-card action、关系徽标与横幅**必须双链同步** → `docs/architecture.md`。
 - **Done 卡只读工作台禁执行**：中断保留原列不得推结案；历史 query 不启 agent/不建 worktree；Findings/Prompts 不靠实时投影归属 → `docs/done-task-read-only-workbench.md`。
 - **关系账本只追加不可撤销**（`~/.cline/kanban/inter-work-unit-relation-ledger/`）：验证须同时隔离 `HOME` 与 `KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT`（`dev:full` 默认已隔离），绝不对真实 HOME 造数据；改投影升 `RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION`。
-- **跨实例入口与认领围栏**：来访实例只认 `peer-kanban-instance-ingress-procedure-classification.ts` 白名单，限定 ID `<实例>~<workspaceId>` 禁进本机路径拼接（`docs/peer-kanban-instance-access-and-unified-board.md`）；认领任一时刻至多一卡有执行资格，新执行/改工作树入口必经 `task-peer-instance-ownership-transfer-execution-gate.ts`，找不到/不可达/401 判未知，新协议字段预检后发（`docs/peer-kanban-instance-task-claim.md`）。
-- **查卡恢复与移动端布局**：查卡恢复按执行归属判断，心跳不可读留未知态（`docs/architecture/task-lookup-query-execution-ownership-and-persistent-prompt-images.md`）；手机 Focus View 三处展开独立（`docs/mobile-focus-view-collapsible-controls-and-mouse-wheel-scrolling.md`）；后台终端估算用整页宽度防 Codex 1–3 列卡死（`docs/post-mortems/codex-mobile-background-startup-terminal-width-2026-10-19.md`）；Focus View 分区卡头有行内 + `FocusViewGroupHeaderRails` 孪生双渲染，状态交互须同步，滚动落点以 `stage-header-rail-geometry.ts` 为准。
+- **跨实例**：来访只认白名单，限定 ID 禁拼本机路径 → `docs/peer-kanban-instance-access-and-unified-board.md`。认领至多一卡可执行，新执行/改工作树入口必过围栏，找不到/不可达/401 判未知，新字段预检后发 → `docs/peer-kanban-instance-task-claim.md`。
+- 查卡按执行归属恢复，心跳不可读留未知 → `docs/architecture/task-lookup-query-execution-ownership-and-persistent-prompt-images.md`。手机Focus View 三处展开独立，双份分区卡头同步状态、交互与滚动定位 → `docs/mobile-focus-view-collapsible-controls-and-mouse-wheel-scrolling.md`。手机后台终端按整页宽估算 → `docs/post-mortems/codex-mobile-background-startup-terminal-width-2026-10-19.md`。
 - **隐式续跑目录与 Claude `/background`**：cwd-latest 限任务目录（`docs/runbooks/agent-conversation-resume-working-directory-isolation.md`）；Claude `/background`（或误触 ←）搬走会话须经 `claude-code-background-session-ownership-preflight-before-resume.ts` 预检，后台仅 idle+空框才收回（`docs/post-mortems/claude-code-background-session-resume-refusal-2026-10-07.md`）。
 - **诊断只观察与状态域卫生**：stderr 镜像与告警档案（`src/task-incident-event-archive/`）只取证不参与决策（`docs/durable-retention-of-diagnostics-and-task-incidents.md`）；临时实验/转储禁写 `~/.cline/kanban/` 根或 `workspaces/<id>/`，任务内临时产物放 `.gitignore` 路径或 scratch。
 - **环境边界**：终端 agent 检测/启动禁交互 shell（`zsh -i`）；headless 远端不引桌面 folder picker；Node 22 CI 挂起先查活子进程（`.plan/docs/node22-ci-hanging-tests-investigation.md`）。
 - **订阅配额 Quota-Blind 隔离（f5026）**：状态与端口令牌独存 `~/.cline/kanban-quota-control-plane/`（0700/0600），绝不写 `process.env`、通用诊断日志或共享 WS；`subscriptionQuota.*` 分级校验浏览器会话或独立只读令牌，`biome.json` 静禁 Working Agent 路径导入，绝不自动消耗 `ResetCredit` → `docs/subscription-quota-observability-and-quota-blind-isolation.md`。
-- **Exploratory Mode 宿主胶水**：核心图在独立包 `agent-conversation-exploration-thread-graph`，**本仓不重建 store/漏斗/作业**；turn 权威在 `conversation-turn-projection.ts`；findings 写点全落 `exploratory-findings-store.ts`（pending 非资产，reject 物理删）；原生会话身份只认 hook `session_id` 或预分配 UUID（绝不反推路径）；fork 参数启动时快照进 `agentSessionForkReplayLaunchArguments`；维护四道成本闸 + workspace+exploration 联合计账；分身 `AGENT_CONVERSATION_EXPLORATION_WORK_BRANCH_JOB=1` 短路 hook → `docs/exploratory-mode-host-integration.md` & `docs/agent-session-fork-prompt-cache-measurements.md`。
+- **Exploratory Mode**：禁重建核心图 store/漏斗/作业。turn 与 findings 各走唯一入口（pending 非资产，reject 物理删）。身份只认 hook `session_id` 或预分配 UUID，禁路径反推。启动即存 fork 参数，四道成本闸按 workspace+exploration 计账，分身短路 hook → `docs/exploratory-mode-host-integration.md`、`docs/agent-session-fork-prompt-cache-measurements.md`。
 
 ---
 
@@ -112,6 +112,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 | 文档 | 何时查阅 |
 | --- | --- |
 | `installation.md` / `DEVELOPMENT.md` | 安装、全局 link、dev/dogfood、tmux 与 hook 状态映射 |
+| [备份恢复](docs/runbooks/backup-recovery.md) | 部署保全、结案归档、私仓 Git 引用的隔离恢复 |
 | `docs/architecture.md` / `docs/cli-environment.md` | 系统图、所有权表、卡片双 handler 链、CLI/hook 环境变量 |
 | `docs/task-assistance-api-provider-routing.md` | 辅助 AI API 主备路由、冷却、图片兼容与项目归属分析 |
 | `docs/task-editor-floating-window-and-project-assignment.md` | 创建/Backlog 浮窗、迁移恢复、单轮分析 |

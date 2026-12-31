@@ -40,6 +40,13 @@ function diff(previous: RuntimeBoardData, next: RuntimeBoardData) {
 }
 
 describe("workspace board task mutation occurrence diff", () => {
+	it("旧快照移除自动评审配置时，只记录真实字段变更", () => {
+		const before = boardWith("review", [createCard({ autoReviewEnabled: false, autoReviewMode: "commit" })]);
+		expect(diff(before, boardWith("review", [createCard()]))).toEqual([]);
+		expect(diff(before, boardWith("review", [createCard({ title: "改名" })]))).toEqual([
+			{ eventKind: "task_card_field_value_changed", changedTaskCardFieldName: "title" },
+		]);
+	});
 	it("ignores derived timestamps, including a materialized taskDescriptionLastUpdatedAt on a legacy card", () => {
 		expect(
 			diff(

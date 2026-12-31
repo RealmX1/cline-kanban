@@ -50,7 +50,6 @@ import type {
 	BoardCard,
 	BoardData,
 	NewTaskFieldsForOwningPeerKanbanInstanceCreation,
-	TaskAutoReviewMode,
 	TaskEditorSubmitOptions,
 	TaskImage,
 } from "@/types";
@@ -325,8 +324,6 @@ function createTask(taskId: string, prompt: string, createdAt: number, overrides
 		title: prompt,
 		prompt,
 		startInPlanMode: false,
-		autoReviewEnabled: false,
-		autoReviewMode: "commit",
 		baseRef: "main",
 		createdAt,
 		updatedAt: createdAt,
@@ -410,8 +407,6 @@ interface HookSnapshot {
 	setEditTaskPrompt: (value: string) => void;
 	setEditTaskName: (value: string) => void;
 	setEditTaskImages: (value: TaskImage[]) => void;
-	setEditTaskAutoReviewEnabled: (value: boolean) => void;
-	setEditTaskAutoReviewMode: (value: TaskAutoReviewMode) => void;
 	setEditTaskWorktreeMode: (value: RuntimeTaskWorktreeMode) => void;
 	setEditTaskAgentSessionInitialization: (value: RuntimeTaskAgentSessionInitialization | undefined) => void;
 	setNewTaskAgentId: (value: RuntimeAgentId | undefined) => void;
@@ -539,8 +534,6 @@ function HookHarness({
 			setEditTaskPrompt: editor.setEditTaskPrompt,
 			setEditTaskName: editor.setEditTaskName,
 			setEditTaskImages: editor.setEditTaskImages,
-			setEditTaskAutoReviewEnabled: editor.setEditTaskAutoReviewEnabled,
-			setEditTaskAutoReviewMode: editor.setEditTaskAutoReviewMode,
 			setEditTaskWorktreeMode: editor.setEditTaskWorktreeMode,
 			setEditTaskAgentSessionInitialization: editor.setEditTaskAgentSessionInitialization,
 			setNewTaskAgentId: editor.setNewTaskAgentId,
@@ -591,8 +584,6 @@ function HookHarness({
 		editor.newTaskTerminalAgentModelOverrideSettings,
 		editor.newTaskAgentSessionInitialization,
 		editor.newTaskConversationMode,
-		editor.setEditTaskAutoReviewEnabled,
-		editor.setEditTaskAutoReviewMode,
 		editor.setEditTaskWorktreeMode,
 		editor.setEditTaskAgentSessionInitialization,
 		editor.setEditTaskConversationMode,
@@ -692,8 +683,6 @@ describe("useTaskEditor", () => {
 				prompt: "实际浮窗仍在填写的内容",
 				images: [],
 				startInPlanMode: true,
-				autoReviewEnabled: false,
-				autoReviewMode: "commit",
 				branchRef: "main",
 				savedAt: 100,
 			});
@@ -1473,8 +1462,6 @@ describe("useTaskEditor", () => {
 			images: [],
 			startInPlanMode: false,
 			branchRef: "main",
-			autoReviewEnabled: false,
-			autoReviewMode: "commit",
 			taskAgentPermissionMode: "ask_for_every_tool_use",
 			codexReasoningEffortOverride: "high",
 			savedAt: 100,
@@ -1514,6 +1501,8 @@ describe("useTaskEditor", () => {
 			expect(updateTaskCardFieldValuesInWorkspaceMock).toHaveBeenCalledTimes(attempt);
 			const request = updateTaskCardFieldValuesInWorkspaceMock.mock.calls.at(-1)?.[1];
 			const patch = request?.taskCardFieldUpdate.taskCardFieldValuePatch;
+			expect(patch).not.toHaveProperty("autoReviewEnabled");
+			expect(patch).not.toHaveProperty("autoReviewMode");
 			expect(patch).toMatchObject({
 				taskAgentPermissionMode: "ask_for_every_tool_use",
 				prompt: "旧稿正文",
@@ -1638,8 +1627,6 @@ describe("useTaskEditor", () => {
 						prompt: "Legacy draft prompt",
 						images: [],
 						startInPlanMode: false,
-						autoReviewEnabled: false,
-						autoReviewMode: "commit",
 						branchRef: "main",
 						savedAt: 1,
 					},
@@ -1673,8 +1660,6 @@ describe("useTaskEditor", () => {
 			prompt: "Losing mirror draft",
 			images: [],
 			startInPlanMode: false,
-			autoReviewEnabled: false,
-			autoReviewMode: "commit",
 			branchRef: "main",
 			worktreeMode: "branch",
 			savedAt: 1_000,
@@ -1738,8 +1723,6 @@ describe("useTaskEditor", () => {
 			prompt: "恢复的草稿",
 			images: [],
 			startInPlanMode: false,
-			autoReviewEnabled: false,
-			autoReviewMode: "commit",
 			branchRef: "main",
 			worktreeMode: "branch",
 			savedAt: 1000,
@@ -2028,8 +2011,6 @@ describe("useTaskEditor", () => {
 			prompt: "Losing mirror draft",
 			images: [mirrorImage],
 			startInPlanMode: false,
-			autoReviewEnabled: false,
-			autoReviewMode: "commit",
 			branchRef: "main",
 			worktreeMode: "branch",
 			savedAt: 1_000,
@@ -2080,7 +2061,7 @@ describe("useTaskEditor", () => {
 		expect(requireSnapshot(latestSnapshot).editTaskImages).toEqual([serverImage]);
 	});
 
-	it("does not disable start in plan mode when auto review is enabled while editing", async () => {
+	it("编辑旧卡时保留 Plan 选项", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
 		const initialBoard = createBoard([
 			createTask("task-1", "Initial prompt", 1, {
@@ -2107,11 +2088,6 @@ describe("useTaskEditor", () => {
 
 		await act(async () => {
 			initialSnapshot.handleOpenEditTask(task);
-		});
-
-		await act(async () => {
-			latestSnapshot?.setEditTaskAutoReviewEnabled(true);
-			latestSnapshot?.setEditTaskAutoReviewMode("commit");
 		});
 
 		expect(requireSnapshot(latestSnapshot).isEditTaskStartInPlanModeDisabled).toBe(false);
@@ -2201,7 +2177,7 @@ describe("useTaskEditor", () => {
 
 		expect(requireSnapshot(latestSnapshot).editTaskWorkspaceId).toBe("project-b");
 		expect(requireSnapshot(latestSnapshot).editTaskPrompt).toBe("Other project prompt");
-		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b");
+		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b", expect.any(AbortSignal));
 		// 分支列表按那个项目取；卡上的 base ref 不被当前项目的默认分支覆盖。
 		expect(requireSnapshot(latestSnapshot).editTaskBranchOptionsForEditTarget.map((option) => option.value)).toEqual([
 			"main",
@@ -2249,8 +2225,6 @@ describe("useTaskEditor", () => {
 			prompt: "Draft recorded under the current project",
 			images: [],
 			startInPlanMode: false,
-			autoReviewEnabled: false,
-			autoReviewMode: "commit",
 			branchRef: "main",
 			savedAt: 1,
 		});
@@ -2319,7 +2293,7 @@ describe("useTaskEditor", () => {
 		expect(requireSnapshot(latestSnapshot).taskCreationTargetOtherProjectWorkspaceId).toBe("project-b");
 		expect(runtimeAllocatedTaskIdPrefetchPoolStandIn.ensuredWorkspaceIds).toContain("project-b");
 		// 分支选项按目标项目取。
-		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b");
+		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b", expect.any(AbortSignal));
 		expect(
 			requireSnapshot(latestSnapshot).createTaskBranchOptionsForCreationTarget.map((option) => option.value),
 		).toEqual(["main", "release"]);
@@ -2855,10 +2829,6 @@ describe("useTaskEditor", () => {
 				onCreateMultiple={() => []}
 				startInPlanMode={false}
 				onStartInPlanModeChange={vi.fn()}
-				autoReviewEnabled={false}
-				onAutoReviewEnabledChange={vi.fn()}
-				autoReviewMode="commit"
-				onAutoReviewModeChange={vi.fn()}
 				workspaceId="workspace-1"
 				branchRef="main"
 				branchOptions={[{ value: "main", label: "main" }]}
@@ -2972,10 +2942,6 @@ describe("useTaskEditor", () => {
 					onCreateMultiple={() => []}
 					startInPlanMode={false}
 					onStartInPlanModeChange={vi.fn()}
-					autoReviewEnabled={false}
-					onAutoReviewEnabledChange={vi.fn()}
-					autoReviewMode="commit"
-					onAutoReviewModeChange={vi.fn()}
 					workspaceId="workspace-1"
 					branchRef="main"
 					branchOptions={[{ value: "main", label: "main" }]}

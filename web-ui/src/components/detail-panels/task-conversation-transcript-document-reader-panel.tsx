@@ -39,8 +39,11 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	taskIncarnationCreatedAtEpochMs,
 	nativeTranscriptBindingKey,
 	isVisible = true,
+	answerStreaming = false,
 	scrollContainerRef,
 	offlineOnly = false,
+	manualSpeechOnly = false,
+	reserveCorner = 0,
 	offlineBannerTitle,
 	onBackToOfflineBoard,
 	onRetryOnlineConnection,
@@ -55,8 +58,11 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	taskIncarnationCreatedAtEpochMs?: number | null;
 	nativeTranscriptBindingKey?: string;
 	isVisible?: boolean;
+	answerStreaming?: boolean;
 	scrollContainerRef?: MutableRefObject<HTMLElement | null>;
 	offlineOnly?: boolean;
+	manualSpeechOnly?: boolean;
+	reserveCorner?: number;
 	offlineBannerTitle?: string;
 	onBackToOfflineBoard?: () => void;
 	onRetryOnlineConnection?: () => void;
@@ -421,6 +427,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 				}}
 				data-transcript-document-scroll-container=""
 				className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
+				style={reserveCorner ? { paddingBottom: reserveCorner, scrollPaddingBottom: reserveCorner } : undefined}
 				onScroll={(event) => {
 					if (!isVisible) return;
 					const container = event.currentTarget;
@@ -484,6 +491,10 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 					) : null}
 					{timelineSummary.nodes.length > 0 ? (
 						<AgentConversationTimeline
+							voiceSession={taskConversationSessionId}
+							autoReadBlocked={!isVisible}
+							answerStreaming={answerStreaming}
+							manualSpeechOnly={manualSpeechOnly || offlineOnly}
 							messages={messages}
 							visibility={visibility}
 							searchQuery={searchQuery}
@@ -513,7 +524,11 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 						const container = documentScrollContainerRef.current;
 						if (container) container.scrollTop = container.scrollHeight;
 					}}
-					className={cn("absolute right-3 bottom-3 z-10 shadow-md", isMobile && "min-h-11")}
+					className={cn(
+						"absolute bottom-3 z-10 shadow-md",
+						reserveCorner && !isMobile ? "right-20" : "right-3",
+						isMobile && "min-h-11",
+					)}
 				>
 					返回最新
 				</Button>

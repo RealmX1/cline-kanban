@@ -8,6 +8,7 @@ import { buildRelatedTaskCreationDraftSeed } from "@/components/task-creation-dr
 import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import * as mobileViewport from "@/hooks/use-is-mobile";
 import * as relationModelingHooks from "@/hooks/use-reference-relation-modeling-editor";
 import {
 	EMPTY_ADD_REFERENCE_RELATION_DIALOG_DRAFT,
@@ -17,6 +18,7 @@ import { agentPromptFileAttachmentQueries } from "@/runtime/agent-prompt-file-at
 import * as directlyRelatedPreviewQueries from "@/runtime/directly-related-task-preview-query";
 import * as peerCreationQueries from "@/runtime/peer-kanban-instance-backlog-task-creation-query";
 import * as taskIdPrefetch from "@/runtime/runtime-allocated-task-id-prefetch-pool-for-new-web-ui-task-cards";
+import * as runtimeConfigQueries from "@/runtime/runtime-config-query";
 import * as taskCardActionQueries from "@/runtime/task-card-action-query";
 import * as creationQueries from "@/runtime/task-editor-creation-submission-query";
 import type {
@@ -33,6 +35,7 @@ import * as relationModelingQueries from "@/runtime/work-unit-relation-modeling-
 import * as workspaceStateQueries from "@/runtime/workspace-state-query";
 import * as taskCardActionCommands from "@/state/task-card-action-commands-for-any-workspace";
 import * as creationBrowserRecovery from "@/state/task-editor-creation-submission-browser-recovery";
+import { releasePeerCreationKeys } from "@/state/task-editor-peer-kanban-instance-creation-idempotency-key";
 import * as taskProjectAssignmentPreflight from "@/state/task-project-assignment-preflight";
 import {
 	type NewTaskFieldsForOwningPeerKanbanInstanceCreation,
@@ -181,10 +184,6 @@ function makeProps(overrides: Partial<Props> = {}): Props {
 		onTaskAgentPermissionModeChange: vi.fn(),
 		taskConversationMode: "operational",
 		onTaskConversationModeChange: vi.fn(),
-		autoReviewEnabled: false,
-		onAutoReviewEnabledChange: vi.fn(),
-		autoReviewMode: "commit",
-		onAutoReviewModeChange: vi.fn(),
 		workspaceId: "project-1",
 		branchRef: "main",
 		branchOptions: [{ value: "main", label: "main" }],
@@ -213,6 +212,9 @@ function makeProps(overrides: Partial<Props> = {}): Props {
 				baseRef: options.baseRefOverride ?? props.branchRef,
 				images: props.images,
 				startInPlanMode: props.startInPlanMode,
+				...(options.usesNativeChat
+					? { agentId: "codex" as const, initialSessionTransport: "codex_app_server_subprocess" as const }
+					: {}),
 				createdAt: 41,
 				updatedAt: 41,
 			});
@@ -257,6 +259,8 @@ function ControlledCreationRecoveryEditor({ input }: { input: Props }) {
 	const [title, setTitle] = useState(input.creatingTaskName ?? "");
 	const [images, setImages] = useState(input.images);
 	const [branchRef, setBranchRef] = useState(input.branchRef);
+	const [agentId, setAgentId] = useState(input.agentId);
+	const [usesNativeChat, setUsesNativeChat] = useState(input.usesNativeChat);
 	return (
 		<TaskEditorDialog
 			{...input}
@@ -264,6 +268,10 @@ function ControlledCreationRecoveryEditor({ input }: { input: Props }) {
 			creatingTaskName={title}
 			images={images}
 			branchRef={branchRef}
+			agentId={agentId}
+			onAgentIdChange={setAgentId}
+			usesNativeChat={usesNativeChat}
+			onUsesNativeChatChange={setUsesNativeChat}
 			onPromptChange={(value) => {
 				setPrompt(value);
 				input.onPromptChange(value);
@@ -345,6 +353,201 @@ describe("TaskEditorDialog interactions", () => {
 			);
 		});
 	}
+
+	it.each([true, false])("本机新建 Codex 由探测决定默认通道，支持跟随项目默认（可用 %s）", async (available) => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		const probe = vi
+			.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability")
+			.mockResolvedValue(available ? null : "未安装所需的 Codex CLI");
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		const props = makeProps({
+			defaultAgentId: "codex",
+			onUsesNativeChatChange: vi.fn(),
+			prompt: "测试默认通道",
+			onCreate: vi.fn(() => "local"),
+		});
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		expect(probe).toHaveBeenCalledWith("project-1");
+		const radios = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+		expect(radios[1]?.checked).toBe(available);
+		expect(radios[0]?.checked).toBe(!available);
+		expect(props.onUsesNativeChatChange).not.toHaveBeenCalled();
+		await act(async () => findButtonByText("创建任务")?.click());
+		expect(props.onCreate).toHaveBeenCalledWith(expect.objectContaining({ usesNativeChat: available }));
+	});
+
+	it.each(["底栏", "会话模式"])("本机探测中可以从%s改用终端，迟到的成功结果不会覆盖手选", async (entry) => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		let finish!: () => void;
+		vi.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability").mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					finish = () => resolve(null);
+				}),
+		);
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		const props = makeProps({ agentId: "codex", prompt: "选择终端", onCreate: vi.fn(() => "local") });
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<ControlledCreationRecoveryEditor input={props} />
+				</TooltipProvider>,
+			),
+		);
+		await act(async () => resolveDraftRead(null));
+		const radios = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+		expect(findButtonByText("创建任务")?.disabled).toBe(true);
+		const switchButton = findButtonByText("改用终端");
+		expect(switchButton?.parentElement?.textContent).toContain("正在检查本机 Codex");
+		await act(async () => (entry === "底栏" ? switchButton : radios[0])?.click());
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		expect(findButtonByText("改用终端")).toBeUndefined();
+		await act(async () => finish());
+		expect(radios[0]?.checked).toBe(true);
+		await act(async () => findButtonByText("创建任务")?.click());
+		expect(props.onCreate).toHaveBeenCalledWith(expect.objectContaining({ usesNativeChat: false }));
+	});
+
+	it("本机窄窗只读时默认终端，手选过对话则提示加宽窗口", async () => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		vi.spyOn(mobileViewport, "useIsMobile").mockReturnValue(true);
+		const probe = vi.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability").mockResolvedValue(null);
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		const props = makeProps({ defaultAgentId: "codex", prompt: "窄窗建卡", onUsesNativeChatChange: vi.fn() });
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		const options = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+		expect(options[0]?.checked).toBe(true);
+		expect(options[1]?.disabled).toBe(true);
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		await render({ ...props, usesNativeChat: true });
+		expect(findButtonByText("创建任务")?.disabled).toBe(true);
+		expect(findButtonByText("改用终端")?.parentElement?.textContent).toContain("加宽窗口");
+		expect(probe).not.toHaveBeenCalled();
+	});
+
+	it.each([undefined, true, false])("归属分析换项目后按目标目录和手选通道提交（%s）", async (choice) => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockRejectedValue(new Error("分支暂不可读"));
+		const probe = vi
+			.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability")
+			.mockImplementation(async (id) => (id === "project-1" ? null : "该项目的 Codex 不可用"));
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		vi.mocked(taskProjectAssignmentPreflight.runTaskProjectAssignmentPreflight).mockResolvedValueOnce({
+			workspaceId: "project-2",
+			baseRef: "main",
+		});
+		const props = makeProps({
+			defaultAgentId: "codex",
+			usesNativeChat: choice,
+			onUsesNativeChatChange: vi.fn(),
+			prompt: "改投其他项目",
+			onCreate: vi.fn(() => "new01"),
+		});
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		await act(async () =>
+			document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="自动分析项目归属"]')?.click(),
+		);
+		await act(async () => findButtonByText("创建任务")?.click());
+		if (choice !== false) expect(probe).toHaveBeenCalledWith("project-2");
+		if (choice) {
+			expect(props.onCreate).not.toHaveBeenCalled();
+			expect(findButtonByText("改用终端")?.parentElement?.textContent).toContain("该项目的 Codex 不可用");
+		} else {
+			expect(props.onCreate).toHaveBeenCalledWith(
+				expect.objectContaining({ targetWorkspaceIdOverride: "project-2", usesNativeChat: false }),
+			);
+		}
+	});
+
+	it.each(["claude", "codex"])("剩余批量任务仅为原 Codex 草稿恢复终端选择（%s）", async (agentId) => {
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "batch-tab");
+		vi.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability").mockResolvedValue(null);
+		const key = `${creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1")}:remaining-batch-prompts`;
+		localStorage.setItem(key, JSON.stringify({ agentId, prompts: ["待建立的任务"] }));
+		const props = makeProps({ defaultAgentId: "codex", onAgentIdChange: vi.fn(), onUsesNativeChatChange: vi.fn() });
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		expect(props.onAgentIdChange).toHaveBeenCalledWith(agentId);
+		if (agentId === "codex") expect(props.onUsesNativeChatChange).toHaveBeenCalledWith(false);
+		else expect(props.onUsesNativeChatChange).not.toHaveBeenCalled();
+	});
+
+	it.each([undefined, false, true])("批量首项改投后刷新，剩余项沿用原项目和通道偏好（%s）", async (choice) => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		vi.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability").mockImplementation(async (id) =>
+			id === "project-1" || choice ? null : "目标目录的 Codex 不可用",
+		);
+		const { resolveDraftRead, readDraft } = prepareDeferredRelationDraftRead();
+		vi.mocked(taskProjectAssignmentPreflight.runTaskProjectAssignmentPreflight).mockResolvedValueOnce({
+			workspaceId: "project-2",
+			baseRef: "other",
+		});
+		vi.spyOn(creationBrowserRecovery, "confirmTaskEditorCreationCardPersistence").mockRejectedValueOnce(
+			new Error("第一项待确认"),
+		);
+		const props = makeProps({
+			defaultAgentId: "codex",
+			usesNativeChat: choice,
+			onUsesNativeChatChange: vi.fn(),
+			prompt: "- 第一项\n- 第二项",
+			onCreate: vi.fn(() => "new01"),
+		});
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		await act(async () => findButtonByText("Split into 2 tasks")?.click());
+		await act(async () =>
+			document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="自动分析项目归属"]')?.click(),
+		);
+		await act(async () => findButtonByText("Create 2 tasks")?.click());
+		const key = creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1");
+		const pending = creationBrowserRecovery.readPendingTaskEditorCreationSubmission(key);
+		if (!pending) throw new Error("缺少首项请求");
+		expect(pending.workspaceId).toBe("project-2");
+		expect(pending.request.newTaskCard.initialSessionTransport).toBe(
+			choice ? "codex_app_server_subprocess" : undefined,
+		);
+		const batch = { workspaceId: "project-1", baseRef: "main", nativeChatPreference: choice ?? null };
+		expect(pending.codexBatchSettings).toEqual(batch);
+		const readRemaining = () => JSON.parse(localStorage.getItem(`${key}:remaining-batch-prompts`) ?? "null");
+		expect(readRemaining()).toMatchObject({ codexBatchSettings: batch });
+		readDraft.mockResolvedValue(null);
+		vi.mocked(creationQueries.readTaskEditorCreationSubmissionStatus).mockResolvedValue(
+			creationStatus(pending.request, pending.workspaceId),
+		);
+		// 第一次刷新确认改投请求，第二次刷新只从剩余批量缓存恢复。
+		for (let reload = 0; reload < 2; reload++) {
+			await act(async () => root.unmount());
+			root = createRoot(container);
+			const reloaded = makeProps({ defaultAgentId: "codex" });
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<ControlledCreationRecoveryEditor input={reloaded} />
+					</TooltipProvider>,
+				),
+			);
+			expect(creationBrowserRecovery.readPendingTaskEditorCreationSubmission(key)).toBeNull();
+			expect(readRemaining()).toMatchObject({ prompts: ["第二项"], codexBatchSettings: batch });
+			const options = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+			expect(options[1]?.checked).toBe(choice !== false);
+		}
+	});
+
+	it("远程浏览器禁用本机 Codex 对话并说明原因，终端仍可选择", async () => {
+		vi.stubGlobal("location", new URL("https://agent.tailnet.ts.net/"));
+		const onUsesNativeChatChange = vi.fn();
+		await render(makeProps({ agentId: "codex", usesNativeChat: true, onUsesNativeChatChange }));
+		const options = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+		expect(options[1]?.disabled).toBe(true);
+		expect(document.body.textContent).toContain("对话仅限运行 Codex 的本机桌面");
+		expect(options[0]?.disabled).toBe(false);
+		await act(async () => options[0]?.click());
+		expect(onUsesNativeChatChange).toHaveBeenCalledWith(false);
+	});
 
 	it.each(["fork_existing_session", "resume_existing_session"] as const)(
 		"编辑时切换 Agent 先确认模型、推理档和 %s，取消不改草稿",
@@ -938,6 +1141,22 @@ describe("TaskEditorDialog interactions", () => {
 		return { readDraft, resolveDraftRead, applyChanges };
 	}
 
+	it.each(["未返回", "失败"])("模型探测%s时，本机只需等待关系草稿就绪即可创建", async (state) => {
+		const models = vi.spyOn(runtimeConfigQueries, "fetchTerminalAgentModelSelectionOptions");
+		if (state === "失败") models.mockRejectedValue(new Error("offline"));
+		else models.mockReturnValue(new Promise(() => {}));
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		await render(makeProps({ prompt: "本机建卡", onCreate: vi.fn(() => "new01") }));
+		expect(models).toHaveBeenCalled();
+		expect(document.body.textContent).toContain("正在恢复任务关系草稿");
+		expect(findButtonByText("创建任务")?.disabled).toBe(true);
+		await act(async () => resolveDraftRead(null));
+		expect(document.body.textContent).not.toContain("正在恢复任务关系草稿");
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		await act(async () => findButtonByText("创建任务")?.click());
+		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledTimes(1);
+	});
+
 	function restoredCreationDraft(workspaceId: string): ReferenceRelationModelingEditorDraft {
 		return {
 			createdTaskId: `already-created-${workspaceId}`,
@@ -1237,8 +1456,6 @@ describe("TaskEditorDialog interactions", () => {
 				baseRef: "main",
 				startInPlanMode: true,
 				taskAgentPermissionMode: "bypass_all_permission_prompts",
-				autoReviewEnabled: false,
-				autoReviewMode: "commit",
 				worktreeMode: "branch",
 				fieldsNotTransferableToOwningInstance: [],
 				...overrides,
@@ -1259,6 +1476,283 @@ describe("TaskEditorDialog interactions", () => {
 		}
 		beforeEach(() => {
 			localStorage.clear();
+		});
+
+		type WorkspaceState = Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>;
+		function workspaceWithBranch(name: string): WorkspaceState {
+			return {
+				repoPath: "/repo",
+				statePath: "/repo/state.json",
+				git: { currentBranch: name, defaultBranch: name, branches: [{ name }] },
+				board: { columns: [] },
+				sessions: {},
+				revision: 1,
+			};
+		}
+
+		async function openHostedCreation(source: string, overrides: Partial<Props> = {}) {
+			const props = makeProps({
+				workspaceId: source,
+				editorSessionWorkspaceId: source,
+				prompt: "跨设备新任务",
+				agentId: "claude",
+				...(source === REMOTE_PROJECT ? { branchRef: "", branchOptions: [] } : {}),
+				taskCreationTargetProjectField: {
+					taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
+					selectedTargetWorkspaceId: source,
+					onSelectTargetWorkspaceId: vi.fn(),
+					selectableProjects: [
+						{
+							workspaceId: "local",
+							projectName: "项目 · 本机",
+							sameRepositoryGroupKey: "repo",
+							owningKanbanInstanceDevice: { kind: "local" },
+						},
+						{
+							workspaceId: REMOTE_PROJECT,
+							projectName: "项目 · WSA",
+							sameRepositoryGroupKey: "repo",
+							owningKanbanInstanceDevice: {
+								kind: "peer",
+								persistentKanbanInstanceId: "bbbbbbbbbbbb",
+								displayName: "WSA",
+								reachabilityStatus: "reachable",
+								lastSuccessfulReadAtEpochMs: 1,
+							},
+						},
+					],
+				},
+				...overrides,
+			});
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<NonModalFloatingFormWindowHostProvider>
+							<TaskEditorDialog {...props} />
+						</NonModalFloatingFormWindowHostProvider>
+					</TooltipProvider>,
+				),
+			);
+		}
+
+		it("远端来源浮窗补查空分支，失败可重试，模型仍加载时可按远端分支提交", async () => {
+			const models = vi
+				.spyOn(runtimeConfigQueries, "fetchTerminalAgentModelSelectionOptions")
+				.mockReturnValue(new Promise(() => {}));
+			const git = vi
+				.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+				.mockRejectedValueOnce(new Error("timeout"))
+				.mockResolvedValueOnce(workspaceWithBranch("release"));
+			const create = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockResolvedValue({ ok: true, taskId: "rem01", taskIncarnationCreatedAtEpochMs: 77 });
+			await openHostedCreation(REMOTE_PROJECT);
+			expect(models).toHaveBeenCalledWith(REMOTE_PROJECT, "claude", undefined);
+			expect(git).toHaveBeenCalledWith(REMOTE_PROJECT, expect.any(AbortSignal));
+			expect(document.body.textContent).toContain("基础分支失败");
+			expect(findButtonByText("创建任务")?.disabled).toBe(true);
+			await dispatchDocumentKeyDown({ key: "Enter", metaKey: true });
+			expect(create).not.toHaveBeenCalled();
+			await act(async () => findButtonByText("重试")?.click());
+			expect(git).toHaveBeenCalledTimes(2);
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(create).toHaveBeenCalledWith(
+				REMOTE_PROJECT,
+				expect.objectContaining({
+					requested: expect.objectContaining({ baseRef: "release", prompt: "跨设备新任务" }),
+				}),
+			);
+		});
+
+		it("来源快照未返回时重新核对记忆分支，撤掉过期的删除提示", async () => {
+			const state = workspaceWithBranch("main");
+			state.git.branches.push({ name: "kept" });
+			vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockResolvedValue(state);
+			const create = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockResolvedValue({ ok: true, taskId: "rem04" });
+			await openHostedCreation(REMOTE_PROJECT, {
+				taskCreateBaseRefRememberedForCurrentProject: "kept",
+				rememberedTaskCreateBaseRefDiscardedBecauseBranchNoLongerExists: "kept",
+			});
+			expect(document.body.textContent).not.toContain("that branch no longer exists");
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(create).toHaveBeenCalledWith(
+				REMOTE_PROJECT,
+				expect.objectContaining({
+					requested: expect.objectContaining({ baseRef: "kept" }),
+				}),
+			);
+		});
+
+		it("有记忆分支也提示读取失败，可原地重试并回落到实际分支", async () => {
+			let finishRetry!: (state: WorkspaceState) => void;
+			vi.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+				.mockRejectedValueOnce(new Error("timeout"))
+				.mockReturnValueOnce(
+					new Promise((resolve) => {
+						finishRetry = resolve;
+					}),
+				);
+			const create = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockResolvedValue({ ok: true, taskId: "rem03" });
+			await openHostedCreation(REMOTE_PROJECT, { branchRef: "old" });
+			expect(document.body.textContent).toContain("已保留 old");
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+			await act(async () => findButtonByText("重试")?.click());
+			expect(findButtonByText("重试")).toBeUndefined();
+			expect(document.body.textContent).toContain("当前保留 old，尚未核实");
+			await act(async () => finishRetry(workspaceWithBranch("release")));
+			expect(document.body.textContent).not.toContain("尚未核实");
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(create).toHaveBeenCalledWith(
+				REMOTE_PROJECT,
+				expect.objectContaining({
+					requested: expect.objectContaining({ baseRef: "release" }),
+				}),
+			);
+		});
+
+		it("已有来源分支选项不清空，不把待选择误报为查询失败", async () => {
+			const git = vi.spyOn(workspaceStateQueries, "fetchWorkspaceState");
+			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({
+				taskEditorSettingPresentationBySettingKey: { base_ref: "hidden" },
+			});
+			await openHostedCreation(REMOTE_PROJECT, { branchOptions: [{ value: "release", label: "release" }] });
+			expect(git).not.toHaveBeenCalled();
+			expect(document.body.textContent).toContain("请选择基础分支");
+			expect(findButtonByText("重试")).toBeUndefined();
+			expect(document.querySelector<HTMLElement>('[data-task-editor-setting="base_ref"]')?.hidden).toBe(false);
+		});
+
+		async function selectDevice(index: number) {
+			await act(async () =>
+				document.querySelectorAll<HTMLButtonElement>('[aria-label="建在哪台设备"] button')[index]!.click(),
+			);
+		}
+
+		it.each([false, true])("远端浮窗改选本机，等本机关系草稿和分支就绪后可提交，带远端种子 %s", async (withSeed) => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			vi.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+				.mockRejectedValueOnce(new Error("timeout"))
+				.mockResolvedValueOnce(workspaceWithBranch("local-branch"));
+			await openHostedCreation(REMOTE_PROJECT, {
+				taskCreationDraftSeed: withSeed ? followUpSeed(REMOTE_PROJECT) : null,
+			});
+			await selectDevice(0);
+			expect(document.body.textContent).toContain("正在恢复任务关系草稿");
+			await act(async () => resolveDraftRead(null));
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledWith(
+				"local",
+				expect.objectContaining({
+					newTaskCard: expect.objectContaining({ baseRef: "local-branch", prompt: "跨设备新任务" }),
+					referenceRelationDrafts: [],
+				}),
+			);
+		});
+
+		it("从远端转投本机后刷新，按原 ID 恢复本机请求，另开空白远端窗", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const git = vi
+				.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+				.mockResolvedValue(workspaceWithBranch("main"));
+			const submit = vi.mocked(creationQueries.submitTaskEditorCreation).mockReturnValueOnce(new Promise(() => {}));
+			const peer = vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance");
+			await openHostedCreation(REMOTE_PROJECT);
+			await selectDevice(0);
+			await act(async () => resolveDraftRead(null));
+			await act(async () => findButtonByText("创建任务")?.click());
+			const key = creationBrowserRecovery.taskEditorPendingCreationStorageKey(REMOTE_PROJECT);
+			const pending = creationBrowserRecovery.readPendingTaskEditorCreationSubmission(key);
+			if (!pending) throw new Error("没有冻结请求");
+			expect(pending.workspaceId).toBe("local");
+			await act(async () => root.unmount());
+			root = createRoot(container);
+			submit.mockClear();
+			vi.mocked(creationQueries.readTaskEditorCreationSubmissionStatus).mockResolvedValue(
+				creationStatus(pending.request, "local"),
+			);
+			git.mockClear();
+			await openHostedCreation(REMOTE_PROJECT, { prompt: "" });
+			expect(git.mock.calls.filter(([id]) => id === REMOTE_PROJECT)).toHaveLength(1);
+			expect(creationQueries.readTaskEditorCreationSubmissionStatus).toHaveBeenCalledWith(
+				"local",
+				pending.request.submissionId,
+			);
+			expect(creationBrowserRecovery.readPendingTaskEditorCreationSubmission(key)).toBeNull();
+			expect(submit).not.toHaveBeenCalled();
+			expect(peer).not.toHaveBeenCalled();
+			expect(getPromptTextarea().value).toBe("");
+		});
+
+		it("借本机开窗时回到来源项目按本机记忆选择分支", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({
+				mostRecentlyUsedTaskCreateBaseRefByProjectId: { local: "keep" },
+			});
+			const local = workspaceWithBranch("local-default");
+			local.git.branches.push({ name: "keep" });
+			vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockImplementation(async (id) =>
+				id === "local" ? local : workspaceWithBranch("peer"),
+			);
+			await openHostedCreation(REMOTE_PROJECT, {
+				editorSessionWorkspaceId: "local",
+				branchRef: "peer",
+				branchOptions: [{ value: "peer", label: "peer" }],
+				repositoryDefaultBranchRef: "peer",
+			});
+			await selectDevice(0);
+			await act(async () => resolveDraftRead(null));
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledWith(
+				"local",
+				expect.objectContaining({ newTaskCard: expect.objectContaining({ baseRef: "keep" }) }),
+			);
+		});
+
+		it("切换设备后重试使用当前目标，旧请求迟到不能覆盖新分支", async () => {
+			const models = vi
+				.spyOn(runtimeConfigQueries, "fetchTerminalAgentModelSelectionOptions")
+				.mockReturnValue(new Promise(() => {}));
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			let finishOld!: (state: WorkspaceState) => void;
+			const git = vi
+				.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+				.mockReturnValueOnce(
+					new Promise((resolve) => {
+						finishOld = resolve;
+					}),
+				)
+				.mockRejectedValueOnce(new Error("timeout"))
+				.mockResolvedValueOnce(workspaceWithBranch("remote"));
+			const create = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockResolvedValue({ ok: true, taskId: "rem02", taskIncarnationCreatedAtEpochMs: 78 });
+			await openHostedCreation("local");
+			await act(async () => resolveDraftRead(null));
+			await selectDevice(1);
+			expect(document.body.textContent).toContain("正在获取");
+			expect(findButtonByText("创建任务")?.disabled).toBe(true);
+			await selectDevice(0);
+			expect(git.mock.calls[0]?.[1]?.aborted).toBe(true);
+			expect(models).toHaveBeenCalledWith(REMOTE_PROJECT, "claude", undefined);
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+			await selectDevice(1);
+			expect(document.body.textContent).toContain("基础分支失败");
+			await act(async () => findButtonByText("重试")?.click());
+			await act(async () => finishOld(workspaceWithBranch("obsolete")));
+			expect(git.mock.calls.map(([id]) => id)).toEqual([REMOTE_PROJECT, REMOTE_PROJECT, REMOTE_PROJECT]);
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(create).toHaveBeenCalledWith(
+				REMOTE_PROJECT,
+				expect.objectContaining({
+					requested: expect.objectContaining({ baseRef: "remote" }),
+				}),
+			);
 		});
 
 		it("交给所属实例受理：带幂等键与字段，不走本机的建卡提交、项目分析与任务号分配", async () => {
@@ -1335,6 +1829,32 @@ describe("TaskEditorDialog interactions", () => {
 			const [firstKey, secondKey] = createOnOwner.mock.calls.map(([, request]) => request.idempotencyKey);
 			expect(secondKey).toBe(firstKey);
 			expect(props.onOpenChange).toHaveBeenCalledWith(false);
+		});
+
+		it("并存创建窗口提交相同远端内容，各自重试仅复用本窗口的幂等键", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			resolveDraftRead(null);
+			const create = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockRejectedValue(new Error("结果未确认"));
+			for (const id of ["", "second", "", "second"]) {
+				const props = remoteProps();
+				await render({ ...props, taskCreationSession: { id, isSubmitting: () => false } });
+				await act(async () => findButtonByText("创建任务")?.click());
+				await render({ ...props, open: false });
+			}
+			const keys = create.mock.calls.map(([, request]) => request.idempotencyKey);
+			expect(keys).toHaveLength(4);
+			expect(keys[0]).not.toEqual(keys[1]);
+			expect(keys.slice(2)).toEqual(keys.slice(0, 2));
+			releasePeerCreationKeys(JSON.stringify([null, "second"]));
+			const props = remoteProps();
+			await render({
+				...props,
+				taskCreationSession: { id: "different", workspaceId: "another-source", isSubmitting: () => false },
+			});
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(create.mock.calls[4]?.[1].idempotencyKey).toBe(keys[1]);
 		});
 
 		it("所属实例收不下的设置明确拒绝，不发请求", async () => {
@@ -1874,6 +2394,104 @@ describe("TaskEditorDialog interactions", () => {
 		});
 	});
 
+	it.each(["并行恢复", "已放弃", "远端目标"] as const)("预留本机提交与再次开窗隔离：%s", async (scenario) => {
+		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "two-projects");
+		const deferred = prepareDeferredRelationDraftRead();
+		const open = async (workspaceId: string) => {
+			const input = makeProps({
+				openingRequestIdentity: Symbol(),
+				workspaceId: scenario === "远端目标" ? "bbbbbbbbbbbb~proj" : workspaceId,
+				taskCreationDraftSeed: scenario === "已放弃" ? followUpSeed() : null,
+				editorSessionWorkspaceId: workspaceId,
+			});
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<NonModalFloatingFormWindowHostProvider>
+							<TaskEditorDialog {...input} />
+						</NonModalFloatingFormWindowHostProvider>
+					</TooltipProvider>,
+				),
+			);
+		};
+		for (const workspaceId of scenario === "并行恢复" ? ["project-1", "project-2"] : ["project-1"]) {
+			const key = creationBrowserRecovery.taskEditorPendingCreationStorageKey(workspaceId);
+			creationBrowserRecovery.savePendingTaskEditorCreationSubmission(key, {
+				workspaceId,
+				editorDraftWasExplicitlyDiscarded: scenario === "已放弃",
+				editorInputSnapshot: "",
+				openTaskAfterPersistence: false,
+				keepEditorOpenAfterPersistence: false,
+				batchPromptsAfterCurrentCard: null,
+				keepEditorOpenAfterBatchCompletion: false,
+				request: {
+					submissionId:
+						workspaceId === "project-1"
+							? "11111111-1111-4111-8111-111111111111"
+							: "22222222-2222-4222-8222-222222222222",
+					newTaskCard: {
+						id: workspaceId === "project-1" ? "new11" : "new22",
+						title: workspaceId,
+						prompt: workspaceId,
+						baseRef: "main",
+						createdAt: 99,
+						updatedAt: 99,
+						startInPlanMode: false,
+					},
+					referenceRelationDrafts: [],
+					relationRevocations: [],
+					startAgentAfterCreation: false,
+					webUiUserDecisionClientCharacteristics: {
+						triggeringDomEventIsTrusted: true,
+						navigatorWebdriver: false,
+						navigatorUserAgent: "vitest",
+					},
+				},
+			});
+			if (scenario === "已放弃")
+				vi.mocked(creationQueries.readTaskEditorCreationSubmissionStatus).mockReturnValue(new Promise(() => {}));
+			await open(workspaceId);
+		}
+		if (scenario !== "并行恢复") {
+			await act(async () => deferred.resolveDraftRead(null));
+			await open("project-1");
+			expect(document.querySelectorAll('[data-verification-anchor="task-editor-floating-window"]')).toHaveLength(1);
+			expect(getPromptTextarea().value).toBe(scenario === "已放弃" ? followUpSeed().prompt : "");
+			return;
+		}
+		vi.mocked(creationQueries.readTaskEditorCreationSubmissionStatus).mockReturnValue(new Promise(() => {}));
+		await act(async () => deferred.resolveDraftRead(null));
+		expect(
+			Array.from(
+				document.querySelectorAll<HTMLTextAreaElement>('textarea[aria-label="任务正文"]'),
+				(node) => node.value,
+			),
+		).toEqual(["project-1", "project-2"]);
+		await open("project-2");
+		expect(document.querySelectorAll('[data-verification-anchor="task-editor-floating-window"]')).toHaveLength(3);
+	});
+	it("托管浮窗恢复原批量队列时单独开启续接预填，不覆盖旧队列", async () => {
+		const deferred = prepareDeferredRelationDraftRead();
+		const seed = followUpSeed();
+		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "batch-tab");
+		const key = `${creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1")}:remaining-batch-prompts`;
+		localStorage.setItem(key, JSON.stringify(["尚未提交的一项"]));
+		const props = makeProps({ editorSessionWorkspaceId: "project-1", taskCreationDraftSeed: seed });
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<NonModalFloatingFormWindowHostProvider>
+						<TaskEditorDialog {...props} />
+					</NonModalFloatingFormWindowHostProvider>
+				</TooltipProvider>,
+			),
+		);
+		await act(async () => deferred.resolveDraftRead(null));
+		expect(document.querySelectorAll('[data-verification-anchor="task-editor-floating-window"]')).toHaveLength(2);
+		expect(getPromptTextarea().value).toBe(seed.prompt);
+		expect(localStorage.getItem(key)).toContain("尚未提交的一项");
+		expect(document.body.textContent).not.toContain("放弃未保存的更改");
+	});
 	it("PDV 预填等待关系草稿恢复，且只初始化一次", async () => {
 		const deferred = prepareDeferredRelationDraftRead();
 		const seed = followUpSeed();
@@ -2313,7 +2931,7 @@ describe("TaskEditorDialog interactions", () => {
 		const projectTrigger = Array.from(document.body.querySelectorAll("button")).find((button) =>
 			button.textContent?.includes("项目 B"),
 		);
-		expect(projectTrigger).toBeDefined();
+		expect(projectTrigger?.textContent).toContain("项目 B");
 		await act(async () => projectTrigger?.click());
 		const projectAOption = Array.from(document.body.querySelectorAll("button")).find((button) =>
 			button.textContent?.includes("项目 A"),
@@ -2363,8 +2981,6 @@ describe("TaskEditorDialog interactions", () => {
 				createdAt: 99_001,
 				updatedAt: 99_001,
 				startInPlanMode: true,
-				autoReviewEnabled: false,
-				autoReviewMode: "commit",
 			},
 			referenceRelationDrafts: seed.referenceRelationDrafts,
 			relationRevocations: [],
@@ -2804,7 +3420,7 @@ describe("TaskEditorDialog interactions", () => {
 		expect(document.body.textContent).not.toContain("后来填写");
 	});
 
-	it("刷新后回填未受理的冻结正文、名称和附件并自动补送原请求", async () => {
+	it.each([false, true])("刷新后回填未受理的冻结正文、名称、附件与对话选择（%s）并自动补送原请求", async (native) => {
 		const { resolveDraftRead, readDraft } = prepareDeferredRelationDraftRead();
 		vi.spyOn(creationBrowserRecovery, "confirmTaskEditorCreationCardPersistence").mockRejectedValueOnce(
 			new Error("发送前断网"),
@@ -2812,6 +3428,7 @@ describe("TaskEditorDialog interactions", () => {
 		const attachment = { id: "saved-image", name: "原附件.png", data: "aW1hZ2U=", mimeType: "image/png" };
 		const props = makeProps({
 			prompt: "刷新前的冻结正文",
+			...(native ? { agentId: "codex" as const, usesNativeChat: true } : {}),
 			creatingTaskName: "冻结名称",
 			images: [attachment],
 			onCreate: vi.fn(() => "fresh"),
@@ -2842,6 +3459,10 @@ describe("TaskEditorDialog interactions", () => {
 		);
 		await act(async () => window.dispatchEvent(new Event("online")));
 		expect(getPromptTextarea().value).toBe("刷新前的冻结正文");
+		if (native) {
+			expect(document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]')[1]?.checked).toBe(true);
+			expect(pending.request.newTaskCard.initialSessionTransport).toBe("codex_app_server_subprocess");
+		}
 		expect(reloadedProps.onCreatingTaskNameChange).toHaveBeenCalledWith("冻结名称");
 		expect(reloadedProps.onImagesChange).toHaveBeenCalledWith([attachment]);
 		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledExactlyOnceWith(
