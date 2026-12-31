@@ -2,7 +2,7 @@ import { AgentConversationThinkingIndicator } from "@/components/detail-panels/a
 // 结构化会话的共享聊天面板，状态和操作由 controller hook 提供。
 
 import { getRuntimeAgentCatalogEntry, resolveRuntimeAgentSessionTransportFromSummary } from "@runtime-agent-catalog";
-import { canAgentSessionTransportBeSwitched } from "@runtime-agent-session-transport-selection";
+import { canAgentSessionTransportBeSwitched, isNativeChatTransport } from "@runtime-agent-session-transport-selection";
 import { BookmarkPlus, Play, RotateCw, Square } from "lucide-react";
 import React, {
 	type ReactElement,
@@ -280,7 +280,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 					: (externalSendBlockedReason ?? undefined);
 	const sendBlockedReason =
 		decisionDisabledReason ??
-		(summary?.sessionTransport === "codex_app_server_subprocess" &&
+		(isNativeChatTransport(summary?.agentId, summary?.sessionTransport) &&
 		showAgentProgressIndicator &&
 		draftImages.length > 0
 			? "带图片的消息暂不支持排队，请等待本回合结束后发送。"
@@ -297,6 +297,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 			setIsControlling(false);
 		}
 	};
+	const agentLabel = agentId === "codex" ? "Codex" : (getRuntimeAgentCatalogEntry(agentId)?.label ?? "Agent");
 	const composerPlaceholderText =
 		composerPlaceholder ?? `向 ${getRuntimeAgentCatalogEntry(agentId)?.label ?? "Agent"} 发送消息`;
 	const panelError = composerError ?? error;
@@ -435,7 +436,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 			) : null}
 			{!isReadOnly && originalPrompt ? (
 				<div className="border-b border-border p-3 text-xs text-text-secondary">
-					<p>未确认 Codex 对话是否已建立。请先核对本机登录与原生历史，确认原任务未执行后再重发。</p>
+					<p>未确认 {agentLabel} 对话是否已建立。请先核对本机登录与原生历史，确认原任务未执行后再重发。</p>
 					{promptPreview === originalPrompt ? (
 						<>
 							<p className="mt-2 text-status-orange">
@@ -474,7 +475,9 @@ export const AgentConversationChatPanel = React.forwardRef<
 				!isReadOnly &&
 				sessionControl && (
 					<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs text-text-secondary">
-						<span>Codex · {summary?.mode === "plan" ? "计划" : "对话"}</span>
+						<span>
+							{agentLabel} · {summary?.mode === "plan" ? "计划" : "对话"}
+						</span>
 						<Button
 							size="sm"
 							disabled={offline || isControlling}

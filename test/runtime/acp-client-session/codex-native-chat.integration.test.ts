@@ -393,7 +393,9 @@ describe("本机 Codex 对话", () => {
 			await waitIdle();
 			const recovery = service.listMessages("task1").at(-1)?.meta?.userDecision;
 			if (!recovery) throw new Error("缺少回执恢复入口");
-			expect(service.getSummary("task1")?.userTurnKind).toBe("plan_review");
+			// 未确认送达需要人工核对，不会触发执行计划。
+			expect(service.getSummary("task1")?.userTurnKind).toBe("needs_input");
+			expect(recovery.options.map((option) => option.optionId)).toEqual(["check", "abandon"]);
 			expect(
 				await service.answerUserDecision("task1", recovery.decisionId, {
 					outcome: "selected",

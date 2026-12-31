@@ -65,6 +65,7 @@ export function listConversationSessionsInterruptedByRuntimeExit(
 		const sessionKind = summary.sessionTransport;
 		if (
 			sessionKind !== "codex_app_server_subprocess" &&
+			sessionKind !== "claude_agent_sdk_subprocess" &&
 			sessionKind !== "acp_stdio_subprocess" &&
 			sessionKind !== "in_process_cline_sdk"
 		)

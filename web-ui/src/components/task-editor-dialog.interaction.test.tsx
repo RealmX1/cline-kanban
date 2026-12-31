@@ -377,6 +377,25 @@ describe("TaskEditorDialog interactions", () => {
 		expect(props.onCreate).toHaveBeenCalledWith(expect.objectContaining({ usesNativeChat: available }));
 	});
 
+	it.each(["claude", "antigravity"] as const)(
+		"本机 %s 能力独立探测，按已验收范围预选并允许手动更换",
+		async (agentId) => {
+			vi.stubGlobal("location", new URL("http://localhost:3484/"));
+			const probe = vi.spyOn(runtimeConfigQueries, "fetchNativeChatAvailability").mockResolvedValue(null);
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const onChange = vi.fn();
+			await render(makeProps({ defaultAgentId: agentId, onUsesNativeChatChange: onChange, prompt: "检查手选模式" }));
+			await act(async () => resolveDraftRead(null));
+			expect(probe).toHaveBeenCalledWith("project-1", agentId);
+			const radios = document.querySelectorAll<HTMLInputElement>(`input[name^="${agentId}-transport-"]`);
+			const auto = agentId === "antigravity";
+			expect(radios[0]?.checked).toBe(!auto);
+			expect(radios[1]?.checked).toBe(auto);
+			expect(radios[1]?.disabled).toBe(false);
+			await act(async () => radios[auto ? 0 : 1]?.click());
+			expect(onChange).toHaveBeenCalledWith(!auto);
+		},
+	);
 	it.each(["底栏", "会话模式"])("本机探测中可以从%s改用终端，迟到的成功结果不会覆盖手选", async (entry) => {
 		vi.stubGlobal("location", new URL("http://localhost:3484/"));
 		let finish!: () => void;

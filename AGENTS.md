@@ -61,7 +61,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 
 - **三层职责**：浏览器是控制面；本地运行时是长驻唯一真相源；执行层是 agent 本体。session/board 摘要经 `src/server/runtime-state-hub.ts` 推流至 `use-runtime-state-stream.ts` → `App.tsx`，**但 workspace diff 仍是定时轮询**。
 - **外部工作流只存引用与观察快照**：`task external-workflow bind/get` 绑定原 Run，业务阶段与资格由所属 Plugin 判断 → `docs/task-external-workflow-run-references.md`。
-- **会话通道**：本机桌面新建 Codex 主会话探测通过默认 App Server，OMP 新任务默认 ACP（可切终端），其他沿用 PTY。既有会话读 summary 实际通道。原生对话暂不支持交接、复刻或跨机迁出 → `docs/research/structured-chat-and-ag-ui.md`。
+- **会话通道**：本机桌面新建主会话探测通过，Codex 默认 App Server，Antigravity 默认 ACP，Claude 可选 SDK。Codex 切换需同线程，OMP 保留原有 ACP/TUI。原生对话暂不支持交接、复刻或跨机迁出 → `docs/research/structured-chat-and-ag-ui.md`。
 - **Cline 已彻底退役**：历史身份/存储字段只读保留，所有执行入口必须拒绝 → `docs/cline-agent-retirement.md`。**Droid 与 Kiro 保留接入、停更专属适配**，除非用户明确要求。
 - **契约双点**：zod schema 在 `src/core/api-contract.ts`，procedure 绑定在 `src/trpc/app-router.ts`。web-ui 直接 import 运行时源码：纯类型加 `web-ui/tsconfig.json`；**有值引用须 tsconfig + vite.config + vitest.config 三处同步**。
 - **续跑只用 `priorAgentConversationResumption`**：字段在场即续跑机制，`resumptionCause` 经 `src/core/prior-agent-conversation-resumption.ts` 策略表决定附带效果，不另加布尔。

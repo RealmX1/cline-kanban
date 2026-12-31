@@ -8586,6 +8586,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 新活体：每次真实 spawn 换一个 id。回收调度器据此判断「已落盘的期限说的还是不是同一个
 			// 活体」——同 taskId 重启出来的新会话绝不会被上一个活体留下的陈旧期限误杀。
 			runtimeSessionIncarnationId,
+			sessionTransport: "pty_terminal",
 			codexNativeSessionControlEndpoint: codexControlHost?.endpoint ?? null,
 			antigravityCliVersionAtLaunch,
 			taskConversationSessionNativeIdentityRecovery:
@@ -14173,7 +14174,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): Promise<{ summary: RuntimeTaskSessionSummary | null; processExitConfirmed: boolean }> {
 		const active = this.entries.get(taskId)?.active;
 		const stoppedRuntimeSessionIncarnationId = this.getSummary(taskId)?.runtimeSessionIncarnationId;
-		if (active) await this.forceStopTaskSession(taskId);
+		if (active) await this.forceStopTaskSession(taskId, 2000, false, { awaitCleanup: true });
 		else this.stopTaskSession(taskId);
 		const summary = this.getSummary(taskId);
 		return {
@@ -14193,7 +14194,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		taskId: string,
 		gracefulTimeoutMs = 2_000,
 		preservesPendingNativeIdentityRecovery = false,
-		options?: { exitReason?: RuntimeTerminalWsExitReason },
+		options?: { exitReason?: RuntimeTerminalWsExitReason; awaitCleanup?: boolean },
 	): Promise<void> {
 		const entry = this.entries.get(taskId);
 		if (!entry) {
@@ -14237,7 +14238,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		while (now() < gracefulDeadline) {
 			if (active.session.hasExited()) {
 				if (cleanupFn) {
-					cleanupFn().catch(() => undefined);
+					if (options?.awaitCleanup) await cleanupFn();
+					else cleanupFn().catch(() => undefined);
 				}
 				return;
 			}
@@ -14263,7 +14265,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 		}
 		if (cleanupFn) {
-			cleanupFn().catch(() => undefined);
+			if (options?.awaitCleanup) await cleanupFn();
+			else cleanupFn().catch(() => undefined);
 		}
 	}
 

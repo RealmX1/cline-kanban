@@ -7,13 +7,43 @@ import { getRuntimeAgentSessionTransport } from "../../../src/core/agent-catalog
 import {
 	canAgentSessionTransportBeSwitched,
 	doesAgentSupportSessionTransport,
+	getNativeChatTransport,
 	getOppositeAgentSessionTransport,
 	getSwitchableAgentSessionTransportsForAgent,
+	isNativeChatTransport,
 	resolveAgentSessionTransportForLaunch,
 	resolveAgentSessionTransportPinnedAtTaskCreation,
+	shouldDefaultToNativeChat,
 } from "../../../src/core/agent-session-transport-selection";
 
 describe("agent session transport selection", () => {
+	it.each([
+		["codex", "codex_app_server_subprocess"],
+		["claude", "claude_agent_sdk_subprocess"],
+		["antigravity", "acp_stdio_subprocess"],
+	] as const)("校验 %s 专属通道，手选终端和旧会话保持 PTY", (agentId, transport) => {
+		expect(getNativeChatTransport(agentId)).toBe(transport);
+		expect(isNativeChatTransport(agentId, transport)).toBe(true);
+		expect(shouldDefaultToNativeChat(agentId)).toBe(agentId !== "claude");
+		expect(
+			resolveAgentSessionTransportForLaunch({ agentId, cardPinnedSessionTransport: transport })
+				.effectiveSessionTransport,
+		).toBe(transport);
+		expect(
+			resolveAgentSessionTransportForLaunch({
+				agentId,
+				cardPinnedSessionTransport: transport,
+				explicitlyRequestedSessionTransport: "pty_terminal",
+			}).effectiveSessionTransport,
+		).toBe("pty_terminal");
+		expect(resolveAgentSessionTransportForLaunch({ agentId }).effectiveSessionTransport).toBe("pty_terminal");
+	});
+	it("OMP 不继承 Antigravity 的个人订阅策略，Claude、Codex 不互换连接", () => {
+		expect(isNativeChatTransport("omp", "acp_stdio_subprocess")).toBe(false);
+		expect(doesAgentSupportSessionTransport("claude", "codex_app_server_subprocess")).toBe(false);
+		expect(doesAgentSupportSessionTransport("codex", "claude_agent_sdk_subprocess")).toBe(false);
+	});
+
 	it("Codex 新建可选原生对话，旧卡和 OMP 偏好不产生隐式切换", () => {
 		expect(
 			resolveAgentSessionTransportForLaunch({

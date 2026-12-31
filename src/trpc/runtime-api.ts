@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { disabledNativeChatReason } from "../agent-conversation/native-chat-availability";
+import { currentNativeChatSwitch, runWhileTransportStable } from "../agent-conversation/native-chat-switch-guard";
 import { resolveVerifiedAntigravityNativeTranscriptPath } from "../agent-session-history/antigravity-native-transcript";
 import {
 	recoverAntigravityUserQuestionsFromKnownConversation,
@@ -101,6 +103,7 @@ import { NonRetryableAgentSessionLaunchPreparationError } from "../terminal/non-
 import { PtyAgentProcessConfirmedNotSpawnedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
 import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
 import { resolveProgressRequest } from "./agent-work-progress-request";
+import { clearLocalSwitch, nativeSwitchAvailability, switchLocalConversation } from "./native-chat-transport-switch";
 import type { createWorkUnitRelationReadApi } from "./work-unit-relation-read-api";
 // Coordinates the runtime-side TRPC handlers used by the browser.
 // This is the main backend entrypoint for sessions, settings, git, and
@@ -138,6 +141,7 @@ import { updateGlobalRuntimeConfig, updateRuntimeConfig } from "../config/runtim
 import {
 	getRuntimeAgentCatalogEntry,
 	getRuntimeAgentSessionTransport,
+	isLocalNativeChatSession,
 	isRuntimeAgentLaunchSupported,
 	isRuntimeAgentSessionDrivenByAcpProtocol,
 	isStructuredConversationSession,
@@ -147,6 +151,8 @@ import {
 import {
 	canAgentSessionTransportBeSwitched,
 	doesAgentSupportSessionTransport,
+	getNativeChatTransport,
+	isNativeChatTransport,
 	resolveAgentSessionTransportForLaunch,
 } from "../core/agent-session-transport-selection";
 import type {
@@ -154,6 +160,7 @@ import type {
 	PromptLibraryScope,
 	RuntimeAgentId,
 	RuntimeAgentNativeConversationSessionIdentity,
+	RuntimeAgentSessionTransport,
 	RuntimeBoardCard,
 	RuntimeBoardColumnId,
 	RuntimeBoardData,
@@ -421,6 +428,7 @@ function resolveEffectiveTaskAgentPermissionMode(
 export type TaskSessionStopRequestScope = "whole_task_session" | "current_agent_turn";
 
 export interface CreateRuntimeApiDependencies {
+	requestDispatchAfterSwitch?: (workspaceId: string, taskId: string) => void;
 	getActiveWorkspaceId: () => string | null;
 	getActiveRuntimeConfig?: () => RuntimeConfigState;
 	loadScopedRuntimeConfig: (scope: RuntimeTrpcWorkspaceScope) => Promise<RuntimeConfigState>;
@@ -513,6 +521,20 @@ async function persistTaskSessionBeforeReturningLaunchResponse(
 	);
 }
 
+async function withCommittedTransport<T>(
+	workspaceId: string,
+	taskId: string,
+	expected: RuntimeAgentSessionTransport,
+	operation: () => Promise<T>,
+) {
+	return await runWhileTransportStable(workspaceId, taskId, async () => {
+		const card = findWorkspaceBoardCard(await loadWorkspaceBoardById(workspaceId), taskId);
+		const committed = card?.resumeSessionTransport ?? card?.initialSessionTransport;
+		if (card?.sessionTransportSwitch || (committed && committed !== expected))
+			throw new Error("会话通道已切换或正在切换，未从旧通道启动。");
+		return operation();
+	});
+}
 function findWorkspaceBoardCard(board: RuntimeBoardData, taskId: string): RuntimeBoardCard | null {
 	for (const column of board.columns) {
 		const found = column.cards.find((entry) => entry.id === taskId);
@@ -879,7 +901,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				? settings.codexReasoningEffortOverride
 				: card.codexReasoningEffortOverride,
 			requestedAgentSessionTransport:
-				settings?.sessionTransport ?? resolveRuntimeAgentSessionTransportFromSummary(summary),
+				(workspaceTaskId === summary.taskId ? card.resumeSessionTransport : undefined) ??
+				settings?.sessionTransport ??
+				resolveRuntimeAgentSessionTransportFromSummary(summary),
 			// 原子切主时已预留、但从未启动的新 Codex 必须全新开局，不能误续同目录的其他 Codex。
 			...(hasAgentSessionSummaryPriorConversationEvidence(summary)
 				? {
@@ -931,12 +955,20 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 	): Promise<boolean> => {
 		const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 		assertNotHomeAgentSession(taskId);
+		if (
+			currentNativeChatSwitch(workspaceScope.workspaceId, taskId) ||
+			findWorkspaceBoardCard(await loadWorkspaceBoardById(workspaceScope.workspaceId), taskId)
+				?.sessionTransportSwitch
+		)
+			return false;
 		const resumedFromInMemoryRestartRequest =
 			typeof terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery === "function"
-				? await terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
-						taskId,
-						wakeCause,
-						beforeAgentProcessLaunch,
+				? await withCommittedTransport(workspaceScope.workspaceId, taskId, "pty_terminal", () =>
+						terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+							taskId,
+							wakeCause,
+							beforeAgentProcessLaunch,
+						),
 					)
 				: false;
 		if (resumedFromInMemoryRestartRequest) {
@@ -966,7 +998,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 		const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
 		const effectiveAgentId =
 			terminalManager.getSummary(taskId)?.agentId ?? card.agentId ?? scopedRuntimeConfig.selectedAgentId;
-		if (card.initialSessionTransport || isRuntimeAgentSessionDrivenByAcpProtocol(effectiveAgentId)) {
+		if (
+			isNativeChatTransport(effectiveAgentId, card.resumeSessionTransport ?? card.initialSessionTransport) ||
+			isRuntimeAgentSessionDrivenByAcpProtocol(effectiveAgentId)
+		) {
 			return false;
 		}
 		const resolvedConfig =
@@ -1464,6 +1499,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						await loadWorkspaceBoardById(workspaceScope.workspaceId),
 						hostTaskId,
 					);
+					if (
+						currentNativeChatSwitch(workspaceScope.workspaceId, taskId) ||
+						(hostCard?.id === taskId && hostCard.sessionTransportSwitch)
+					)
+						throw new Error("原生通道尚未确定，未自动恢复。");
 					const eligibility = resolveInactivityReclaimedAgentSessionWakeEligibility(
 						summary,
 						sessionEligibilityMode,
@@ -1496,10 +1536,16 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					try {
 						if (usesStructuredConversationService(resolveRuntimeAgentSessionTransportFromSummary(summary))) {
 							const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-							woken = await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+							woken = await withCommittedTransport(
+								workspaceScope.workspaceId,
 								taskId,
-								wakeCause,
-								assertWakeStillAllowedBeforeAgentProcessLaunch,
+								resolveRuntimeAgentSessionTransportFromSummary(summary),
+								() =>
+									acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+										taskId,
+										wakeCause,
+										assertWakeStillAllowedBeforeAgentProcessLaunch,
+									),
 							);
 							if (!woken) {
 								// Kanban 完整重启后 ACP 的内存启动请求已丢失：与答案投递相同，经 durable 续跑请求重建。
@@ -2284,6 +2330,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				const isTransportSwitchAuthorization =
 					startAuthorization?.kind === "existing_session_resume" &&
 					startAuthorization.reason === "agent_session_transport_switch";
+				const reservation = currentNativeChatSwitch(workspaceScope.workspaceId, body.taskId);
+				const switchState = body.taskId === hostTaskId ? owningCard?.sessionTransportSwitch : undefined;
+				if (
+					(reservation || switchState) &&
+					(!isTransportSwitchAuthorization ||
+						!reservation ||
+						reservation.id !== switchState?.id ||
+						reservation.phase !== "switching" ||
+						reservation.target !== body.requestedAgentSessionTransport)
+				)
+					throw new Error("会话正在切换或等待恢复，请先完成切换或撤销预约。");
 				let revalidateHandoverResumeBeforeLaunch: (() => Promise<void>) | undefined;
 				if (
 					!mainSessionHandoverStart &&
@@ -2853,22 +2910,26 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					}
 				}
 
-				// 新建时选择的 Codex 对话不允许在续跑或侧会话中切换。
+				// 创建选择保留在原快照。已切换的卡片仅从最后一次成功接管的通道续接。
 				enterStartPhase("resolve_agent_session_transport");
-				const nativeChat =
-					owningCard?.initialSessionTransport === "codex_app_server_subprocess" && body.taskId === workspaceTaskId;
+				const selected =
+					body.taskId === workspaceTaskId
+						? (reservation?.target ?? owningCard?.resumeSessionTransport ?? owningCard?.initialSessionTransport)
+						: undefined;
+				const nativeChat = isNativeChatTransport(effectiveAgentId, selected);
+				const disabled =
+					nativeChat && !isResumingExistingConversation ? disabledNativeChatReason(effectiveAgentId) : null;
+				if (disabled) throw new Error(disabled);
 				if (
-					nativeChat &&
-					(effectiveAgentId !== "codex" ||
-						isTaskCollaborator ||
-						isByTheWaySession ||
-						mainSessionHandoverStart ||
-						owningCard?.taskAgentSessionInitialization ||
-						(body.requestedAgentSessionTransport &&
-							body.requestedAgentSessionTransport !== owningCard?.initialSessionTransport))
-				) {
-					throw new Error("原生对话仅支持新建的本机 Codex 主会话及原线程恢复。");
-				}
+					(selected && selected !== "pty_terminal" && !nativeChat) ||
+					(nativeChat &&
+						(isTaskCollaborator ||
+							isByTheWaySession ||
+							mainSessionHandoverStart ||
+							owningCard?.taskAgentSessionInitialization ||
+							(body.requestedAgentSessionTransport && body.requestedAgentSessionTransport !== selected)))
+				)
+					throw new Error("原生对话仅支持对应的本机主会话和原线程恢复。");
 				// 老 OMP 卡可能还没有固化值。续跑沿用实际通道，避免新任务默认值迁移正在使用的终端。
 				const previousOmpSession =
 					effectiveAgentId === "omp" &&
@@ -2889,8 +2950,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 							: undefined) ??
 						taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ??
 						null,
-					cardPinnedSessionTransport: nativeChat
-						? owningCard?.initialSessionTransport
+					cardPinnedSessionTransport: selected
+						? selected
 						: ((body.taskId === workspaceTaskId ? owningCard?.ompAgentSessionTransport : undefined) ??
 							(previousOmpSession?.agentId === "omp"
 								? resolveRuntimeAgentSessionTransportFromSummary(previousOmpSession)
@@ -2902,8 +2963,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				});
 				if (
 					nativeChat !==
-						(resolvedAgentSessionTransport.effectiveSessionTransport === "codex_app_server_subprocess") ||
-					(!nativeChat && body.requestedAgentSessionTransport === "codex_app_server_subprocess")
+						isNativeChatTransport(effectiveAgentId, resolvedAgentSessionTransport.effectiveSessionTransport) ||
+					(body.requestedAgentSessionTransport &&
+						body.requestedAgentSessionTransport !== resolvedAgentSessionTransport.effectiveSessionTransport &&
+						(body.requestedAgentSessionTransport === "codex_app_server_subprocess" ||
+							body.requestedAgentSessionTransport === "claude_agent_sdk_subprocess"))
 				)
 					throw new Error("原生对话与建卡通道不一致，未启动。");
 				if (!taskConversationSessionMetadata)
@@ -3015,7 +3079,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						}));
 					await revalidateMainContextForkSourceBeforeLaunch?.();
 					const acpSummary = await acpTaskSessionService.startTaskSession({
-						...(nativeChat ? { taskCreatedAt: owningCard?.createdAt } : {}),
+						...(nativeChat
+							? { taskCreatedAt: owningCard?.createdAt, transportSwitchSource: reservation?.source }
+							: {}),
 						taskId: body.taskId,
 						beforeAgentProcessLaunch: validateBeforeAgentProcessLaunch,
 						workspaceTaskId,
@@ -3309,6 +3375,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				await assertAutomaticResumeNotExplicitlyStopped?.();
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 				const persistedStateForRefresh = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+				if (
+					currentNativeChatSwitch(workspaceScope.workspaceId, body.taskId) ||
+					findWorkspaceBoardCard(persistedStateForRefresh.board, body.taskId)?.sessionTransportSwitch
+				)
+					throw new Error("切换正在进行或等待恢复，未重启终端。");
 				const currentSummary =
 					resolvePreferredTaskSessionSummary(
 						terminalManager.getSummary(body.taskId),
@@ -3447,7 +3518,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 								agentId: effectiveAgentId,
 								cardPinnedSessionTransport:
 									body.taskId === card.id
-										? (card.initialSessionTransport ??
+										? (card.resumeSessionTransport ??
+											card.initialSessionTransport ??
 											card.ompAgentSessionTransport ??
 											(card.mostRecentlyLaunchedAgentSessionAgentId === "omp" ? "pty_terminal" : undefined))
 										: undefined,
@@ -3588,17 +3660,23 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						? { forceStopHarnessBackgroundSessionHoldingResumeTargetConfirmedByUser: true }
 						: {}),
 				};
-				const summary =
-					Object.keys(refreshOptions).length > 0
-						? await terminalManager.refreshTaskTerminal(
-								refreshTaskTerminalRequest,
-								refreshTaskSessionStartOrigin,
-								refreshOptions,
-							)
-						: await terminalManager.refreshTaskTerminal(
-								refreshTaskTerminalRequest,
-								refreshTaskSessionStartOrigin,
-							);
+				const summary = await withCommittedTransport(
+					workspaceScope.workspaceId,
+					body.taskId,
+					"pty_terminal",
+					async () => {
+						return Object.keys(refreshOptions).length > 0
+							? await terminalManager.refreshTaskTerminal(
+									refreshTaskTerminalRequest,
+									refreshTaskSessionStartOrigin,
+									refreshOptions,
+								)
+							: await terminalManager.refreshTaskTerminal(
+									refreshTaskTerminalRequest,
+									refreshTaskSessionStartOrigin,
+								);
+					},
+				);
 				for (const [phase, elapsedMs] of [
 					["frontend_automatic_resume_visible_dwell", body.automaticResumeFrontendVisibleDwellElapsedMs],
 					["server_refresh_request_to_runtime_started", Date.now() - receivedAtMs],
@@ -3655,6 +3733,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 			try {
 				const body = parseTaskSessionStopRequest(input);
 				assertNotHomeAgentSession(body.taskId);
+				const stoppingSwitch = currentNativeChatSwitch(workspaceScope.workspaceId, body.taskId);
+				stoppingSwitch?.cancel();
+				let switchCard: RuntimeBoardCard | undefined;
 				try {
 					const board = await loadWorkspaceBoardById(workspaceScope.workspaceId);
 					const card = board.columns
@@ -3662,6 +3743,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						.find(
 							(card) => card.id === body.taskId || resolveMainTaskConversationSessionId(card) === body.taskId,
 						);
+					if (card?.sessionTransportSwitch && stoppingSwitch?.phase !== "switching") switchCard = card;
 					if (card)
 						for (const operation of await listTaskClosureOperations({
 							workspaceId: workspaceScope.workspaceId,
@@ -3741,6 +3823,22 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					if (taskConversationSessionId === body.taskId) {
 						summary = acpSummary ?? terminalSummary ?? summary;
 					}
+				}
+				if (
+					switchCard &&
+					!terminalManager.hasLiveTaskSession(body.taskId) &&
+					!acpTaskSessionService.hasLiveTaskSession(body.taskId) &&
+					(!switchCard.sessionTransportSwitch?.requiresStop || processExitConfirmed)
+				) {
+					await clearLocalSwitch(
+						workspaceScope,
+						switchCard,
+						deps,
+						buildTaskMutationIntentForKanbanRuntimeSystemComponent(
+							"runtime_persist_conversation_session_target_transport",
+							"task_conversation_session_transport_switch",
+						),
+					);
 				}
 				return {
 					ok: body.confirmProcessExit
@@ -4118,7 +4216,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						// 故这里必须真的把运行时拉回来——这正是计划 §7.4 第 2 步。
 						if (usesStructuredConversationService(sessionTransport)) {
 							const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-							if (await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(taskId))
+							if (acpService.hasLiveTaskSession?.(taskId)) return true;
+							if (
+								findWorkspaceBoardCard(await loadWorkspaceBoardById(workspaceScope.workspaceId), taskId)
+									?.sessionTransportSwitch
+							)
+								return false;
+							if (
+								await withCommittedTransport(workspaceScope.workspaceId, taskId, sessionTransport, () =>
+									acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(taskId),
+								)
+							)
 								return true;
 							// 完整重启后 ACP 的内存启动请求也已丢失，summary 暂存在 terminalManager。
 							const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
@@ -5146,8 +5254,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				const persisted = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
 				const previous = persisted.sessions[body.taskId];
 				if (
-					previous?.sessionTransport === "codex_app_server_subprocess" ||
-					findWorkspaceBoardCard(persisted.board, body.taskId)?.initialSessionTransport
+					isLocalNativeChatSession(previous) ||
+					(!previous && findWorkspaceBoardCard(persisted.board, body.taskId)?.initialSessionTransport)
 				) {
 					if (!previous?.agentNativeConversationSessionIdentity) return { ok: true, messages: [] };
 					const history = await runtimeApi.getTaskConversationHistoryPage(workspaceScope, {
@@ -6308,7 +6416,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 		//
 		// 失败口径：**停在已停止并如实报错**。不自动回滚到旧通道、不降级——静默回滚会让用户以为切成功了，
 		// 降级会让他在错误的通道上继续干活。卡片的下次启动通道保持用户选的那条，修好后点 Start 即可。
-		switchAgentSessionTransport: async (workspaceScope, input, kanbanRequestOriginActorEvidence) => {
+		getAgentSessionTransportSwitchAvailability: async (scope, request) =>
+			nativeSwitchAvailability(scope, request.taskId, request.agentId),
+		switchAgentSessionTransport: async (
+			workspaceScope,
+			input,
+			kanbanRequestOriginActorEvidence,
+			localBrowser = false,
+		) => {
 			const body = parseAgentSessionTransportSwitchRequest(input);
 			let priorAgentSessionStopped = false;
 			try {
@@ -6334,6 +6449,40 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						error: "This task has no agent session to switch.",
 					};
 				}
+				if (
+					card &&
+					getNativeChatTransport(card.mostRecentlyLaunchedAgentSessionAgentId ?? card.agentId ?? agentId)
+				) {
+					if (!localBrowser) throw new Error("仅允许本机桌面接管原生会话。");
+					if (isSideConversationSession || workspaceTaskId !== body.taskId)
+						throw new Error("当前仅支持本机主会话切换。");
+					const pending = await readBacklogTaskStartReadinessOperation(
+						workspaceScope.workspaceId,
+						card.id,
+						card.createdAt,
+					);
+					if (
+						pending &&
+						pending.review.phase !== "started" &&
+						!(await hasVerifiedOriginalBacklogLaunchForAuthorization(workspaceScope, pending))
+					)
+						throw new Error(ORIGINAL_BACKLOG_TASK_LAUNCH_UNCONFIRMED_ERROR_MESSAGE);
+					return await switchLocalConversation({
+						scope: workspaceScope,
+						card,
+						agentId,
+						body,
+						terminal: terminalManager,
+						chat: acpTaskSessionService,
+						runtimeApi,
+						deps,
+						intent: await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
+							taskMutationIntentKind: "runtime_trpc_switch_agent_session_transport_persist_onto_card",
+							kanbanRequestOriginActorEvidence,
+						}),
+					});
+				}
+				if (body.action === "cancel") throw new Error("没有可撤销的预约。");
 				if (!canAgentSessionTransportBeSwitched(agentId)) {
 					return {
 						ok: false,
