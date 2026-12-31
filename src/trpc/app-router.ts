@@ -360,6 +360,7 @@ import {
 	runtimeAddBacklogTaskResponseSchema,
 	runtimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequestSchema,
 	runtimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponseSchema,
+	runtimeAgentIdSchema,
 	runtimeAgentPromptFileAttachmentReferenceSchema,
 	runtimeAgentPromptImageAttachmentReferenceSchema,
 	runtimeAgentSessionTransportSwitchRequestSchema,
@@ -1249,6 +1250,7 @@ export interface RuntimeTrpcContext {
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	isLoopbackRequest?: boolean;
+	getNativeChatAvailability?: (agentId: z.infer<typeof runtimeAgentIdSchema>, cwd: string) => Promise<string | null>;
 	getCodexNativeChatAvailability?: (cwd: string) => Promise<string | null>;
 	targetsNativeChat?: NativeChatTargetLookup;
 	isManagedTask?: (workspace: string, taskId: string) => Promise<boolean>;
@@ -1487,10 +1489,15 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			taskId: string,
 		) => Promise<InactivityReclaimedTaskSessionProgrammaticWakeOutcome>;
+		getAgentSessionTransportSwitchAvailability?: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: { taskId: string; agentId: z.infer<typeof runtimeAgentIdSchema> },
+		) => Promise<string | null>;
 		switchAgentSessionTransport: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeAgentSessionTransportSwitchRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+			localBrowser?: boolean,
 		) => Promise<RuntimeAgentSessionTransportSwitchResponse>;
 		transitionTaskToReview: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -3988,10 +3995,19 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeAgentSessionTransportSwitchRequestSchema)
 		.output(runtimeAgentSessionTransportSwitchResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			if (
+				!localChatBrowser(ctx) &&
+				(input.action ||
+					input.switchId ||
+					input.targetSessionTransport === "codex_app_server_subprocess" ||
+					input.targetSessionTransport === "claude_agent_sdk_subprocess")
+			)
+				denyNativeChatWrite();
 			return await ctx.runtimeApi.switchAgentSessionTransport(
 				ctx.workspaceScope,
 				input,
 				ctx.kanbanRequestOriginActorEvidence,
+				localChatBrowser(ctx),
 			);
 		}),
 	transitionTaskToReview: workspaceProcedure
@@ -4369,6 +4385,22 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskAgentUserDecisionResolveResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.resolveTaskAgentUserDecision(ctx.workspaceScope, input);
+		}),
+	getNativeChatAvailability: workspaceProcedure
+		.input(z.object({ agentId: runtimeAgentIdSchema }))
+		.output(z.string().nullable())
+		.query(async ({ ctx, input }) => {
+			if (!localChatBrowser(ctx)) return "请在运行设备的本机桌面浏览器使用对话。";
+			if (!ctx.getNativeChatAvailability) return "当前运行时尚不支持本机对话。";
+			return ctx.getNativeChatAvailability(input.agentId, ctx.workspaceScope.workspacePath);
+		}),
+	getAgentSessionTransportSwitchAvailability: workspaceProcedure
+		.input(z.object({ taskId: z.string().min(1), agentId: runtimeAgentIdSchema }))
+		.output(z.string().nullable())
+		.query(async ({ ctx, input }) => {
+			if (!localChatBrowser(ctx) || !ctx.runtimeApi.getAgentSessionTransportSwitchAvailability)
+				return "当前环境不支持切换。";
+			return ctx.runtimeApi.getAgentSessionTransportSwitchAvailability(ctx.workspaceScope, input);
 		}),
 	getCodexNativeChatAvailability: workspaceProcedure.output(z.string().nullable()).query(async ({ ctx }) => {
 		if (!localChatBrowser(ctx)) return "请在运行设备的本机桌面浏览器使用对话。";

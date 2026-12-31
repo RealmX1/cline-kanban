@@ -11,7 +11,8 @@ import {
 	type AcpTaskSessionService,
 	createAcpTaskSessionService,
 } from "../acp-client-session/acp-task-session-service";
-import { getCodexNativeChatAvailability } from "../agent-conversation/codex-native-chat-owner";
+import { getNativeChatAvailability } from "../agent-conversation/native-chat-availability";
+
 import { createDeterministicHandoverUserIntentContextProvider } from "../agent-session-history/deterministic-handover-user-intent-context-provider";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
@@ -1416,6 +1417,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						.getTerminalManagerForWorkspace(workspaceId)
 						?.applyAgentSessionReclamationOutcome(record.taskId, outcome);
 					return;
+				case "claude_agent_sdk_subprocess":
 				case "codex_app_server_subprocess":
 				case "acp_stdio_subprocess":
 					acpTaskSessionServiceByWorkspaceId
@@ -1426,6 +1428,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 	});
 	const queuedTaskPromptDeliveryDispatcher = createQueuedTaskPromptDeliveryDispatcher({
+		isSessionTransportSwitchPending: async (workspaceId, taskId) =>
+			(await loadWorkspaceBoardById(workspaceId)).columns.some((c) =>
+				c.cards.some((card) => card.id === taskId && card.sessionTransportSwitch),
+			),
 		// 没有浏览器打开的项目也要完成会话水合，才能区分接回中和确已结束。只使用已登记的归属。
 		ensureResumedDeliveryWorkspace: async (workspaceId) => {
 			if (deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId)) return;
@@ -2345,6 +2351,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		| ((workspaceId: string, taskId: string, stopRequestScope?: TaskSessionStopRequestScope) => Promise<void>)
 		| undefined;
 	const runtimeApi = createRuntimeApi({
+		requestDispatchAfterSwitch: (workspaceId, taskId) =>
+			queuedTaskPromptDeliveryDispatcher.requestDispatchAttempt(workspaceId, taskId),
 		recordManagedTaskPromptDeliveries: true,
 		onTaskSessionStopRequested: async (workspaceId, taskId, stopRequestScope) => {
 			try {
@@ -3124,7 +3132,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return {
 			chair,
 			isLoopbackRequest: isLocalChatRequest(req),
-			getCodexNativeChatAvailability,
+			getNativeChatAvailability,
+			getCodexNativeChatAvailability: (cwd) => getNativeChatAvailability("codex", cwd),
 			targetsNativeChat: (workspaceId, target) =>
 				targetsNativeChat(workspaceId, target, (id) =>
 					acpTaskSessionServiceByWorkspaceId.get(workspaceId)?.getSummary(id),

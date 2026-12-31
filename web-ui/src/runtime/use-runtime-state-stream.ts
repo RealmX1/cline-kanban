@@ -1,3 +1,4 @@
+import { isLocalNativeChatSession } from "@runtime-agent-catalog";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "@runtime-session-activity";
 import {
 	RUNTIME_WORKSPACE_METADATA_PROBE_SCOPE_URL_SEARCH_PARAM,
@@ -935,12 +936,17 @@ export function useRuntimeStateStream(
 			const connectedSocket = socket;
 			// 同一消息的多个分片会在 React 一次渲染内合并。断档必须在折叠前按原始帧判断。
 			// 只有会话摘要可切换代次，不能让迟到的消息或清空帧接管当前缓存。
-			const chatCursors = new Map<string, { generation: string; sequence?: number; summaryUpdatedAt?: number }>();
+			const chatCursors = new Map<
+				string,
+				{ generation: string | null; sequence?: number; summaryUpdatedAt?: number }
+			>();
 			const observeChatGenerations = (sessions: RuntimeTaskSessionSummary[]) => {
 				for (const session of sessions) {
-					const generation = session.runtimeSessionIncarnationId;
-					if (session.sessionTransport !== "codex_app_server_subprocess" || !generation) continue;
 					const previous = chatCursors.get(session.taskId);
+					// 已切回终端也要记住边界，防止旧 GUI 的迟到帧重新写入。
+					const terminal = session.sessionTransport === "pty_terminal";
+					if (terminal ? !previous : !isLocalNativeChatSession(session)) continue;
+					const generation = terminal ? null : (session.runtimeSessionIncarnationId ?? "cold");
 					if (previous?.summaryUpdatedAt !== undefined && previous.summaryUpdatedAt > session.updatedAt) continue;
 					const changed = previous !== undefined && previous.generation !== generation;
 					chatCursors.set(session.taskId, {
@@ -1152,7 +1158,7 @@ export function useRuntimeStateStream(
 						}
 						const cursor = payload.type === "task_chat_message" ? payload.message.projection : payload.projection;
 						const previous = chatCursors.get(payload.taskId);
-						if (previous && previous.generation !== cursor?.generation) return;
+						if (previous && previous.generation !== (cursor?.generation ?? null)) return;
 						let gap = false;
 						if (cursor) {
 							if (cursor.conversationSessionId !== payload.taskId || cursor.workspaceTaskId !== payload.taskId)

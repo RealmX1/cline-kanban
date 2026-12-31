@@ -1,4 +1,5 @@
-import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
+import { currentNativeChatSwitch } from "../agent-conversation/native-chat-switch-guard";
+import { assertRuntimeAgentIsNotRetired, isLocalNativeChatSession } from "../core/agent-catalog";
 import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
 import { isIncompatibleGitAction, LEGACY_GIT_ACTION_MESSAGE } from "../core/retired-auto-review";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
@@ -148,6 +149,8 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 			error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
 			terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
 		};
+	if (currentNativeChatSwitch(workspaceScope.workspaceId, input.targetTaskConversationSessionId ?? input.taskId))
+		return { ok: false, summary: null, error: "界面切换中，请保留草稿，完成后再发送。" };
 	const origin = input.deliveryOrigin;
 	if (isIncompatibleGitAction(input))
 		return {
@@ -285,7 +288,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 		const acpCurrentSummary = acpTaskSessionService.getSummary(body.taskId);
 		if (isStructuredConversationSession(acpCurrentSummary)) {
 			if (/^\/clear\s*$/i.test(body.text.trim())) {
-				if (acpCurrentSummary?.sessionTransport === "codex_app_server_subprocess")
+				if (isLocalNativeChatSession(acpCurrentSummary))
 					return { ok: false, summary: acpCurrentSummary, error: "原生对话不支持清除线程，请新建任务。" };
 				const clearedSummary = await acpTaskSessionService.clearTaskSession(body.taskId);
 				deps.broadcastTaskChatCleared?.(workspaceScope.workspaceId, body.taskId);
@@ -354,7 +357,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 						};
 					},
 					deps.owningCommandExecutionId,
-					...(acpCurrentSummary?.sessionTransport === "codex_app_server_subprocess"
+					...(isLocalNativeChatSession(acpCurrentSummary)
 						? [
 								{
 									humanQueuedAt: deps.humanQueuedAt,

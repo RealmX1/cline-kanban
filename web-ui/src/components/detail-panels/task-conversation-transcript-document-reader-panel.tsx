@@ -226,8 +226,9 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 			container.scrollTop = savedScrollTopRef.current;
 		}
 		savedScrollTopRef.current = container.scrollTop;
-		setIsScrolledAwayFromLatest(container.scrollHeight - container.scrollTop - container.clientHeight > 40);
-	}, [history.page, history.isLoading, history.isRefreshing, history.error, isVisible]);
+		const away = container.scrollHeight - container.scrollTop - container.clientHeight > 40;
+		if (away !== isScrolledAwayFromLatest) setIsScrolledAwayFromLatest(away);
+	}, [history.page, history.isLoading, history.isRefreshing, history.error, isVisible, isScrolledAwayFromLatest]);
 
 	const isOfflineCacheMode = offlineOnly || history.cacheFallbackMode === "offline_cache";
 	const isDownloadingOfflineCache =
