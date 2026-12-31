@@ -124,6 +124,7 @@ function createHarness(
 		custody?: DispatcherCustody;
 		reportExecutionAllowed?: () => Promise<boolean>;
 		readUsageLimitResetsAtMs?: () => Promise<number | null>;
+		beforeReadingPromptLibrary?: () => Promise<void> | undefined;
 	} = {},
 ) {
 	let currentSummary: RuntimeTaskSessionSummary | null = null;
@@ -146,7 +147,10 @@ function createHarness(
 			cancelCalls.push({ taskId, idempotencyKey });
 			return "cancelled_before_delivery";
 		},
-		readPromptLibraryEntryTextSha256ByEntryId: async () => new Map(),
+		readPromptLibraryEntryTextSha256ByEntryId: async () => {
+			await options.beforeReadingPromptLibrary?.();
+			return new Map();
+		},
 		onProjectedQueueChanged: (_workspaceId, projected) => {
 			broadcasts.push(projected);
 			for (const listener of onBroadcast) {
@@ -300,6 +304,48 @@ describe("queued-task-prompt-delivery-dispatcher — 一轮一条", () => {
 		await harness.dispatcher.runFallbackSweep();
 		await harness.dispatcher.whenIdle();
 		expect(harness.sends).toHaveLength(1);
+	});
+
+	// 不经终端单飞槽的通道没有「另一条正在投递」这个阻塞原因，全靠本轮记账说明；记账晚于交付广播，须补发。
+	it("第一条还在等确认时，推送给界面的第二条就说明在等下一轮", async () => {
+		const harness = createHarness({ sendBehavior: acceptedPendingPtyConfirmation });
+		const lastPushedSecond = () => harness.broadcasts.at(-1)?.[TASK_ID]?.find((entry) => entry.queueEntryId === "q2");
+		harness.observe(generatingSummary(1));
+		await harness.enqueue("q1", "第一条");
+		await harness.enqueue("q2", "第二条");
+		harness.observe(stoppedSummary(1));
+		await vi.waitFor(() => expect(harness.sends).toHaveLength(1));
+		await vi.waitFor(() =>
+			expect(lastPushedSecond()).toMatchObject({
+				dispatchBlockReason: null,
+				waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true,
+			}),
+		);
+		harness.sends[0].settlePtyDelivery({ status: "delivered_and_submit_confirmed", reason: null });
+		await harness.dispatcher.whenIdle();
+	});
+
+	it("较早开始、较晚算完的投影广播不会把界面倒回旧状态", async () => {
+		let releaseSlowRead = () => {};
+		let slowRead: Promise<void> | undefined;
+		const harness = createHarness({
+			// 只拖住「已交给 transport」广播之后的那一次读取，即本轮记账后的补发。
+			beforeReadingPromptLibrary: () => {
+				if (slowRead || harness.broadcasts.at(-1)?.[TASK_ID]?.[0]?.deliveryState !== "handed_to_transport") return;
+				slowRead = new Promise((resolve) => {
+					releaseSlowRead = resolve;
+				});
+				return slowRead;
+			},
+		});
+		const lastPushedState = () => harness.broadcasts.at(-1)?.[TASK_ID]?.[0]?.deliveryState;
+		harness.observe(stoppedSummary(1));
+		const enqueueing = harness.enqueue("q1", "第一条");
+		await vi.waitFor(() => expect(lastPushedState()).toBe("settled_delivered"));
+		expect(slowRead).toBeDefined();
+		releaseSlowRead();
+		await enqueueing;
+		expect(lastPushedState()).toBe("settled_delivered");
 	});
 
 	it("打开合并开关的相邻条目在一次投递里发出，正文以空行拼接", async () => {

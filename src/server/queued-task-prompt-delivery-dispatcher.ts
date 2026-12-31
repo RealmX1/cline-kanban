@@ -419,6 +419,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 	// 触限的恢复时刻是账号级配额信息，不进会话摘要、投影与推流；只在这里按需从 agent 自己的转录读，留在内存。
 	const usageLimitResetByTaskKey = new Map<string, { failureObservedAtMs: number; resetsAtMs: number | null }>();
 	const lastBroadcastProjectionFingerprintByWorkspaceId = new Map<string, string>();
+	let projectionBroadcastSequence = 0;
+	const lastCompletedProjectionBroadcastSequenceByWorkspaceId = new Map<string, number>();
 	const projectionRebroadcastTimerByWorkspaceId = new Map<string, NodeJS.Timeout>();
 	const programmaticInjectionDeadlineTimerByWorkspaceId = new Map<
 		string,
@@ -658,6 +660,9 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			? "session_report_execution_qualification_pending"
 			: null);
 
+	const hasHandedOffDeliveryInTurn = (workspaceId: string, taskId: string, turnKey: string | null): boolean =>
+		turnKey !== null && handedOffAtTurnKeyByTaskKey.get(buildTaskKey(workspaceId, taskId)) === turnKey;
+
 	const expireWaitingEntries = (workspaceId: string, nowEpochMs: number) =>
 		settleExpiredQueuedTaskPromptDeliveries({
 			custodianId: custody?.thisRuntimeProcessInstanceId,
@@ -669,7 +674,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				if (reason) return reason;
 				const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 				if (!turnKey) return "no_turn_boundary";
-				return handedOffAtTurnKeyByTaskKey.get(buildTaskKey(workspaceId, entry.taskId)) === turnKey
+				return hasHandedOffDeliveryInTurn(workspaceId, entry.taskId, turnKey)
 					? "already_dispatched_this_turn"
 					: null;
 			},
@@ -705,6 +710,12 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				),
 			resolveAgentTurnFailureDeliveryHoldForQueuedEntry: (entry) =>
 				resolveFailureHoldForEntry(workspaceId, entry, deps.getTaskSessionSummary(workspaceId, entry.taskId)),
+			hasTaskAlreadyHandedOffDeliveryInCurrentAgentTurn: (entry) =>
+				hasHandedOffDeliveryInTurn(
+					workspaceId,
+					entry.taskId,
+					buildAgentResponseGenerationStopEdgeDedupeKey(deps.getTaskSessionSummary(workspaceId, entry.taskId)),
+				),
 			currentPromptLibraryEntryTextSha256ByEntryId: promptLibraryShaByEntryId,
 			nowEpochMs: now(),
 		});
@@ -712,13 +723,24 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 
 	// 投影没变就不发：会话状态的每一次 50ms 刷新都走到这里，绝大多数时候什么都没变。
 	const broadcastProjectionIfChanged = async (workspaceId: string): Promise<void> => {
+		projectionBroadcastSequence += 1;
+		const sequence = projectionBroadcastSequence;
 		const projected = await buildProjectedEntriesByTaskId(workspaceId);
+		// 构建含异步读取，并发时先开始的可能后完成；后开始的已经发出，就不能再用旧快照盖回去。
+		if ((lastCompletedProjectionBroadcastSequenceByWorkspaceId.get(workspaceId) ?? 0) > sequence) return;
+		lastCompletedProjectionBroadcastSequenceByWorkspaceId.set(workspaceId, sequence);
 		const fingerprint = JSON.stringify(projected);
 		if (lastBroadcastProjectionFingerprintByWorkspaceId.get(workspaceId) === fingerprint) {
 			return;
 		}
 		lastBroadcastProjectionFingerprintByWorkspaceId.set(workspaceId, fingerprint);
 		deps.onProjectedQueueChanged(workspaceId, projected);
+	};
+
+	const broadcastProjectionInBackground = (workspaceId: string): void => {
+		void track(broadcastProjectionIfChanged(workspaceId)).catch((error: unknown) => {
+			warn(`[queued-prompt] projection-broadcast-failed workspaceId=${workspaceId} reason=${String(error)}`);
+		});
 	};
 
 	const scheduleProjectionRebroadcast = (workspaceId: string): void => {
@@ -731,9 +753,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 		const timer = setTimeout(() => {
 			projectionRebroadcastTimerByWorkspaceId.delete(workspaceId);
-			void track(broadcastProjectionIfChanged(workspaceId)).catch((error: unknown) => {
-				warn(`[queued-prompt] projection-broadcast-failed workspaceId=${workspaceId} reason=${String(error)}`);
-			});
+			broadcastProjectionInBackground(workspaceId);
 		}, PROJECTION_REBROADCAST_DEBOUNCE_MS);
 		timer.unref?.();
 		projectionRebroadcastTimerByWorkspaceId.set(workspaceId, timer);
@@ -1188,7 +1208,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 		// 一轮至多交出一次（见文件头）。
-		if (handedOffAtTurnKeyByTaskKey.get(taskKey) === turnKey) {
+		if (hasHandedOffDeliveryInTurn(workspaceId, taskId, turnKey)) {
 			return;
 		}
 		// 锁外的廉价预判：绝大多数触发都会在这里被挡下（agent 还在干活），不值得为它抢文件锁。
@@ -1604,10 +1624,13 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				handedOffAtTurnKeyByTaskKey.get(taskKey) === turnKey
 			) {
 				handedOffAtTurnKeyByTaskKey.delete(taskKey);
+				broadcastProjectionInBackground(workspaceId);
 				requestDispatchAttempt(workspaceId, taskId);
 			}
 		};
 		handedOffAtTurnKeyByTaskKey.set(taskKey, turnKey);
+		// 记账晚于交付广播：补一次，后面的条目才会说明在等下一轮。
+		broadcastProjectionInBackground(workspaceId);
 		const waiter = createProgrammaticTerminalDeliveryOutcomeWaiter();
 		const dispatchedText = buildMergedQueuedTaskPromptDeliveryText(claimed.claimedEntries);
 		const validateNativeIndependentUserTurnBeforeTerminalWrite = nativePredecessorTurnId

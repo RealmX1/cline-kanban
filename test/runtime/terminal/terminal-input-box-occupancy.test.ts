@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
 	createTerminalInputBoxOccupancyTrackerState,
+	isClaudeFrameProofOfEmptyInputBox,
 	reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReading,
+	recordMouseReportThatMayMoveInputBoxCursor,
 	recordTerminalInputBytesIntoOccupancyTracker,
 	resetTerminalInputBoxOccupancyTrackerComposition,
 	resolveProgrammaticDeliveryInputBoxContention,
@@ -525,13 +527,13 @@ describe("terminal-input-box-occupancy · 输入侧闩的自愈", () => {
 		observation: {
 			screenReadingLocatedInputBox?: boolean;
 			screenReadingSaysInputBoxIsEmpty?: boolean;
-			humanIsAbsentFromThisTerminal?: boolean;
+			screenReadingReflectsLatestHumanInput?: boolean;
 		} = {},
 	): boolean {
 		return reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReading(state, {
 			screenReadingLocatedInputBox: observation.screenReadingLocatedInputBox ?? true,
 			screenReadingSaysInputBoxIsEmpty: observation.screenReadingSaysInputBoxIsEmpty ?? true,
-			humanIsAbsentFromThisTerminal: observation.humanIsAbsentFromThisTerminal ?? true,
+			screenReadingReflectsLatestHumanInput: observation.screenReadingReflectsLatestHumanInput ?? true,
 		});
 	}
 
@@ -574,12 +576,12 @@ describe("terminal-input-box-occupancy · 输入侧闩的自愈", () => {
 		expect(state.hasUncommittedInputFromInputSideByteTracking).toBe(true);
 	});
 
-	// 人正坐在终端前时，这一帧读到空框也可能只是他刚删完还没接着打。
-	it("人在场 → 不复位", () => {
+	// 刚按下的键可能还没画出来，这时的空框读数不能作证。
+	it("读数还没反映最后一次按键 → 不复位", () => {
 		const state = createTerminalInputBoxOccupancyTrackerState();
 		feed(state, "半句话");
 		for (let tick = 0; tick < 10; tick += 1) {
-			expect(reconcile(state, { humanIsAbsentFromThisTerminal: false })).toBe(false);
+			expect(reconcile(state, { screenReadingReflectsLatestHumanInput: false })).toBe(false);
 		}
 		expect(state.hasUncommittedInputFromInputSideByteTracking).toBe(true);
 	});
@@ -593,6 +595,116 @@ describe("terminal-input-box-occupancy · 输入侧闩的自愈", () => {
 		expect(reconcile(state)).toBe(false);
 		expect(reconcile(state)).toBe(false);
 		expect(reconcile(state)).toBe(true);
+	});
+
+	it("两拍之间又来了按键 → 之前攒的空框读数作废，重新攒满 3 拍", () => {
+		const state = createTerminalInputBoxOccupancyTrackerState();
+		feed(state, "半句话");
+		expect(reconcile(state)).toBe(false);
+		expect(reconcile(state)).toBe(false);
+		feed(state, BACKSPACE, 5_000);
+		expect(state.lastInputAtEpochMs).toBe(5_000);
+		expect(reconcile(state)).toBe(false);
+		expect(reconcile(state)).toBe(false);
+		expect(reconcile(state)).toBe(true);
+	});
+
+	// 真实 Claude 2.1.358 隔离实测得到的各种「屏上看着是空的」。输出块数：每次输入前为 n，重绘后为 n+1。
+	describe("Claude 的一帧能否证明框空", () => {
+		function proves(
+			inputs: string[],
+			options: {
+				composer?: "empty" | "placeholder" | "unverified_text" | "unreadable";
+				quietMs?: number;
+				outputAfterLastContent?: boolean;
+			} = {},
+		): boolean {
+			const trackerState = createTerminalInputBoxOccupancyTrackerState();
+			for (const bytes of inputs) {
+				recordTerminalInputBytesIntoOccupancyTracker(trackerState, Buffer.from(bytes, "utf8"), 1_000, {
+					outputChunkArrivalSequenceNumber: 7,
+				});
+			}
+			return isClaudeFrameProofOfEmptyInputBox({
+				trackerState,
+				composer: options.composer ?? "empty",
+				outputChunkArrivalSequenceNumber: options.outputAfterLastContent === false ? 7 : 8,
+				nowEpochMs: 1_000 + (options.quietMs ?? 3_000),
+			});
+		}
+
+		it.each<[string, string[], Parameters<typeof proves>[1], boolean]>([
+			["退格删空", ["半句话", BACKSPACE.repeat(3)], {}, true],
+			["Ctrl+U 删空", ["abc", "\u0015"], {}, true],
+			["连按两次 Esc 清空", ["abc", "\u001b\u001b"], {}, true],
+			["分两次按 Esc 清空", ["abc", "\u001b", "\u001b"], {}, true],
+			["只有空格又删空", ["  ", BACKSPACE.repeat(2)], {}, true],
+			["粘贴收完后删空", [`${PASTE_START}一段${PASTE_END}`, "\u0015"], {}, true],
+			["按键还没停稳", ["abc", BACKSPACE.repeat(3)], { quietMs: 2_999 }, false],
+			["内容输入后没有任何输出", ["abc"], { outputAfterLastContent: false }, false],
+			["粘贴没收完", [`${PASTE_START}一段`], {}, false],
+			["粘贴起始标记被切断", ["\u001b[20"], {}, false],
+			["打空格和字、删字、Ctrl+A，空格仍在", ["  x", BACKSPACE, "\u0001"], {}, false],
+			["移动过光标但屏上是占位提示", ["  x", "\u001b[D", "\u0015"], { composer: "placeholder" }, true],
+			["粘贴没收完时的占位提示", [`${PASTE_START}一段`], { composer: "placeholder" }, false],
+			["屏上有字", ["abc"], { composer: "unverified_text" }, false],
+			["读不到框", ["abc"], { composer: "unreadable" }, false],
+		])("%s", (_label, inputs, options, expected) => {
+			expect(proves(inputs, options)).toBe(expected);
+		});
+
+		it.each([
+			["左键点击", "\u001b[<0;3;28M", true],
+			["按着左键拖动", "\u001b[<32;3;28M", true],
+			["Ctrl + 点击", "\u001b[<16;3;28M", true],
+			["X10 左键点击", "\u001b[M !!", true],
+			["移动", "\u001b[<35;3;28M", false],
+			["Shift + 移动", "\u001b[<39;3;28M", false],
+			["滚轮", "\u001b[<65;3;28M", false],
+			["Ctrl + 滚轮", "\u001b[<80;3;28M", false],
+			["X10 滚轮", "\u001b[M`!!", false],
+			["焦点进入", "\u001b[I", false],
+		])("框里有内容时，%s 是否可能移动光标", (_label, report, moves) => {
+			const typed = createTerminalInputBoxOccupancyTrackerState();
+			feed(typed, "a");
+			recordMouseReportThatMayMoveInputBoxCursor(typed, report);
+			expect(typed.cursorMayHaveLeftEndWithinCurrentComposition).toBe(moves);
+			const knownEmpty = createTerminalInputBoxOccupancyTrackerState();
+			recordMouseReportThatMayMoveInputBoxCursor(knownEmpty, report);
+			expect(knownEmpty.cursorMayHaveLeftEndWithinCurrentComposition).toBe(false);
+			const unknown = createTerminalInputBoxOccupancyTrackerState("unknown");
+			recordMouseReportThatMayMoveInputBoxCursor(unknown, report);
+			expect(unknown.cursorMayHaveLeftEndWithinCurrentComposition).toBe(moves);
+		});
+
+		it("从没收到过人类输入，或不知道输出块数时，不下结论", () => {
+			const proof = (trackerState: TerminalInputBoxOccupancyTrackerState) =>
+				isClaudeFrameProofOfEmptyInputBox({
+					trackerState,
+					composer: "empty",
+					outputChunkArrivalSequenceNumber: 99,
+					nowEpochMs: 1_000_000,
+				});
+			const state = createTerminalInputBoxOccupancyTrackerState();
+			expect(proof(state)).toBe(false);
+			feed(state, "abc");
+			expect(proof(state)).toBe(false);
+		});
+
+		it("空框上多按退格不会把「之后有过重绘」推翻；提交后光标记录重新开始", () => {
+			const state = createTerminalInputBoxOccupancyTrackerState();
+			const feedAt = (bytes: string, outputChunkArrivalSequenceNumber: number) =>
+				recordTerminalInputBytesIntoOccupancyTracker(state, Buffer.from(bytes), 1_000, {
+					outputChunkArrivalSequenceNumber,
+				});
+			feedAt("a", 3);
+			feedAt(BACKSPACE.repeat(4), 5);
+			expect(state.outputChunkArrivalSequenceNumberAtLastContentInput).toBe(3);
+			feedAt("\u001b[D", 6);
+			expect(state.cursorMayHaveLeftEndWithinCurrentComposition).toBe(true);
+			feedAt(CARRIAGE_RETURN, 7);
+			expect(state.cursorMayHaveLeftEndWithinCurrentComposition).toBe(false);
+		});
 	});
 
 	// hasEverObserved 衡量的是「输入侧这只眼睛接没接上人」，与「框里此刻有什么」正交，自愈不该动它。

@@ -1211,7 +1211,16 @@ describe("出队引擎 × 程序化排队投递", () => {
 		if (reason !== "cancelled_before_delivery") {
 			expect(subject.sends.map((s) => s.request.idempotencyKey)).toEqual([KEY]);
 			expect(await readStates()).toEqual(["settled_failed", "queued"]);
+			// 会话没有阻塞，等的是下一轮：必须说得出原因，不能显示成「即将发出」。
+			const waiting = (await subject.dispatcher.buildProjectedEntriesByTaskId(WORKSPACE_ID))[TASK_ID]?.[1];
+			expect(waiting).toMatchObject({
+				dispatchBlockReason: null,
+				waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true,
+			});
 			subject.observe(generatingSummary(2));
+			expect(
+				(await subject.dispatcher.buildProjectedEntriesByTaskId(WORKSPACE_ID))[TASK_ID]?.[1],
+			).not.toHaveProperty("waitsForNextAgentTurnAfterEarlierDeliveryAttempt");
 			subject.observe(stoppedSummary(2));
 			await subject.dispatcher.whenIdle();
 		}

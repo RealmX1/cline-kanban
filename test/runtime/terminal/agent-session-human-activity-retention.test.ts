@@ -15,6 +15,10 @@ import { resolveHostedSessionOrphanReclamationEligibleAtFromReclamationDeadlineR
 import { createTransportAwareAgentSessionReclamationExecutor } from "../../../src/server/transport-aware-agent-session-reclamation";
 import type { PersistedAgentSessionReclamationDeadlineRecord } from "../../../src/state/agent-session-reclamation-deadline-store";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
+import {
+	isClaudeFrameProofOfEmptyInputBox,
+	type TerminalInputBoxOccupancyTrackerState,
+} from "../../../src/terminal/terminal-input-box-occupancy";
 import type {
 	HostedTerminalPtyProcessSpawnRequest,
 	TerminalPtyProcessHandle,
@@ -881,6 +885,23 @@ describe("人类活动与未发草稿对空闲会话回收的保护", () => {
 			},
 		]);
 		expect(adoptedOutcomes[0]?.adoptionOutcome).toBe("adopted_running_session");
+		// 接管前按过什么键已不可知：只有占位提示能立即证明框空，空白读数仍要等人离开。
+		const adoptedTracker = (
+			newManager as unknown as {
+				entries: Map<string, { active: { inputBoxOccupancyTracker: TerminalInputBoxOccupancyTrackerState } }>;
+			}
+		).entries.get("task-adopted-draft")?.active.inputBoxOccupancyTracker;
+		if (!adoptedTracker) throw new Error("Expected adopted input box occupancy tracker");
+		const provesEmpty = (composer: "empty" | "placeholder", outputChunkArrivalSequenceNumber: number) =>
+			isClaudeFrameProofOfEmptyInputBox({
+				trackerState: adoptedTracker,
+				composer,
+				outputChunkArrivalSequenceNumber,
+				nowEpochMs: (adoptedTracker.lastInputAtEpochMs ?? Number.POSITIVE_INFINITY) + 3_000,
+			});
+		expect(provesEmpty("placeholder", 1)).toBe(true);
+		expect(provesEmpty("placeholder", 0)).toBe(false);
+		expect(provesEmpty("empty", 1)).toBe(false);
 
 		advanceClock(65 * ONE_MINUTE_MS);
 		expect(await newManager.inspectNativeExecutionBeforeReviewSessionReclamation("task-adopted-draft")).toBe(
