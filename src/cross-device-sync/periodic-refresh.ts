@@ -142,7 +142,12 @@ export interface CrossDevicePeriodicRefreshService {
 
 export function createCrossDevicePeriodicRefreshService(deps: {
 	listRepositories: () => Promise<Array<{ workspaceId: string; repoPath: string }>>;
-	checkDependencies?: (repo: string, groupIds: string[]) => Promise<MaintenanceSnapshot | undefined>;
+	checkDependencies?: (
+		repo: string,
+		groupIds: string[],
+		refresh: BaseRefreshResult | null,
+		workspacePaths: ReadonlyMap<string, string>,
+	) => Promise<MaintenanceSnapshot | undefined>;
 	checkConfiguration?: (repo: string, workspaceId: string, groupIds: string[]) => Promise<string | null>;
 	onRecord?: (record: CrossDeviceRefreshRecord) => void;
 	/** 读该项目当前部署的源提交（跟进 deploy-ready 用）；不提供时不评估跟进部署。 */
@@ -224,6 +229,8 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 						.checkDependencies?.(
 							repoPath,
 							group.map((member) => member.workspaceId),
+							record.result,
+							new Map(group.map((member) => [member.workspaceId, member.repoPath])),
 						)
 						.catch(() => {
 							deps.warn(`主仓依赖检查暂不可用 ${workspaceId}`);
