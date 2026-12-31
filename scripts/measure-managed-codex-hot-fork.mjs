@@ -1,6 +1,7 @@
 import { verifyDisconnect } from "./verify-hot-fork-disconnect.mjs";
 // 默认隔离回环。显式 --subscription 使用本机原生 ChatGPT 登录，绝不读取真实会话。
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -37,8 +38,8 @@ import {
 import { assessCalibration } from "../src/hot-fork/cache.ts";
 import { readBoundSource, verifyCompletedTurn } from "../src/hot-fork/task-host.ts";
 import { readNativeToolProfile } from "../src/hot-fork/tool-profile.ts";
-import { captureForMeasurement } from "../src/hot-fork/session.ts";
-import { fixture } from "./hot-fork-loopback.mjs";
+import { captureForMeasurement, capturePairForMeasurement } from "../src/hot-fork/session.ts";
+import { fixture, modelPrefix } from "./hot-fork-loopback.mjs";
 import { createSyntheticForkCacheMeasurementPrompt as synthetic } from "./measure-native-agent-fork-prompt-cache.mjs";
 
 const flags = process.argv.slice(2);
@@ -51,6 +52,10 @@ assert(
 			"--native-tools",
 			"--reuse-baseline",
 			"--disconnect",
+			"--pair",
+			"--upgrade",
+			"--compact-auto",
+			"--compact-manual",
 		].includes(v),
 	),
 );
@@ -61,21 +66,26 @@ const defaults = flags.includes("--native-tools");
 assert(!defaults || task);
 const reuse = flags.includes("--reuse-baseline");
 assert(!reuse || (defaults && live));
-assert(!verified || !live || reuse,"实测调用必须指定同一配置的空历史记录");
+assert(!verified || !live || reuse, "实测调用必须指定同一配置的空历史记录");
 const label = reuse
-		? "native-ready"
-		: defaults
-			? "native-tools"
-			: verified
-				? "verified"
-				: task
-					? "task-profile"
-					: "managed";
+	? "native-ready"
+	: defaults
+		? "native-tools"
+		: verified
+			? "verified"
+			: task
+				? "task-profile"
+				: "managed";
 const disconnect = flags.includes("--disconnect");
+const pairTest = flags.includes("--pair");
+assert(!pairTest || (!live && !disconnect && !verified && !defaults && task));
 assert(!disconnect || !live);
 const scratch = process.env.KANBAN_TASK_SCRATCH_DIR;
 const loginHome = process.env.CODEX_HOME ?? join(homedir(), ".codex");
-const binary = realpathSync(process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim());
+const binary = realpathSync(
+	process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY ||
+		execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim(),
+);
 const version = execFileSync(binary, ["--version"], { encoding: "utf8" }).trim();
 assert.match(version, /^codex-cli \d+\.\d+\.\d+$/);
 
@@ -87,6 +97,16 @@ const log = (record) => {
 };
 const hash = (text) => createHash("sha256").update(text).digest("hex").slice(0, 16);
 const otherBinary = live ? undefined : process.env.KANBAN_HOT_FORK_ALTERNATE_PATH_BINARY;
+const upgrade = flags.includes("--upgrade");
+const automatic = flags.includes("--compact-auto"),
+	manual = flags.includes("--compact-manual");
+const verifyCompaction = automatic || manual;
+assert(
+	!verifyCompaction ||
+		(!live && task && !upgrade && !verified && !disconnect && !defaults && !pairTest && automatic !== manual),
+);
+assert(!upgrade || (!live && otherBinary && task && !verified && !disconnect && !defaults));
+let previousThread;
 const guard = live ? undefined : process.env.HOT_FORK_ISOLATED_TEST_RECORDS;
 const taskId = guard ? "t0001" : "synthetic-hot-parent";
 const workspaceId = guard ? "ws" : "isolated-hot-fork";
@@ -139,6 +159,7 @@ if (guard) {
 	);
 }
 const args = [
+	...(automatic ? ["-c", "model_auto_compact_token_limit=30000"] : []),
 	"--no-alt-screen",
 	"-C",
 	cwd,
@@ -185,8 +206,11 @@ if (task) {
 const originalEntry = process.argv[1],
 	execArgs = process.execArgv;
 try {
-	process.argv[1] = fileURLToPath(new URL("../src/kanban-agent-hook-cli.ts", import.meta.url));
-	process.execArgv = ["--import", createRequire(import.meta.url).resolve("tsx")];
+	const bundle = !live && process.env.KANBAN_HOT_FORK_TEST_HOOK_BUNDLE;
+	process.argv[1] = bundle
+		? realpathSync(bundle)
+		: fileURLToPath(new URL("../src/kanban-agent-hook-cli.ts", import.meta.url));
+	process.execArgv = bundle ? [] : ["--import", createRequire(import.meta.url).resolve("tsx")];
 	configureCodexHooks(args);
 } finally {
 	process.argv[1] = originalEntry;
@@ -196,7 +220,8 @@ try {
 // 接续受管实验时，空历史和上次未完成的种子已消耗两次请求。新一轮最多 17 次。
 const requestLimit = reuse ? (verified ? 7 : 17) : defaults ? 20 : 17;
 let inventory;
-let count = 0, spent = 0;
+let count = 0,
+	spent = 0;
 function reserveRequests(n) {
 	if (!live) return;
 	assert(count + n <= requestLimit && spent + n * 64000 <= requestLimit * 64000, "没有足够的校准预算");
@@ -206,7 +231,8 @@ function record(role, threadId, turnId, requests) {
 		count++;
 		spent += r.inputTokens;
 		assert(
-			count <= requestLimit && (!live || r.outputTokens <= 2000) &&
+			count <= requestLimit &&
+				(!live || r.outputTokens <= 2000) &&
 				r.inputTokens <= 64000 &&
 				spent <= (defaults ? 1280000 : 1088000),
 		);
@@ -215,7 +241,7 @@ function record(role, threadId, turnId, requests) {
 }
 
 async function trial(baseline, index) {
-	const parentTool=defaults && (!reuse || index===1);
+	const parentTool = defaults && (!reuse || index === 1);
 	reserveRequests(!baseline ? 1 : (parentTool ? 6 : 5) + (index === 1 ? 1 : 0));
 	const key = randomUUID(),
 		markerValue = randomUUID(),
@@ -242,9 +268,10 @@ async function trial(baseline, index) {
 	const startedAt = Date.now();
 	events.length = 0;
 	const environment = { ...env, KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID: incarnation };
+	const selected = upgrade && !baseline ? realpathSync(otherBinary) : binary;
 	const launch = await prepare({
-		binary,
-		arguments: [...args, initial],
+		binary: selected,
+		arguments: [...args, ...(upgrade && baseline ? ["resume", previousThread] : []), initial],
 		workingDirectoryPath: cwd,
 		environment,
 		workspaceId,
@@ -252,7 +279,10 @@ async function trial(baseline, index) {
 		runtimeSessionIncarnationId: incarnation,
 	});
 	assert(launch);
-	assert.equal(launch.endpoint.cliVersion, version.split(" ")[1]);
+	assert.equal(
+		launch.endpoint.cliVersion,
+		execFileSync(selected, ["--version"], { encoding: "utf8" }).trim().split(" ")[1],
+	);
 	let term,
 		exit,
 		closed = false,
@@ -284,6 +314,7 @@ async function trial(baseline, index) {
 		const identity = events.find((x) => x.identity)?.identity;
 		assert(identity?.nativeSessionId && identity.transcriptPath);
 		const threadId = identity.nativeSessionId;
+		if (upgrade && baseline) assert.equal(threadId, previousThread);
 		const facets = { liveness: "live", turnOwner: "user", userTurnKind: "review" };
 		const binding = createCodexTaskForkBinding({
 			workspaceId,
@@ -372,7 +403,12 @@ async function trial(baseline, index) {
 			// 校准仅接受一个原生响应的父轮，额外请求一律停测。
 			const usage = records.filter((x) => x.type === "token_usage_record" && x.payload.turn_id === source.turnId);
 			if (defaults) {
-				log({ inventory: source.config.tools, window: source.contextWindow, protocol: source.config.protocol, version:source.config.version });
+				log({
+					inventory: source.config.tools,
+					window: source.contextWindow,
+					protocol: source.config.protocol,
+					version: source.config.version,
+				});
 				assert(source.config.tools.startsWith("builtin+codex_tui+codex_apps/"));
 				if (inventory) assert.equal(source.config.tools, inventory);
 				inventory = source.config.tools;
@@ -383,7 +419,7 @@ async function trial(baseline, index) {
 				}
 				if (parentTool && role === "after") assert.equal(readFileSync(parentEffect, "utf8").trim(), threadId);
 			}
-			assert.equal(usage.length, parentTool && role === "before" ? 2 : 1);
+			assert.equal(usage.length, (automatic || parentTool) && role === "before" ? 2 : 1);
 			record(
 				role,
 				threadId,
@@ -398,10 +434,96 @@ async function trial(baseline, index) {
 		};
 		const seed = await parent(baseline ? "seed" : "empty", 1);
 		if (!baseline) {
+			previousThread = threadId;
 			assert(seed.lastRequest.inputTokens < 35000);
 			return seed.lastRequest;
 		}
-		const before = await parent("before", 2);
+		if (upgrade) {
+			const head = JSON.parse(readFileSync(identity.transcriptPath, "utf8").split("\n", 1)[0]);
+			assert.notEqual(head.payload.cli_version, seed.config.version);
+			log({
+				upgrade: true,
+				creator: head.payload.cli_version,
+				bound: seed.config.version,
+				sameThread: threadId === previousThread,
+				protocol: seed.config.protocol,
+			});
+		}
+		if (manual) {
+			// 仅隔离诊断显式压缩一次，不对正在运行的真实任务发送压缩命令。
+			await connect(
+				async (port) => {
+					await port.request("thread/compact/start", { threadId });
+					const deadline = Date.now() + 20000;
+					while (Date.now() < deadline) {
+						const { thread } = await port.request("thread/read", { threadId, includeTurns: false });
+						if (
+							thread.status.type === "idle" &&
+							readFileSync(identity.transcriptPath, "utf8").includes('"type":"compacted"')
+						)
+							return;
+						await delay(100);
+					}
+					throw Error("压缩没有正常完成");
+				},
+				{ socketPath: launch.endpoint.socketPath, requestTimeoutMs: 10000 },
+			);
+		}
+		const before = await parent("before", events.filter((x) => x.event === "to_review").length + 1);
+		if (verifyCompaction) {
+			const turns = new CodexForkTurns();
+			const eventCount = events.length;
+			assert.equal(before.generation, 1);
+			assert.equal(before.lastTurnRequestCount, manual ? 1 : 2);
+			await connect(
+				async (port) => {
+					const readLimit = async () =>
+						(await port.request("config/read", { cwd })).config.model_auto_compact_token_limit;
+					const originalLimit = await readLimit();
+					const requestCount = loopback.inputs.length;
+					await verifyCompletedTurn(port, before);
+					const host = { ...binding, turns, port, observe: async () => (await readBoundSource(binding)).source };
+					const child = await captureForMeasurement(host, "post", before, baseline.inputTokens);
+					try {
+						assert.equal(loopback.inputs.length, requestCount);
+						const answer = await child.send("first", "OBSERVE_NEW_GENERATION");
+						assert(!answer.compacted && answer.threadId !== threadId && answer.requests.length === 1);
+						assert.equal(events.length, eventCount);
+						assert.equal(await readLimit(), originalLimit);
+						const latest = loopback.inputs.findLast((b) =>
+							JSON.stringify(b.input.at(-1)).includes("OBSERVE_NEW_GENERATION"),
+						);
+						assert(JSON.stringify(latest.input).includes("Reply with OK only."));
+						log({
+							generation: child.snapshot.generation,
+							mode: manual ? "manual" : "auto",
+							version,
+							window: before.contextWindow,
+							input: before.lastRequest.inputTokens,
+							output: before.lastRequest.outputTokens,
+							requests: before.lastTurnRequestCount,
+							originalLimit,
+							override: child.snapshot.childAutoCompactTokenLimit ?? null,
+							compacted: answer.compacted,
+							parentUnchanged: true,
+							retained: true,
+							extraIngests: 0,
+							captureRequests: 0,
+						});
+					} finally {
+						await child.close();
+					}
+				},
+				{
+					socketPath: launch.endpoint.socketPath,
+					onNotification: turns.notify,
+					onConnectionClosed: turns.close,
+					requestTimeoutMs: 15000,
+				},
+			);
+			return;
+		}
+
 		const upper = Math.max(baseline.inputTokens, seed.lastRequest.cachedInputTokens);
 		assert(
 			before.lastRequest.inputTokens > upper &&
@@ -471,7 +593,13 @@ async function trial(baseline, index) {
 				first: first.requests[0],
 				recalled: true,
 			});
-			log({control: result.status, coverage:result.read?.coverage, coldTokens:result.read?.coldTokens, relative:result.relative, upper:result.upper});
+			log({
+				control: result.status,
+				coverage: result.read?.coverage,
+				coldTokens: result.read?.coldTokens,
+				relative: result.relative,
+				upper: result.upper,
+			});
 			assert.equal(result.status, "hit");
 			if (index === 1) {
 				reserveRequests(1);
@@ -501,10 +629,99 @@ async function trial(baseline, index) {
 			if (disconnect)
 				return verifyDisconnect({ endpoint: launch.endpoint, parent: before, observer: port, loopback });
 			const host = { ...binding, turns, port, observe: async () => (await readBoundSource(binding)).source };
+			if (pairTest) {
+				const countBefore = loopback.inputs.length;
+				const parentPrompt = loopback.inputs.findLast(
+					(b) => b.input.at(-1)?.role === "user" && JSON.stringify(b.input.at(-1)).includes("Reply with OK only."),
+				);
+				assert(parentPrompt);
+				const children = await capturePairForMeasurement(host, ["first-branch", "second-branch"], before, upper);
+				try {
+					assert.equal(loopback.inputs.length, countBefore);
+					assert.equal(children[0].snapshot.transcriptDigest, before.transcriptDigest);
+					assert.equal(children[1].snapshot.transcriptDigest, before.transcriptDigest);
+					const replies = await Promise.all(
+						children.map((child, i) => child.send("first", "MANAGED_SHELL_CHECK PAIRED_" + i)),
+					);
+					for (const [i, reply] of replies.entries()) {
+						assert.equal(reply.threadId, children[i].snapshot.childId);
+						assert(reply.text.includes(markerValue) && reply.text.includes(key) && reply.requests.length === 2);
+					}
+					const seen = readFileSync(sideEffect, "utf8").trim().split("\n");
+					assert.deepEqual(seen.sort(), replies.map((x) => x.threadId).sort());
+					const sources = [0, 1].map((i) => {
+						const input = loopback.inputs.filter((body) =>
+							JSON.stringify(body.input.at(-1)).includes("PAIRED_" + i),
+						);
+						assert.equal(input.length, 1);
+						return input[0];
+					});
+					// 比较到父轮末次回答为止。子轮在此之后注入的开发者消息单列，
+					// 工具参数、调用关联 ID 及截止点之前的所有内容必须保留。
+					const normalize = (items) =>
+						items.map((item) => {
+							if (item.type !== "message" && !(item.type === "additional_tools" && item.role === "developer"))
+								return item;
+							const { id, ...rest } = item;
+							return rest;
+						});
+					const prefixes = sources.map((b) => b.input.slice(0, -1));
+					const literal = isDeepStrictEqual(prefixes[0], prefixes[1]);
+					const copied = prefixes.map((items) => {
+						const at = items.findIndex(
+							(item, i) =>
+								i >= parentPrompt.input.length &&
+								item.role === "assistant" &&
+								JSON.stringify(item.content).includes(key),
+						);
+						assert(at >= 0, "未找到父末次回答");
+						return normalize(items.slice(0, at + 1));
+					});
+					const sameParent = copied.every((items) =>
+						isDeepStrictEqual(items.slice(0, parentPrompt.input.length), normalize(parentPrompt.input)),
+					);
+					assert(sameParent, "子分身没有保留父轮的完整输入前缀");
+					assert(isDeepStrictEqual(copied[0], copied[1]), "截止点内的子历史不同");
+					const shapes = sources.map(modelPrefix);
+					const sameTools = shapes.every((shape) =>
+						isDeepStrictEqual(shape.tools, modelPrefix(parentPrompt).tools),
+					);
+					assert(sameTools, "工具目录声明发生变化");
+					const sameInstructions = isDeepStrictEqual(shapes[0].instructions, shapes[1].instructions);
+					const additions = prefixes.map((items, i) => items.length - copied[i].length);
+					if (parentPrompt.instructions != null)
+						assert(sources.every((x) => isDeepStrictEqual(x.instructions, parentPrompt.instructions)));
+					await children[0].close();
+					const more = await children[1].send("more", "Repeat your last reply. No tools.");
+					assert(more.text.includes(markerValue) && more.text.includes(key));
+					assert.equal(events.length, originalCount);
+					log({
+						paired: true,
+						independent: true,
+						equalPrefix: true,
+						literal,
+						sameParent,
+						upgrade,
+						sameTools,
+						sameInstructions,
+						additions,
+						initialRequests: 0,
+						toolCalls: seen.length,
+						siblingContinued: true,
+						extraIngests: 0,
+						version,
+						elapsed: children.map((child) => Math.round(child.snapshot.waitMs)),
+					});
+				} finally {
+					await Promise.all(children.map((child) => child.close()));
+				}
+				return;
+			}
 			const child = await captureForMeasurement(host, "capture-" + index, before, upper);
 			try {
 				if (defaults) {
-					const tools = await readNativeToolProfile(port, child.snapshot.childId, true);
+					const { tools, declaration } = await readNativeToolProfile(port, child.snapshot.childId, true);
+					assert.equal(declaration, before.config.toolDeclaration);
 					assert.equal(tools, before.config.tools);
 					log({ childInventory: tools });
 				}
@@ -543,12 +760,12 @@ try {
 	mkdirSync(cwd);
 	mkdirSync(codexHome);
 	if (otherBinary) {
-		mkdirSync(join(root,"bin"));
-		symlinkSync(realpathSync(otherBinary),join(root,"bin","codex"));
-		env.PATH=join(root,"bin")+":"+env.PATH;
-		const standalone=execFileSync("codex",["--version"],{env,cwd,encoding:"utf8"}).trim();
-		assert.notEqual(standalone,version);
-		log({standalone,bound:version});
+		mkdirSync(join(root, "bin"));
+		symlinkSync(realpathSync(otherBinary), join(root, "bin", "codex"));
+		env.PATH = join(root, "bin") + ":" + env.PATH;
+		const standalone = execFileSync("codex", ["--version"], { env, cwd, encoding: "utf8" }).trim();
+		assert.notEqual(standalone, version);
+		log({ standalone, bound: version });
 	}
 	writeFileSync(
 		join(cwd, "AGENTS.md"),
@@ -582,15 +799,22 @@ try {
 	if (reuse) {
 		const records = readFileSync(join(scratch, "native-tools.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
 		const info = records[0];
-		assert(info.version === version && info.model === model && info.live && info.defaults && info.task && info.policy==="dangerFullAccess/never");
-		assert.equal(records.filter(x=>x.role==="empty").length,1);
-		assert(!records.some(x=>x.role==="first"));
-		[baseline]=records.find(x=>x.role==="empty").requests;
-		inventory=records.find(x=>x.inventory)?.inventory;
-		assert(inventory && baseline.inputTokens>0 && baseline.inputTokens<35000);
-		log({reusedEmpty:baseline,inventory});
-	} else baseline=await trial(null,0);
-	for (let i=1; i<= (live&&!verified?3:1); i++) await trial(baseline,i);
+		assert(
+			info.version === version &&
+				info.model === model &&
+				info.live &&
+				info.defaults &&
+				info.task &&
+				info.policy === "dangerFullAccess/never",
+		);
+		assert.equal(records.filter((x) => x.role === "empty").length, 1);
+		assert(!records.some((x) => x.role === "first"));
+		[baseline] = records.find((x) => x.role === "empty").requests;
+		inventory = records.find((x) => x.inventory)?.inventory;
+		assert(inventory && baseline.inputTokens > 0 && baseline.inputTokens < 35000);
+		log({ reusedEmpty: baseline, inventory });
+	} else baseline = await trial(null, 0);
+	for (let i = 1; i <= (live && !verified ? 3 : 1); i++) await trial(baseline, i);
 	log({ count, spent });
 } finally {
 	loopback?.close();

@@ -14,15 +14,38 @@ import { withRunningCodexAppServerControlSocketConnection as connect } from "../
 import { codexSession, CodexForkTurns } from "../src/hot-fork/codex.ts";
 import { createSyntheticForkCacheMeasurementPrompt as synthetic } from "./measure-native-agent-fork-prompt-cache.mjs";
 import assert from "node:assert/strict";
-import { boundaries } from "./hot-fork-boundaries.mjs";
+import { boundaries, compareLimits } from "./hot-fork-boundaries.mjs";
 const options = process.argv.slice(2);
-assert(options.every((s) => ["--subscription", "--read-only", "--builtin", "--boundaries"].includes(s)));
+const profiles = ["--threshold", "--implicit-window", "--kanban-window"];
+const profile = options.find((x) => profiles.includes(x));
+if (profile) assert(options.length === 1, "窗口探针只能单独运行且只许回环");
+assert(
+	options.every((s) =>
+		[
+			"--subscription",
+			"--read-only",
+			"--builtin",
+			"--boundaries",
+			"--after-post",
+			"--unpinned",
+			...profiles,
+		].includes(s),
+	),
+);
 const live = options.includes("--subscription");
-assert(!options.includes("--boundaries") || options.length === 1);
+const boundaryProbe = options.includes("--boundaries");
+const phase = options.includes("--after-post") ? "after-post" : options.includes("--unpinned") ? "unpinned" : "pinned";
+if (boundaryProbe || phase !== "pinned")
+	assert(
+		options[0] === "--boundaries" && options.length === (phase === "pinned" ? 1 : 2) && !live,
+		"边界探针只使用隔离模型",
+	);
 const readOnly = process.argv.includes("--read-only");
 const builtin = readOnly || options.includes("--builtin");
 const label = readOnly ? "readonly" : builtin ? "builtin" : "subscription";
-const binary = process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim();
+const binary =
+	process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY ||
+	execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim();
 const version = execFileSync(binary, ["--version"], { encoding: "utf8" }).trim();
 assert.match(version, /^codex-cli \d+\.\d+\.\d+$/);
 const scratch = process.env.KANBAN_TASK_SCRATCH_DIR;
@@ -62,6 +85,11 @@ try {
 		binary,
 		[
 			...(mock?.flags ?? []),
+			...(profile === "--threshold"
+				? ["-c", "model_auto_compact_token_limit=12000"]
+				: profile === "--kanban-window"
+					? ["-c", "model_auto_compact_token_limit=600000", "-c", "model_context_window=872000"]
+					: []),
 			"-c",
 			"features.remote_plugin=false",
 			"-c",
@@ -85,9 +113,10 @@ try {
 	await connect(
 		async (port) => {
 			assert.equal(port.serverVersion, version.split(" ")[1]);
-			const start = async () =>
+			const start = async (config) =>
 				codexSession.parse(
 					await port.request("thread/start", {
+						config,
 						cwd,
 						model,
 						sandbox: "workspace-write",
@@ -103,7 +132,15 @@ try {
 								],
 					}),
 				);
-			if (mock && process.argv[2] === "--boundaries") return boundaries({ start, turns, port, mock });
+			if (mock && profile) {
+				const input = Number(
+					process.env.KANBAN_HOT_FORK_SYNTHETIC_INPUT ??
+						(profile === "--threshold" ? 20000 : profile === "--kanban-window" ? 610000 : 250000),
+				);
+				assert(Number.isSafeInteger(input) && input > 0 && input < 1000000);
+				return compareLimits({ start, turns, port, mock, profile, input });
+			}
+			if (mock && boundaryProbe) return boundaries({ start, turns, port, mock, phase });
 			const base = await start();
 			log({
 				version,
@@ -162,7 +199,11 @@ try {
 				const before = await run(parent, "before", "Reply with OK only. Do not use tools. " + randomUUID());
 				const observation = {
 					session: parent,
-					config: { ...measuredCodex, version: port.serverVersion, tools: builtin ? "builtin" : measuredCodex.tools },
+					config: {
+						...measuredCodex,
+						version: port.serverVersion,
+						tools: builtin ? "builtin" : measuredCodex.tools,
+					},
 					generation: 0,
 					turnId: before.turnId,
 					lastRequest: before.requests[0],
@@ -234,6 +275,8 @@ try {
 			socketPath,
 			requestTimeoutMs: 10000,
 			onNotification: (m, p) => {
+				if (mock && profile && m === "thread/tokenUsage/updated" && p.tokenUsage?.modelContextWindow)
+					mock.nativeWindow ??= p.tokenUsage.modelContextWindow;
 				if (
 					builtin &&
 					p.threadId === toolOwner &&

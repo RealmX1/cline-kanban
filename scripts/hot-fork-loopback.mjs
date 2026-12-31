@@ -5,19 +5,29 @@ import { createHash } from "node:crypto";
 
 // 新控制端将工具放在 developer 的 additional_tools 里。消息正文提到名字不等于实际声明。
 export function modelPrefix(body) {
-	const tools = body.tools ?? body.input.filter((x) => x.type === "additional_tools" && x.role === "developer")
-		.flatMap((x) => x.tools);
-	const instructions = body.instructions ?? body.input.filter((x) => x.type === "message" && x.role === "developer")
-		.map((x) => x.content);
+	const tools =
+		body.tools ??
+		body.input.filter((x) => x.type === "additional_tools" && x.role === "developer").flatMap((x) => x.tools);
+	const instructions =
+		body.instructions ??
+		body.input.filter((x) => x.type === "message" && x.role === "developer").map((x) => x.content);
 	if (!tools?.length || !instructions?.length) throw Error("missing tools or instructions");
 	return { tools, instructions };
 }
 export function declaresTool(body, name) {
-	const {tools} = modelPrefix(body);
-	return tools.some((tool) => tool.name === name || (tool.type === "namespace" && tool.name === "functions" &&
-		tool.tools.some((entry) => entry.name === "exec" &&
-			entry.description.includes("### `" + name + "`\n") &&
-			entry.description.includes("declare const tools: { " + name + "("))));
+	const { tools } = modelPrefix(body);
+	return tools.some(
+		(tool) =>
+			tool.name === name ||
+			(tool.type === "namespace" &&
+				tool.name === "functions" &&
+				tool.tools.some(
+					(entry) =>
+						entry.name === "exec" &&
+						entry.description.includes("### `" + name + "`\n") &&
+						entry.description.includes("declare const tools: { " + name + "("),
+				)),
+	);
 }
 
 export async function fixture() {
@@ -69,8 +79,10 @@ export async function fixture() {
 		const startTerminal = hold && JSON.stringify(last).includes("TEST_ISOLATED_CHILD_TERMINAL");
 		const managed = text.includes("MANAGED_SHELL_CHECK");
 		const parentTool = last.role === "user" && JSON.stringify(last).includes("PARENT_SHELL_CHECK");
-		const result =
-			managed && JSON.stringify(last).includes("Repeat your last")
+		const autoSeed = last.role === "user" && JSON.stringify(last).includes("AUTO_COMPACT_BEGIN");
+		const result = autoSeed
+			? "AUTO_OLD_REPLY"
+			: managed && JSON.stringify(last).includes("Repeat your last")
 				? [key, body.input.findLast((x) => x.type === "function_call_output")?.output].join(" ")
 				: managed && last.type === "function_call_output"
 					? [key, last.output].join(" ")
@@ -93,8 +105,8 @@ export async function fixture() {
 								: JSON.stringify(last).includes("ATTEMPT_WRITE")
 									? "echo bad > should-not-exist"
 									: null;
-		if (cmd && !declaresTool(body,"exec_command")) throw Error("missing exec_command");
-		if (!cmd && call && !declaresTool(body,"fixture_read")) throw Error("missing fixture_read");
+		if (cmd && !declaresTool(body, "exec_command")) throw Error("missing exec_command");
+		if (!cmd && call && !declaresTool(body, "fixture_read")) throw Error("missing fixture_read");
 		const item = cmd
 			? {
 					id: "fc_" + n,
@@ -120,6 +132,7 @@ export async function fixture() {
 						status: "completed",
 						content: [{ type: "output_text", text: JSON.stringify(result), annotations: [] }],
 					};
+		const seedInput = control.reportedSeedTokens ?? 20000;
 		const response = {
 			id: "resp_" + n,
 			object: "response",
@@ -128,12 +141,18 @@ export async function fixture() {
 			model: body.model,
 			output: [item],
 			usage: {
-				input_tokens: key ? 42000 + n : 10000,
+				input_tokens: autoSeed ? seedInput : key ? 42000 + n : 10000,
 				input_tokens_details: {
-					cached_tokens: key && body.input.some((item) => item.role === "assistant") ? 41950 : 0,
+					cached_tokens:
+						key &&
+						body.input
+							.slice(body.input.findIndex((x) => JSON.stringify(x).includes("RECALL_KEY=")))
+							.some((item) => item.role === "assistant")
+							? 41950
+							: 0,
 				},
 				output_tokens: 5,
-				total_tokens: key ? 42005 + n : 10005,
+				total_tokens: autoSeed ? seedInput + 5 : key ? 42005 + n : 10005,
 			},
 		};
 		res.writeHead(200, { "content-type": "text/event-stream" });

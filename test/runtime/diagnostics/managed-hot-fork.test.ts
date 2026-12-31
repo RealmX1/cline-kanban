@@ -1,25 +1,20 @@
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import * as launch from "../../../src/codex-native-session-control-host/prepare-codex-native-session-control-host-launch";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { projectLegacyState } from "../../../src/core/session-activity";
-import { assessCalibration, type RequestUsage } from "../../../src/hot-fork/cache";
-import {
-	managedApplications,
-	nativeTaskCodex,
-	queryHotFork,
-	requireMeasuredParent,
-} from "../../../src/hot-fork/capability";
+import { assessCalibration, measureFirstRead, type RequestUsage } from "../../../src/hot-fork/cache";
+import { managedApplications, nativeTaskCodex, queryHotFork } from "../../../src/hot-fork/capability";
 import { childShellExclusions } from "../../../src/hot-fork/codex";
 import {
 	completedParentRequest,
 	createCodexTaskForkBinding,
 	verifyControlVersion,
 } from "../../../src/hot-fork/parent-observation";
-import { readNativeToolProfile } from "../../../src/hot-fork/tool-profile";
+import { observedCatalogUpper, readNativeToolProfile } from "../../../src/hot-fork/tool-profile";
 
 const source = {
 	threadId: "test-parent",
@@ -89,6 +84,71 @@ function transcript() {
 	];
 }
 describe("受管 Codex 自然计量", () => {
+	it("自动压缩计量早于回合上下文时只保留之后的请求", () => {
+		const lines = transcript();
+		const pre = {
+			...meter,
+			response_id: "compact-request",
+			usage: { ...usage, input_tokens: 41040, cached_input_tokens: 0 },
+		};
+		const early = [
+			row("token_usage_record", pre),
+			event("token_count", { info: { model_context_window: 48000, last_token_usage: pre.usage } }),
+		];
+		lines.splice(3, 0, ...early, row("compacted", { replacement_history: [] }));
+		expect(completedParentRequest(lines, source)).toMatchObject({
+			generation: 1,
+			lastTurnRequestCount: 2,
+			contextWindow: 258400,
+			responseId: "resp-A",
+			lastRequest: { inputTokens: usage.input_tokens },
+		});
+		const noMarker = transcript();
+		noMarker.splice(3, 0, ...early);
+		expect(() => completedParentRequest(noMarker, source)).toThrow();
+		const stale = [
+			...transcript().slice(0, 3),
+			...early,
+			event("context_compacted"),
+			row("turn_context", context),
+			event("task_complete", { turn_id: "completed" }),
+		];
+		expect(() => completedParentRequest(stale, source)).toThrow();
+	});
+	it("同一轮中间切换协作模式，恢复配置也不能沿用计量", () => {
+		const lines = transcript();
+		const { collaboration_mode: _mode, ...partial } = context;
+		lines[3] = row("turn_context", partial);
+		lines.splice(
+			5,
+			0,
+			event("thread_settings_applied", {
+				thread_id: source.threadId,
+				thread_settings: { ...settings, collaboration_mode: { mode: "plan" } },
+			}),
+			lines[1],
+		);
+		expect(() => completedParentRequest(lines, source)).toThrow(
+			expect.objectContaining({ code: "parent_usage_unavailable", detail: expect.stringContaining("协作模式") }),
+		);
+	});
+	it("只把相邻的压缩事件和记录合并为一代", () => {
+		const lines = transcript();
+		lines.splice(
+			1,
+			0,
+			row("compacted", {}),
+			event("task_complete", { turn_id: "not-current" }),
+			event("context_compacted"),
+		);
+		expect(completedParentRequest(lines, source).generation).toBe(2);
+	});
+	it("绑定的启动版本探测缺失时仍核验原生握手，空字符串与冲突不能放行", () => {
+		expect(verifyControlVersion({ serverVersion: "0.180.0" })).toBe("0.180.0");
+		expect(() => verifyControlVersion({ serverVersion: "0.180.0" }, "")).toThrow("版本");
+		expect(() => verifyControlVersion({})).toThrow("版本");
+	});
+
 	it("只认实际启动版本与当前连接，历史创建者可早于升级，PATH 与版本名单不参与", () => {
 		expect(verifyControlVersion({ serverVersion: "0.180.0" }, "0.180.0")).toBe("0.180.0");
 		expect(verifyControlVersion({ serverVersion: "0.199.1" }, "0.199.1")).toBe("0.199.1");
@@ -228,6 +288,78 @@ describe("受管 Codex 自然计量", () => {
 		expect(() => completedParentRequest(lines, source)).toThrow();
 	});
 });
+it("核对两版非阻塞捕获原件，保留未锚定的反例，不把回环用量记为订阅热读", () => {
+	const records = readFileSync("docs/measurement-evidence/hot-fork-codex-boundaries-compat.jsonl", "utf8")
+		.trim()
+		.split("\n")
+		.map(
+			(line) =>
+				JSON.parse(line) as {
+					kind: string;
+					version: string;
+					upgrade?: boolean;
+					sameThread?: boolean;
+					creator?: string;
+					bound?: string;
+					compact: {
+						trigger: string;
+						pinned?: boolean;
+						retained: boolean;
+						identityIsolated: boolean;
+						childCompacted: boolean;
+						hookCalls: number;
+						handlerMs: number;
+						forkMs: number;
+						postMs: number;
+					}[];
+					branches: { calls: number; continued: boolean }[];
+					cutoffs: { first: boolean; second: boolean; aborted: boolean }[];
+				},
+		);
+	expect(records.some((x) => x.kind === "unpinned" && x.compact.some((c) => !c.retained))).toBe(true);
+	for (const version of ["0.172.0", "0.180.0"]) {
+		const samples = records.filter((x) => x.kind === "loopback" && x.version === version);
+		expect(samples).toHaveLength(3);
+		for (const sample of samples) {
+			expect(sample.branches).toHaveLength(4);
+			expect(sample.branches.every((b) => b.calls === 1 && b.continued)).toBe(true);
+			expect(sample.cutoffs).toMatchObject([
+				{ first: false, second: false, aborted: true },
+				{ first: true, second: false, aborted: true },
+			]);
+			expect(sample.compact.map((c) => c.trigger)).toEqual(["manual", "auto"]);
+			expect(
+				sample.compact.every(
+					(c) =>
+						c.pinned &&
+						c.hookCalls === 1 &&
+						c.handlerMs < c.forkMs &&
+						c.retained &&
+						c.identityIsolated &&
+						!c.childCompacted,
+				),
+			).toBe(true);
+		}
+		const late = records.find((x) => x.kind === "delayed-until-post" && x.version === version);
+		expect(late?.compact.every((c) => c.forkMs >= c.postMs && c.retained)).toBe(true);
+	}
+	expect(records.find((x) => x.kind === "resume-upgrade")).toMatchObject({
+		sameThread: true,
+		creator: "0.172.0",
+		bound: "0.180.0",
+	});
+	expect(records.filter((x) => x.kind === "managed-pair")).toHaveLength(3);
+	for (const p of records.filter((x) => x.kind === "managed-pair"))
+		expect(p).toMatchObject({
+			sameParent: true,
+			sameTools: true,
+			independent: true,
+			initialRequests: 0,
+			toolCalls: 2,
+			siblingContinued: true,
+			extraIngests: 0,
+		});
+});
 describe("工具隔离", () => {
 	const config = (settings: object) => ({ config: { shell_environment_policy: settings } });
 	it("保留已有排除项并屏蔽父任务身份", () => {
@@ -303,36 +435,10 @@ it("默认工具目录四个首请求逐个核验，父热读不足者先拒绝"
 			recalled: proof.recalled === true,
 		});
 		outcomes.push(measured.status);
-		const requireObserved = () =>
-			requireMeasuredParent(
-				{
-					config: nativeTaskCodex,
-					generation: 0,
-					hostInstance: "instance",
-					cacheExpiresAt: Date.now() + 60000,
-					lastTurnRequestCount: 2,
-					contextWindow: 258400,
-					lastRequest: before,
-					turnId: "completed",
-					session: {
-						thread: { id: "source" },
-						model: nativeTaskCodex.model,
-						modelProvider: "openai",
-						approvalPolicy: "never",
-						serviceTier: "default",
-						runtimeWorkspaceRoots: ["/work"],
-						sandbox: { type: "dangerFullAccess" },
-						cwd: "/work",
-						disabledPluginIds: [],
-						reasoningEffort: "xhigh",
-						approvalsReviewer: "user",
-						activePermissionProfile: null,
-					},
-				},
-				["tools", "continue"],
-			);
-		if (measured.status === "hit") expect(requireObserved().findings.cache).toBe("verified");
-		else expect(requireObserved).toThrow("自然热读");
+		// 旧证据只有名字摘要，单独重算热度；不能用它替代当前的完整声明。
+		const coverage = measureFirstRead(before, empty.inputTokens, before.inputTokens).coverage;
+		expect(coverage >= 0.9).toBe(measured.status === "hit");
+		expect(queryHotFork(nativeTaskCodex).findings.cache).toBe("unknown");
 	}
 	expect(outcomes).toEqual(["hit", "unknown", "hit", "hit"]);
 });
@@ -398,16 +504,101 @@ it("重算受管订阅三组证据，仅依据实际协议、工具和生效配�
 	// 模拟将来版本仍满足相同的连接、工具和计量协议；仅报版本号不签发资格。
 	const upgrade = { ...managedApplications, version: "0.199.0" };
 	expect(queryHotFork(upgrade).calibration?.measuredVersion).toBe("0.180.0");
+	expect(queryHotFork({ ...upgrade, protocol: "turn_context.model" }).findings.cache).toBe("verified");
+	expect(queryHotFork({ ...upgrade, tools: nativeTaskCodex.tools }).findings.cache).toBe("verified");
+	expect(capability.findings.pair).toBe("unknown");
 	for (const config of [
 		{ ...upgrade, protocol: undefined },
-		{ ...upgrade, tools: nativeTaskCodex.tools },
+		{ ...upgrade, tools: "custom" },
 		{ ...upgrade, model: "other" },
 		{ ...upgrade, route: "loopback" },
 		{ ...upgrade, system: "custom" },
 		{ ...upgrade, policy: "never" },
-		{ ...upgrade, protocol: "turn_context.model" as const },
+		{ ...upgrade, toolDeclaration: undefined },
 	])
 		expect(queryHotFork(config).findings.cache).toBe("unknown");
+});
+
+it("两个版本的官方应用目录、压缩对照与复用原件可以复算", () => {
+	const catalog = readFileSync("docs/measurement-evidence/hot-fork-codex-apps-catalog.jsonl", "utf8")
+		.trim()
+		.split("\n")
+		.map(
+			(x) =>
+				JSON.parse(x) as {
+					version: string;
+					inventory: string;
+					declaration: string;
+					secondDeclaration: string;
+					modelRequests: number;
+				},
+		);
+	expect(catalog.map((x) => x.version).sort()).toEqual(["0.172.0", "0.180.0"]);
+	for (const row of catalog) {
+		expect(row).toMatchObject({
+			modelRequests: 0,
+			inventory: managedApplications.tools,
+			declaration: managedApplications.toolDeclaration,
+			secondDeclaration: managedApplications.toolDeclaration,
+		});
+	}
+	const records = readFileSync("docs/measurement-evidence/hot-fork-codex-recovery.jsonl", "utf8")
+		.trim()
+		.split("\n")
+		.map(
+			(x) =>
+				JSON.parse(x) as {
+					kind: string;
+					bytes: number;
+					firstMs: number;
+					unchangedMs: number;
+					version: string;
+					mode: string;
+					input: number;
+					output: number;
+					override: number | null;
+					window: number;
+					profile: string;
+				},
+		);
+	const times = records.filter((x) => x.kind === "synthetic-reuse");
+	expect(times).toHaveLength(3);
+	for (const row of times) {
+		expect(row.bytes).toBeGreaterThan(32 * 1024 * 1024);
+		expect(row.firstMs).toBeGreaterThan(0);
+		expect(row.unchangedMs).toBeGreaterThanOrEqual(0);
+		expect(row).toMatchObject({ sameDigest: true });
+	}
+	for (const version of ["0.172.0", "0.180.0"]) {
+		const managed = records.filter((row) => row.kind === "managed" && row.version === `codex-cli ${version}`);
+		expect(managed).toHaveLength(2);
+		for (const row of managed) {
+			expect(row).toMatchObject({
+				generation: 1,
+				compacted: false,
+				parentUnchanged: true,
+				retained: true,
+				extraIngests: 0,
+				captureRequests: 0,
+			});
+			if (row.mode === "auto") {
+				expect(row.override).toBe(row.input + row.output + 8192);
+				expect(row.override).toBeLessThanOrEqual(row.window);
+			} else expect(row.override).toBeNull();
+		}
+		const controls = records.filter((row) => row.kind === "control" && row.version === version);
+		expect(controls).toMatchObject([
+			{ adjust: false, compacted: true, retained: false, hooks: 1 },
+			{ adjust: true, compacted: false, retained: true, hooks: 0 },
+		]);
+		const edges = records.filter(
+			(row) => row.kind === "window" && row.profile === "--implicit-window" && row.version === version,
+		);
+		expect(edges).toMatchObject([
+			{ adjust: false, compacted: true, retained: false },
+			{ adjust: true, compacted: true, retained: false },
+		]);
+	}
 });
 
 it("真实摘要适配使用同代 socket、原生单次记录与生效配置，不恢复父线程", async () => {
@@ -498,15 +689,37 @@ it("真实摘要适配使用同代 socket、原生单次记录与生效配置，
 	const guard = vi
 		.spyOn(launch, "readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification")
 		.mockResolvedValue(endpoint);
-	const binding = createCodexTaskForkBinding({
-		workspaceId: "workspace",
-		conversationSessionId: "task",
-		directory: dir,
-		signal: AbortSignal.timeout(30000),
-		readSummary: async () => summary,
-		handleChildRequest: vi.fn(),
-	});
+	const makeBinding = () =>
+		createCodexTaskForkBinding({
+			workspaceId: "workspace",
+			conversationSessionId: "task",
+			directory: dir,
+			signal: AbortSignal.timeout(30000),
+			readSummary: async () => summary,
+			handleChildRequest: vi.fn(),
+		});
+	const binding = makeBinding();
 	try {
+		if (process.env.KANBAN_HOT_FORK_READ_BENCHMARK === "1") {
+			const data = transcript();
+			const record = row("response_item", { type: "message", role: "assistant", text: "中".repeat(32768) });
+			data.splice(4, 0, ...Array.from({ length: 343 }, () => record));
+			const file = `${data.join("\n")}\n`;
+			await writeFile(path, file);
+			for (let i = 0; i < 3; i++) {
+				const sample = makeBinding();
+				const start = performance.now(),
+					first = await sample.read(port),
+					middle = performance.now(),
+					again = await sample.read(port);
+				const end = performance.now();
+				expect(again?.observation.transcriptDigest).toEqual(first?.observation.transcriptDigest);
+				expect(first?.observation.responseId).toBe("resp-A");
+				process.stdout.write(
+					`${JSON.stringify({ kind: "synthetic-reuse", bytes: Buffer.byteLength(file), firstMs: Math.round(middle - start), unchangedMs: Math.round(end - middle), sameDigest: true })}\n`,
+				);
+			}
+		}
 		await writeFile(path, `${transcript().join("\n")}\n`);
 		const current = await binding.read(port);
 		expect(current?.observation).toMatchObject({
@@ -531,6 +744,57 @@ it("真实摘要适配使用同代 socket、原生单次记录与生效配置，
 		thread.status.type = "idle";
 		await writeFile(path, transcript().join("\n"));
 		await expect(binding.read(port)).rejects.toThrow();
+		// 同一会话的 paginated 祖先可跨越一个进行中回合，父段的截止点之后不属于当前历史。
+		const nativeId = "01a10000-0000-7000-8000-000000000000";
+		const pageId = "01a10001-0000-7000-8000-000000000000";
+		const pages = join(dir, "sessions", "2026", "12", "31");
+		await mkdir(pages, { recursive: true });
+		const parentPath = join(pages, `rollout-parent-${nativeId}.jsonl`);
+		const currentPath = join(pages, `rollout-current-${nativeId}_${pageId}.jsonl`);
+		const header = { ...meta, id: nativeId, history_mode: "paginated" };
+		const records = transcript().map((s) => s.replaceAll(source.threadId, nativeId));
+		const ancestor = [row("session_meta", header), row("compacted", {}), ...records.slice(1, 4)];
+		const bytes = `${ancestor.join("\n")}\n`;
+		const base = {
+			thread_id: nativeId,
+			end_byte_offset: Buffer.byteLength(bytes),
+			end_ordinal_exclusive: ancestor.length,
+		};
+		const currentSegment = (history_base: object) =>
+			[row("session_meta", { ...header, history_base }), ...records.slice(4), ""].join("\n");
+		await writeFile(parentPath, `${bytes + row("compacted", {})}\n`);
+		await writeFile(currentPath, currentSegment(base));
+		const original = summary.agentNativeConversationSessionIdentity;
+		if (!original) throw Error("identity");
+		summary.agentNativeConversationSessionIdentity = {
+			...original,
+			nativeSessionId: nativeId,
+			transcriptPath: currentPath,
+		};
+		const paginated = {
+			...port,
+			request: async (method: string) => {
+				if (method === "thread/loaded/list") return { data: [nativeId], nextCursor: null };
+				if (method === "thread/read") return { thread: { ...thread, id: nativeId, path: currentPath } };
+				return request(method);
+			},
+		};
+		const split = await binding.read(paginated);
+		expect(split?.observation).toMatchObject({ generation: 1, turnId: "completed", responseId: "resp-A" });
+		const digest = split?.observation.transcriptDigest;
+		expect(digest).toMatch(/^[0-9a-f]{64}$/);
+		if (split) split.observation.lastRequest.inputTokens = 1;
+		expect((await binding.read(paginated))?.observation.lastRequest.inputTokens).toBe(usage.input_tokens);
+		await writeFile(parentPath, `${bytes.replace('"disabled"', '"forbidXX"') + row("compacted", {})}\n`);
+		await expect(binding.read(paginated)).rejects.toThrow();
+		await writeFile(parentPath, `${bytes}\n`);
+		await writeFile(currentPath, currentSegment({ ...base, end_ordinal_exclusive: base.end_ordinal_exclusive - 1 }));
+		await expect(binding.read(paginated)).rejects.toThrow("分片");
+		await writeFile(
+			currentPath,
+			`${currentSegment(base) + row("session_meta", { ...header, history_base: base })}\n`,
+		);
+		await expect(binding.read(paginated)).rejects.toThrow();
 		guard.mockResolvedValue(null);
 		expect(await binding.read(port)).toBeNull();
 		expect(request.mock.calls.some(([m]) => m === "thread/resume" || m === "turn/start")).toBe(false);
@@ -540,7 +804,31 @@ it("真实摘要适配使用同代 socket、原生单次记录与生效配置，
 	}
 });
 
-it("应用目录只验证官方服务及工具名，不接受额外 MCP 或未知页", async () => {
+it("自然上界仅接受声明就绪之后、再次观测之前的独立父请求，不共用旧代最小值", () => {
+	const owner = "suite-owner";
+	const record = { input: 27000, at: 100 };
+	expect(observedCatalogUpper(owner, "app", record, 101)).toBeUndefined();
+	expect(observedCatalogUpper(owner, "app", record, 150)).toBeUndefined();
+	expect(observedCatalogUpper(owner, "app", { ...record, at: 125 }, 201)).toBe(27000);
+	expect(observedCatalogUpper(owner, "different-schema", { ...record, at: 160 }, 220)).toBeUndefined();
+	expect(observedCatalogUpper("another", "different-schema", { ...record, at: 218 }, 240)).toBeUndefined();
+});
+it("热窗过期可以读取已就绪的应用目录，不为尚在启动的目录延长资格", async () => {
+	const app = {
+		name: "codex_apps",
+		httpOrigin: "https://chatgpt.com",
+		runtimeStatus: "connected",
+		tools: { example: {} },
+	};
+	const request = vi.fn().mockResolvedValue({ data: [app] });
+	expect((await readNativeToolProfile({ request }, "child", true, undefined, 10)).declaration).toBeTruthy();
+	request.mockResolvedValue({ data: [{ ...app, runtimeStatus: "starting" }] });
+	await expect(readNativeToolProfile({ request }, "child", true, undefined, 10)).rejects.toMatchObject({
+		code: "cache_expired",
+	});
+	expect(request).toHaveBeenCalledTimes(2);
+});
+it("应用目录仅接受官方服务并核验声明，不接受额外 MCP 或未知页", async () => {
 	const app = {
 		name: "codex_apps",
 		httpOrigin: "https://chatgpt.com",
@@ -549,12 +837,22 @@ it("应用目录只验证官方服务及工具名，不接受额外 MCP 或未�
 	};
 	const request = vi.fn().mockResolvedValue({ data: [app], nextCursor: null });
 	const profile = await readNativeToolProfile({ request }, "child", true);
-	expect(profile).not.toBe(nativeTaskCodex.tools);
+	expect(profile.tools).not.toBe(nativeTaskCodex.tools);
+	expect(profile.declaration).toMatch(/^[a-f0-9]{64}$/);
 	expect(request).toHaveBeenCalledWith("mcpServerStatus/list", {
 		threadId: "child",
 		limit: 2,
 		detail: "toolsAndAuthOnly",
 	});
+	request.mockResolvedValue({ data: [{ ...app, tools: { synthetic: { description: "different" } } }] });
+	const drift = await readNativeToolProfile({ request }, "child", true);
+	expect(drift.tools).toBe(profile.tools);
+	expect(drift.declaration).not.toBe(profile.declaration);
+	for (const data of [[], [{ ...app, runtimeStatus: "notStarted" }]]) {
+		request.mockClear().mockResolvedValue({ data });
+		await expect(readNativeToolProfile({ request }, "child", true)).rejects.toThrow("实际应用注册");
+		expect(request).toHaveBeenCalledTimes(1);
+	}
 	request.mockResolvedValue({ data: [app], nextCursor: "next" });
 	await expect(readNativeToolProfile({ request }, "child", true)).rejects.toThrow("MCP");
 	request.mockResolvedValue({ data: [{ ...app, name: "separate" }] });

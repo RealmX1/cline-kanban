@@ -2,16 +2,19 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { CodexAppServerRequestPort } from "../codex-native-session-protocol/codex-native-conversation-history";
+import { HotForkRejection } from "./rejection";
 // 原生应用注册表只用于核对工具声明。不调用工具，不读取资源，也不保存名字或账号信息。
 export async function readNativeToolProfile(
 	port: CodexAppServerRequestPort,
 	threadId: string,
 	useDefaults: boolean,
 	signal?: AbortSignal,
+	cacheExpiresAt?: number,
 ) {
-	// 只在独立的分身连接上等待工具注册，受上层时限与 Stop 共同约束，不延长父热窗。
+	// 只等待原生端明确报告正在注册的工具，缺少服务时不空转。
 	const deadline = AbortSignal.timeout(30000);
 	const cancellation = signal ? AbortSignal.any([deadline, signal]) : deadline;
+	let waitMs = 250;
 	for (;;) {
 		cancellation.throwIfAborted();
 		const response = await new Promise<unknown>((resolve, reject) => {
@@ -38,15 +41,50 @@ export async function readNativeToolProfile(
 			})
 			.safeParse(response);
 		if (!servers.success) throw new Error("当前宿主存在未校准的 MCP 工具");
-		if (!useDefaults && servers.data.data.length === 0) return "builtin+codex_tui";
+		if (!useDefaults && servers.data.data.length === 0) return { tools: "builtin+codex_tui", declaration: undefined };
 		if (!useDefaults) throw new Error("实际应用注册与宿主配置不一致");
 		const server = servers.data.data[0];
-		if (!server || server.runtimeStatus !== "connected") {
-			await delay(500, undefined, { signal: cancellation });
+		if (!server || server.runtimeStatus === "notStarted") throw new Error("实际应用注册与宿主配置不一致");
+		if (server.runtimeStatus === "starting") {
+			const remaining = cacheExpiresAt === undefined ? Infinity : cacheExpiresAt - Date.now();
+			if (remaining <= 0) throw new HotForkRejection("cache_expired");
+			await delay(Math.min(waitMs, remaining), undefined, { signal: cancellation });
+			if (cacheExpiresAt !== undefined && cacheExpiresAt <= Date.now()) throw new HotForkRejection("cache_expired");
+			waitMs = Math.min(2000, waitMs * 2);
 			continue;
 		}
 		const names = Object.keys(server.tools).sort();
 		if (!names.length) throw new Error("当前宿主存在未校准的 MCP 工具");
-		return `builtin+codex_tui+codex_apps/${createHash("sha256").update(JSON.stringify(names)).digest("hex")}`;
+		// 传输顺序不参与相等比较。声明包含说明、参数和约束，仅用摘要做父子比对。
+		const encoded = JSON.stringify(server.tools, (_key, item: unknown) =>
+			item && typeof item === "object" && !Array.isArray(item)
+				? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+				: item,
+		);
+		return {
+			tools: `builtin+codex_tui+codex_apps/${createHash("sha256").update(JSON.stringify(names)).digest("hex")}`,
+			declaration: createHash("sha256").update(encoded).digest("hex"),
+		};
 	}
+}
+
+// 仅保留近期宿主的声明摘要与首次看见该声明的时间。不能用目录就绪前的历史小请求估算新目录。
+const catalogs = new Map<string, { fingerprint: string; since: number }>();
+export function observedCatalogUpper(
+	owner: string,
+	fingerprint: string,
+	previous: { at: number; input: number } | undefined,
+	observedAt: number,
+) {
+	const seen = catalogs.get(owner);
+	const current =
+		seen?.fingerprint === fingerprint && seen.since <= observedAt ? seen : { fingerprint, since: observedAt };
+	catalogs.delete(owner);
+	catalogs.set(owner, current);
+	if (catalogs.size > 128) {
+		const oldest = catalogs.keys().next().value;
+		if (oldest !== undefined) catalogs.delete(oldest);
+	}
+	if (previous && previous.at > current.since && previous.at <= observedAt) return previous.input;
+	return undefined;
 }

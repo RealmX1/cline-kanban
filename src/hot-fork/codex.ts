@@ -4,6 +4,7 @@ import type { CodexAppServerRequestPort } from "../codex-native-session-protocol
 import { KANBAN_RUNTIME_INHERITED_WORK_UNIT_IDENTITY_ENVIRONMENT_VARIABLE_NAMES_TO_SCRUB_AT_START as inheritedIdentity } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
 
 import { requestUsage as usage } from "./cache";
+import { HotForkRejection } from "./rejection";
 
 const id = z.string().min(1);
 const profile = z.object({
@@ -66,6 +67,7 @@ export async function captureCodexFork(
 	lastTurnId?: string,
 	readOnly = false,
 	beforeFork?: () => Promise<void>,
+	limits?: { parent: number | null; child?: number },
 ) {
 	const source = codexSession.parse(parent);
 	const threadId = source.thread.id;
@@ -73,42 +75,56 @@ export async function captureCodexFork(
 	const goal = z.object({ goal: z.object({ status: z.literal("complete") }).nullable() });
 	if (!goal.safeParse(await port.request("thread/goal/get", { threadId })).success)
 		throw new Error("父目标未结束，无法保证分身不自动续做");
-	const exclude = childShellExclusions(await port.request("config/read", { cwd: source.cwd }));
+	const current = await port.request("config/read", { cwd: source.cwd });
+	const exclude = childShellExclusions(current);
+	if (limits) {
+		const checked = z
+			.object({ config: z.object({ model_auto_compact_token_limit: z.int().positive().nullish() }) })
+			.safeParse(current);
+		if (!checked.success || (checked.data.config.model_auto_compact_token_limit ?? null) !== limits.parent)
+			throw new HotForkRejection("source_changed", "父自动压缩阈值已变化");
+	}
 	await beforeFork?.();
-	const child = codexSession.parse(
-		await port.request("thread/fork", {
-			threadId,
-			ephemeral: true,
-			excludeTurns: true,
-			lastTurnId,
-			cwd: source.cwd,
-			model: source.model,
-			modelProvider: source.modelProvider,
-			serviceTier: source.serviceTier ?? undefined,
-			approvalPolicy: readOnly ? "never" : source.approvalPolicy,
-			approvalsReviewer: source.approvalsReviewer,
-			sandbox: readOnly ? "read-only" : sandboxMode[source.sandbox.type],
-			config: {
-				...(source.reasoningEffort ? { model_reasoning_effort: source.reasoningEffort } : {}),
-				"shell_environment_policy.exclude": exclude,
-				"shell_environment_policy.set.KANBAN_HOT_FORK_SESSION": "1",
-			},
-		}),
-	);
-	if (child.thread.id === threadId || child.thread.forkedFromId !== threadId) throw new Error("原生分身身份不匹配");
-	const expected = profile.parse(source),
-		actual = profile.parse(child);
-	if (readOnly) {
-		expected.sandbox = { type: "readOnly", networkAccess: false };
-		expected.approvalPolicy = "never";
-	}
-	for (const k of Object.keys(expected) as (keyof typeof expected)[]) {
-		if (!isDeepStrictEqual(expected[k], actual[k])) {
-			await port.request("thread/unsubscribe", { threadId: child.thread.id }).catch(() => undefined);
-			throw new Error(`原生分身配置漂移 ${k}`);
+	const response = await port.request("thread/fork", {
+		threadId,
+		ephemeral: true,
+		excludeTurns: true,
+		lastTurnId,
+		cwd: source.cwd,
+		model: source.model,
+		modelProvider: source.modelProvider,
+		serviceTier: source.serviceTier ?? undefined,
+		approvalPolicy: readOnly ? "never" : source.approvalPolicy,
+		approvalsReviewer: source.approvalsReviewer,
+		sandbox: readOnly ? "read-only" : sandboxMode[source.sandbox.type],
+		config: {
+			...(source.reasoningEffort ? { model_reasoning_effort: source.reasoningEffort } : {}),
+			...(limits?.child !== undefined ? { model_auto_compact_token_limit: limits.child } : {}),
+			"shell_environment_policy.exclude": exclude,
+			"shell_environment_policy.set.KANBAN_HOT_FORK_SESSION": "1",
+		},
+	});
+	// 若返回持久线程、未知归属或父 ID，绝不能对该线程执行清理。
+	const ownership = z
+		.object({ thread: z.object({ id, ephemeral: z.literal(true), forkedFromId: z.literal(threadId) }) })
+		.safeParse(response);
+	if (!ownership.success || ownership.data.thread.id === threadId) throw new Error("原生分身身份不匹配");
+	try {
+		const child = codexSession.parse(response);
+		const expected = profile.parse(source),
+			actual = profile.parse(child);
+		if (readOnly) {
+			expected.sandbox = { type: "readOnly", networkAccess: false };
+			expected.approvalPolicy = "never";
 		}
+		for (const k of Object.keys(expected) as (keyof typeof expected)[]) {
+			if (!isDeepStrictEqual(expected[k], actual[k])) throw new Error(`原生分身配置漂移 ${k}`);
+		}
+		return child;
+	} catch (error) {
+		await port.request("thread/unsubscribe", { threadId: ownership.data.thread.id }).catch(() => undefined);
+		throw error;
 	}
-	return child;
 }
 
 const eventSchema = z.object({
