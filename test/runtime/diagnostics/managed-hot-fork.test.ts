@@ -213,6 +213,22 @@ describe("受管 Codex 自然计量", () => {
 		])
 			expect(() => completedParentRequest([...lines, event(k)], source)).toThrow();
 	});
+	it("未闭合的末轮可稍后重读，重叠开始的历史不能当成单纯落盘等待", () => {
+		const pending = transcript().slice(0, -1);
+		expect(() => completedParentRequest(pending, source)).toThrow(ParentNotReadyError);
+		expect(() => completedParentRequest([...pending, event("task_started", { turn_id: "next" })], source)).toThrow(
+			expect.objectContaining({ code: "parent_usage_unavailable" }),
+		);
+		for (const [header, code] of [
+			[{ ...meta, cwd: "/other" }, "source_changed"],
+			[{ ...meta, model_provider: "other" }, "route_not_measured"],
+			[{ ...meta, dynamic_tools: [] }, "tools_not_measured"],
+		] as const) {
+			expect(() => completedParentRequest([row("session_meta", header), ...transcript().slice(1)], source)).toThrow(
+				expect.objectContaining({ code }),
+			);
+		}
+	});
 	it("手动压缩本身没有父热读，下一正常轮重新核验配置与计量", () => {
 		const lines = [
 			...transcript(),
@@ -230,8 +246,23 @@ describe("受管 Codex 自然计量", () => {
 			turnId: "new",
 		});
 	});
+	it("旧会话头、跨代和缺创建时间不作为本次启动的同源配对证据", () => {
+		for (const head of [
+			row("session_meta", meta, source.startedAt - 1),
+			row("session_meta", { ...meta, cli_version: "earlier" }),
+			JSON.stringify({ type: "session_meta", payload: meta }),
+		]) {
+			const lines = transcript();
+			lines[0] = head;
+			expect(completedParentRequest(lines, source)).toMatchObject({
+				createdThisLaunch: false,
+				responseId: "resp-A",
+			});
+		}
+	});
 	it("以原生单请求为准，保留实际服务档位", () => {
 		expect(completedParentRequest(transcript(), source)).toEqual({
+			createdThisLaunch: true,
 			generation: 0,
 			responseId: "resp-A",
 			protocol: "turn_context.model",
@@ -731,6 +762,20 @@ it("真实摘要适配使用同代 socket、原生单次记录与生效配置，
 			contextWindow: 258400,
 		});
 		await expect(binding.read({ ...port, serverVersion: "new" })).rejects.toThrow("版本");
+		for (const [overrides, code] of [
+			[{ instructions: "custom" }, "guidance_not_measured"],
+			[{ openai_base_url: "https://example.invalid" }, "route_not_measured"],
+			[{ model_provider: "other" }, "route_not_measured"],
+			[{ shell_environment_policy: { ...config.shell_environment_policy, filters: ["*"] } }, "tools_not_measured"],
+			[{ default_permissions: "other" }, "capability_unavailable"],
+		] as const) {
+			const changed = {
+				...port,
+				request: async (method: string) =>
+					method === "config/read" ? { config: { ...config, ...overrides } } : port.request(method),
+			};
+			await expect(binding.read(changed)).rejects.toMatchObject({ code });
+		}
 		// 单轮总量大于 8 MiB，单行恰好 8 MiB 仍可解码。长度含多字节正文，不含 LF。
 		const maxBytes = 8 * 1024 * 1024;
 		const prefix = row("response_item", { type: "message", role: "assistant", text: "汉字🙂".repeat(420000) });
@@ -767,7 +812,10 @@ it("真实摘要适配使用同代 socket、原生单次记录与生效配置，
 		expect((await binding.read(port))?.observation.turnId).toBe("completed");
 		await writeFile(path, `${transcript().join("\n")}\n`);
 		config.features.plugins = true;
-		await expect(binding.read(port)).rejects.toThrow("插件");
+		await expect(binding.read(port)).rejects.toMatchObject({
+			code: "tools_not_measured",
+			message: expect.stringContaining("插件"),
+		});
 		config.features.plugins = false;
 		thread.status.type = "active";
 		await expect(binding.read(port)).rejects.toThrow();
@@ -915,17 +963,43 @@ it("父目录正在启动时只查一次，下一次观察可用；子线程等�
 	expect(await readNativeToolProfile({ request }, "child", true)).toEqual(current);
 	expect(request).toHaveBeenCalledTimes(2);
 });
+it("单次目录查询允许暖来源在调用方释放扫表后继续，热窗边界两侧仍有相同下限", async () => {
+	const clock = vi.spyOn(Date, "now").mockReturnValue(30000);
+	const signals = vi.spyOn(AbortSignal, "timeout");
+	const request = vi.fn().mockResolvedValue({ data: [] });
+	try {
+		for (const [ttl, limit] of [
+			[-1, 1000],
+			[2, 1000],
+			[1800, 1800],
+			[60000, 4000],
+		]) {
+			await readNativeToolProfile({ request }, "parent", false, undefined, 30000 + ttl);
+			expect(signals).toHaveBeenLastCalledWith(limit);
+		}
+		expect(request).toHaveBeenCalledTimes(4);
+	} finally {
+		signals.mockRestore();
+		clock.mockRestore();
+	}
+});
 it("父目录无响应时有独立的时限，外部 Stop 的原因优先", async () => {
-	const request = vi.fn(() => new Promise<unknown>(() => {}));
-	await expect(
-		readNativeToolProfile({ request }, "parent", true, undefined, Date.now() + 60000),
-	).rejects.toBeInstanceOf(ParentNotReadyError);
-	expect(request).toHaveBeenCalledTimes(1);
-	const stop = new AbortController();
-	const pending = readNativeToolProfile({ request }, "parent", true, stop.signal, Date.now() + 60000);
-	stop.abort(Error("explicit-stop"));
-	await expect(pending).rejects.toThrow("explicit-stop");
-}, 5000);
+	const deadline = new AbortController();
+	const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+	try {
+		const request = vi.fn(() => new Promise<unknown>(() => {}));
+		const hung = readNativeToolProfile({ request }, "parent", true, undefined, Date.now() + 60000);
+		deadline.abort();
+		await expect(hung).rejects.toBeInstanceOf(ParentNotReadyError);
+		expect(request).toHaveBeenCalledTimes(1);
+		const stop = new AbortController();
+		const pending = readNativeToolProfile({ request }, "parent", true, stop.signal, Date.now() + 60000);
+		stop.abort(Error("explicit-stop"));
+		await expect(pending).rejects.toThrow("explicit-stop");
+	} finally {
+		timer.mockRestore();
+	}
+});
 
 it("热窗过期可以读取已就绪的应用目录，不为尚在启动的目录延长资格", async () => {
 	const app = {
@@ -973,7 +1047,9 @@ it("应用目录仅接受官方服务并核验声明，不接受额外 MCP 或�
 		expect(request).toHaveBeenCalledTimes(1);
 	}
 	request.mockResolvedValue({ data: [app], nextCursor: "next" });
-	await expect(readNativeToolProfile({ request }, "child", true)).rejects.toThrow("MCP");
+	await expect(readNativeToolProfile({ request }, "child", true)).rejects.toMatchObject({
+		code: "tools_not_measured",
+	});
 	request.mockResolvedValue({ data: [{ ...app, name: "separate" }] });
 	await expect(readNativeToolProfile({ request }, "child", true)).rejects.toThrow("MCP");
 });

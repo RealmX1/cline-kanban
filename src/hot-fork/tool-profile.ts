@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { CodexAppServerControlSocketRequestError } from "../codex-native-session-protocol/codex-app-server-control-socket-request-connection";
 import type { CodexAppServerRequestPort } from "../codex-native-session-protocol/codex-native-conversation-history";
 import { HotForkRejection, ParentNotReadyError } from "./rejection";
 // 原生应用注册表只用于核对工具声明。不调用工具，不读取资源，也不保存名字或账号信息。
@@ -15,13 +16,20 @@ export async function readNativeToolProfile(
 	const observing = parentCacheExpiresAt !== undefined;
 	signal?.throwIfAborted();
 	if (observing && !Number.isFinite(parentCacheExpiresAt)) throw new HotForkRejection("cache_expired");
-	// 读取已就绪的元数据与能否发起推理分开。热窗临界点前后都只允许一次短查询。
-	const deadline = AbortSignal.timeout(observing ? 1000 : 30000);
+	// 已经返回 starting 不在原地等。未回复的单次状态请求可以限定在热窗内继续，
+	// 让调用方先交还扫表线程。临界点前后仍给同样的短时限以读取已就绪元数据。
+	const timeoutMs =
+		parentCacheExpiresAt === undefined
+			? 30000
+			: Math.max(1000, Math.min(4000, Math.ceil(parentCacheExpiresAt - Date.now())));
+	const deadline = AbortSignal.timeout(timeoutMs);
 	function unavailable() {
 		if (signal?.aborted) return signal.reason;
 		if (parentCacheExpiresAt !== undefined && parentCacheExpiresAt <= Date.now())
 			return new HotForkRejection("cache_expired");
-		return observing ? new ParentNotReadyError("父工具目录查询未就绪，未提交分身请求") : deadline.reason;
+		return observing
+			? new ParentNotReadyError("父工具目录查询未就绪，未提交分身请求")
+			: new HotForkRejection("tool_profile_timeout");
 	}
 	const cancellation = signal ? AbortSignal.any([deadline, signal]) : deadline;
 	let waitMs = 250;
@@ -32,7 +40,11 @@ export async function readNativeToolProfile(
 			cancellation.addEventListener("abort", abort, { once: true });
 			void port
 				.request("mcpServerStatus/list", { threadId, limit: 2, detail: "toolsAndAuthOnly" })
-				.then(resolve, reject)
+				.then(resolve, (error: unknown) => {
+					if (error instanceof CodexAppServerControlSocketRequestError && error.outcome === "request_timeout")
+						reject(unavailable());
+					else reject(error);
+				})
 				.finally(() => cancellation.removeEventListener("abort", abort));
 		});
 		const servers = z
@@ -50,19 +62,25 @@ export async function readNativeToolProfile(
 				nextCursor: z.nullish(z.null()),
 			})
 			.safeParse(response);
-		if (!servers.success) throw new Error("当前宿主存在未校准的 MCP 工具");
+		if (!servers.success) throw HotForkRejection.withMessage("tools_not_measured", "当前宿主存在未校准的 MCP 工具");
 		if (!useDefaults && servers.data.data.length === 0) return { tools: "builtin+codex_tui", declaration: undefined };
-		if (!useDefaults) throw new Error("实际应用注册与宿主配置不一致");
+		if (!useDefaults) throw HotForkRejection.withMessage("tool_profile_changed", "实际应用注册与宿主配置不一致");
 		const server = servers.data.data[0];
-		if (!server || server.runtimeStatus === "notStarted") throw new Error("实际应用注册与宿主配置不一致");
+		if (!server || server.runtimeStatus === "notStarted")
+			throw HotForkRejection.withMessage("tool_profile_changed", "实际应用注册与宿主配置不一致");
 		if (server.runtimeStatus === "starting") {
 			if (observing) throw unavailable();
-			await delay(waitMs, undefined, { signal: cancellation });
+			try {
+				await delay(waitMs, undefined, { signal: cancellation });
+			} catch (error) {
+				if (cancellation.aborted) throw unavailable();
+				throw error;
+			}
 			waitMs = Math.min(2000, waitMs * 2);
 			continue;
 		}
 		const names = Object.keys(server.tools).sort();
-		if (!names.length) throw new Error("当前宿主存在未校准的 MCP 工具");
+		if (!names.length) throw HotForkRejection.withMessage("tools_not_measured", "当前宿主存在未校准的 MCP 工具");
 		// 传输顺序不参与相等比较。声明包含说明、参数和约束，仅用摘要做父子比对。
 		const encoded = JSON.stringify(server.tools, (_key, item: unknown) =>
 			item && typeof item === "object" && !Array.isArray(item)

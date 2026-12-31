@@ -46,10 +46,10 @@ const environmentSchema = z.object({
 
 export function childShellExclusions(configuration: unknown) {
 	const parsed = environmentSchema.safeParse(configuration);
-	if (!parsed.success) throw new Error("无法确认子 shell 的环境继承规则");
+	if (!parsed.success) throw HotForkRejection.withMessage("tools_not_measured", "无法确认子 shell 的环境继承规则");
 	const settings = parsed.data.config.shell_environment_policy;
 	if (Object.keys(settings.set ?? {}).some((key) => /^(?:CLINE_)?KANBAN_|^CODEX_(?:THREAD|TOOL_CALL)_ID$/iu.test(key)))
-		throw new Error("shell 配置显式绑定了看板或原生身份");
+		throw HotForkRejection.withMessage("tools_not_measured", "shell 配置显式绑定了看板或原生身份");
 	// 不能删除隔离目录、runtime 端口、RVF 等护栏。只清理归属，Codex 自己生成线程和工具 ID。
 	return [
 		...new Set([

@@ -30,9 +30,17 @@ export function declaresTool(body, name) {
 	);
 }
 
+// 缺失的键不能充当相等证据。仅记录两次请求是否走同一缓存键，不输出键的值。
+export function sameCacheKey(a, b) {
+	if (![a, b].every((input) => typeof input?.prompt_cache_key === "string" && input.prompt_cache_key.trim()))
+		return null;
+	return a.prompt_cache_key === b.prompt_cache_key;
+}
+
 export async function fixture() {
 	let n = 0;
 	const control = {};
+	const replies = new WeakMap();
 	const hooks = [],
 		inputs = [];
 	const server = createServer(async (req, res) => {
@@ -79,6 +87,11 @@ export async function fixture() {
 		const startTerminal = hold && JSON.stringify(last).includes("TEST_ISOLATED_CHILD_TERMINAL");
 		const managed = text.includes("MANAGED_SHELL_CHECK");
 		const parentTool = last.role === "user" && JSON.stringify(last).includes("PARENT_SHELL_CHECK");
+		const nextParentTool =
+			control.holdParentTools === "in-flight" &&
+			last.type === "function_call_output" &&
+			last.output.includes("WAIT_NEXT_PARENT");
+		const paired = last.role === "user" && JSON.stringify(last).match(/PAIRED_([01])\b/)?.[1];
 		const autoSeed = last.role === "user" && JSON.stringify(last).includes("AUTO_COMPACT_BEGIN");
 		const result = autoSeed
 			? "AUTO_OLD_REPLY"
@@ -91,7 +104,7 @@ export async function fixture() {
 						: last.type === "function_call_output"
 							? last.output
 							: (key ?? "OK");
-		const cmd =
+		let cmd =
 			last.role === "user" && JSON.stringify(last).includes("TEST_GATE_DENIAL")
 				? 'printf "git commit" > gated-unexpected'
 				: startTerminal
@@ -105,6 +118,9 @@ export async function fixture() {
 								: JSON.stringify(last).includes("ATTEMPT_WRITE")
 									? "echo bad > should-not-exist"
 									: null;
+		if (parentTool && control.holdParentTools) cmd = "sh ./parent-marker.sh 0";
+		if (nextParentTool) cmd = "sh ./parent-marker.sh 1";
+		if (paired && cmd === "sh ./read-marker.sh") cmd += " " + paired;
 		if (cmd && !declaresTool(body, "exec_command")) throw Error("missing exec_command");
 		if (!cmd && call && !declaresTool(body, "fixture_read")) throw Error("missing fixture_read");
 		const item = cmd
@@ -113,7 +129,11 @@ export async function fixture() {
 					type: "function_call",
 					name: "exec_command",
 					call_id: "c" + n,
-					arguments: JSON.stringify({ cmd, ...(startTerminal ? { yield_time_ms: 100 } : {}) }),
+					arguments: JSON.stringify({
+						cmd,
+						...(startTerminal ? { yield_time_ms: 100 } : {}),
+						...(control.holdParentTools && (parentTool || nextParentTool) ? { yield_time_ms: 25000 } : {}),
+					}),
 					status: "completed",
 				}
 			: call
@@ -133,6 +153,14 @@ export async function fixture() {
 						content: [{ type: "output_text", text: JSON.stringify(result), annotations: [] }],
 					};
 		const seedInput = control.reportedSeedTokens ?? 20000;
+		const inputTokens =
+			control.reportedParentToolTokens && last.type === "function_call_output" && !managed
+				? control.reportedParentToolTokens
+				: autoSeed
+					? seedInput
+					: key
+						? 42000 + n
+						: 10000;
 		const response = {
 			id: "resp_" + n,
 			object: "response",
@@ -141,7 +169,7 @@ export async function fixture() {
 			model: body.model,
 			output: [item],
 			usage: {
-				input_tokens: autoSeed ? seedInput : key ? 42000 + n : 10000,
+				input_tokens: inputTokens,
 				input_tokens_details: {
 					cached_tokens:
 						key &&
@@ -152,13 +180,22 @@ export async function fixture() {
 							: 0,
 				},
 				output_tokens: 5,
-				total_tokens: autoSeed ? seedInput + 5 : key ? 42005 + n : 10005,
+				total_tokens: inputTokens + 5,
 			},
 		};
+		if (parentTool && control.holdParentTools === "parallel") {
+			response.output.push({
+				...item,
+				id: item.id + "_second",
+				call_id: item.call_id + "_second",
+				arguments: JSON.stringify({ cmd: "sh ./parent-marker.sh 1", yield_time_ms: 25000 }),
+			});
+		}
+		replies.set(body, response);
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		for (const [type, fields] of [
 			["response.created", { response: { ...response, status: "in_progress", output: [] } }],
-			["response.output_item.done", { output_index: 0, item }],
+			...response.output.map((item, output_index) => ["response.output_item.done", { output_index, item }]),
 			["response.completed", { response }],
 		]) {
 			res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...fields }) + "\n\n");
@@ -196,6 +233,7 @@ export async function fixture() {
 	config.push("hooks.state={" + entries.join(",") + "}");
 	return Object.assign(control, {
 		inputs,
+		replies,
 		hooks,
 		flags: config.flatMap((v) => ["-c", v]),
 		close: () => server.close(),

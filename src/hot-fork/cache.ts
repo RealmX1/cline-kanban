@@ -20,6 +20,8 @@ export function measureFirstRead(first: RequestUsage, publicUpper: number, targe
 		throw new Error("无法确认公共前缀或目标历史规模");
 	const historyRead = Math.max(0, cachedInputTokens - publicUpper);
 	return {
+		publicUpper,
+		targetInput,
 		coldTokens: inputTokens - cachedInputTokens,
 		totalRatio: cachedInputTokens / inputTokens,
 		historyRead,

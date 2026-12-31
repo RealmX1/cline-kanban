@@ -1,0 +1,10 @@
+{"kind":"setup","harness":"codex","version":"0.180.0","scenario":"pair","parent":"b44895fc54f53f86","turn":"90423cfd1b52e684","localRequests":11}
+{"kind":"setup","harness":"codex","version":"0.172.0","scenario":"in-flight","parent":"df28f99c99960e37","turn":"d6cae5dc226b2632","localRequests":13}
+{"kind":"setup","harness":"codex","version":"0.180.0","scenario":"in-flight","parent":"aeb42138b51a53ec","turn":"a68b37d7197f87fa","localRequests":13}
+{"kind":"setup","harness":"codex","version":"0.172.0","scenario":"pair","parent":"e004a474974948b4","turn":"be038a44e1dd7232","localRequests":11}
+{"kind":"setup","harness":"codex","version":"0.180.0","scenario":"manual","parent":"bc1eeab7e9bf61aa","turn":"dbf89691a2962fd1","localRequests":10}
+{"kind":"setup","harness":"codex","version":"0.180.0","scenario":"auto","parent":"c4ab494ab052fd89","turn":"ae9f427bade0bf79","localRequests":11}
+{"kind":"setup","harness":"codex","version":"0.172.0","scenario":"pair","parent":"a091355cc0c8ab13","turn":"4fb00a83577111b6","localRequests":11}
+{"kind":"setup","harness":"claude","version":"2.1.331","scenario":"read-pair-no-parent-tool","parent":"282112aba2cc4762","children":["1b7c480b1db40b3b","16842cd44e914118"],"localRequests":8}
+{"kind":"setup","harness":"claude","version":"2.1.331","scenario":"read-pair-no-parent-tool","parent":"e045e5e1186ace7c","children":["eff65e24d230b506","8f0a7b8f7deb6c39"],"localRequests":8}
+{"kind":"setup","harness":"claude","version":"2.1.331","scenario":"read-pair-no-parent-tool","parent":"002e66e44ddf7b92","children":["c6d37b7e280b4fa2","754376010e114537"],"localRequests":8}

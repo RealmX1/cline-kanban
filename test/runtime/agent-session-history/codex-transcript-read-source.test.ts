@@ -314,12 +314,156 @@ describe("Codex 普通与压缩转录的共享只读源", () => {
 			await source.close();
 		}
 	});
-	it("大首行按流解析，只保留归属字段和真实逻辑行尾", async () => {
+	it("同一压缩句柄并发宽窄上限，失败不能驱逐成功结果", async () => {
+		const { cache, path } = await fixture(1);
+		const source = await cache.open(path);
+		try {
+			const read = vi.spyOn(source, "read");
+			const broad = readCodexTranscriptSessionMetadata(source, 8 * 1024 * 1024);
+			const strict = readCodexTranscriptSessionMetadata(source, 1);
+			expect(readCodexTranscriptSessionMetadata(source, 8 * 1024 * 1024)).toBe(broad);
+			await expect(strict).rejects.toBeInstanceOf(CodexTranscriptRecordTooLargeError);
+			const parsed = await broad;
+			read.mockClear();
+			expect(await readCodexTranscriptSessionMetadata(source)).toBe(parsed);
+			expect(read).not.toHaveBeenCalled();
+		} finally {
+			await source.close();
+		}
+	});
+	it("解压范围读取先查短首行，未换行的有限长首行先报缺失", async () => {
+		const { cache, path } = await fixture();
+		await writeFile(path, `${JSON.stringify({ type: "session_meta", payload: { id: "fixture" } })}\n`);
+		const source = await cache.open(path);
+		try {
+			const read = vi.spyOn(source, "read");
+			const stat = await source.stat();
+			vi.spyOn(source, "stat").mockResolvedValue(Object.assign(stat, { size: 300 * 1024 * 1024 }));
+			source.streamingRangeReads = true;
+			await readCodexTranscriptSessionMetadata(source, 8 * 1024 * 1024);
+			expect(read.mock.calls[0][2]).toBe(64 * 1024);
+			expect(read).toHaveBeenCalledTimes(1);
+		} finally {
+			await source.close();
+		}
+		await writeFile(path, '{"type":"session_meta"');
+		const incomplete = await cache.open(path);
+		try {
+			await expect(readCodexTranscriptSessionMetadata(incomplete, 256)).rejects.toThrow("缺少完整的元数据首行");
+		} finally {
+			await incomplete.close();
+		}
+	});
+	it("顺序解压支持同一缓冲区的多个视图，短首行应保存独立字节", async () => {
+		const { cache, path } = await fixture();
+		const source = await cache.open(path);
+		try {
+			const sample = {
+				...source,
+				withDecodedChunks: async (consume: (chunks: AsyncIterable<Uint8Array>) => Promise<void>) => {
+					async function* chunks() {
+						const buffer = Buffer.alloc(64);
+						for (const text of ['{"type":"session_meta",', '"payload":{"id":"actual"}}\n']) {
+							const size = buffer.write(text);
+							yield buffer.subarray(0, size);
+						}
+						buffer.fill(0);
+					}
+					await consume(chunks());
+				},
+			};
+			expect((await readCodexTranscriptSessionMetadata(sample, 512)).record).toMatchObject({
+				payload: { id: "actual" },
+			});
+		} finally {
+			await source.close();
+		}
+	});
+	it("解码回调提前退出也释放槽，队列等待可被同一首行截止信号取消", async () => {
+		const { cache, path } = await fixture(1);
+		const source = await cache.open(path);
+		const stream = source.withDecodedChunks;
+		if (!stream) throw Error("缺少顺序读取");
+		let release!: () => void;
+		const hold = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const ready = vi.fn();
+		const workers = [0, 1].map(() =>
+			stream(async (chunks) => {
+				await chunks[Symbol.asyncIterator]().next();
+				ready();
+				await hold;
+			}),
+		);
+		const stop = new AbortController();
+		try {
+			await vi.waitFor(() => expect(ready).toHaveBeenCalledTimes(2));
+			const spy = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(stop.signal);
+			try {
+				const pending = readCodexTranscriptSessionMetadata(source, 4096);
+				await vi.waitFor(() => expect(spy).toHaveBeenCalledWith(3000));
+				stop.abort(Error("deadline"));
+				await expect(pending).rejects.toThrow("deadline");
+			} finally {
+				spy.mockRestore();
+			}
+			release();
+			await Promise.all(workers);
+			expect((await readCodexTranscriptSessionMetadata(source, 4096)).record.type).toBe("session_meta");
+		} finally {
+			release();
+			await Promise.allSettled(workers);
+			await source.close();
+		}
+	});
+	it("只有范围读的兼容句柄处理长首行时避免按 64 KiB 反复重启", async () => {
+		const { cache, path } = await fixture();
+		await writeFile(`${path}.zst`, compressedCodexTranscriptFixtureBytes("valid-long-distance-metadata"));
+		const source = await cache.open(path);
+		const read = vi.fn(source.read);
+		try {
+			const metadata = await readCodexTranscriptSessionMetadata(
+				{ ...source, read, streamingRangeReads: true, withDecodedChunks: undefined },
+				8 * 1024 * 1024,
+			);
+			expect(metadata.endByteOffset).toBeGreaterThan(256 * 1024);
+			expect(read.mock.calls[0][2]).toBe(64 * 1024);
+			expect(read.mock.calls[1][2]).toBeGreaterThan(64 * 1024);
+			expect(read.mock.calls.length).toBeLessThanOrEqual(16);
+		} finally {
+			await source.close();
+		}
+	});
+	it("未落盘的大压缩首行限长校验与解析各用一条顺序解码流", async () => {
+		const { cache, path } = await fixture(1);
+		await writeFile(`${path}.zst`, compressedCodexTranscriptFixtureBytes("valid-long-distance-metadata"));
+		const source = await cache.open(path);
+		try {
+			expect(source.streamingRangeReads).toBe(true);
+			const read = vi.spyOn(source, "read");
+			const metrics = () => cache.readCumulativeMetricsByReadSource().other.streamReadCount;
+			const start = metrics();
+			await expect(readCodexTranscriptSessionMetadata(source, 1024)).rejects.toBeInstanceOf(
+				CodexTranscriptRecordTooLargeError,
+			);
+			expect(metrics() - start).toBe(1);
+			const result = await readCodexTranscriptSessionMetadata(source, 8 * 1024 * 1024);
+			expect(result.endByteOffset).toBeGreaterThan(256 * 1024);
+			expect(metrics() - start).toBe(3);
+			expect(read).not.toHaveBeenCalled();
+			expect(await readCodexTranscriptSessionMetadata(source)).toBe(result);
+			expect(metrics() - start).toBe(3);
+		} finally {
+			await source.close();
+		}
+	});
+	it.each([Infinity, 8 * 1024 * 1024])("大首行按流解析，只保留归属字段和真实逻辑行尾 %s", async (maximum) => {
 		const { cache, path } = await fixture();
 		await writeFile(`${path}.zst`, compressedCodexTranscriptFixtureBytes("valid-long-distance-metadata"));
 		const source = await cache.open(path);
 		try {
-			const metadata = await readCodexTranscriptSessionMetadata(source);
+			const metadata = await readCodexTranscriptSessionMetadata(source, maximum);
 			expect(metadata.record.type).toBe("session_meta");
 			expect(metadata.endByteOffset).toBeGreaterThan(256 * 1024);
 			expect(JSON.stringify(metadata.record).length).toBeLessThan(1024);

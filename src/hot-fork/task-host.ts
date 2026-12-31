@@ -18,6 +18,7 @@ import { resolveSessionFacets } from "../core/session-activity";
 import { type Capability, hotForkObservationWindowMs, type ParentObservation } from "./capability";
 import { CodexForkTurns } from "./codex";
 import { verifyControlVersion } from "./parent-observation";
+import { HotForkRejection } from "./rejection";
 import { type HotFork, type HotForkHost, openHotFork, openHotForkPair } from "./session";
 
 export interface TaskForkBinding {
@@ -41,13 +42,13 @@ export async function readBoundSource(
 ) {
 	binding.signal.throwIfAborted();
 	const current = await binding.read(port, signal);
-	if (!current) throw new Error("缺少原生启动配置或父请求用量");
+	if (!current) throw HotForkRejection.withMessage("source_changed", "缺少原生启动配置或父请求用量");
 	const { summary, observation } = current;
 	const endpoint = summary.codexNativeSessionControlEndpoint;
 	const id = summary.agentNativeConversationSessionIdentity;
 	const facets = resolveSessionFacets(summary);
 	if (requireBoundary && (facets.turnOwner !== "user" || facets.userTurnKind !== "review"))
-		throw new Error("父会话不在完整回合边界");
+		throw HotForkRejection.withMessage("source_changed", "父会话不在完整回合边界");
 	const anchor = resolveLastAgentConversationPromptCacheReferenceObservation(summary);
 	if (
 		summary.agentId !== "codex" ||
@@ -61,7 +62,7 @@ export async function readBoundSource(
 		endpoint.runtimeSessionIncarnationId !== observation.hostInstance ||
 		facets.liveness !== "live"
 	)
-		throw new Error("控制端点与父会话归属不符");
+		throw HotForkRejection.withMessage("source_changed", "控制端点与父会话归属不符");
 	if (
 		!summary.startedAt ||
 		!anchor ||
@@ -70,7 +71,7 @@ export async function readBoundSource(
 		anchor.evidenceKind ===
 			"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
 	)
-		throw new Error("当前进程没有有效父缓存锚点");
+		throw HotForkRejection.withMessage("cache_expired", "当前进程没有有效父缓存锚点");
 	return {
 		endpoint: structuredClone(endpoint),
 		source: {
@@ -92,7 +93,7 @@ export async function verifyCompletedTurn(port: CodexAppServerRequestPort, sourc
 		itemsView: "summary",
 	});
 	if (page.data[0]?.id !== source.turnId || page.data[0].status !== "completed")
-		throw new Error("原生末轮与捕获边界不符");
+		throw HotForkRejection.withMessage("source_changed", "原生末轮与捕获边界不符");
 }
 
 async function childStatus(port: CodexAppServerRequestPort, childId: string) {
@@ -129,11 +130,11 @@ export async function recoverDisconnectedChild(
 	if (method === "turn/interrupt" && !(typeof params.turnId === "string" && params.turnId))
 		throw new Error("缺少子回合身份");
 	if (!isDeepStrictEqual(await readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification(endpoint), endpoint))
-		throw new Error("原宿主不可核实");
+		throw HotForkRejection.withMessage("source_changed", "原宿主不可核实");
 	return withRunningCodexAppServerControlSocketConnection(
 		async (repair) => {
 			const version = verifyControlVersion(repair, endpoint.cliVersion);
-			if (observedVersion !== undefined && version !== observedVersion) throw new Error("原生绑定已变化");
+			if (observedVersion !== undefined && version !== observedVersion) throw new HotForkRejection("source_changed");
 			const status = await childStatus(repair, childId);
 			if (method === "turn/interrupt" && status === "idle") return;
 			if (method === "turn/interrupt" && interruptAcknowledged) return waitForIdle(repair, childId);
@@ -169,7 +170,7 @@ async function withBoundForks<T, Children extends readonly HotFork[]>(
 			owner.agentNativeConversationSessionIdentity.nativeSessionId !== source.session.thread.id ||
 			owner.runtimeSessionIncarnationId !== source.hostInstance
 		)
-			throw new Error("父会话执行归属已改变");
+			throw HotForkRejection.withMessage("source_changed", "父会话执行归属已改变");
 	};
 	const childIds = new Set<string>();
 	const owns = (id: unknown): id is string =>
@@ -179,7 +180,7 @@ async function withBoundForks<T, Children extends readonly HotFork[]>(
 		async (connection) => {
 			if (endpoint.cliVersion || source.config.protocol) {
 				if (verifyControlVersion(connection, endpoint.cliVersion) !== source.config.version)
-					throw new Error("原生绑定已变化");
+					throw new HotForkRejection("source_changed");
 			}
 			const port: CodexAppServerRequestPort = {
 				...connection,
@@ -225,7 +226,7 @@ async function withBoundForks<T, Children extends readonly HotFork[]>(
 					!isDeepStrictEqual(latest.endpoint, endpoint) ||
 					latest.source.session.thread.id !== source.session.thread.id
 				)
-					throw new Error("控制宿主已变化");
+					throw HotForkRejection.withMessage("source_changed", "控制宿主已变化");
 				if (requireBoundary) await verifyCompletedTurn(port, latest.source);
 				return latest.source;
 			};
