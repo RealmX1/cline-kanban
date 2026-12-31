@@ -53,6 +53,17 @@ describe("中断证据与归属", () => {
 		expect(classifyTaskInterruptionError("stream disconnected before completion")).toBe("connection_lost");
 		expect(classifyTaskInterruptionError("connection timed out")).toBe("connection_timeout");
 		expect(classifyTaskInterruptionError("timeout")).toBeNull();
+		const routing =
+			"Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)";
+		expect(classifyTaskInterruptionError(routing)).toBe("routing_failed");
+		expect(
+			classifyTaskInterruptionError(
+				"Kanban 原生控制宿主失败：account/read failed: workspace routing discovery failed",
+			),
+		).toBe("routing_failed");
+		expect(classifyTaskInterruptionError("Error: workspace routing discovery timed out")).toBe("routing_timeout");
+		expect(classifyTaskInterruptionError(`Error: 用户引用 ${routing}`)).toBeNull();
+		expect(classifyTaskInterruptionError(`${routing} 怎么解决`)).toBeNull();
 	});
 });
 

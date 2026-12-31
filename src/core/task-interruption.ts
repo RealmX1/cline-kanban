@@ -18,6 +18,7 @@ export const taskInterruptionLabels: Record<RuntimeTaskInterruptionKind, string>
 	startup_exit: "启动后秒退",
 	resume_timeout: "恢复超时",
 	routing_timeout: "路由超时",
+	routing_failed: "路由失败",
 	connection_timeout: "连接超时",
 	connection_lost: "连接中断",
 	session_missing: "会话不存在",
@@ -128,9 +129,12 @@ export function legacyReclamationGaps(summary: RuntimeTaskSessionSummary, turn: 
 export function readStartupFailureLine(summary: RuntimeTaskSessionSummary): string | null {
 	if (
 		summary.exitCode === null ||
-		!summary.warningMessage?.startsWith(
+		(!summary.warningMessage?.startsWith(
 			`会话启动后立即异常退出（退出码 ${summary.exitCode}），已停止自动重启以保留上方报错。`,
-		)
+		) &&
+			!summary.warningMessage?.startsWith(
+				`Codex 工作区路由发现未成功（退出码 ${summary.exitCode}），已停止自动重启。`,
+			))
 	)
 		return null;
 	return summary.warningMessage.match(/最后一次退出前的输出：「([^」\n\r]+)」/u)?.[1] ?? null;

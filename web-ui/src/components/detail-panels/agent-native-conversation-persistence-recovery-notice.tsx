@@ -7,9 +7,9 @@
 //       ② 从既有对话迁入（例如同 prompt 的另一张卡留下的孤儿对话），迁入后按 id 续跑、不重发 prompt。
 // 迁入哪一段由人决定，kanban 不替人挑。
 
+import { resolveSessionFacets } from "@runtime-session-activity";
 import { AlertTriangle, Play } from "lucide-react";
-import { type ReactElement, useState } from "react";
-
+import { type ReactElement, useEffect, useState } from "react";
 import {
 	TaskAgentSessionInitializationControl,
 	type TaskAgentSessionInitializationIncompleteReason,
@@ -27,7 +27,12 @@ import {
 	AlertDialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
-import type { RuntimeTaskAgentSessionInitialization, RuntimeTaskSessionSummary } from "@/runtime/types";
+import { readInitialPromptRecoveryInWorkspace } from "@/runtime/task-card-action-query";
+import type {
+	InitialPromptRecovery,
+	RuntimeTaskAgentSessionInitialization,
+	RuntimeTaskSessionSummary,
+} from "@/runtime/types";
 
 // 搜索框按子串匹配标题 / 消息：取原 prompt 第一行的前 60 个字，足够把同 prompt 的对话搜出来。
 function summarizeTaskPromptForAgentSessionSearch(taskPrompt: string): string {
@@ -37,11 +42,12 @@ function summarizeTaskPromptForAgentSessionSearch(taskPrompt: string): string {
 interface AgentNativeConversationPersistenceRecoveryNoticeProps {
 	summary: RuntimeTaskSessionSummary | null;
 	workspaceId: string | null;
+	taskCreatedAt?: number | null;
 	taskColumnId?: string;
 	isTaskShelved?: boolean;
 	originalTaskPromptForFreshStart: string | null;
 	isRestartingAgentSession: boolean;
-	onStartFreshAgentSessionWithOriginalTaskPrompt?: () => Promise<void>;
+	onStartFreshAgentSessionWithOriginalTaskPrompt?: (confirmation?: InitialPromptRecovery) => Promise<void>;
 	onAdoptExistingAgentConversationAndResume: (initialization: RuntimeTaskAgentSessionInitialization) => Promise<void>;
 }
 
@@ -54,7 +60,15 @@ export function AgentNativeConversationPersistenceRecoveryNotice(
 ): ReactElement {
 	return (
 		<AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession
-			key={props.summary?.taskId ?? "no-task-session-summary"}
+			key={JSON.stringify([
+				props.workspaceId,
+				props.summary?.taskId,
+				props.taskCreatedAt,
+				props.summary?.runtimeSessionIncarnationId,
+				props.originalTaskPromptForFreshStart,
+				props.taskColumnId,
+				props.isTaskShelved,
+			])}
 			{...props}
 		/>
 	);
@@ -63,6 +77,7 @@ export function AgentNativeConversationPersistenceRecoveryNotice(
 function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession({
 	summary,
 	workspaceId,
+	taskCreatedAt,
 	taskColumnId,
 	isTaskShelved = false,
 	originalTaskPromptForFreshStart,
@@ -78,14 +93,85 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 	>(undefined);
 	const [adoptSessionIncompleteReason, setAdoptSessionIncompleteReason] =
 		useState<TaskAgentSessionInitializationIncompleteReason>(null);
+	const [recovery, setRecovery] = useState<InitialPromptRecovery>();
+	const [previewRequested, setPreviewRequested] = useState(false);
+	const taskId = summary?.taskId;
+	const generation = summary?.runtimeSessionIncarnationId;
+	const canRecover =
+		summary?.agentId === "codex" &&
+		!summary.agentNativeConversationSessionIdentity &&
+		summary.agentConversationPromptSubmissionAcceptance?.status !== "accepted" &&
+		summary.pid === null &&
+		summary.startedAt != null &&
+		resolveSessionFacets(summary).liveness === "exited" &&
+		!!onStartFreshAgentSessionWithOriginalTaskPrompt &&
+		!isTaskShelved &&
+		taskColumnId === "in_progress";
+	useEffect(() => {
+		if (!canRecover) {
+			setPreviewRequested(false);
+			setRecovery(undefined);
+		}
+		if (!previewRequested) setIsFreshStartConfirmOpen(false);
+		if (
+			!canRecover ||
+			!workspaceId ||
+			!taskId ||
+			!generation ||
+			taskCreatedAt == null ||
+			!originalTaskPromptForFreshStart
+		)
+			return;
+		let activeQuery: AbortController | undefined;
+		const load = () => {
+			activeQuery?.abort();
+			const controller = new AbortController();
+			activeQuery = controller;
+			return readInitialPromptRecoveryInWorkspace(
+				workspaceId,
+				taskId,
+				taskCreatedAt,
+				originalTaskPromptForFreshStart,
+				controller.signal,
+			)
+				.then((result) => {
+					if (controller.signal.aborted) return;
+					if (result?.runtimeSessionIncarnationId !== generation) {
+						setRecovery(undefined);
+						setPreviewRequested(false);
+						return;
+					}
+					setRecovery(result);
+					// 退出时 Queue 可能尚在结算，弹窗只展示点击时重新核对过的证据。
+					if (previewRequested) setIsFreshStartConfirmOpen(true);
+				})
+				.catch(() => {
+					if (!controller.signal.aborted && previewRequested) setPreviewRequested(false);
+				});
+		};
+		void load();
+		const refresh = () => {
+			if (!previewRequested) void load();
+		};
+		window.addEventListener("focus", refresh);
+		return () => {
+			activeQuery?.abort();
+			window.removeEventListener("focus", refresh);
+		};
+	}, [canRecover, workspaceId, taskId, generation, taskCreatedAt, originalTaskPromptForFreshStart, previewRequested]);
+	const confirmation = canRecover ? recovery : undefined;
 	const observation = summary?.agentNativeConversationPersistenceObservation;
-	if (!observation || observation.persistenceStatus === "conversation_established_in_agent_native_store") {
+	if (summary?.agentId === "codex" && !confirmation) return null;
+	if (
+		!confirmation &&
+		(!observation || observation.persistenceStatus === "conversation_established_in_agent_native_store")
+	) {
 		return null;
 	}
 	const waitingOnWorkspaceTrustDialog =
-		observation.suspectedBlockingCause === "agent_workspace_trust_prompt_awaiting_answer";
+		observation?.suspectedBlockingCause === "agent_workspace_trust_prompt_awaiting_answer";
 
-	if (observation.persistenceStatus === "first_prompt_not_persisted_within_startup_window") {
+	if (observation?.persistenceStatus === "first_prompt_not_persisted_within_startup_window") {
 		return (
 			<div className="flex items-start gap-2 border-t border-status-orange/30 bg-status-orange/10 px-3 py-2 text-[12px] text-status-orange">
 				<AlertTriangle size={14} className="mt-0.5 shrink-0" />
@@ -114,9 +200,19 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 			<div className="flex items-start gap-2 text-status-orange">
 				<AlertTriangle size={14} className="mt-0.5 shrink-0" />
 				<span>
-					这段对话从未在 agent 的会话存储里建立
-					{waitingOnWorkspaceTrustDialog ? "（当时停在了 Workspace Trust 对话框）" : ""}
-					，没有东西可以续跑——刷新终端也一样。
+					{confirmation ? (
+						confirmation.delivery === "not_delivered" ? (
+							"首条需求未送达。Codex 在写入前退出，可确认后重新开局。"
+						) : (
+							"首条需求送达情况未知。请先核对是否已执行，重新开局可能重复执行。"
+						)
+					) : (
+						<>
+							这段对话从未在 agent 的会话存储里建立
+							{waitingOnWorkspaceTrustDialog ? "（当时停在了 Workspace Trust 对话框）" : ""}
+							，没有东西可以续跑——刷新终端也一样。
+						</>
+					)}
 					{hasFreshStartHandlerAndPrompt && isTaskShelved
 						? "任务当前已搁置；请先取消搁置，再点「用原 prompt 全新开局」。"
 						: hasFreshStartHandlerAndPrompt && !isTaskInColumnSupportingFreshStart
@@ -132,8 +228,8 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 						<Button
 							size="sm"
 							variant="default"
-							disabled={isRecoveryActionInFlight}
-							onClick={() => setIsFreshStartConfirmOpen(true)}
+							disabled={isRecoveryActionInFlight || previewRequested}
+							onClick={() => (confirmation ? setPreviewRequested(true) : setIsFreshStartConfirmOpen(true))}
 						>
 							{isStartingFreshSession ? <Spinner size={12} /> : <Play size={12} />}
 							<span className="ml-1.5">{isStartingFreshSession ? "正在全新开局…" : "用原 prompt 全新开局"}</span>
@@ -157,6 +253,7 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 				onOpenChange={(isOpen) => {
 					if (!isOpen) {
 						setIsFreshStartConfirmOpen(false);
+						setPreviewRequested(false);
 					}
 				}}
 			>
@@ -165,15 +262,23 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 				</AlertDialogHeader>
 				<AlertDialogBody>
 					<AlertDialogDescription>
+						{confirmation?.delivery === "unknown" ? "首条需求可能已送达，重新发送可能重复执行。" : null}
 						会以一段全新的对话启动 agent，并把下面这段 prompt 原样再发一遍。prompt 里的指令会被真的执行一次。
 					</AlertDialogDescription>
 					<pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-surface-2 p-2 font-mono text-[12px] text-text-primary">
-						{originalTaskPromptForFreshStart}
+						{confirmation ? originalTaskPromptForFreshStart?.trim() : originalTaskPromptForFreshStart}
+						{confirmation?.appendedReadinessNotice}
 					</pre>
 				</AlertDialogBody>
 				<AlertDialogFooter>
 					<AlertDialogCancel asChild>
-						<Button variant="default" onClick={() => setIsFreshStartConfirmOpen(false)}>
+						<Button
+							variant="default"
+							onClick={() => {
+								setPreviewRequested(false);
+								setIsFreshStartConfirmOpen(false);
+							}}
+						>
 							取消
 						</Button>
 					</AlertDialogCancel>
@@ -182,12 +287,13 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 							variant="primary"
 							disabled={isRecoveryActionInFlight}
 							onClick={() => {
+								setPreviewRequested(false);
 								setIsFreshStartConfirmOpen(false);
 								if (!onStartFreshAgentSessionWithOriginalTaskPrompt) {
 									return;
 								}
 								setIsStartingFreshSession(true);
-								void onStartFreshAgentSessionWithOriginalTaskPrompt().finally(() => {
+								void onStartFreshAgentSessionWithOriginalTaskPrompt(confirmation).finally(() => {
 									setIsStartingFreshSession(false);
 								});
 							}}

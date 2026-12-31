@@ -90,7 +90,11 @@ import {
 	useTerminalContextSplitPreferences,
 } from "@/resize/terminal-context-split-layout";
 import { useResizeDrag } from "@/resize/use-resize-drag";
-import type { RuntimeTaskAgentSessionInitialization, RuntimeTaskSessionSummary } from "@/runtime/types";
+import type {
+	InitialPromptRecovery,
+	RuntimeTaskAgentSessionInitialization,
+	RuntimeTaskSessionSummary,
+} from "@/runtime/types";
 import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session";
 import {
 	type TaskAgentSessionStartRequestInFlightPhase,
@@ -202,7 +206,7 @@ export interface AgentTerminalPanelProps {
 	// 「对话从未建立」时的「用原 prompt 全新开局」（见 agent-native-conversation-persistence-recovery-notice.tsx）。
 	// 只有能拿到卡片的宿主（卡片详情）才传；不传就不显示这条出路。
 	originalTaskPromptForFreshStart?: string | null;
-	onStartFreshAgentSessionWithOriginalTaskPrompt?: () => Promise<void>;
+	onStartFreshAgentSessionWithOriginalTaskPrompt?: (confirmation?: InitialPromptRecovery) => Promise<void>;
 	// 任务元信息（标题、独立概况、原始 Prompt、侧会话标识），供终端内联对开对照面板顶部任务锚点卡展示。
 	taskOverview?: TaskSessionContextOverviewMetadata | null;
 }
@@ -1882,6 +1886,7 @@ function AgentTerminalPanelLayout({
 			) : null}
 			{canRefresh ? (
 				<AgentNativeConversationPersistenceRecoveryNotice
+					taskCreatedAt={taskIncarnationCreatedAtEpochMs}
 					summary={summary}
 					workspaceId={workspaceId}
 					taskColumnId={taskColumnId}

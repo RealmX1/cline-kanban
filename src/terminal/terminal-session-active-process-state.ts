@@ -157,6 +157,8 @@ export interface ActiveProcessState {
 	terminalSessionIncarnationSpawnedAtEpochMs: number;
 	// 本代进程启动后是否已观测到可信进展（本代上报原生会话身份或本代可信对话活动），用于区分启动期即失败与建连后瞬时崩溃。
 	establishedProgressInThisIncarnation?: boolean;
+	// 仅标记按原 ID 自动续接的这一代，取消或后续换代不继承。
+	isCodexRoutingRetry?: boolean;
 	// Records whether this PTY has already opened a native conversation.
 	antigravityNativeConversationObserved?: boolean;
 	// Records the most recent OSC title terminal state reported by agy (e.g. initializing, idle, working).
