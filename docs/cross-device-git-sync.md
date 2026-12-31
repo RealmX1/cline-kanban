@@ -156,6 +156,8 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 
 `setup --coordination-remote` 还会把部署影响 notes 加进 `notes.rewriteRef`，让 rebase/amend 带走声明；`setup --auto-deploy false` 会同时撤销登记的授权原话。
 
+迁移到 Node 26 时，先记录原配置，逐机验证相同补丁版本和原生依赖。待新平台取得同一提交的严格绿证后，协调所有发布端与消费端显式设置 `deployReadyPlatforms=darwin-arm64-node26`。同时列出两个平台要求两者都通过。列车可能先于服务部署加载主仓源码，所以未设置或留空时仍要求 Node 22。回退时恢复原配置，保留历史绿灯。
+
 每台设备各自配置。主仓添加私有远端的命令：
 
 ```sh

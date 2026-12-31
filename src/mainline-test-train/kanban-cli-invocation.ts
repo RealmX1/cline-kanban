@@ -7,7 +7,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { KANBAN_CLI_INVOCATION_ENVIRONMENT_VARIABLE_NAMES_CLAIMED_FOR_ACTOR_RESOLUTION } from "../core/kanban-cli-invocation-environment-actor-claims";
 import { KANBAN_RUNTIME_INHERITED_WORK_UNIT_IDENTITY_ENVIRONMENT_VARIABLE_NAMES_TO_SCRUB_AT_START } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
 import {
-	discoverPreferredNode22ExecutablePaths,
+	discoverPreferredNodeExecutablePaths,
 	MINIMUM_SUPPORTED_NODE_MAJOR,
 	type NativeRuntimeAbiProbeResult,
 	parseNodeMajorVersion,
@@ -61,7 +61,7 @@ export interface KanbanCliResolutionDeps {
 	currentNodeVersion?: string;
 	currentExecPath?: string;
 	probeCurrentNodeCompatibility?: () => Pick<NativeRuntimeAbiProbeResult, "compatible" | "failureReason">;
-	discoverNode22Paths?: (env: NodeJS.ProcessEnv) => string[];
+	discoverNodePaths?: (env: NodeJS.ProcessEnv) => string[];
 	probeExternalNode?: (
 		nodePath: string,
 		repoRoot: string,
@@ -177,7 +177,7 @@ export function resolveKanbanCliInvocation(options: {
 		diagnostics.push("未设置 KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH");
 	}
 
-	// 2. 次选主仓库已打包 dist/cli.js + 已验证 Node 22 路径
+	// 2. 次选主仓库已打包 dist/cli.js + 已验证的 Node 路径
 	const distCliPath = join(canonicalRepoPath, "dist", "cli.js");
 	if (fileExists(distCliPath)) {
 		const currentExecPath = options.deps?.currentExecPath ?? process.execPath;
@@ -187,9 +187,9 @@ export function resolveKanbanCliInvocation(options: {
 			options.deps?.probeExternalNode ??
 			((nodePath: string, repoRoot: string, targetEnv: NodeJS.ProcessEnv) =>
 				probeExternalNodeExecutableAbi(nodePath, repoRoot, targetEnv));
-		const discoverNode22 =
-			options.deps?.discoverNode22Paths ??
-			((targetEnv: NodeJS.ProcessEnv) => discoverPreferredNode22ExecutablePaths(targetEnv));
+		const discoverNode =
+			options.deps?.discoverNodePaths ??
+			((targetEnv: NodeJS.ProcessEnv) => discoverPreferredNodeExecutablePaths(targetEnv));
 
 		const candidateNodePaths: string[] = [];
 		const addCandidateNode = (rawPath: string | null | undefined): void => {
@@ -203,7 +203,7 @@ export function resolveKanbanCliInvocation(options: {
 
 		addCandidateNode(options.preferredNodeExecutablePath);
 		addCandidateNode(currentExecPath);
-		for (const discovered of discoverNode22(env)) {
+		for (const discovered of discoverNode(env)) {
 			addCandidateNode(discovered);
 		}
 

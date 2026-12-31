@@ -1,7 +1,11 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
 	compareNodeVersionDirNamesDescending,
+	discoverPreferredNodeExecutablePaths,
 	formatNativeRuntimeAbiFailureMessage,
 	parseNodeMajorVersion,
 	probeExternalNodeExecutableAbi,
@@ -9,6 +13,29 @@ import {
 } from "../../../src/mainline-test-train/native-runtime-abi-guard";
 
 describe("native-runtime-abi-guard", () => {
+	it("优先发现专用 Node 26 安装并保留旧版本候选", () => {
+		const root = mkdtempSync(join(tmpdir(), "train-node-"));
+		try {
+			const dirs = [
+				".local/share/kanban-local-service/toolchains/node-v26.15.1-darwin-arm64",
+				".nvm/versions/node/v24.12.0",
+				".local/share/pi-node/node-v22.23.4-darwin-arm64",
+			];
+			const paths = dirs.map((dir) => {
+				const bin = join(root, dir, "bin");
+				mkdirSync(bin, { recursive: true });
+				const path = join(bin, "node");
+				writeFileSync(path, "");
+				return path;
+			});
+			const discovered = discoverPreferredNodeExecutablePaths({ HOME: root });
+			expect(discovered[0]).toBe(paths[0]);
+			expect(discovered.filter((path) => path.startsWith(`${root}/`))).toEqual(paths);
+		} finally {
+			rmSync(root, { force: true, recursive: true });
+		}
+	});
+
 	it("parseNodeMajorVersion 正确解析标准与非标准 Node 版本字符串", () => {
 		expect(parseNodeMajorVersion("v22.23.4")).toBe(22);
 		expect(parseNodeMajorVersion("v24.1.0")).toBe(24);
@@ -38,6 +65,20 @@ describe("native-runtime-abi-guard", () => {
 		expect(result.failureReason).toBeNull();
 	});
 
+	it("外部候选 ABI 失败时不再推荐同一个解释器", () => {
+		const home = mkdtempSync(join(tmpdir(), "abi-home-"));
+		try {
+			const dir = join(home, ".nvm/versions/node/v26.15.1/bin");
+			mkdirSync(dir, { recursive: true });
+			const self = join(dir, "node");
+			writeFileSync(self, "");
+			const result = probeExternalNodeExecutableAbi(self, home, { HOME: home });
+			expect(result.compatible).toBe(false);
+			expect(result.suggestedNodePath).not.toBe(self);
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
 	it("Node 低于 22 时 fail-closed 并给出候选 Node 22 路径", () => {
 		const result = probeNativeRuntimeAbiCompatibility({
 			nodeVersion: "v20.19.0",
