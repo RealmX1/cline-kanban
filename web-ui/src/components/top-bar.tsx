@@ -7,6 +7,7 @@ import {
 	CircleArrowDown,
 	ClipboardCheck,
 	Command,
+	FolderOpen,
 	GitBranch,
 	GitCompareArrows,
 	Info,
@@ -272,6 +273,7 @@ export function TopBar({
 	isGitHistoryOpen,
 	onToggleFindings,
 	isFindingsOpen,
+	onOpenTaskFiles,
 	onToggleTaskChangesSidebar,
 	isTaskChangesSidebarOpen,
 	onToggleBetweenBoardScopeAllProjectsAndSingleProjectScope,
@@ -337,6 +339,7 @@ export function TopBar({
 	isGitHistoryOpen?: boolean;
 	onToggleFindings?: () => void;
 	isFindingsOpen?: boolean;
+	onOpenTaskFiles?: () => void;
 	onToggleTaskChangesSidebar?: () => void;
 	isTaskChangesSidebarOpen?: boolean;
 	// 与 ⌘⇧E 同一个处理器：All projects ⇄ 焦点任务所属的项目（看板页没有焦点任务时是当前项目）。
@@ -609,6 +612,17 @@ export function TopBar({
 							</>
 						) : null}
 
+						{onOpenTaskFiles && !isMobile ? (
+							<Tooltip side="bottom" content="任务文件">
+								<Button
+									variant="ghost"
+									size="sm"
+									icon={<FolderOpen size={16} />}
+									aria-label="打开任务文件"
+									onClick={onOpenTaskFiles}
+								/>
+							</Tooltip>
+						) : null}
 						{onToggleTaskChangesSidebar ? (
 							<Tooltip side="bottom" content={isTaskChangesSidebarOpen ? "Show sessions" : "Show changes"}>
 								<Button

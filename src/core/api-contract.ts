@@ -3134,6 +3134,7 @@ export const runtimeProjectSummarySchema = z.object({
 			acceptsPeerFileTransfers: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
 			supportsTaskVisualizationRead: z.boolean().optional(),
+			supportsTaskWorkspaceFiles: z.boolean().optional(),
 			supportsTaskInterruptionDetails: z.boolean().optional(),
 			supportsTaskEvidenceSearch: z.boolean().optional(),
 			supportsTaskEvidenceFilter: z.boolean().optional(),

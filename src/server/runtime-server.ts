@@ -264,6 +264,7 @@ import { isTaskConversationSessionExecutionProhibitedError } from "../task-conve
 import { resolveWebTaskCreationSettings } from "../task-editor-creation/resolve-web-task-creation-settings";
 import { createTaskEditorCreationSubmissionService } from "../task-editor-creation/task-editor-creation-submission-service";
 import { recordTaskEditorCreationExplicitStop } from "../task-editor-creation/task-editor-creation-submission-store";
+import { proxyTaskFileDownload } from "../task-file-downloads/proxy-task-file-download";
 import { handleTaskFileDownloadHttpRequest } from "../task-file-downloads/task-file-download-http-handler";
 import { closeDefaultTaskIncidentEventArchive } from "../task-incident-event-archive/task-incident-event-archive";
 import { collectTaskIndexingMaterials } from "../task-indexing-support/collect-task-indexing-materials";
@@ -3717,6 +3718,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				}
 			}
 			if (pathname === "/api/task-file-download") {
+				const id = readWorkspaceIdFromRequest(req, requestUrl);
+				if (id && looksLikePeerKanbanInstanceQualifiedWorkspaceId(id)) {
+					await proxyTaskFileDownload(req, res, requestUrl, id);
+					return;
+				}
 				const { workspaceScope } = await resolveWorkspaceScopeFromRequest(req, requestUrl);
 				if (!workspaceScope) {
 					res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });

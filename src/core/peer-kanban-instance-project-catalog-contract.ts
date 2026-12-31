@@ -37,6 +37,7 @@ export const peerKanbanInstanceOwningAdvertisedAccessSchema = z.object({
 	acceptsPeerFileTransfers: z.boolean().default(false),
 	peerProtocolVersionCompatible: z.boolean().default(true),
 	supportsTaskVisualizationRead: z.boolean().optional(),
+	supportsTaskWorkspaceFiles: z.boolean().optional(),
 	supportsTaskInterruptionDetails: z.boolean().optional(),
 	supportsTaskEvidenceSearch: z.boolean().optional(),
 	supportsTaskEvidenceFilter: z.boolean().optional(),

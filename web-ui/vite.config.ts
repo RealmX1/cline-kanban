@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -11,6 +11,24 @@ function isXtermModule(id: string): boolean {
 	return id.includes("/node_modules/@xterm/") || id.includes("\\node_modules\\@xterm\\");
 }
 
+// PDF.js 根据原始资源名按需读取中文字符映射、标准字体和图像解码器。
+function pdfReaderAssets(): Plugin {
+	return {
+		name: "kanban-pdf-reader-assets",
+		apply: "build",
+		generateBundle() {
+			for (const directory of ["cmaps", "standard_fonts", "wasm"]) {
+				const root = resolve(__dirname, "node_modules/pdfjs-dist", directory);
+				for (const name of readdirSync(root))
+					this.emitFile({
+						type: "asset",
+						fileName: `pdfjs/${directory}/${name}`,
+						source: readFileSync(resolve(root, name)),
+					});
+			}
+		},
+	};
+}
 function selectiveBuildMinifyPlugin(): Plugin {
 	let resolvedConfig: ResolvedConfig | null = null;
 
@@ -55,7 +73,7 @@ export default defineConfig({
 	// 770 KB raw and 108.5 KB gzipped across emitted frontend assets.
 	// Compared with fully minifying everything, this costs about 545 KB raw and
 	// 58.5 KB gzipped, which is the current tradeoff for keeping OpenCode stable.
-	plugins: [tailwindcss(), react(), selectiveBuildMinifyPlugin()],
+	plugins: [tailwindcss(), react(), pdfReaderAssets(), selectiveBuildMinifyPlugin()],
 	worker: { format: "es" },
 	envPrefix: ["VITE_", "POSTHOG_"],
 	define: {
