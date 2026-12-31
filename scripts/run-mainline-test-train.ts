@@ -48,6 +48,7 @@ import {
 	readMainlineTrainRunTelemetrySidecar,
 	writeMainlineTrainRunTelemetrySidecar,
 } from "../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
+import { recordNativeProbe } from "../src/mainline-test-train/mainline-test-train-warning";
 import {
 	acquireMainlineTestTrainLock,
 	type MainlineTrainRunRecord,
@@ -81,10 +82,11 @@ import {
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
+	validationPlatformKey,
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { tryRunGit } from "../src/validation-cache/validation-cache-io";
 import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concurrency-gate";
-import { readControllerHealth, startTrainCommand } from "./train-controller.mjs";
+import { mainControllerGitDirectory, readControllerHealth, startTrainCommand } from "./train-controller.mjs";
 
 /** 宿主缺少测试必需工具，未形成质量结论；与测试失败的退出码 1 区分。 */
 const MAINLINE_TRAIN_ENVIRONMENT_BLOCKED_EXIT_CODE = 3;
@@ -408,14 +410,24 @@ export async function main(): Promise<void> {
 		process.exit(2);
 	}
 
+	const repoRoot = resolve(process.cwd());
+	const gitCommonDirectory = resolveGitCommonDirectory(repoRoot);
 	const abiProbe = probeNativeRuntimeAbiCompatibility();
+	if (
+		args.subcommand === "run" &&
+		args.baseRef === "main" &&
+		!args.targetCommit &&
+		mainControllerGitDirectory(repoRoot) === gitCommonDirectory
+	)
+		await recordNativeProbe(
+			{ gitCommonDirectory, baseRef: args.baseRef, platformKey: validationPlatformKey() },
+			abiProbe.compatible,
+		).catch(() => {});
 	if (args.subcommand !== "status" && !abiProbe.compatible) {
 		process.stderr.write(formatNativeRuntimeAbiFailureMessage(`train:${args.subcommand}`, abiProbe));
 		process.exit(2);
 	}
 
-	const repoRoot = resolve(process.cwd());
-	const gitCommonDirectory = resolveGitCommonDirectory(repoRoot);
 	// 与 trigger-mainline-test-train-debounced 一致，状态查询统一归口规范主仓库根，避免在任务 worktree 内读错锁文件或策略阈值
 	const canonicalRepoRoot = resolveCanonicalMainRepositoryRoot(repoRoot, gitCommonDirectory);
 	const runtimeEnv = computeValidationRuntimeEnvironment(canonicalRepoRoot, { dependencyScope: "root" });

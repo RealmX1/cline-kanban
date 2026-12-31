@@ -2,9 +2,9 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { readTrainOutage, readTrainSupervision } from "../mainline-test-train/train-supervision";
+
 import { probeMissingHostTools } from "../validation-cache/full-test-suite-host-tool-preflight";
-import { validationPlatformKey } from "../validation-cache/shared-validation-receipt-store";
+
 import { writeJsonAtomically } from "../validation-cache/validation-cache-io";
 import { runGit } from "../workspace/git-utils";
 import { isCrossDeviceAutoRefreshDisabledByEnvironment, readCrossDeviceSyncConfig } from "./config";
@@ -23,6 +23,8 @@ import {
 } from "./dependency-installation";
 import { hasUnmanagedInstaller, withIdleDependencies } from "./dependency-maintenance-gate";
 import { digest } from "./public-first";
+import type { BaseRefreshResult } from "./refresh";
+import { followTrainEnvironment, observeEnvironment } from "./train-environment-recovery";
 
 export interface MaintenanceIssue {
 	state: string;
@@ -66,6 +68,9 @@ async function autoInstallEnabled(repo: string) {
 }
 
 type Target = {
+	refresh?: BaseRefreshResult | null;
+	groupIds?: string[];
+	workspacePaths?: ReadonlyMap<string, string>;
 	repo: string;
 	commonDirectory: string;
 	stillCurrent: () => Promise<boolean>;
@@ -159,28 +164,82 @@ export async function checkMainDependencies(target: Target): Promise<Maintenance
 			);
 		}
 	}
-	const scope = {
-		gitCommonDirectory: commonDirectory,
-		baseRef: "main",
-		platformKey: validationPlatformKey(),
-	};
-	const outage = await readTrainOutage(scope);
-	if (outage === "environment_blocked") {
+	const block = await observeEnvironment(commonDirectory, target.refresh).catch(() => undefined);
+	if (block === undefined) return snapshot;
+	if (block) {
 		const remaining = differences(repo);
 		const projectsMissing = projects.filter((p) => remaining.has(p));
 		const tools = await probeMissingHostTools(repo);
-		const issue = (await readTrainSupervision(scope).catch(() => null))?.issue;
+
 		const missing = [
 			...tools,
 			...projectsMissing.map((p) => `${p || "根目录"} ${packageLabel(remaining.get(p) ?? [])}`),
 		].join("、");
-		const command = [...projectsMissing.map(manualInstall), "npm run train:run"].join(" && ");
+
+		const waiting = projectsMissing.some((p) => snapshot[p || "root"] === undefined);
+		const repaired =
+			block.target === target.refresh?.localTipAfter &&
+			block.causes.length === 1 &&
+			block.causes[0] === "node_modules" &&
+			!remaining.size &&
+			!snapshot.root &&
+			!snapshot["web-ui"];
+		const checkFirst =
+			block.causes.some((key) => ["controller", "native_abi", "checkout", "coordination"].includes(key)) ||
+			projectsMissing.some((p) => snapshot[p || "root"]);
+		const command =
+			checkFirst || waiting
+				? "npm run train:status"
+				: [...projectsMissing.map(manualInstall), "npm run train:run"].join(" && ");
+		const reasons = [
+			block.reason,
+			missing,
+			waiting ? "等待依赖空闲" : repaired ? "依赖已对齐，等待列车复核" : null,
+		].filter(Boolean);
+		let action: string | null = null;
+		if (
+			block.ready &&
+			!waiting &&
+			!repaired &&
+			target.groupIds?.length &&
+			target.refresh?.baseRef === "main" &&
+			[
+				"already_equal",
+				"fast_forwarded",
+				"skipped_dirty",
+				"skipped_untracked_would_be_overwritten",
+				"diverged",
+			].includes(target.refresh.status)
+		) {
+			const refresh = target.refresh;
+			action = await followTrainEnvironment(
+				{
+					...target,
+					groupIds: target.groupIds,
+					stillCurrent: async () => {
+						if (maintenanceDisabled() || !(await target.stillCurrent())) return false;
+						const current = await observeEnvironment(commonDirectory, refresh);
+						const head = await runGit(repo, ["rev-parse", "--verify", "refs/heads/main"]);
+						return (
+							head.ok &&
+							head.stdout === refresh.localTipAfter &&
+							current?.ready === true &&
+							current.since === block.since &&
+							current.target === block.target &&
+							current.platform === block.platform &&
+							current.causes.join(",") === block.causes.join(",")
+						);
+					},
+				},
+				block,
+			).catch(() => "处置卡状态待核对");
+		}
 		snapshot.train = {
-			state: digest(JSON.stringify([issue?.since, issue?.snapshot, tools])),
-			headline: `测试列车因环境阻塞，无法验证主线，${missing ? `检查 ${missing}` : "检查控制器和宿主工具"}`,
+			state: digest(JSON.stringify([block.platform, block.causes, tools, action, block.since])),
+			headline: ["测试列车环境阻塞", block.platform, ...reasons, action].filter(Boolean).join("，"),
 			command,
 		};
-	} else if (outage !== "integrity") snapshot.train = null;
+	} else snapshot.train = null;
 	return snapshot;
 }
 
@@ -199,6 +258,8 @@ export function maintenanceDisabled() {
 export async function maintainDeployedRepository(
 	path: string,
 	groupIds: string[],
+	refresh?: BaseRefreshResult | null,
+	workspacePaths?: ReadonlyMap<string, string>,
 ): Promise<MaintenanceSnapshot | undefined> {
 	if (maintenanceDisabled() || (await realpath(homedir())) !== (await realpath(userInfo().homedir))) return;
 	const target = await configurationTarget(path).catch(() => null);
@@ -211,6 +272,9 @@ export async function maintainDeployedRepository(
 	return checkMainDependencies({
 		repo,
 		commonDirectory: target.commonDirectory,
+		groupIds,
+		workspacePaths,
+		refresh,
 		stillCurrent,
 		unmanagedBusy: hasUnmanagedInstaller,
 	});
