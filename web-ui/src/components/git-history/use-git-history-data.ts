@@ -588,10 +588,12 @@ export function useGitHistoryData({
 			throw new Error("Missing workspace.");
 		}
 		const trpc = getRuntimeTrpcClient(workspaceId);
+		// 单独发送：未提交改动的比对可能很慢，合批会让分支列表一起等。
+		const requestOptions = { context: { sendAsIndependentHttpRequest: true } };
 		if (taskScope) {
-			return await trpc.workspace.getChanges.query(taskScope);
+			return await trpc.workspace.getChanges.query(taskScope, requestOptions);
 		}
-		return await trpc.workspace.getWorkspaceChanges.query();
+		return await trpc.workspace.getWorkspaceChanges.query(undefined, requestOptions);
 	}, [taskScope, workspaceId]);
 	const shouldLoadWorkingCopyChanges =
 		!isScopeTransitioning &&
