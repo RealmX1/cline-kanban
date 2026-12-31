@@ -4,8 +4,38 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "@/components/ui/cn";
 import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
 import { useTaskRetainedCommittedLineChangeHistory } from "@/hooks/use-task-retained-committed-line-change-history";
-import type { RuntimeTaskRetainedCommittedLineChangeSummary } from "@/runtime/types";
+import type {
+	RuntimeTaskCommitIntegrationTrackingStatus,
+	RuntimeTaskRetainedCommittedLineChangeSummary,
+} from "@/runtime/types";
 import { formatLineChangeCountWithThousandsSuffix } from "@/utils/format-line-change-count-with-thousands-suffix";
+
+function describeUnavailableTotal(
+	reason: string | null | undefined,
+	trackingStatus?: RuntimeTaskCommitIntegrationTrackingStatus,
+): string {
+	// 工作树已清理或探测异常时，摘要可能缺失或只给出通用原因。优先保留已有的具体行数统计错误。
+	if ((!reason || reason === "task_commit_history_unavailable") && trackingStatus && trackingStatus !== "complete") {
+		reason = trackingStatus;
+	}
+	switch (reason) {
+		case "git_probe_unavailable":
+			return "暂时无法读取任务的 Git 状态。";
+		case "task_commit_ownership_history_incomplete":
+			return "提交归属记录不完整，无法确认哪些提交属于此任务。";
+		case "inplace_task_commit_ownership_unavailable":
+			return "原地任务无法单独确认自有提交。";
+		case "legacy_history_unavailable":
+			return "缺少历史提交归属记录，无法确认任务累计。";
+		case "task_commit_history_unavailable":
+			return "暂时无法核实任务的最新提交记录。";
+		case "commit_statistics_unavailable":
+		case "commit_statistics_incomplete":
+			return "暂时无法统计所有提交的增删行数。";
+		default:
+			return "当前累计暂无法确认。";
+	}
+}
 
 export function shouldDisplayTaskRetainedCommittedLineChangeSummary(
 	summary?: RuntimeTaskRetainedCommittedLineChangeSummary,
@@ -18,6 +48,7 @@ export function TaskRetainedCommittedLineChangeIndicator({
 	taskId,
 	baseRef,
 	summary,
+	trackingStatus,
 	showCommittedChangeBackground = false,
 	allowLineWrapping = false,
 }: {
@@ -25,6 +56,7 @@ export function TaskRetainedCommittedLineChangeIndicator({
 	taskId: string;
 	baseRef: string;
 	summary?: RuntimeTaskRetainedCommittedLineChangeSummary;
+	trackingStatus?: RuntimeTaskCommitIntegrationTrackingStatus;
 	showCommittedChangeBackground?: boolean;
 	allowLineWrapping?: boolean;
 }): React.ReactElement {
@@ -60,7 +92,14 @@ export function TaskRetainedCommittedLineChangeIndicator({
 	const committedDeletedLineCount = summary?.deletions;
 	const isComplete =
 		summary?.status === "complete" && committedAddedLineCount != null && committedDeletedLineCount != null;
-	const visibleSummary = isComplete ? `已提交 +${committedAddedLineCount} −${committedDeletedLineCount}` : "已提交 —";
+	const hasHistoryTotals =
+		history?.summary.status === "complete" &&
+		history.summary.commitCount != null &&
+		history.summary.additions != null &&
+		history.summary.deletions != null;
+	const visibleSummary = isComplete
+		? `已提交 +${committedAddedLineCount} −${committedDeletedLineCount}`
+		: "已提交累计暂无法确认";
 	const additionsTextColorClassName = showCommittedChangeBackground
 		? "text-[color-mix(in_oklab,var(--color-status-green)_30%,var(--color-text-primary))]"
 		: "text-status-green";
@@ -130,7 +169,7 @@ export function TaskRetainedCommittedLineChangeIndicator({
 						</span>
 					</>
 				) : (
-					<span>—</span>
+					<span>?</span>
 				)}
 			</button>
 			{/* 只有展开时挂 Radix 上下文与明细 DOM，数百张闲置卡片不挂常驻浮层。 */}
@@ -165,6 +204,12 @@ export function TaskRetainedCommittedLineChangeIndicator({
 							onKeyDown={(event) => event.stopPropagation()}
 						>
 							<div className="mb-2 font-medium">任务已提交累计</div>
+							{!isComplete ? (
+								<p className="mb-2">
+									{describeUnavailableTotal(summary?.unavailableReason, trackingStatus)}
+									{hasHistoryTotals ? "以下为最后保存的记录，可能未包含最新提交。" : null}
+								</p>
+							) : null}
 							{workspaceId === null ? (
 								<p>暂无法确定任务所属项目</p>
 							) : hasError ? (
@@ -178,24 +223,20 @@ export function TaskRetainedCommittedLineChangeIndicator({
 								<p role="status">正在读取提交明细…</p>
 							) : (
 								<>
-									{history.summary.status === "unavailable" ? (
-										<p>历史记录不足，暂无法可靠统计。</p>
+									{!hasHistoryTotals ? (
+										<p>暂无可显示的提交明细。</p>
 									) : (
 										<>
+											{isComplete && history.summary.historyVersion !== historyVersion ? (
+												<p className="mb-2">提交历史已更新，卡片总计正在刷新。</p>
+											) : null}
 											<div className="mb-2 font-mono">
 												{history.summary.commitCount} 次提交 ·{" "}
 												<span className="text-status-green">+{history.summary.additions}</span>{" "}
 												<span className="text-status-red">−{history.summary.deletions}</span>
 											</div>
-											{history.summary.historyVersion !== historyVersion ? (
-												<p className="mb-2">
-													{isComplete
-														? "提交历史已更新，卡片总计正在刷新。"
-														: "当前统计暂不可用，以下是最后保存的记录。"}
-												</p>
-											) : null}
 											{history.commits.length === 0 ? (
-												<p>尚无已提交改动。</p>
+												<p>{isComplete ? "尚无已提交改动。" : "这份记录中没有已提交改动。"}</p>
 											) : (
 												<ol className="space-y-2">
 													{history.commits.map((commit) => (

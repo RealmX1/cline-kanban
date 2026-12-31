@@ -87,7 +87,7 @@ it.each([false, true])("摘要固定六格并按可见字符截断项目名，�
 		expect(project.getAttribute("aria-label")).toBe(projectName);
 		expect(row.querySelector('[data-task-card-summary-cell="dirty"]')?.textContent).toBe("");
 		expect(row.querySelector('[data-task-card-summary-cell="deployment_coverage"]')?.textContent).toContain("?");
-		expect(row.querySelector('[data-task-card-summary-cell="committed_diff"]')?.textContent).toContain("—");
+		expect(row.querySelector('[data-task-card-summary-cell="committed_diff"]')?.textContent).toContain("?");
 	} finally {
 		await act(async () => root.unmount());
 		container.remove();
