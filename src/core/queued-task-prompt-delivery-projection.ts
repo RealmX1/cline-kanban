@@ -29,6 +29,8 @@ export interface BuildQueuedTaskPromptDeliveryProjectionsInput {
 	resolveAgentTurnFailureDeliveryHoldForQueuedEntry?: (
 		entry: QueuedTaskPromptDeliveryEntry,
 	) => AgentTurnFailureDeliveryHold | null;
+	// 该任务的「一轮至多交出一次」是否已在本轮用掉。缺省 = 调用方没有这份进程内记账。
+	hasTaskAlreadyHandedOffDeliveryInCurrentAgentTurn?: (entry: QueuedTaskPromptDeliveryEntry) => boolean;
 	// prompt library 里每条条目此刻正文的 sha256。null = 这次没读到库（读失败 / 调用方没提供），
 	// 此时一律不下「改过没有」的结论——说不知道，比说错强。
 	currentPromptLibraryEntryTextSha256ByEntryId: ReadonlyMap<string, string> | null;
@@ -91,6 +93,10 @@ export function buildRuntimeQueuedTaskPromptDeliveryProjection(
 		awaitingDispatch && dispatchBlockReason === "agent_still_generating"
 			? (input.resolveAgentTurnFailureDeliveryHoldForQueuedEntry?.(entry) ?? null)
 			: null;
+	const waitsForNextAgentTurnAfterEarlierDeliveryAttempt =
+		awaitingDispatch &&
+		dispatchBlockReason === null &&
+		input.hasTaskAlreadyHandedOffDeliveryInCurrentAgentTurn?.(entry) === true;
 	return {
 		...(entry.nativeIndependentUserTurnSubmissionProgress
 			? { nativeIndependentUserTurnSubmissionProgress: entry.nativeIndependentUserTurnSubmissionProgress }
@@ -117,6 +123,7 @@ export function buildRuntimeQueuedTaskPromptDeliveryProjection(
 		deliverTogetherWithNextQueuedEntry: entry.deliverTogetherWithNextQueuedEntry,
 		dispatchBlockReason,
 		...(agentTurnFailureDeliveryHold ? { agentTurnFailureDeliveryHold } : {}),
+		...(waitsForNextAgentTurnAfterEarlierDeliveryAttempt ? { waitsForNextAgentTurnAfterEarlierDeliveryAttempt } : {}),
 		awaitsHumanReconfirmationAfterRuntimeRestart:
 			!isReadOnlyHistoricalDelivery &&
 			isQueuedTaskPromptDeliveryAwaitingHumanReconfirmationAfterRuntimeRestart(entry),

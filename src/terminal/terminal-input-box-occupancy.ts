@@ -56,6 +56,8 @@ const BELL = "\u0007";
 // 于是原封不动地流到服务端 writeInput（sendIoData → tRPC / WebSocket → writeInput）。
 const BRACKETED_PASTE_START_MARKER = "\u001b[200~";
 const BRACKETED_PASTE_END_MARKER = "\u001b[201~";
+// 只删不增、也不移动光标的控制键：退格（0x08 / 0x7F）、Ctrl+U、Ctrl+W。
+const DELETION_ONLY_CONTROL_CHARACTERS: ReadonlySet<string> = new Set(["\u0008", "\u007f", "\u0015", "\u0017"]);
 
 // ── 留存上限 ────────────────────────────────────────────────────────────────────
 //
@@ -127,6 +129,13 @@ export interface TerminalInputBoxOccupancyTrackerState {
 	//
 	// Claude 不凭历史按键推断当前框空。首条提交的转录缺失证据只对没有过人工输入的新进程有效。
 	hasEverObservedHumanInputBytesFromWriteInput: boolean;
+	// 最近一次人类输入的到达时刻。
+	lastInputAtEpochMs: number | null;
+	// 最近一次**可能增加内容**的输入到达时，PTY 已送达多少块输出。删除键与单独的 Esc 不刷新它：空框上多按
+	// 一次退格不会引起重绘，拿它当重绘起点就永远等不到。null = 不知道。
+	outputChunkArrivalSequenceNumberAtLastContentInput: number | null;
+	// 本次组合里光标可能离开过末尾。没离开过时，「光标停在正文起点」就等于框空，连残留空格都排除了。
+	cursorMayHaveLeftEndWithinCurrentComposition: boolean;
 	pasteLedger: TerminalInputBoxPasteLedgerEntry[];
 	// 本次组合里载荷已被丢弃（超上限）的粘贴条数。>0 意味着「无损暂存」的前提不成立——
 	// W1 争用抢占必须据此降级为挂起可见、不抢占，绝不为投递成功率去赌一段还原不了的人类输入。
@@ -159,7 +168,7 @@ export interface TerminalInputBoxOccupancyTrackerState {
 	// 有了这一位，对账的前提就精确成了「输入侧见过非空白内容、而屏上现在什么都没有」——那才是
 	// 真正的闩死（内容被退格删光了，复位事件却没能到达）。纯空白组合则一律不复位。
 	compositionHasEverContainedNonWhitespaceCharacterFromInputSideByteTracking: boolean;
-	// 连续有多少拍读屏**确证**了「框在屏上、且框是空的、且人不在场」，而输入侧闩仍咬定非空。
+	// 连续有多少拍读屏**确证**了「框在屏上、框是空的、且这一帧已反映最后一次按键」，而输入侧闩仍咬定非空。
 	// 只由 reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReading 维护，见其注释。
 	consecutiveConfirmedEmptyScreenReadingsWhileInputSideLatchSaysNonEmpty: number;
 	// 已入账载荷的总字符数（只数真正留了正文的那些）。
@@ -180,6 +189,9 @@ export function createTerminalInputBoxOccupancyTrackerState(
 		hasUncommittedInputFromInputSideByteTracking: false,
 		inputSideByteTrackingHasKnownEmptyBaselineForCurrentComposition: inputBoxContentAtTrackingStart === "known_empty",
 		hasEverObservedHumanInputBytesFromWriteInput: false,
+		lastInputAtEpochMs: null,
+		outputChunkArrivalSequenceNumberAtLastContentInput: null,
+		cursorMayHaveLeftEndWithinCurrentComposition: false,
 		pasteLedger: [],
 		unrecoverablePasteCount: 0,
 		insideBracketedPaste: false,
@@ -219,6 +231,7 @@ export function resetTerminalInputBoxOccupancyTrackerComposition(state: Terminal
 	state.openPastePayloadExceededRetentionLimit = false;
 	state.openBracketedPasteStartedAtEpochMs = null;
 	state.compositionHasEverContainedNonWhitespaceCharacterFromInputSideByteTracking = false;
+	state.cursorMayHaveLeftEndWithinCurrentComposition = false;
 	state.consecutiveConfirmedEmptyScreenReadingsWhileInputSideLatchSaysNonEmpty = 0;
 	state.retainedPasteLedgerTotalCharacterCount = 0;
 	state.pasteCountWithinCurrentComposition = 0;
@@ -420,6 +433,8 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 		 * 仅在同一次 onData 原子到达时识别（不跨越上一 chunk 结转的孤立 ESC），避免把「先按 Esc 再打字」误判为提交。
 		 */
 		additionalSubmissionEscapeSequences?: readonly string[];
+		// 此刻 PTY 已送达的输出块数，用来判断之后有没有重绘。不给就按「不知道」处理。
+		outputChunkArrivalSequenceNumber?: number;
 	},
 ): {
 	submissionCarriageReturnObserved: boolean;
@@ -435,6 +450,10 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 	// 只要有字节流过这里，输入侧这只眼睛就是接在人身上的（本函数唯一的喂养者是 writeInput，
 	// 而程序化投递直写 session.write、永远到不了这里）。空 Buffer 也算：它同样只可能来自人类那一侧。
 	state.hasEverObservedHumanInputBytesFromWriteInput = true;
+	state.lastInputAtEpochMs = nowEpochMs;
+	// 新按键的回显可能还没画出来，之前攒的空框读数不能替它作证。
+	state.consecutiveConfirmedEmptyScreenReadingsWhileInputSideLatchSaysNonEmpty = 0;
+	let mayHaveAddedContent = false;
 	// 未闭合粘贴的强制封账，必须在本 chunk 被解析**之前**做：本 chunk 里可能正躺着一个提交用的 CR，
 	// 先封账它才走得到下面那句 resetTerminalInputBoxOccupancyTrackerComposition，而不是又被当成
 	// 粘贴载荷里的一次换行吞掉。见 MAX_MILLISECONDS_AN_UNTERMINATED_BRACKETED_PASTE_MAY_STAY_OPEN 的注释。
@@ -450,6 +469,7 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 	let index = 0;
 	while (index < text.length) {
 		if (state.insideBracketedPaste) {
+			mayHaveAddedContent = true;
 			const endMarkerIndex = text.indexOf(BRACKETED_PASTE_END_MARKER, index);
 			if (endMarkerIndex === -1) {
 				// 结束标记可能正被 chunk 边界切开，尾部那截真前缀必须留到下一 chunk 再判，
@@ -472,6 +492,7 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 		if (character === ESCAPE) {
 			if (text.startsWith(BRACKETED_PASTE_START_MARKER, index)) {
 				openBracketedPaste(state, nowEpochMs);
+				mayHaveAddedContent = true;
 				index += BRACKETED_PASTE_START_MARKER.length;
 				continue;
 			}
@@ -496,6 +517,11 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 				index += 1;
 				continue;
 			}
+			// 单独的 Esc 与连按两次 Esc（Claude 的清框）不移动光标；方向键、Home、历史召回、Alt 组合键都可能。
+			if (escapeSequenceLength > 1 && text[index + 1] !== ESCAPE) {
+				mayHaveAddedContent = true;
+				state.cursorMayHaveLeftEndWithinCurrentComposition = true;
+			}
 			// 未闭合的粘贴结束标记（无起始标记）也会落在这里被当成一条普通 CSI 消费掉，正确。
 			index += escapeSequenceLength;
 			continue;
@@ -513,6 +539,7 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 		if (character === LINE_FEED_INSERTS_NEWLINE_WITHOUT_SUBMITTING) {
 			state.hasUncommittedInputFromInputSideByteTracking = true;
 			contentInputObserved = true;
+			mayHaveAddedContent = true;
 			index += 1;
 			continue;
 		}
@@ -520,6 +547,11 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 		if (character === BELL) externalEditorShortcutObserved = true;
 		// 其余 C0 控制字符与 DEL（退格 0x08 / macOS 退格 0x7F / Tab / Ctrl+U 杀行）一律**不改状态**：
 		// 它们可能把框删空，但「删到空了没有」无法从字节流单独判定，只能保守留在「有内容」。
+		if (!DELETION_ONLY_CONTROL_CHARACTERS.has(character)) {
+			mayHaveAddedContent = true;
+			// 其余控制键（Ctrl+A / Ctrl+B / Tab / Ctrl+R …）逐个都不分辨，一律当作可能移动光标。
+			if (codeUnit < 0x20) state.cursorMayHaveLeftEndWithinCurrentComposition = true;
+		}
 		if (codeUnit >= 0x20 && codeUnit !== 0x7f) {
 			state.hasUncommittedInputFromInputSideByteTracking = true;
 			contentInputObserved = true;
@@ -532,6 +564,9 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 		index += 1;
 	}
 	state.pendingUnparsedText = text.slice(index);
+	if (mayHaveAddedContent) {
+		state.outputChunkArrivalSequenceNumberAtLastContentInput = options?.outputChunkArrivalSequenceNumber ?? null;
+	}
 	return {
 		submissionCarriageReturnObserved,
 		...(externalEditorShortcutObserved ? { externalEditorShortcutObserved } : {}),
@@ -597,20 +632,81 @@ export function resolveTerminalInputBoxOccupancy(args: {
 //   ① 读屏这一帧定位到了输入框。**没定位到 ≠ 框是空的**——TUI 正在重绘 / 框被全屏输出盖住 /
 //      该 agent 的输入框语法根本没建模，都会读不到框。拿「读不到」当「空」正是这条工作流要根除的
 //      那种反向撒谎。
-//   ② 框里文本为空——**一个字符都没有**，不是 trim 之后为空。屏上有字（哪怕只是 Claude 偶发的
-//      `Try "..."` 占位提示）一律不复位。
+//   ② 框里文本为空——**一个字符都没有**，不是 trim 之后为空。Claude 的淡色占位提示只在最后一次按键
+//      之后终端确有重绘时才等同空框（isClaudeFrameProofOfEmptyInputBox）；其余屏上有字的情形一律不复位。
 //   ②b 输入侧在本次组合里**见过非空白内容**。这一条是 ② 补不上的那半边：读屏侧会先剥掉行尾空白、
 //      再丢掉尾部纯空白逻辑行，于是「空框」与「框里只有几个空格 / 几个 Shift+Enter 空行」读回来
 //      完全一样。只靠 ② 就会把后者当成前者复位掉闩——而后者恰恰是闩说**对**了的情形，复位之后
 //      paste 会接在那段空白后面一并提交，等于替用户发出一条他没写完的消息。加上 ②b，对账的前提
 //      才精确成「输入侧见过真内容、而屏上现在什么都没有」= 真正的闩死。
-//   ③ 人不在场。人正坐在终端前时，即便这一帧读到空框也可能只是他刚删完还没接着打，凭这个清账本
-//      会让下一次抢占把他的粘贴原文弄丢。
+//   ③ 屏上这一帧已经反映了人的最后一次按键。满足其一即可：人已离开这个终端足够久；或（仅 Claude）
+//      isClaudeFrameProofOfEmptyInputBox 成立。只认前者不够：离开窗是 5 分钟，而一条投递的总预算约 75 秒，
+//      人刚删空输入框时每条投递都会以「有未提交的输入」失败（2026-12-30，5194b）。人在场本身不妨碍
+//      投递：他刚按完回车、闩已复位时，投递本来就照常写入。
 //
 // 为什么复位可以连粘贴账本一起清（不违反硬规则 2「绝不静默丢内容」）：账本的**唯一**用途是把屏上
 // 那些被 TUI 折叠成 `[Pasted text #N +M lines]` 的占位符回填成原文。而占位符本身是屏上的可见文本——
 // 框里若真还留着一段粘贴，读屏拿到的就是那行占位符，前提 ② 当场不成立。也就是说「屏上确证为空」
 // 与「账本里还有该还原的东西」不可能同时为真，这里清掉的账本对应的框里什么都没有。
+// SGR（`<按键码;`）与 X10（`M` 后一个字节，值为按键码 + 32）两种鼠标上报的按键码。
+const MOUSE_REPORT_BUTTON_CODE_PATTERN = new RegExp(`${ESCAPE}\\[(?:<(\\d+);|M([\\s\\S]))`, "gu");
+
+// 鼠标上报不算按键、不进字节跟踪，但 Claude 会把光标移到点击处（2.1.358 实测），须单独记下。
+export function recordMouseReportThatMayMoveInputBoxCursor(
+	state: TerminalInputBoxOccupancyTrackerState,
+	rawTerminalReport: string,
+): void {
+	// 已知空框里光标无处可移。切回页面先点一下终端很常见，不能因此让随后的删空退回 5 分钟。
+	if (
+		!state.hasUncommittedInputFromInputSideByteTracking &&
+		state.inputSideByteTrackingHasKnownEmptyBaselineForCurrentComposition
+	) {
+		return;
+	}
+	for (const [, sgrButtonCode, x10ButtonByte] of rawTerminalReport.matchAll(MOUSE_REPORT_BUTTON_CODE_PATTERN)) {
+		const buttonCode = sgrButtonCode === undefined ? x10ButtonByte.charCodeAt(0) - 32 : Number(sgrButtonCode);
+		// 位 64 = 滚轮；位 32 = 移动，低两位全 1 = 没有按键。修饰键占位 4 / 8 / 16，不影响判断。
+		const isWheel = (buttonCode & 64) !== 0;
+		const isMotionWithoutButton = (buttonCode & 32) !== 0 && (buttonCode & 3) === 3;
+		if (!isWheel && !isMotionWithoutButton) state.cursorMayHaveLeftEndWithinCurrentComposition = true;
+	}
+}
+
+// 人的最后一次按键要停稳这么久。实测按键到重绘在 0.5s 内；取 3s 给繁忙的 TUI 留余量，再加连续三拍读数，
+// 仍远短于一条投递约 75s 的预算。
+const CLAUDE_INPUT_SETTLED_BEFORE_FRAME_PROVES_EMPTY_MS = 3_000;
+
+// 人仍在终端前时，Claude 的这一帧能不能证明框是空的。以下情形一律不能（2.1.358 隔离实测）：
+//   - 粘贴或转义序列还没收完：未闭合的粘贴在屏上完全看不见，退格、Ctrl+U、连按 Esc 也清不掉它。超时封账只是
+//     本侧不再等结束标记，Claude 仍在等，所以有过还原不了的粘贴也算；
+//   - 最后一次可能增加内容的输入之后还没有任何输出：内容可能还没画出来；
+//   - 光标离开过末尾、且屏上只是空白：先打「空格 空格 x」再删 x、按 Ctrl+A，两个空格仍在，读屏却与空框相同。
+// 淡色占位提示不受最后一条限制：框里哪怕只有空格，Claude 也不会画它。
+export function isClaudeFrameProofOfEmptyInputBox(args: {
+	trackerState: TerminalInputBoxOccupancyTrackerState;
+	composer: ReturnType<typeof readClaudeComposerForDelivery>;
+	outputChunkArrivalSequenceNumber: number;
+	nowEpochMs: number;
+}): boolean {
+	const { trackerState } = args;
+	if (
+		trackerState.lastInputAtEpochMs === null ||
+		trackerState.outputChunkArrivalSequenceNumberAtLastContentInput === null ||
+		trackerState.insideBracketedPaste ||
+		trackerState.unrecoverablePasteCount > 0 ||
+		// 单独按过的 Esc 会一直留在这里；更长的尾巴才是没收完的序列。
+		trackerState.pendingUnparsedText.length > 1 ||
+		args.nowEpochMs - trackerState.lastInputAtEpochMs < CLAUDE_INPUT_SETTLED_BEFORE_FRAME_PROVES_EMPTY_MS ||
+		args.outputChunkArrivalSequenceNumber <= trackerState.outputChunkArrivalSequenceNumberAtLastContentInput
+	) {
+		return false;
+	}
+	return (
+		args.composer === "placeholder" ||
+		(args.composer === "empty" && !trackerState.cursorMayHaveLeftEndWithinCurrentComposition)
+	);
+}
+
 export function reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReading(
 	state: TerminalInputBoxOccupancyTrackerState,
 	screenReadingAndHumanPresenceObservation: {
@@ -619,10 +715,10 @@ export function reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReadi
 		// 定位到的那个框里的文本是不是**一个字符都没有**（`text.length === 0`，不是 trim 之后为空——
 		// 见上面前提 ② 与 ②b）。未定位到时调用方传 false（「不知道」不是「空」）。
 		screenReadingSaysInputBoxIsEmpty: boolean;
-		// 距上次向**这个终端**手敲是否已超过「人还在不在」的判据窗。
-		humanIsAbsentFromThisTerminal: boolean;
-		// Codex / Antigravity 判空校验精确光标列（cursorColumn === 2），可区分纯空格与真正空框；
-		// 仅此类读屏允许对纯空白组合执行 3 拍自愈，Claude 等去尾空白读屏保持保守。
+		// 这一帧是否已经反映人的最后一次按键（见上面前提 ③）。
+		screenReadingReflectsLatestHumanInput: boolean;
+		// Codex / Antigravity 判空校验精确光标列（cursorColumn === 2），可区分纯空格与真正空框；Claude 只在
+		// isClaudeFrameProofOfEmptyInputBox 成立时可以。其余去尾空白的读屏保持保守。
 		screenReadingDistinguishesWhitespaceFromEmpty?: boolean;
 	},
 ): boolean {
@@ -644,7 +740,7 @@ export function reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReadi
 		screenReadingAndHumanPresenceObservation.screenReadingSaysInputBoxIsEmpty;
 	if (
 		!screenReadingConfirmsTheInputBoxIsEmpty ||
-		!screenReadingAndHumanPresenceObservation.humanIsAbsentFromThisTerminal
+		!screenReadingAndHumanPresenceObservation.screenReadingReflectsLatestHumanInput
 	) {
 		state.consecutiveConfirmedEmptyScreenReadingsWhileInputSideLatchSaysNonEmpty = 0;
 		return false;

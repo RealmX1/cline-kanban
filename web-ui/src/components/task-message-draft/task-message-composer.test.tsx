@@ -238,6 +238,19 @@ describe("任务页长消息输入栏", () => {
 		expect(container.textContent).toContain("想撤回");
 	});
 
+	it("排队消息有进度说明时，不再另写一个「本轮结束后发」", async () => {
+		const target = createTarget();
+		taskMessageDraftSession.setText(target, target.taskTitle, "排着队");
+		taskMessageDraftSession.beginDelivery(target, "after_agent_turn", "waiting-1");
+		taskMessageDraftSession.updateOutgoingMessage(target, "waiting-1", { phase: "accepted" });
+		await render(<TaskMessageComposer target={target} isAgentTurnRunning={false} />);
+		expect(container.textContent).toContain("已排队，本轮结束后发");
+		vi.spyOn(taskMessageDraftDelivery, "getProgressDescription").mockReturnValue("等 agent 再完成一轮后发送");
+		await render(<TaskMessageComposer target={target} isAgentTurnRunning={false} />);
+		expect(container.textContent).toContain("等 agent 再完成一轮后发送");
+		expect(container.textContent).not.toContain("本轮结束后发");
+	});
+
 	it("已结案的任务只有留着没发的内容时才显示", async () => {
 		const target = createTarget();
 		const element = <TaskMessageComposer target={target} isAgentTurnRunning={false} isShownOnlyWithUnsentContent />;

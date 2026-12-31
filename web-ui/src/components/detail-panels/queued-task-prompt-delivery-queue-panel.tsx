@@ -49,6 +49,7 @@ import {
 	describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation,
 	describeQueuedTaskPromptDispatchBlockReason,
 	describeTaskPromptDeliveryMessageType,
+	describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt,
 	isQueuedTaskPromptDeliveryInFlight,
 	isQueuedTaskPromptDeliveryTerminal,
 	isTaskPromptDeliveryWaitingForAgentTurn,
@@ -553,7 +554,9 @@ function PendingQueuedPromptRow({
 }): React.ReactElement {
 	const isInFlight = isQueuedTaskPromptDeliveryInFlight(projection);
 	const agentTurnFailureHoldWording = describeAgentTurnFailureDeliveryHold(projection.agentTurnFailureDeliveryHold);
-	const blockReasonWording = describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason);
+	const blockReasonWording =
+		describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason) ??
+		describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt(projection);
 	return (
 		<div
 			data-queued-prompt-entry-id={projection.queueEntryId}

@@ -10,6 +10,7 @@ import {
 import {
 	describeAgentTurnFailureDeliveryHold,
 	describeQueuedTaskPromptDispatchBlockReason,
+	describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt,
 	isQueuedTaskPromptDeliveryPossiblyDelivered,
 } from "@/runtime/queued-task-prompt-delivery-status-wording";
 import { readTrpcErrorHttpStatus } from "@/runtime/task-message-draft-query";
@@ -137,6 +138,7 @@ export function classifyTaskMessageDeliveryProjection(
 				description:
 					describeAgentTurnFailureDeliveryHold(projection.agentTurnFailureDeliveryHold) ??
 					describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason) ??
+					describeWaitForNextAgentTurnAfterEarlierDeliveryAttempt(projection) ??
 					"已排队，即将发出",
 			};
 		default:
