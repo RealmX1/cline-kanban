@@ -20,10 +20,16 @@ import type {
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 	TerminalInputBoxStashOutcome,
 } from "../../../src/core/api-contract";
+import type * as TaskSessionStartDiagnosticsModule from "../../../src/diagnostics/task-session-start-diagnostics-logger";
 
 const agentRegistryMocks = vi.hoisted(() => ({
 	resolveAgentCommand: vi.fn(),
+	describeUnresolvableAgentCommand: vi.fn(),
 	buildRuntimeConfigResponse: vi.fn(),
+}));
+
+const taskSessionStartDiagnosticsMocks = vi.hoisted(() => ({
+	recordTaskSessionStartDiagnostic: vi.fn(async () => {}),
 }));
 
 const taskWorktreeMocks = vi.hoisted(() => ({
@@ -70,7 +76,14 @@ const workspaceStateMocks = vi.hoisted(() => ({
 
 vi.mock("../../../src/terminal/agent-registry.js", () => ({
 	resolveAgentCommand: agentRegistryMocks.resolveAgentCommand,
+	describeUnresolvableAgentCommand: agentRegistryMocks.describeUnresolvableAgentCommand,
 	buildRuntimeConfigResponse: agentRegistryMocks.buildRuntimeConfigResponse,
+}));
+
+// 真实实现会追加写 ~/.cline/kanban 下的启动诊断日志。
+vi.mock("../../../src/diagnostics/task-session-start-diagnostics-logger.js", async (importOriginal) => ({
+	...(await importOriginal<typeof TaskSessionStartDiagnosticsModule>()),
+	recordTaskSessionStartDiagnostic: taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic,
 }));
 
 vi.mock("../../../src/workspace/task-worktree.js", () => ({
@@ -277,6 +290,11 @@ function createCollaborationSummary(overrides: Partial<RuntimeTaskSessionSummary
 describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 	beforeEach(() => {
 		agentRegistryMocks.resolveAgentCommand.mockReset();
+		agentRegistryMocks.describeUnresolvableAgentCommand.mockReset().mockReturnValue({
+			userFacingMessage: "缺少 agent 命令",
+			diagnosticMessage: "缺少 agent 命令 runtimePath=/usr/bin",
+		});
+		taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic.mockClear();
 		persistedAgentTranscriptModelProbeMocks.probeByWorkingDirectory.mockClear();
 		persistedAgentTranscriptModelProbeMocks.probeByAgentNativeConversationSessionId.mockClear();
 		taskWorktreeMocks.resolveTaskCwd.mockReset();
@@ -724,6 +742,26 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			expect.any(String),
 		);
 		expect(turnCheckpointMocks.captureTaskTurnCheckpoint).not.toHaveBeenCalled();
+	});
+
+	it("找不到 agent 命令时，启动报错点名缺的命令，不带 PATH 原文", async () => {
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/worktree");
+		agentRegistryMocks.resolveAgentCommand.mockReturnValue(null);
+		const terminalManager = { getSummary: vi.fn(() => null), startTaskSession: vi.fn() };
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const response = await api.startTaskSession(
+			{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+			{ taskId: "task-1", baseRef: "main", prompt: "独立实现", agentId: "codex" },
+		);
+		expect(response).toMatchObject({ ok: false, summary: null, error: "缺少 agent 命令" });
+		expect(terminalManager.startTaskSession).not.toHaveBeenCalled();
 	});
 
 	it.each([
@@ -1358,6 +1396,23 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			}
 		});
 
+		it("重启续接时找不到 agent 命令：返回缺的命令，并留下带 PATH 的诊断", async () => {
+			const { persisted, terminalManager, api, workspaceScope } = createColdRuntimeFixture("pty_terminal");
+			const refreshPty = vi.spyOn(terminalManager, "refreshTaskTerminal");
+			agentRegistryMocks.resolveAgentCommand.mockReturnValue(null);
+			const response = await api.refreshTaskTerminal(workspaceScope, { taskId: persisted.taskId });
+			expect(response).toMatchObject({ ok: false, summary: null, error: "缺少 agent 命令" });
+			expect(refreshPty).not.toHaveBeenCalled();
+			expect(taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic).toHaveBeenCalledWith(
+				expect.objectContaining({
+					event: "failed",
+					phase: "resolve_agent_command",
+					taskId: persisted.taskId,
+					error: "缺少 agent 命令 runtimePath=/usr/bin",
+				}),
+			);
+		});
+
 		it("生产 hydrate 保留 ACP 通道，真实 refresh 分流拒绝把它重开为 PTY", async () => {
 			const { persisted, terminalManager, api, workspaceScope } = createColdRuntimeFixture("acp_stdio_subprocess");
 			const startPty = vi.spyOn(terminalManager, "refreshTaskTerminal");
@@ -1388,7 +1443,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				{ taskId: persisted.taskId, targetSessionTransport: "pty_terminal" },
 				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
 			);
-			expect(response).toMatchObject({ ok: false, priorAgentSessionStopped: true });
+			expect(response).toMatchObject({ ok: false, priorAgentSessionStopped: true, error: "缺少 agent 命令" });
 			expect(terminalManager.getSummary(persisted.taskId)?.pid).toBeNull();
 			expect(persistedSessions[persisted.taskId]).toMatchObject({
 				sessionTransport: "pty_terminal",
@@ -4962,6 +5017,11 @@ describe("createRuntimeApi resumed claude session model", () => {
 		mkdirSync(taskWorktreePath, { recursive: true });
 
 		agentRegistryMocks.resolveAgentCommand.mockReset();
+		agentRegistryMocks.describeUnresolvableAgentCommand.mockReset().mockReturnValue({
+			userFacingMessage: "缺少 agent 命令",
+			diagnosticMessage: "缺少 agent 命令 runtimePath=/usr/bin",
+		});
+		taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic.mockClear();
 		agentRegistryMocks.resolveAgentCommand.mockReturnValue({
 			agentId: "claude",
 			label: "Claude Code",
