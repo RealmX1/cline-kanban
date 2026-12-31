@@ -103,7 +103,65 @@ async function hotkey(page: Page, direction: "back" | "forward") {
 			: "Alt+ArrowRight";
 }
 
+test("最近新建打开当前项目的 Backlog 后焦点留在编辑窗，后退回到原详情", async ({ page }) => {
+	await page.clock.setFixedTime(400);
+	await openHarness(page);
+	await page.getByRole("button", { name: "打开甲项目详情" }).click();
+	await page.getByRole("button", { name: "推送新卡" }).click();
+	await page.getByRole("button", { name: "最近新建任务" }).click();
+	await page.getByRole("menuitem", { name: /甲项目草稿/ }).click();
+	await expect(page.getByLabel("历史游标")).toHaveText("1");
+	await expect(page.getByRole("menu", { name: "最近新建任务" })).toBeHidden();
+	await expect(page.locator("[data-non-modal-floating-form-window]:focus-within")).toContainText("project-a / edit1");
+	await page.keyboard.press(await hotkey(page, "back"));
+	await expect(page.getByLabel("历史游标")).toHaveText("0");
+	await expect(page.getByLabel("当前详情")).toHaveText("project-a:same1");
+});
+
+test("768px 临界宽度保留手机触控尺寸", async ({ page }) => {
+	await page.setViewportSize({ width: 768, height: 900 });
+	await openHarness(page);
+	const trigger = page.getByRole("button", { name: "最近新建任务" });
+	await expect(trigger).toBeVisible();
+	const bounds = await trigger.boundingBox();
+	expect(bounds?.width).toBeGreaterThanOrEqual(44);
+	expect(bounds?.height).toBeGreaterThanOrEqual(44);
+});
+
 for (const width of [1440, 320]) {
+	test(`${width}px 新卡到达保留焦点，最近新建可打开未访问的跨项目同号卡并后退`, async ({ page }) => {
+		await page.clock.setFixedTime(400);
+		await page.setViewportSize({ width, height: 900 });
+		const { errors } = await openHarness(page);
+		await page.getByRole("button", { name: "打开甲项目详情" }).click();
+		const trigger = page.getByRole("button", { name: "最近新建任务" });
+		await expect(trigger).toBeInViewport({ ratio: 1 });
+		await trigger.click();
+		await expect(page.getByText("近 7 天没有新建任务")).toBeVisible();
+		await page.keyboard.press("Escape");
+		await expect(trigger).toBeFocused();
+		await page.getByRole("button", { name: "推送新卡" }).click();
+		await expect(page.getByLabel("当前详情")).toHaveText("project-a:same1");
+		await expect(page.getByLabel("历史游标")).toHaveText("0");
+		await trigger.click();
+		const menu = page.getByRole("menu", { name: "最近新建任务" });
+		await expect(menu).toBeInViewport({ ratio: 1 });
+		const rows = menu.getByRole("menuitem");
+		await expect(rows).toHaveCount(4);
+		await expect(rows.first()).toContainText("乙项目草稿");
+		await expect(rows.last()).toContainText("乙项目详情");
+		await page.keyboard.press("End");
+		await page.keyboard.press("Enter");
+		await expect(menu).toBeHidden();
+		await expect(page.getByLabel("当前详情")).toHaveText("project-b:same1");
+		await page.getByRole("button", { name: "后退到已访问任务" }).click();
+		await expect(page.getByLabel("当前详情")).toHaveText("project-a:same1");
+		await trigger.click();
+		await rows.first().click();
+		await expect(page.getByRole("textbox", { name: "任务正文", exact: true })).toHaveValue("乙项目原始正文");
+		expect(errors).toEqual([]);
+	});
+
 	test(`${width}px 顶栏列表支持跨项目同号、键盘选择和前后导航`, async ({ page }) => {
 		await page.setViewportSize({ width, height: 900 });
 		const { errors, observedWorkspaceHeaders } = await openHarness(page);

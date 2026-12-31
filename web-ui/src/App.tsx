@@ -53,6 +53,7 @@ import { PostDeployVerificationReviewBeforeMoveIntoDoneForWorkspace } from "@/co
 import { PostDeployVerificationTaskClosureFormHost } from "@/components/post-deploy-verification-task-closure-form-host";
 import { ProjectNavigationPanel } from "@/components/project-navigation-panel";
 import { ProjectVisualIdentityProvider } from "@/components/project-visual-identity";
+import { RecentlyCreatedTaskMenu } from "@/components/recently-created-task-menu";
 import { RuntimeSettingsDialog, type RuntimeSettingsSection } from "@/components/runtime-settings-dialog";
 import { SideSessionCreationWorkbench } from "@/components/side-session-creation-workbench";
 import { SkipValidationConfirmDialog } from "@/components/skip-validation-confirm-dialog";
@@ -2349,7 +2350,26 @@ export default function App(): ReactElement {
 							}
 							onToggleSidebar={!isFocusViewChromeShown ? handleToggleSidebar : undefined}
 							projectSwitcher={topBarProjectSwitcherState}
-							visitedTaskNavigationControl={<VisitedTaskNavigationControls controller={visitedTaskNavigation} />}
+							taskNavigationControls={
+								<>
+									<VisitedTaskNavigationControls controller={visitedTaskNavigation} />
+									<RecentlyCreatedTaskMenu
+										entriesInProjects={viewingSystemEntriesInProjects}
+										projects={projects}
+										movedOutSourceKeys={peerClaimEvidence.sourceKeys}
+										currentBoard={
+											isCurrentProjectBoardHydrated && projectRuntimeWorkspaceId
+												? { workspaceId: projectRuntimeWorkspaceId, board: displayedBoard, sessions }
+												: undefined
+										}
+										onOpenTaskInProject={(...args) => {
+											if (taskLookupWorkbench.isOpen) taskLookupWorkbench.close();
+											handleCloseGitHistory();
+											handleOpenTaskInProject(...args);
+										}}
+									/>
+								</>
+							}
 							onOpenTaskSpotlightSearch={taskSpotlightSearch.canOpen ? taskSpotlightSearch.open : undefined}
 							onToggleTaskLookupWorkbench={
 								!hasNoProjects
