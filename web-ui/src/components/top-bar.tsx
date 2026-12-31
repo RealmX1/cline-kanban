@@ -233,6 +233,7 @@ function TopBarGitStatusSection({
 							taskId={selectedTaskId}
 							baseRef={taskWorkspaceSnapshot?.effectiveBaseRef ?? selectedTaskBaseRef ?? "main"}
 							summary={taskWorkspaceSnapshot?.taskRetainedCommittedLineChangeSummary}
+							trackingStatus={taskWorkspaceSnapshot?.taskCommitIntegrationTrackingStatus}
 						/>
 					}
 					onToggleGitHistory={onToggleGitHistory}
