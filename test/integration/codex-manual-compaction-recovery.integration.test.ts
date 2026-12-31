@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { withCodexAppServerRequestConnection } from "../../src/codex-native-session-protocol/codex-app-server-request-connection";
+import { supportsCodexCompaction } from "../../src/codex-native-session-protocol/codex-compaction-capabilities";
 import {
 	type CodexAppServerRequestPort,
 	readCodexConversationTurns,
@@ -220,6 +221,15 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 						await send(port, restored, "COLD_PROBE", 4);
 					});
 					expect(probes).toHaveLength(3);
+					if (process.env.KANBAN_CODEX_EXPECT_MEASURED_RECOVERY === "1")
+						expect(
+							await supportsCodexCompaction(
+								"revertBeforeTurn",
+								binary,
+								fixture.createIsolatedChildProcessEnvironment(),
+								workingDirectory,
+							),
+						).toBe(true);
 					const prefix = probes[0].slice(0, -1);
 					for (const mark of ["FIRST_MARK", "function_call_output", "TOOL_MARK", "FINAL_MARK", "LAST_REPLY_MARK"])
 						expect(JSON.stringify(prefix)).toContain(mark);

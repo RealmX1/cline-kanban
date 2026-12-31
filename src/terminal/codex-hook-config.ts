@@ -1,10 +1,7 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
-import { delimiter, isAbsolute, join } from "node:path";
-import { promisify } from "node:util";
 import { parse } from "smol-toml";
 import { formatCodexConfigurationOverrideTomlValue } from "../codex-conversation-storage/codex-native-configuration-override-toml-value";
+import { supportsCodexCompaction } from "../codex-native-session-protocol/codex-compaction-capabilities";
 
 import type { RuntimeHookEvent } from "../core/api-contract";
 import { buildKanbanAgentHookCommandParts } from "../core/kanban-command";
@@ -44,22 +41,47 @@ interface CodexHookTrustEntry {
 	trustedHash: string;
 }
 
-export function hasCodexConfigOverride(args: string[], key: string): boolean {
+function* codexConfigOverrides(args: readonly string[]) {
+	let explicitHooks: boolean | undefined;
 	for (let i = 0; i < args.length; i += 1) {
 		const arg = args[i];
+		if (arg === "--") break;
 		if (arg === "-c" || arg === "--config") {
-			const next = args[i + 1];
-			if (typeof next === "string" && next.startsWith(`${key}=`)) {
-				return true;
-			}
-			i += 1;
-			continue;
-		}
-		if (arg.startsWith(`-c${key}=`) || arg.startsWith(`--config=${key}=`)) {
-			return true;
-		}
+			yield args[++i] ?? "";
+		} else if (arg.startsWith("--config=")) yield arg.slice(9);
+		else if (arg.startsWith("-c")) yield arg.slice(arg.startsWith("-c=") ? 3 : 2);
+		else if (
+			arg === "--enable" ||
+			arg === "--disable" ||
+			arg.startsWith("--enable=") ||
+			arg.startsWith("--disable=")
+		) {
+			// 原生 CLI 按配置、启用、禁用依次应用，独立于根配置的参数重排。
+			const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : args[++i];
+			if (value === "hooks" && explicitHooks !== false) explicitHooks = arg.startsWith("--enable");
+		} else if (CODEX_CLI_OPTIONS_WITH_VALUES.has(arg)) i++;
+	}
+	if (explicitHooks !== undefined) yield `features.hooks=${explicitHooks}`;
+}
+
+export function hasCodexConfigOverride(args: string[], key: string): boolean {
+	for (const override of codexConfigOverrides(args)) {
+		const equals = override.indexOf("=");
+		if (equals > 0 && override.slice(0, equals).trim() === key) return true;
 	}
 	return false;
+}
+
+function canAddCompactionHooks(args: readonly string[]) {
+	let enabled = true;
+	for (const override of codexConfigOverrides(args)) {
+		const equals = override.indexOf("=");
+		if (equals < 0) continue;
+		const key = override.slice(0, equals).trim();
+		if (key === "features.hooks") enabled = override.slice(equals + 1).trim() === "true";
+		if (key === "hooks" || /^hooks\.(?:state|PreCompact|PostCompact)(?:\.|$)/u.test(key)) return false;
+	}
+	return enabled;
 }
 
 export const CODEX_CLI_OPTIONS_WITH_VALUES = new Set([
@@ -220,53 +242,19 @@ function mergeCodexSessionHookTrustIntoLaunchArguments(args: string[], entries: 
 	else args.unshift("-c", `hooks.state=${merged}`);
 }
 
-const readCodexVersion = promisify(execFile);
-const verifiedCompactionHookCapabilityByBinary = new Map<string, Promise<boolean>>();
-
-// 仅对真实隔离探针验收过的版本配置开始 hook。未知/旧版本保留原启动与 15 秒策略。
-// EXPERIMENT_NODE: 新版本须先重跑原生压缩探针，再扩展已验收版本集合，不能仅按版本号大小猜测。
+// 启动参数已选出看板本次使用的二进制，不能另从调用方 PATH 找一个同名客户端。
 export async function supportsVerifiedCodexAutomaticCompactionPhaseHooks(
 	binary: string,
 	environment: NodeJS.ProcessEnv,
 	observeReflection = false,
+	cwd = process.cwd(),
 ): Promise<boolean> {
-	let executableIdentity: string | null = null;
-	for (const candidate of isAbsolute(binary)
-		? [binary]
-		: (environment.PATH ?? "").split(delimiter).map((directory) => join(directory, binary))) {
-		try {
-			const path = await realpath(candidate);
-			const metadata = await stat(path);
-			executableIdentity = JSON.stringify([path, metadata.dev, metadata.ino, metadata.size, metadata.mtimeMs]);
-			break;
-		} catch {
-			/* 不支持或不可定位的二进制不配置新事件。 */
-		}
-	}
-	if (!executableIdentity) return false;
-	const key = executableIdentity + String(observeReflection);
-	let probe = verifiedCompactionHookCapabilityByBinary.get(key);
-	if (!probe) {
-		probe = readCodexVersion(binary, ["--version"], { env: environment, timeout: 3_000, maxBuffer: 4_096 })
-			.then(
-				({ stdout }) =>
-					stdout.trim() === "codex-cli 0.164.0" || (observeReflection && stdout.trim() === "codex-cli 0.172.0"),
-			)
-			.catch(() => false);
-		verifiedCompactionHookCapabilityByBinary.set(key, probe);
-		void probe.then((supported) => {
-			if (!supported) verifiedCompactionHookCapabilityByBinary.delete(key);
-		});
-	}
-	return probe;
+	if (!observeReflection) return false;
+	return supportsCodexCompaction("phaseHooks", binary, environment, cwd);
 }
 
 export function configureCodexHooks(args: string[], enableVerifiedAutomaticCompactionPhaseHooks = false): boolean {
-	const enablesCompactionPhaseHooks =
-		enableVerifiedAutomaticCompactionPhaseHooks &&
-		!hasCodexConfigOverride(args, "hooks.state") &&
-		!hasCodexConfigOverride(args, "hooks.PreCompact") &&
-		!hasCodexConfigOverride(args, "hooks.PostCompact");
+	const enablesCompactionPhaseHooks = enableVerifiedAutomaticCompactionPhaseHooks && canAddCompactionHooks(args);
 	const inProgressHook: CodexHookConfig = {
 		eventName: "UserPromptSubmit",
 		command: buildCodexHookCommand("to_in_progress"),

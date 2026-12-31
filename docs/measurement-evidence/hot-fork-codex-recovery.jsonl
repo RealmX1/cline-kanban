@@ -1,0 +1,28 @@
+{"kind":"managed","generation":1,"mode":"auto","version":"codex-cli 0.172.0","window":258400,"input":42006,"output":5,"requests":2,"originalLimit":30000,"override":50203,"compacted":false,"parentUnchanged":true,"retained":true,"extraIngests":0,"captureRequests":0}
+{"kind":"managed","generation":1,"mode":"manual","version":"codex-cli 0.172.0","window":258400,"input":42006,"output":5,"requests":1,"originalLimit":null,"override":null,"compacted":false,"parentUnchanged":true,"retained":true,"extraIngests":0,"captureRequests":0}
+{"kind":"managed","generation":1,"mode":"auto","version":"codex-cli 0.180.0","window":258400,"input":42006,"output":5,"requests":2,"originalLimit":30000,"override":50203,"compacted":false,"parentUnchanged":true,"retained":true,"extraIngests":0,"captureRequests":0}
+{"kind":"managed","generation":1,"mode":"manual","version":"codex-cli 0.180.0","window":258400,"input":42006,"output":5,"requests":1,"originalLimit":null,"override":null,"compacted":false,"parentUnchanged":true,"retained":true,"extraIngests":0,"captureRequests":0}
+{"kind":"synthetic-reuse","bytes":33762163,"firstMs":529,"unchangedMs":7,"sameDigest":true}
+{"kind":"synthetic-reuse","bytes":33762163,"firstMs":815,"unchangedMs":6,"sameDigest":true}
+{"kind":"synthetic-reuse","bytes":33762163,"firstMs":815,"unchangedMs":3,"sameDigest":true}
+{"kind":"control","version":"0.180.0","adjust":false,"compacted":true,"retained":false,"hooks":1}
+{"kind":"control","version":"0.180.0","adjust":true,"compacted":false,"retained":true,"hooks":0}
+{"kind":"control","version":"0.172.0","adjust":false,"compacted":true,"retained":false,"hooks":1}
+{"kind":"control","version":"0.172.0","adjust":true,"compacted":false,"retained":true,"hooks":0}
+{"kind":"window","profile":"--kanban-window","input":610000,"window":828400,"limit":600000,"version":"0.180.0","adjust":false,"compacted":true,"retained":false,"hooks":1}
+{"kind":"window","profile":"--kanban-window","input":610000,"window":828400,"limit":600000,"version":"0.180.0","adjust":true,"compacted":false,"retained":true,"hooks":0}
+{"kind":"window","profile":"--implicit-window","input":250000,"window":258400,"limit":null,"version":"0.180.0","adjust":false,"compacted":true,"retained":false,"hooks":1}
+{"kind":"window","profile":"--implicit-window","input":250000,"window":258400,"limit":null,"version":"0.180.0","adjust":true,"compacted":true,"retained":false,"hooks":1}
+{"kind":"window","profile":"--kanban-window","input":610000,"window":258400,"limit":600000,"version":"0.172.0","adjust":false,"compacted":true,"retained":false,"hooks":1}
+{"kind":"window","profile":"--kanban-window","input":610000,"window":258400,"version":"0.172.0","insufficient":true}
+{"kind":"window","profile":"--implicit-window","input":250000,"window":258400,"limit":null,"version":"0.172.0","adjust":false,"compacted":true,"retained":false,"hooks":1}
+{"kind":"window","profile":"--implicit-window","input":250000,"window":258400,"limit":null,"version":"0.172.0","adjust":true,"compacted":true,"retained":false,"hooks":1}
+{"kind":"edge","input":244000,"window":258400,"override":258400,"version":"0.172.0","adjust":true,"compacted":false,"retained":true,"hooks":0}
+{"kind":"edge","input":244000,"window":258400,"override":258400,"version":"0.180.0","adjust":true,"compacted":false,"retained":true,"hooks":0}
+{"kind":"edge","input":784000,"window":828400,"override":828400,"version":"0.180.0","adjust":true,"compacted":false,"retained":true,"hooks":0}
+{"kind":"edge","input":244799,"window":258400,"override":258400,"version":"0.172.0","adjust":true,"compacted":true,"retained":false,"hooks":1}
+{"kind":"edge","input":244800,"window":258400,"override":258400,"version":"0.172.0","adjust":true,"compacted":true,"retained":false,"hooks":1}
+{"kind":"edge","input":244799,"window":258400,"override":258400,"version":"0.180.0","adjust":true,"compacted":true,"retained":false,"hooks":1}
+{"kind":"edge","input":244800,"window":258400,"override":258400,"version":"0.180.0","adjust":true,"compacted":true,"retained":false,"hooks":1}
+{"kind":"edge","input":784799,"window":828400,"override":828400,"version":"0.180.0","adjust":true,"compacted":true,"retained":false,"hooks":1}
+{"kind":"edge","input":784800,"window":828400,"override":828400,"version":"0.180.0","adjust":true,"compacted":true,"retained":false,"hooks":1}

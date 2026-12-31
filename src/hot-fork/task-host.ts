@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification } from "../codex-native-session-control-host/prepare-codex-native-session-control-host-launch";
@@ -16,7 +17,8 @@ import type { CodexNativeSessionControlEndpoint } from "../core/codex-native-ses
 import { resolveSessionFacets } from "../core/session-activity";
 import { type Capability, hotForkObservationWindowMs, type ParentObservation } from "./capability";
 import { CodexForkTurns } from "./codex";
-import { openHotFork } from "./session";
+import { verifyControlVersion } from "./parent-observation";
+import { type HotFork, type HotForkHost, openHotFork, openHotForkPair } from "./session";
 
 export interface TaskForkBinding {
 	workspaceId: string;
@@ -93,12 +95,34 @@ export async function verifyCompletedTurn(port: CodexAppServerRequestPort, sourc
 		throw new Error("原生末轮与捕获边界不符");
 }
 
+async function childStatus(port: CodexAppServerRequestPort, childId: string) {
+	const state = z
+		.object({
+			thread: z.object({
+				id: z.literal(childId),
+				ephemeral: z.literal(true),
+				status: z.object({ type: z.string() }),
+			}),
+		})
+		.parse(await port.request("thread/read", { threadId: childId, includeTurns: false }));
+	return state.thread.status.type;
+}
+// interrupt 回执仅表示原生端接受了请求。子线程停止后再清终端，避免迟到的后台进程漏清。
+async function waitForIdle(port: CodexAppServerRequestPort, childId: string) {
+	const deadline = Date.now() + 5000;
+	while ((await childStatus(port, childId)) !== "idle") {
+		if (Date.now() >= deadline) throw new Error("子回合中断状态未确认");
+		await delay(100);
+	}
+}
 // 断开时仅对持有创建回执的临时子线程做善后，禁止恢复、重新投递或凭历史猜测 turnId。
 export async function recoverDisconnectedChild(
 	endpoint: CodexNativeSessionControlEndpoint,
 	childId: string,
 	method: string,
 	params: Record<string, unknown>,
+	observedVersion?: string,
+	interruptAcknowledged = false,
 ) {
 	if (params.threadId !== childId || !(method === "turn/interrupt" || method === "thread/backgroundTerminals/clean"))
 		throw new Error("不支持的断连操作");
@@ -108,49 +132,70 @@ export async function recoverDisconnectedChild(
 		throw new Error("原宿主不可核实");
 	return withRunningCodexAppServerControlSocketConnection(
 		async (repair) => {
-			const state = z
-				.object({
-					thread: z.object({
-						id: z.literal(childId),
-						ephemeral: z.literal(true),
-						status: z.object({ type: z.string() }),
-					}),
-				})
-				.parse(await repair.request("thread/read", { threadId: childId, includeTurns: false }));
-			if (method === "turn/interrupt" && state.thread.status.type === "idle") return;
-			return repair.request(method, params);
+			const version = verifyControlVersion(repair, endpoint.cliVersion);
+			if (observedVersion !== undefined && version !== observedVersion) throw new Error("原生绑定已变化");
+			const status = await childStatus(repair, childId);
+			if (method === "turn/interrupt" && status === "idle") return;
+			if (method === "turn/interrupt" && interruptAcknowledged) return waitForIdle(repair, childId);
+			if (method === "thread/backgroundTerminals/clean" && status !== "idle") await waitForIdle(repair, childId);
+			const result = await repair.request(method, params);
+			if (method === "turn/interrupt") await waitForIdle(repair, childId);
+			return result;
 		},
 		{ socketPath: endpoint.socketPath, requestTimeoutMs: 3000 },
 	);
 }
 
 // 只占用本次连接，禁止对主线程 unsubscribe。Stop 先中止子回合，再关闭客户端。
-export async function withCodexTaskHotFork<T>(
+async function withBoundForks<T, Children extends readonly HotFork[]>(
 	binding: TaskForkBinding,
-	key: string,
-	requested: Capability[],
-	consume: (child: Awaited<ReturnType<typeof openHotFork>>) => Promise<T>,
+	capture: (host: HotForkHost) => Promise<Children>,
+	consume: (children: Children) => Promise<T>,
 ) {
 	const { endpoint, source } = await readBoundSource(binding);
 	const turns = new CodexForkTurns();
 	const stop = new AbortController();
 	const signal = AbortSignal.any([binding.signal, stop.signal]);
-	let childId: string | undefined;
+	const assertOwner = async () => {
+		if (!binding.readOwner) return;
+		const owner = await binding.readOwner();
+		if (
+			!owner ||
+			owner.taskId !== binding.conversationSessionId ||
+			owner.agentId !== "codex" ||
+			owner.agentNativeConversationSessionIdentity?.sourceAgentId !== "codex" ||
+			resolveSessionFacets(owner).liveness !== "live" ||
+			!isDeepStrictEqual(owner.codexNativeSessionControlEndpoint, endpoint) ||
+			owner.agentNativeConversationSessionIdentity.nativeSessionId !== source.session.thread.id ||
+			owner.runtimeSessionIncarnationId !== source.hostInstance
+		)
+			throw new Error("父会话执行归属已改变");
+	};
+	const childIds = new Set<string>();
+	const owns = (id: unknown): id is string =>
+		typeof id === "string" && id !== source.session.thread.id && childIds.has(id);
 	let disconnected = false;
 	return withRunningCodexAppServerControlSocketConnection(
 		async (connection) => {
+			if (endpoint.cliVersion || source.config.protocol) {
+				if (verifyControlVersion(connection, endpoint.cliVersion) !== source.config.version)
+					throw new Error("原生绑定已变化");
+			}
 			const port: CodexAppServerRequestPort = {
 				...connection,
 				request: async (method, params) => {
-					const canRecover =
-						childId &&
-						childId !== source.session.thread.id &&
-						params.threadId === childId &&
-						(method === "turn/interrupt" || method === "thread/backgroundTerminals/clean");
-					if (!canRecover || !childId) return connection.request(method, params);
+					const childId = params.threadId;
+					if (!owns(childId) || (method !== "turn/interrupt" && method !== "thread/backgroundTerminals/clean"))
+						return connection.request(method, params);
+					let acknowledged = false;
 					if (!disconnected) {
 						try {
-							return await connection.request(method, params);
+							const result = await connection.request(method, params);
+							if (method === "turn/interrupt") {
+								acknowledged = true;
+								await waitForIdle(connection, childId);
+							}
+							return result;
 						} catch (error) {
 							if (
 								!disconnected &&
@@ -162,24 +207,14 @@ export async function withCodexTaskHotFork<T>(
 								throw error;
 						}
 					}
-					return recoverDisconnectedChild(endpoint, childId, method, params);
+					// 已收到中断回执时，恢复连接仅确认 idle，不再发一次中断。
+					return recoverDisconnectedChild(endpoint, childId, method, params, source.config.version, acknowledged);
 				},
 			};
 			let initial = true;
 			const observe = async (requireBoundary = true, turnSignal?: AbortSignal) => {
 				if (!requireBoundary && binding.readOwner) {
-					const owner = await binding.readOwner();
-					if (
-						!owner ||
-						owner.taskId !== binding.conversationSessionId ||
-						owner.agentId !== "codex" ||
-						owner.agentNativeConversationSessionIdentity?.sourceAgentId !== "codex" ||
-						resolveSessionFacets(owner).liveness !== "live" ||
-						!isDeepStrictEqual(owner.codexNativeSessionControlEndpoint, endpoint) ||
-						owner.agentNativeConversationSessionIdentity?.nativeSessionId !== source.session.thread.id ||
-						owner.runtimeSessionIncarnationId !== source.hostInstance
-					)
-						throw new Error("父会话执行归属已改变");
+					await assertOwner();
 					return source;
 				}
 				const latest = initial
@@ -194,18 +229,30 @@ export async function withCodexTaskHotFork<T>(
 				if (requireBoundary) await verifyCompletedTurn(port, latest.source);
 				return latest.source;
 			};
-			const child = await openHotFork(
-				{ observe, signal, port, turns, directory: binding.directory },
-				key,
-				requested,
-			);
-			childId = child.snapshot.childId;
-			try {
-				return await consume(child);
-			} finally {
-				await child.close();
+			const children = await capture({
+				observe,
+				signal,
+				port,
+				turns,
+				directory: binding.directory,
+				registerChild: (id) => {
+					childIds.add(id);
+				},
+			});
+			const close = () => {
 				stop.abort();
+				return Promise.allSettled(children.map((child) => child.close()));
+			};
+			let result: T;
+			try {
+				signal.throwIfAborted();
+				result = await consume(children);
+			} catch (error) {
+				await close();
+				throw error;
 			}
+			for (const cleanup of await close()) if (cleanup.status === "rejected") throw cleanup.reason;
+			return result;
 		},
 		{
 			socketPath: endpoint.socketPath,
@@ -216,16 +263,45 @@ export async function withCodexTaskHotFork<T>(
 				stop.abort();
 				turns.close();
 			},
-			acceptServerRequest: (_method, params) => Boolean(childId && params.threadId === childId),
+			acceptServerRequest: (_method, params) => owns(params.threadId),
 			onServerRequest: async (method, params) => {
 				signal.throwIfAborted();
-				if (!childId || params.threadId !== childId) throw new Error("拒绝无归属的分身交互");
+				const childId = params.threadId;
+				if (!owns(childId)) throw new Error("拒绝无归属的分身交互");
 				const turnSignal = await turns.interactionSignal(childId, params.turnId);
+				await assertOwner();
+				turnSignal.throwIfAborted();
 				const reply = await binding.handleChildRequest(method, params, turnSignal);
+				await assertOwner();
 				signal.throwIfAborted();
 				turnSignal.throwIfAborted();
 				return reply;
 			},
 		},
+	);
+}
+export function withCodexTaskHotFork<T>(
+	binding: TaskForkBinding,
+	key: string,
+	requested: Capability[],
+	consume: (child: HotFork) => Promise<T>,
+) {
+	return withBoundForks(
+		binding,
+		async (host) => [await openHotFork(host, key, requested)] as const,
+		([child]) => consume(child),
+	);
+}
+
+export function withCodexTaskHotForkPair<T>(
+	binding: TaskForkBinding,
+	keys: readonly [string, string],
+	requested: Capability[],
+	consume: (left: HotFork, right: HotFork) => Promise<T>,
+) {
+	return withBoundForks(
+		binding,
+		(host) => openHotForkPair(host, keys, requested),
+		([left, right]) => consume(left, right),
 	);
 }

@@ -38,14 +38,15 @@ const reasons: Record<string, string> = {
 	unverified_cache: "缓存未达标",
 	source_unavailable: "配置未校准或无法核实来源",
 	native_result_unknown: "原生结果未确认",
-	parent_not_ready: "原生父回合尚未闭合",
+	parent_not_ready: "父回合或转录尚未就绪",
 	version_not_measured: "当前原生版本未经校准",
+	host_version_mismatch: "受管宿主握手与启动版本不一致或缺少证据",
 	history_too_large: "历史超过核验范围",
 	guidance_not_measured: "系统指导不在校准范围",
 	tools_not_measured: "工具或插件配置不在校准范围",
 	route_not_measured: "模型服务或路由未核实",
 	parent_usage_unavailable: "父轮自然用量未核实",
-	parent_cache_unverified: "父输入量或缓存读取未达门槛",
+	parent_cache_unverified: "无法确认父历史净热读达到门槛",
 	window_too_small: "上下文余量不足",
 	boundary_not_measured: "此类边界尚未校准",
 	not_submitted: "原生请求未提交",
@@ -263,8 +264,8 @@ function ReflectionPanel({ workspaceId }: { workspaceId: string }) {
 								允许解盲前随机追加一次中性补证
 							</label>
 							<p className="mt-2 text-text-secondary">
-								目前仅支持 Codex 0.172.0
-								的部分完整回合，须匹配模型、工具、权限和输入规模。其他版本、长时间闲置后的临冷、压缩前和同源配对只观察。每个分身回合预留
+								分身须通过受管 Codex
+								的来源、工具、权限与缓存检查。压缩开始记录只说明捕获到事件。长时间闲置后的临冷、压缩前和同源配对仍可能只有观察记录。每个分身回合预留
 								4 次请求，每次按完整窗口计算。例如窗口为 258,400 时，单轮至少要留 1,033,600 个冷读
 								token。工具续轮可能超出预留，发生后保留已返回的报告并暂停该配置。累计计入预算{" "}
 								{status.chargedCalls} 次、{status.chargedColdInputTokens.toLocaleString()} 个输入
