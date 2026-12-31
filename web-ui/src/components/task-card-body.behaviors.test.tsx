@@ -33,7 +33,8 @@ vi.mock("@/components/app-toaster", () => ({ notifyError: vi.fn(), showAppToast:
 
 vi.mock("@/stores/workspace-metadata-store", () => ({
 	useTaskWorkspaceSnapshotValue: () => mockWorkspaceSnapshot,
-	useTaskWorkspaceInfoValue: () => mockTaskWorkspaceInfo,
+	useTaskWorkspaceInfoValue: (taskId: string | null, baseRef?: string) =>
+		!taskId || (baseRef && mockTaskWorkspaceInfo?.baseRef !== baseRef) ? null : mockTaskWorkspaceInfo,
 }));
 
 vi.mock("@/utils/task-prompt", async () => {
@@ -1362,6 +1363,84 @@ describe("TaskCardBody 卡体行为", () => {
 			);
 		});
 		expect(container.querySelector("[data-task-directory]")).toBeNull();
+	});
+
+	it.each([
+		"focused_task_card_copy_in_cross_project_task_switcher",
+		"focused_task_card_copy_in_mobile_detail_header",
+	] as const)("聚焦时旧推流不覆盖较新的轮询分支关系，后续真实减少仍显示：%s", async (role) => {
+		const snapshot = (behind: number, observedAt: number): ReviewTaskWorkspaceSnapshot => ({
+			taskId: "task-1",
+			path: "/isolated/worktrees/task-1",
+			branch: null,
+			isDetached: true,
+			headCommit: "1234567890abcdef",
+			baseCommit: "fedcba0987654321",
+			declaredBaseRef: "main",
+			effectiveBaseRef: "main",
+			commitsAheadOfBaseRef: 0,
+			commitsBehindBaseRef: behind,
+			workspaceGitStatusObservationSource: "live_worktree",
+			workspaceGitStatusObservedAt: observedAt,
+			changedFiles: 2,
+			additions: 5,
+			deletions: 1,
+		});
+		const renderCard = async (renderRole: TaskCardBodyRenderRole, baseRef = "main") => {
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<TaskCardBody
+							taskCardWorkspaceIdForCrossProjectGitMetadataPolling="project-a"
+							card={createCard({ baseRef })}
+							columnId="review"
+							renderRole={renderRole}
+						/>
+					</TooltipProvider>,
+				),
+			);
+			return container.querySelector("[data-task-card-base-branch-relation-group] [title]")?.getAttribute("title");
+		};
+
+		mockPolledWorkspaceSnapshot = snapshot(7, 2000);
+		expect(await renderCard("expanded_card_copy_in_cross_project_task_switcher_row")).toContain(
+			"7 commits behind main",
+		);
+		mockWorkspaceSnapshot = { ...snapshot(2, 1000), changedFiles: 4 };
+		expect(await renderCard(role)).toContain("7 commits behind main");
+		expect(container.querySelector("[data-task-directory]")?.textContent).toContain("4 files");
+		const failedProbe: ReviewTaskWorkspaceSnapshot = {
+			...snapshot(2, 1000),
+			workspaceGitStatusObservationSource: "unavailable",
+			workspaceGitStatusObservedAt: null,
+			commitsAheadOfBaseRef: null,
+			commitsBehindBaseRef: null,
+			changedFiles: null,
+			additions: null,
+			deletions: null,
+		};
+		mockWorkspaceSnapshot = failedProbe;
+		expect(await renderCard(role)).toContain("7 commits behind main");
+		expect(container.querySelector("[data-task-directory]")?.textContent).toContain("2 files");
+		mockWorkspaceSnapshot = snapshot(7, 2000);
+		expect(await renderCard(role)).toContain("7 commits behind main");
+		mockWorkspaceSnapshot = snapshot(1, 3000);
+		expect(await renderCard(role)).toContain("1 commit behind main");
+		mockTaskWorkspaceInfo = {
+			taskId: "task-1",
+			path: mockWorkspaceSnapshot.path,
+			baseRef: "main",
+			exists: false,
+			branch: null,
+			isDetached: false,
+			headCommit: null,
+		};
+		mockPolledWorkspaceSnapshot = snapshot(8, 4000);
+		expect(await renderCard(role)).toContain("1 commit behind main");
+		mockWorkspaceSnapshot = failedProbe;
+		expect(await renderCard(role, "release")).toBeUndefined();
+		mockWorkspaceSnapshot = undefined;
+		expect(await renderCard(role, "release")).toBeUndefined();
 	});
 
 	it("目录行展示与 base 分支的双向分歧，且不再展示 HEAD 短 SHA", async () => {

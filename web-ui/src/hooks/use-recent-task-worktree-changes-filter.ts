@@ -30,7 +30,7 @@ function readRecentTaskWorktreeChangesFilterObservation(
 	const currentProjectSnapshot = workspaceId === currentProjectId ? getTaskWorkspaceSnapshot(entry.taskId) : null;
 	const currentProjectWorktreeExists =
 		workspaceId === currentProjectId ? (getTaskWorkspaceInfo(entry.taskId)?.exists ?? null) : null;
-	const { snapshot, usesCurrentProjectStreamSnapshot } =
+	const { snapshot, usesCurrentProjectStreamSnapshot, usesPolledBaseRefRelation } =
 		selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry({
 			currentProjectSnapshot,
 			currentProjectWorktreeExists,
@@ -38,7 +38,7 @@ function readRecentTaskWorktreeChangesFilterObservation(
 		});
 	const worktreeExists = usesCurrentProjectStreamSnapshot ? currentProjectWorktreeExists : polled?.worktreeExists;
 	const metadataLoadState =
-		!usesCurrentProjectStreamSnapshot && polled?.pollStatus === "unavailable"
+		usesPolledBaseRefRelation && polled?.pollStatus === "unavailable"
 			? "unavailable"
 			: !snapshot && !currentProjectSnapshot && (!polled || polled.pollStatus === "loading")
 				? "pending"

@@ -64,6 +64,9 @@ function toTaskWorkspaceInfo(metadata: RuntimeTaskWorkspaceMetadata): RuntimeTas
 // 跨项目切换面板「其他项目」行的 store（cross-project-task-worktree-git-metadata-store.ts）也用这两个函数：
 // 同一份运行时结构、同一套展示规则，不各写一遍。
 export function toTaskWorkspaceSnapshot(metadata: RuntimeTaskWorkspaceMetadata): ReviewTaskWorkspaceSnapshot {
+	// 并发探针晚到时，顶层仍是本次探测的原始计数。实时分歧与 observedAt 要取自同一份合并后的观测。
+	const divergence =
+		metadata.workspaceGitStatus.observationSource === "live_worktree" ? metadata.workspaceGitStatus : metadata;
 	return {
 		taskId: metadata.taskId,
 		path: metadata.path,
@@ -71,8 +74,8 @@ export function toTaskWorkspaceSnapshot(metadata: RuntimeTaskWorkspaceMetadata):
 		isDetached: metadata.isDetached,
 		headCommit: metadata.headCommit,
 		baseCommit: metadata.baseCommit,
-		commitsAheadOfBaseRef: metadata.commitsAheadOfBaseRef,
-		commitsBehindBaseRef: metadata.commitsBehindBaseRef,
+		commitsAheadOfBaseRef: divergence.commitsAheadOfBaseRef,
+		commitsBehindBaseRef: divergence.commitsBehindBaseRef,
 		effectiveBaseRef:
 			metadata.workspaceGitStatus.baseRefComparisonTargetKind !== undefined
 				? metadata.workspaceGitStatus.baseRef.replace(
