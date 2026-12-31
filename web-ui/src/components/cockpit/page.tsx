@@ -14,6 +14,8 @@ import {
 	MonitorOff,
 	MonitorSmartphone,
 	Orbit,
+	PanelLeftClose,
+	PanelTopClose,
 	RefreshCw,
 	Send,
 	TriangleAlert,
@@ -26,13 +28,14 @@ import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { usePageActive, usePagePortal } from "@/hooks/use-page-activity";
-import { useMedia } from "@/utils/react-use";
+import { useDocumentEvent, useInterval, useMedia } from "@/utils/react-use";
 import { CockpitActions, clearAnswerDrafts, hasUnsavedAnswers } from "./actions";
 import { Annotations } from "./annotations";
 import { ConversationDock, delivery } from "./conversation";
 import { cockpitClient, plainClick } from "./entry";
 import { Context, localHref, type Mark, Original } from "./evidence";
 import { type DetailItem, type Located, peerProblem, type Target, useInbox } from "./inbox";
+import { LayoutMenu, useCockpitLayout } from "./layout";
 import {
 	changedCockpitTarget,
 	closeDetached,
@@ -51,7 +54,8 @@ import {
 	readCockpit,
 	usePendingPeerCount,
 } from "./request";
-import { TranscriptPane, useTranscriptPane } from "./transcript";
+import { Moment, PendingTime, Purpose, purposes, reasons } from "./timing";
+import { TranscriptPane, TranscriptToggle } from "./transcript";
 
 const sections = {
 	pending: "等你决定",
@@ -64,7 +68,7 @@ const sections = {
 	conflicts: "已知矛盾",
 };
 const sources = {
-	native: "任务提问",
+	native: "原生提问",
 	ask: "任务提问",
 	monitor: "监控",
 	review: "Review",
@@ -129,6 +133,7 @@ function Delivery({ row }: { row: CockpitRow }) {
 	) : null;
 }
 function Detail({
+	collapse,
 	clearance,
 	onFooterResize,
 	paging,
@@ -140,6 +145,7 @@ function Detail({
 	move,
 }: {
 	clearance: number;
+	collapse: ReactNode;
 	onFooterResize: (height: number) => void;
 	paging: ReactNode;
 	move: (href: string) => void;
@@ -209,7 +215,8 @@ function Detail({
 					<span className="rounded bg-status-blue/10 px-2 py-1 font-medium text-status-blue">
 						{item.waitingOn && item.section === "pending" ? `在等${item.waitingOn}` : sections[item.section]}
 					</span>
-					<span className={device ? "min-w-0 flex-1 truncate" : undefined} title={device}>
+					<span className="min-w-0 [overflow-wrap:anywhere]">
+						<Purpose row={item} />
 						{[
 							device,
 							sources[item.source] === sections[item.section] ? null : sources[item.source],
@@ -220,7 +227,11 @@ function Detail({
 							.join(" · ")}
 					</span>
 					<Delivery row={item} />
-					<div className="ml-auto min-[1280px]:hidden">{paging}</div>
+					{item.section === "pending" && <PendingTime row={item} />}
+					<div className="ml-auto flex items-center gap-1">
+						<div className="min-[1280px]:hidden">{paging}</div>
+						{collapse}
+					</div>
 				</div>
 				<h1 className="whitespace-pre-wrap text-lg font-semibold leading-snug">
 					{isQuestion ? <QuestionText text={title} /> : title}
@@ -368,17 +379,47 @@ function Detail({
 				{!hasAnswers && actions}
 				<details className="text-xs leading-6 text-text-secondary">
 					<summary className="cursor-pointer">来源与时间</summary>
+					{item.conversationSessionId && <p>会话编号　{item.conversationSessionId}</p>}
+					{item.askedAt != null && (
+						<p>
+							提问时间　
+							<Moment at={item.askedAt} />
+						</p>
+					)}
+					{item.section === "pending" && (
+						<p>
+							最近归队　
+							{item.pendingReturn ? (
+								<>
+									{reasons[item.pendingReturn.reason]} <Moment at={item.pendingReturn.at} />
+								</>
+							) : (
+								"未知（无可核对记录）"
+							)}
+						</p>
+					)}
+					{item.source === "monitor" && (
+						<p>
+							首次发现　
+							<Moment at={item.firstDetectedAt} />
+						</p>
+					)}
+					{(item.source === "monitor" || item.detectedAt != null) && (
+						<p>
+							本次发现　
+							<Moment at={item.detectedAt} />
+						</p>
+					)}
+					{item.earliestSignAt != null && (
+						<p>
+							最早迹象　
+							<Moment at={item.earliestSignAt} />
+						</p>
+					)}
 					<p>
 						本次观察　
-						<time
-							dateTime={new Date(item.observedAt).toISOString()}
-							title={new Date(item.observedAt).toISOString()}
-						>
-							{new Date(item.observedAt).toLocaleString()}
-						</time>
+						<Moment at={item.observedAt} />
 					</p>
-					<p>原始发现　{item.detectedAt === null ? "未知" : new Date(item.detectedAt).toLocaleString()}</p>
-					<p>最早迹象　{item.earliestSignAt === null ? "未知" : new Date(item.earliestSignAt).toLocaleString()}</p>
 					<p>来源现状　{item.sourceStatus}</p>
 				</details>
 			</div>
@@ -586,7 +627,17 @@ export function CockpitPage() {
 		"(min-width: 1100px)",
 		typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1100px)").matches,
 	);
-	const transcript = useTranscriptPane(wide);
+	const layout = useCockpitLayout(wide, mobile);
+	const { reveal } = layout;
+	const [openAtStart] = useState(() => {
+		// 弹窗和历史恢复会携带自动定位的事项 URL，继续使用用户已保存的布局。
+		if (mobile || isDetached() || !initialTarget()) return false;
+		const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+		return navigation?.name !== location.href || navigation.type === "navigate";
+	});
+	useEffect(() => {
+		if (openAtStart) reveal();
+	}, [openAtStart, reveal]);
 	const [footerHeight, setFooterHeight] = useState(0);
 	const cockpit = useRef<HTMLDivElement>(null);
 	// 手机软键盘只缩小视觉视口，100dvh 仍可能延伸到键盘后。缩放时保留浏览器的平移行为。
@@ -653,7 +704,16 @@ export function CockpitPage() {
 	const [item, setItem] = useState<DetailItem | null>(null);
 	const [error, setError] = useState("");
 	const [showList, setShowList] = useState(false);
+	const showInbox = mobile ? showList : layout.visible.includes("inbox");
+	const showDetail = mobile ? !showList : layout.visible.includes("detail");
+	const onlyInbox = showInbox && !showDetail && !(wide && layout.transcript);
 	const [refresh, setRefresh] = useState(0);
+	// 新到达的事项也要从当前时刻算起，不能沿用上一次分钟刻度。
+	const [, setTick] = useState(0);
+	const tick = useCallback(() => setTick((n) => n + 1), []);
+	useInterval(tick, active && showInbox ? 60000 : null);
+	useDocumentEvent("visibilitychange", active && showInbox ? tick : null);
+	const now = Date.now();
 	const [change, setChange] = useState(0);
 
 	const lastOnPage = useRef(false);
@@ -732,15 +792,17 @@ export function CockpitPage() {
 		if (denied) return;
 		function sync() {
 			if (!isCockpit() || !changedCockpitTarget()) return;
-			setAnchor(initialTarget());
-			setTarget(initialTarget());
+			const next = initialTarget();
+			if (next && !mobile) reveal();
+			setAnchor(next);
+			setTarget(next);
 			setPart(new URLSearchParams(location.search).get("part"));
 			setOriginMessage(null);
 			setRequest({});
 		}
 		window.addEventListener("popstate", sync);
 		return () => window.removeEventListener("popstate", sync);
-	}, [denied]);
+	}, [denied, mobile, reveal]);
 
 	const [retryDetail, setRetryDetail] = useState(0);
 
@@ -903,6 +965,7 @@ export function CockpitPage() {
 	]);
 	const move = (href: string, onPage = false) => {
 		if (!isCockpit()) return;
+		if (!mobile && !showDetail) reveal();
 		focusOnArrival.current = false;
 		setError("");
 		setFeedback("");
@@ -970,6 +1033,7 @@ export function CockpitPage() {
 	const rows = page?.rows ?? [];
 	const index = rows.findIndex((r) => r.itemId === item?.itemId && r.owner === item?.owner);
 	const navigate = (delta: number) => {
+		if (!mobile && !showDetail) reveal();
 		const r = rows[index + delta];
 		if (r) select(r);
 		else if (page) {
@@ -1007,6 +1071,17 @@ export function CockpitPage() {
 			</div>
 		);
 	const modal = active && chatOpen && !wide;
+	const collapseDetail = !mobile && !layout.only && (
+		<Button
+			variant="ghost"
+			size="sm"
+			className="shrink-0 self-end"
+			title="收起事项详情"
+			aria-label="收起事项详情"
+			icon={<PanelTopClose size={16} />}
+			onClick={() => layout.toggle("detail")}
+		/>
+	);
 
 	const deviceProblem = !!deviceError || lookupFailed || offline || slices.some((s) => s.error);
 	const deviceLabel = deviceProblem ? "设备连接异常，查看详情" : "设备与数据来源";
@@ -1179,7 +1254,7 @@ export function CockpitPage() {
 	return (
 		<div
 			ref={cockpit}
-			className="flex h-dvh flex-col bg-surface-0 text-text-primary max-[769px]:fixed max-[769px]:inset-x-0 max-[769px]:top-0"
+			className={cn("flex h-dvh flex-col bg-surface-0 text-text-primary", mobile && "fixed inset-x-0 top-0")}
 		>
 			<header
 				data-testid="cockpit-header"
@@ -1208,7 +1283,12 @@ export function CockpitPage() {
 					{refreshButton}
 				</div>
 				<div className="hidden min-[1000px]:flex">{popOutButton}</div>
-				{transcript.button}
+				{active && !mobile && <LayoutMenu layout={layout} />}
+				<TranscriptToggle
+					expanded={layout.transcript}
+					toggle={layout.toggleTranscript}
+					disabled={wide && layout.only && layout.transcript}
+				/>
 				<Button
 					variant="ghost"
 					aria-label={deviceLabel}
@@ -1284,27 +1364,47 @@ export function CockpitPage() {
 						))}
 				</div>
 				<main
+					ref={layout.measure}
 					data-testid="inbox-main"
-					className="relative flex min-h-0 flex-1 divide-x divide-border-bright overflow-hidden bg-surface-1 [--inbox-width:min(21%,272px)]"
+					className="relative flex min-h-0 flex-1 overflow-hidden bg-surface-1"
 				>
 					{/* 由宿主划定可移动范围，浮窗本身无需知道清单、顶栏和答题操作的布局。 */}
 					<div
 						ref={setAgentArea}
 						aria-hidden="true"
 						className={cn(
-							"pointer-events-none absolute inset-x-0 border-none min-[769px]:left-(--inbox-width)",
-							mobile && showList ? "bottom-0 h-24 max-h-full" : "top-0",
+							"pointer-events-none absolute right-0 border-none",
+							onlyInbox && mobile ? "bottom-0 h-24 max-h-full" : "top-0",
 						)}
-						style={{ bottom: mobile && showList ? 0 : footerHeight }}
+						style={{
+							left: showInbox && !onlyInbox ? layout.sizes.inbox + 1 : 0,
+							bottom: showDetail ? footerHeight : 0,
+						}}
 					/>
-					{(!mobile || showList) && (
+					{(!mobile || showInbox) && (
 						<nav
 							aria-hidden={modal || undefined}
 							aria-label="收件箱"
-							className="w-full shrink-0 space-y-1 overflow-auto bg-surface-0 p-2 max-[769px]:mb-24 min-[769px]:w-(--inbox-width)"
+							style={{
+								display: showInbox ? undefined : "none",
+								width: mobile ? "100%" : layout.sizes.inbox,
+								paddingBottom: onlyInbox && !mobile && clearance ? clearance : undefined,
+							}}
+							className={cn("shrink-0 space-y-1 overflow-auto bg-surface-0 p-2", onlyInbox && mobile && "mb-24")}
 						>
 							<div className="flex items-center justify-between gap-2 px-3 py-2">
-								<strong>收件箱</strong>
+								<strong className="shrink-0">收件箱</strong>
+								{!mobile && (
+									<Button
+										variant="ghost"
+										size="sm"
+										disabled={layout.only}
+										title="收起收件箱"
+										aria-label="收起收件箱"
+										icon={<PanelLeftClose size={16} />}
+										onClick={() => layout.toggle("inbox")}
+									/>
+								)}
 								{page && (page.projects?.length > 1 || request.workspaceId) && (
 									<select
 										aria-label="项目"
@@ -1357,6 +1457,9 @@ export function CockpitPage() {
 													: sectionCount(page, section, request.workspaceId)}
 											</span>
 										</button>
+										{section === "pending" && section === page.section && (
+											<p className="px-3 pb-2 text-xs text-text-secondary">按提问或本次发现时间，最早在前</p>
+										)}
 										{section === page.section &&
 											rows.map((r) => (
 												<button
@@ -1380,13 +1483,29 @@ export function CockpitPage() {
 													</span>
 													<span
 														className={cn("text-xs text-text-secondary", paired && "max-w-full truncate")}
-														title={label(r.owner)}
+														title={[
+															r.questionPurpose && purposes[r.questionPurpose],
+															r.taskId && `#${r.taskId}`,
+															sources[r.source],
+															r.workspaceId,
+															label(r.owner),
+															r.revisitAt && `${new Date(r.revisitAt).toLocaleString()} 再看`,
+														]
+															.filter(Boolean)
+															.join(" · ")}
 													>
-														{[label(r.owner), r.workspaceId, sources[r.source]]
+														<Purpose row={r} />
+														{[
+															r.taskId && `#${r.taskId}`,
+															sources[r.source],
+															r.workspaceId,
+															label(r.owner),
+														]
 															.filter(Boolean)
 															.join(" · ")}
 														{r.revisitAt ? ` · ${new Date(r.revisitAt).toLocaleString()} 再看` : ""}
 													</span>
+													{section === "pending" && <PendingTime row={r} now={now} />}
 													<Delivery row={r} />
 												</button>
 											))}
@@ -1419,14 +1538,17 @@ export function CockpitPage() {
 							</Button>
 						</nav>
 					)}
-					{(!mobile || !showList) && (
+					{layout.separator("inbox")}
+					{(!mobile || showDetail) && (
 						<div
 							ref={detailPane}
+							style={{ display: showDetail ? undefined : "none" }}
 							aria-hidden={modal || undefined}
 							tabIndex={-1}
 							className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto focus:outline-none"
 							key={JSON.stringify([item?.owner, item?.href])}
 						>
+							{!item && collapseDetail}
 							{originMessage && (
 								<Button
 									className="mx-3 mt-1 min-h-10 shrink-0 self-start"
@@ -1457,7 +1579,8 @@ export function CockpitPage() {
 							) : item ? (
 								<>
 									<Detail
-										clearance={wide && transcript.expanded ? 0 : clearance}
+										collapse={collapseDetail}
+										clearance={wide && layout.transcript ? 0 : clearance}
 										onFooterResize={setFooterHeight}
 										key={JSON.stringify([item.owner, item.itemId, item.occurrenceId, item.revision])}
 										device={label(item.owner)}
@@ -1496,12 +1619,16 @@ export function CockpitPage() {
 							)}
 						</div>
 					)}
-					{transcript.expanded && (
+					{layout.separator("detail")}
+					{(wide || layout.transcript) && (
 						<TranscriptPane
-							clearance={clearance ? clearance + footerHeight : 0}
+							expanded={layout.transcript}
+							width={layout.sizes.transcript}
+							only={wide && layout.only}
+							clearance={clearance ? clearance + (showDetail ? footerHeight : 0) : 0}
 							item={item}
 							wide={wide}
-							close={transcript.toggle}
+							close={layout.toggleTranscript}
 							problem={
 								selectedFailure || error || (offline && !item?.owner ? "本机连接中断，请等待重新连接。" : "")
 							}

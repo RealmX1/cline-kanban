@@ -120,6 +120,7 @@ export function questionItem(body: Body, instanceId: string | null, now: number)
 		headline: q.question,
 		question: q.question,
 		askedAt,
+		questionPurpose: q.purpose,
 		questionId: identity(item.itemId, q.requestId),
 		orderedQuestions: [
 			{

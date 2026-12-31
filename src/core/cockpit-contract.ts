@@ -40,6 +40,9 @@ export const cockpitRowSchema = z.object({
 	conflictId: key.optional(),
 	eventAt: z.number().optional(),
 	askedAt: z.number().optional(),
+	questionPurpose: z.enum(["preference", "decision", "authorization"]).optional(),
+	// 仅记录有凭据的最近一次归队动作，不参与收件箱排序。
+	pendingReturn: z.object({ at: z.number(), reason: z.enum(["due", "resume", "reopen"]) }).optional(),
 	occurrenceId: key,
 	revision: key,
 	handlingVersion: key,
