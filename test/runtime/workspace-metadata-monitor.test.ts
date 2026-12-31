@@ -864,6 +864,35 @@ describe("createWorkspaceMetadataMonitor", () => {
 		expect(metadata.taskWorkspaces.map((task) => task.taskId)).toEqual(cards.map((card) => card.id));
 	});
 
+	it("已清理工作树的提交归属刷新也受后台并发上限约束", async () => {
+		const limit = workspaceMetadataGitSpawnConcurrencyLimiter.concurrency;
+		const refresh = taskCommitIntegrationProvenanceMocks.refreshTaskCommitIntegrationProvenance;
+		const original = refresh.getMockImplementation();
+		if (!original) throw new Error("缺少任务提交归属探测夹具。");
+		let active = 0;
+		let peak = 0;
+		refresh.mockImplementation(async (input) => {
+			active += 1;
+			peak = Math.max(peak, active);
+			try {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				return await original(input);
+			} finally {
+				active -= 1;
+			}
+		});
+		const cards = Array.from({ length: limit * 4 }, (_, index) => createBoardCard(`missing-${index}`));
+		const metadata = await connectWorkspaceAsWholeProjectSubscriber({
+			workspaceId: "workspace-missing",
+			workspacePath: WORKSPACE_PATH,
+			board: { columns: [{ id: "review", title: "Review", cards }] },
+		});
+		expect(metadata.taskWorkspaces).toHaveLength(cards.length);
+		expect(refresh).toHaveBeenCalledTimes(cards.length);
+		expect(refresh.mock.calls.every(([input]) => input.worktreeExists === false)).toBe(true);
+		expect(peak).toBe(limit);
+	});
+
 	it("单次刷新内所有 task 的真探针被钳到共享并发上限（不随 task 数线性爆发）", async () => {
 		const concurrencyLimit = workspaceMetadataGitSpawnConcurrencyLimiter.concurrency;
 		expect(concurrencyLimit).toBe(3);
