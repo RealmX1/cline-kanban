@@ -53,7 +53,7 @@ export function PaceBar({
 	return (
 		<span
 			aria-hidden="true"
-			className={cn("relative block w-full rounded-full bg-surface-3", compact ? "h-1" : "my-2 h-2")}
+			className={cn("relative block w-full rounded-full bg-surface-3", compact ? "h-1.5" : "my-1 h-1.5")}
 		>
 			<span
 				className={cn(
@@ -90,13 +90,11 @@ export function UsageWindow({
 	label,
 	week = false,
 	now,
-	unknown = "—",
 }: {
 	sample: DeviceAccountUsage;
 	label: string;
 	week?: boolean;
 	now: number;
-	unknown?: string;
 }) {
 	const reading = windowReading(sample, week, now);
 	const { metric, used, remaining, remainingTime, countdown, pace, forecast, warning, stale, expired } = reading;
@@ -141,7 +139,7 @@ export function UsageWindow({
 		<>
 			<span className="flex flex-wrap items-baseline justify-between gap-x-1">
 				<span className="font-medium text-text-primary">
-					{label} {used === null ? unknown : `${metric?.isPrecise ? used.toFixed(1) : Math.round(used)}%`}
+					{label} {used === null ? "暂无" : `${metric?.isPrecise ? used.toFixed(1) : Math.round(used)}%`}
 					{used !== null && " 已用"}
 				</span>
 				{metric && (
@@ -179,7 +177,7 @@ export function UsageWindow({
 					</button>
 				</Tooltip>
 			) : (
-				<div className="px-2 pt-1.5 text-text-tertiary">{summary}</div>
+				<div className="px-2 pt-1.5 text-text-tertiary">{label} 暂无</div>
 			)}
 			{expanded && metric && <div className="rounded bg-surface-3 p-2 text-text-secondary">{details}</div>}
 		</div>

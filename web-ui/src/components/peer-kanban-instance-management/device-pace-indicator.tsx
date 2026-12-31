@@ -1,4 +1,4 @@
-import { ChevronRight, Clock3 } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { AgentBrandIcon, resolveAgentShortName } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
@@ -10,6 +10,70 @@ import { codexUsagePresentation } from "./codex-device-usage";
 import { useDeviceUsage } from "./device-account-usage";
 import { PaceBar, windowReading } from "./usage-window";
 
+type Reading = ReturnType<typeof windowReading>;
+function describe(label: string, reading: Reading, paused: boolean) {
+	if (paused) return label + "，监测已暂停";
+	if (!reading.metric) return label + "，暂无";
+	if (reading.expired) return label + "，已重置 · 待采样";
+	return (
+		label +
+		"，" +
+		(reading.stale ? "上次读数，" : "") +
+		"额度余 " +
+		reading.remaining +
+		"，时间余 " +
+		reading.remainingTime +
+		"，距重置 " +
+		reading.countdown +
+		" " +
+		reading.forecast +
+		" " +
+		(reading.warning ?? "")
+	);
+}
+function CompactWindow({
+	label,
+	reading,
+	paused,
+	isMobile,
+}: {
+	label: string;
+	reading: Reading;
+	paused: boolean;
+	isMobile: boolean;
+}) {
+	const fallback = paused ? "已暂停" : !reading.metric ? "暂无" : reading.expired ? "已重置 · 待采样" : null;
+	return (
+		<span
+			data-pace-window={label === "周" ? "week" : "short"}
+			className={cn(
+				"grid items-center gap-1 whitespace-nowrap",
+				isMobile
+					? "grid-cols-[16px_29px_48px_54px]"
+					: label === "周"
+						? "grid-cols-[16px_29px_56px_56px]"
+						: "grid-cols-[34px_29px_56px_56px]",
+				reading.stale ? "text-text-tertiary" : "text-text-primary",
+			)}
+		>
+			<span className="text-right">{label}</span>
+			{fallback ? (
+				<span className="col-span-3 text-center text-text-tertiary">{fallback}</span>
+			) : (
+				<>
+					<span className={cn("text-right font-semibold", reading.warning && "text-status-orange")}>
+						{reading.remaining}
+					</span>
+					<PaceBar compact reading={reading} />
+					<span className="text-right">
+						{reading.stale ? "旧 " : ""}
+						{reading.countdown}
+					</span>
+				</>
+			)}
+		</span>
+	);
+}
 export function DevicePaceIndicator({
 	controller,
 	isMobile,
@@ -25,29 +89,35 @@ export function DevicePaceIndicator({
 	const { devices, now, sharedAccounts, ready } = useDeviceUsage(!controller.isOpen, peers, null, false, controller);
 	const [width, setWidth] = useState(0);
 	const pages = [...devices].flatMap(([id, device]) => {
-		const rows = device.accounts.flatMap((account, index) => {
-			if (account.monitor?.status === "auth_required" || account.monitor?.status === "disabled") return [];
+		const rows = device.accounts.map((account, index) => {
 			const codex =
 				account.providerId === "codex" ? codexUsagePresentation(account, sharedAccounts(id, account)) : null;
 			const sample = codex?.sample ?? account;
-			if (!sample.fiveHour && !sample.sevenDay) return [];
-			const week = !sample.fiveHour || Date.parse(sample.fiveHour.resetsAtIso ?? "") <= now;
-			if (week && !sample.sevenDay) return [];
-			const reading = windowReading(sample, week, now);
-			if (reading.expired) return [];
-			const label = account.poolLabel ?? resolveAgentShortName(account.providerId);
-			const name = `${label} · ${week ? "周" : (codex?.label ?? "5h")}`;
-			return [
-				{
-					key: `${account.providerId}-${index}-${name}`,
-					provider: account.providerId,
+			const paused =
+				account.monitor?.status === "auth_required" ||
+				account.monitor?.status === "disabled" ||
+				account.codex?.status === "disabled";
+			const week = windowReading(sample, true, now),
+				short = windowReading(sample, false, now);
+			const label = codex?.label ?? "5h";
+			const name = account.poolLabel ?? resolveAgentShortName(account.providerId);
+			return {
+				key: account.providerId + "-" + index,
+				provider: account.providerId,
+				name,
+				week,
+				short,
+				label,
+				paused,
+				description: [
 					name,
-					week,
-					reading,
-					pool: account.poolLabel,
-					description: `${name}，${reading.stale ? "上次读数，" : ""}额度余 ${reading.remaining}，时间余 ${reading.remainingTime}，距重置 ${reading.countdown} ${reading.forecast} ${reading.warning ?? ""}${codex?.sourceName ? `，读数来自${codex.sourceName}` : ""}`,
-				},
-			];
+					describe("周", week, paused),
+					describe(label, short, paused),
+					codex?.sourceName && "读数来自" + codex.sourceName,
+				]
+					.filter(Boolean)
+					.join(" · "),
+			};
 		});
 		return Array.from({ length: Math.ceil(rows.length / 3) }, (_, i) => ({
 			id,
@@ -110,32 +180,24 @@ export function DevicePaceIndicator({
 						)}
 					</span>
 					<span className="flex flex-col gap-px">
-						{page.rows.map(({ key, provider, reading, week, pool }) => (
-							<span
-								key={key}
-								className={cn(
-									"grid h-3 grid-cols-[44px_30px_36px_38px_38px] items-center gap-x-1 leading-3",
-									reading.stale ? "text-text-tertiary" : "text-text-primary",
-								)}
-							>
-								<span className="inline-flex min-w-0 items-center gap-0.5">
+						{page.rows.map(({ key, provider, name, week, short, paused, label }) => (
+							<span key={key} className="relative flex h-3 items-center gap-1 leading-3">
+								<span className={cn("inline-flex items-center gap-0.5", isMobile ? "w-12" : "w-16")}>
 									<AgentBrandIcon agentId={provider} size={11} />
-									{(week || pool) && (
-										<span className="truncate">
-											{pool?.slice(0, 2)}
-											{week ? "周" : ""}
-										</span>
-									)}
+									<span className="truncate">{name}</span>
 								</span>
-								<span className={cn("text-right font-semibold", reading.warning && "text-status-orange")}>
-									{reading.remaining}
+								<CompactWindow label="周" reading={week} paused={paused} isMobile={isMobile} />
+								<span
+									data-short-column=""
+									className="invisible absolute left-0 border-l border-border pl-1 group-data-dual/strip:visible group-data-dual/strip:static"
+								>
+									<CompactWindow
+										label={label.replace(" 分钟", "m")}
+										reading={short}
+										paused={paused}
+										isMobile={isMobile}
+									/>
 								</span>
-								<PaceBar reading={reading} compact />
-								<span className="inline-flex items-center justify-end text-text-secondary">
-									<Clock3 size={9} />
-									{reading.remainingTime}
-								</span>
-								<span className="text-right">{reading.countdown}</span>
 							</span>
 						))}
 					</span>

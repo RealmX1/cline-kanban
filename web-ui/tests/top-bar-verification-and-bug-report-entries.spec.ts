@@ -22,10 +22,12 @@ import { createInitialBoardData } from '/src/data/board-data.ts';
 import '/src/styles/globals.css';
 const h = React.createElement;
 function Fixture() {
+ const [denied,setDenied]=React.useState(false);
+ React.useEffect(()=>{const revoke=()=>setDenied(true);window.addEventListener("fixture-revoke",revoke);return ()=>window.removeEventListener("fixture-revoke",revoke)},[]);
  const verification = usePostDeployVerification('isolated-browser-fixture');
  return h(TooltipProvider, null,
   h(TopBar, { openTargetOptions: [], selectedOpenTargetId:'vscode', onSelectOpenTarget() {}, onOpenWorkspace() {}, canOpenWorkspace:false, isOpeningWorkspace:false,
-   localDeploymentStatus:h(LocalDeploymentStatus, {projects:[{id:'another',gitRemoteOriginUrl:'https://github.com/RealmX1/cline-kanban.git'},{id:'fixture', gitRemoteOriginUrl:'https://github.com/RealmX1/cline-kanban.git'}]}),
+   localDeploymentStatus:h(LocalDeploymentStatus, {projects:[{id:'dev~workspace',owningPeerKanbanInstance:{grantId:'fixture',reachabilityStatus:denied?'access_denied':'reachable'}},{id:'another',gitRemoteOriginUrl:'https://github.com/RealmX1/cline-kanban.git'},{id:'fixture', gitRemoteOriginUrl:'https://github.com/RealmX1/cline-kanban.git'}]}),
    shortcuts:[{label:"Run",command:"npm run dogfood",description:"构建并启动打包版"}], onRunShortcut(){}, workspaceHint:'example-workspace', runtimeHint:'test-runtime', onOpenSettings() {}, onToggleTaskLookupWorkbench() {},
    onToggleSidebar() {}, onBack() {}, workspacePath:'/fixture/cline-kanban', onOpenTaskSpotlightSearch() {}, onToggleTerminal() {},
    onToggleTaskChangesSidebar() {}, onToggleFindings() {}, onToggleBetweenBoardScopeAllProjectsAndSingleProjectScope() {},
@@ -86,17 +88,50 @@ async function mountIsolatedFixture(page: Page, historyOnly = false) {
 										: { commit: "a".repeat(40), deployedAtIso: "2026-10-01T00:00:00.000Z" },
 								green: { commit: "b".repeat(40), verifiedAtIso: "2026-10-03T00:00:00.000Z" },
 								originMain: { commit: "c".repeat(40), observedAtIso: "2026-10-03T00:01:00.000Z", stale: false },
+								commitTimes: {
+									["a".repeat(40)]: "2026-09-30T00:00:00Z",
+									["b".repeat(40)]: "2026-10-02T00:00:00Z",
+									["c".repeat(40)]: "2026-10-02T00:00:00Z",
+								},
+								comparisons: [
+									["deploymentGreen", "a", "b", 12],
+									["greenOrigin", "b", "c", 5],
+									["deploymentOrigin", "a", "c", 17],
+								].map(([pair, l, r, behind]) => ({
+									pair,
+									left: String(l).repeat(40),
+									right: String(r).repeat(40),
+									relation: "behind",
+									effective: { ahead: 0, behind },
+								})),
 								greenDistance: { ahead: 0, behind: 5 },
 								distance: { ahead: 0, behind: 12 },
 							}
-						: procedure.endsWith("getPostDeployVerificationWorkspaceOverview")
-							? overview
-							: {
-									status: "changed",
-									deploymentId: deploymentGroup.deploymentId,
-									contentVersion: "fixture-version",
-									deploymentGroup,
-								},
+						: procedure.endsWith("getLocalDeploymentComparisonTasks")
+							? {
+									left: { tasks: [], unconfirmed: 0 },
+									right: {
+										tasks: [
+											{
+												device: "开发机",
+												title: "合入示例",
+												taskId: "abcde",
+												instanceId: "dev",
+												workspaceId: "workspace",
+												count: 4,
+											},
+										],
+										unconfirmed: 1,
+									},
+								}
+							: procedure.endsWith("getPostDeployVerificationWorkspaceOverview")
+								? overview
+								: {
+										status: "changed",
+										deploymentId: deploymentGroup.deploymentId,
+										contentVersion: "fixture-version",
+										deploymentGroup,
+									},
 				},
 			})),
 		});
@@ -207,14 +242,41 @@ test("窄桌面顶栏可双向翻页，Tab 自动露出操作，部署信息不�
 	await expect(page.getByRole("button", { name: "切换 AI 查卡工作台" })).toBeInViewport({ ratio: 1 });
 	await status.click();
 	await expect(page.getByLabel("本机部署详情")).toContainText("darwin-arm64-node22");
-	await expect(page.getByLabel("复制origin/main SHA")).toContainText("c".repeat(40));
-	await expect(page.getByLabel("复制运行中的部署 SHA")).toContainText("a".repeat(40));
-	await expect(page.getByLabel("复制main 绿水位 SHA")).toContainText("b".repeat(40));
+	await expect(page.getByLabel("本机部署详情")).not.toContainText("c".repeat(40));
+	const copy = page.getByLabel("复制origin/main SHA");
+	await copy.focus();
+	await expect(page.getByRole("tooltip")).toContainText("c".repeat(40));
+	await page.context().grantPermissions(["clipboard-write", "clipboard-read"]);
+	await copy.click();
+	await expect(copy).toContainText("已复制");
+	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("c".repeat(40));
+	await page.evaluate(() => {
+		Object.defineProperty(navigator, "clipboard", {
+			value: {
+				writeText: async () => {
+					throw new Error("denied");
+				},
+			},
+		});
+		document.execCommand = () => false;
+	});
+	await copy.click();
+	await expect(copy).toContainText("复制失败");
+	const interval = page.getByRole("button", { name: "落后 5 次", exact: true });
+	await interval.hover();
+	await expect(page.getByText("合入示例", { exact: false })).toBeVisible();
+	await interval.click();
+	await expect(page.getByText("已固定", { exact: true })).toBeVisible();
+	await page.getByRole("button", { name: "落后 12 次", exact: true }).hover();
+	await expect(interval).toHaveAttribute("aria-pressed", "true");
+	await page.evaluate(() => window.dispatchEvent(new Event("fixture-revoke")));
+	await expect(page.getByLabel("本机部署详情")).not.toContainText("合入示例");
+	await expect(interval).toHaveAttribute("aria-pressed", "false");
 	await page.keyboard.press("Escape");
 	await page.setViewportSize({ width: 1920, height: 800 });
 	await expect(right).toHaveCount(0);
 	await expect(settings).toBeInViewport({ ratio: 1 });
-	await expect(status).toContainText("ccccccc");
+	await expect(status.locator("[data-deployment-axis]")).toHaveCount(2);
 });
 
 test("项目侧栏拉宽只剩 200px 时导航和操作都能在栏内滚动抵达", async ({ page }) => {

@@ -3293,6 +3293,25 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					deps.agentSessionPtyHostHookSpool?.drainPendingHookSpoolEntriesBeforeDirectHookIngest,
 			}),
 			deploymentApi: createDeploymentApi({
+				taskAccess: persistentLocalInstanceIdentity
+					? {
+							localInstanceId: persistentLocalInstanceIdentity.persistentKanbanInstanceId,
+							readDirectory: async (instanceId, workspaceId) => {
+								if (instanceId !== persistentLocalInstanceIdentity.persistentKanbanInstanceId)
+									return deps.runtimeStateHub.readDeploymentPeerTasks?.(instanceId, workspaceId) ?? null;
+								const board = await loadWorkspaceBoardById(workspaceId, { requireCompleteRead: true });
+								return {
+									device: persistentLocalInstanceIdentity.displayName,
+									stillAuthorized: () => true,
+									titles: new Map(
+										board.columns.flatMap((column) =>
+											column.cards.map((card) => [card.id, card.title] as const),
+										),
+									),
+								};
+							},
+						}
+					: undefined,
 				loadBoardTasksForWorkspace: (scope) => readVerificationBoard(scope.workspaceId),
 				// 确认框 agent response 按 agent 类型分源（plan Grilling #5）。
 				loadTaskAgentResponsePreview: async (scope, taskId) => {

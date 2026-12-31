@@ -175,11 +175,14 @@ export async function computeStablePatchId(cwd: string, sha: string): Promise<st
 async function runGitLogPatchesPipedIntoGitStablePatchId(
 	cwd: string,
 	gitLogArgs: string[],
+	localOnly = false,
 ): Promise<{ ok: boolean; patchIdStdout: string; stderr: string }> {
 	return await new Promise((resolve) => {
-		const env = createGitProcessEnv();
-		const gitLogProducer = spawn("git", ["-c", "core.quotepath=false", ...gitLogArgs], { cwd, env });
+		const env = createGitProcessEnv(localOnly ? { GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" } : {});
+		const timeout = localOnly ? 10000 : undefined;
+		const gitLogProducer = spawn("git", ["-c", "core.quotepath=false", ...gitLogArgs], { cwd, env, timeout });
 		const gitStablePatchIdConsumer = spawn("git", ["-c", "core.quotepath=false", "patch-id", "--stable"], {
+			timeout,
 			cwd,
 			env,
 		});
@@ -253,16 +256,22 @@ async function runGitLogPatchesPipedIntoGitStablePatchId(
 export async function computeStablePatchIdsOfNonMergeCommitsInRevisionRange(
 	cwd: string,
 	revisionRange: string,
+	options: { localOnly?: boolean } = {},
 ): Promise<Map<string, string> | null> {
-	const patchIds = await runGitLogPatchesPipedIntoGitStablePatchId(cwd, [
-		"log",
-		"-p",
-		"--no-merges",
-		"--no-color",
-		"--no-ext-diff",
-		"--format=commit %H",
-		revisionRange,
-	]);
+	const patchIds = await runGitLogPatchesPipedIntoGitStablePatchId(
+		cwd,
+		[
+			"log",
+			"-p",
+			"--no-merges",
+			"--no-color",
+			"--no-ext-diff",
+			"--format=commit %H",
+			...(options.localOnly ? ["--no-textconv", "--root"] : []),
+			revisionRange,
+		],
+		options.localOnly,
+	);
 	if (!patchIds.ok) {
 		return null;
 	}

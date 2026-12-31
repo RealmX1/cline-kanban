@@ -253,7 +253,7 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 				</TooltipProvider>,
 			);
 		});
-		expect(container.textContent).toContain("周 —");
+		expect(container.textContent).toContain("周 暂无");
 		expect(container.textContent).toContain("5h 12.5%");
 		await act(async () => {
 			container.querySelector<HTMLButtonElement>('[aria-label^="查看本机 Claude 异常监测"]')?.click();

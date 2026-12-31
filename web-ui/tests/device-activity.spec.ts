@@ -48,6 +48,10 @@ for (const width of [375, 860]) {
 		await page.route("**/api/trpc/**", (route) => {
 			const now = Date.now();
 			const input = decodeURIComponent(route.request().url());
+			if (input.includes("getBackupStatus")) {
+				const value = { result: { data: { summary: "已备份", warning: false } } };
+				return route.fulfill({ json: input.includes("batch=") ? [value] : value });
+			}
 			if (replaced && input.includes("dev0") && !input.includes("newest"))
 				return route.fulfill({ json: { result: { data: { status: "access_denied", data: null } } } });
 			const history = input.includes("history");
@@ -114,6 +118,7 @@ for (const width of [375, 860]) {
 		await expect(page.getByText("排队 #3")).toHaveCount(0);
 		await page.getByRole("button", { name: /全量测试/ }).press("Enter");
 		await expect(page.getByText("排队 #3")).toBeVisible();
+		await page.getByLabel("本机全量测试与列车").locator("summary").first().click();
 		await expect(page.getByText("待执行")).toBeVisible();
 		await page.getByText("进度历史", { exact: false }).click();
 		await expect(page.locator("time")).toBeVisible();

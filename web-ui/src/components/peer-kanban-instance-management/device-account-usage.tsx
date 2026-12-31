@@ -109,7 +109,8 @@ export function DeviceUsageLine({
 	const presentation = presenters.find((item) => item.providerId === account.providerId)?.present(account, shared);
 	const sample = presentation?.sample ?? account;
 	const monitor = account.providerId === "claude" ? account.monitor : undefined;
-	const paused = monitor?.status === "disabled" || monitor?.status === "auth_required";
+	const paused =
+		sample.codex?.status === "disabled" || monitor?.status === "disabled" || monitor?.status === "auth_required";
 	const count = monitor && monitor.status !== "auth_required" ? monitor.openAnomalyCount : 0;
 	const name = resolveAgentShortName(account.providerId);
 	const identity = paused ? "" : [account.maskedEmail, sample.planTier].filter(Boolean).join(" · ");
@@ -121,9 +122,9 @@ export function DeviceUsageLine({
 			sample.codex?.previousSample ||
 			(monitor && !paused && monitor.status !== "healthy"));
 	return (
-		<div data-provider={account.providerId} className="@container border-t border-border py-3 text-xs">
-			<div className="grid min-w-0 grid-cols-1 gap-y-2">
-				<div className="flex min-w-0 flex-wrap items-center gap-2">
+		<div data-provider={account.providerId} className="@container border-t border-border py-1 text-xs">
+			<div className="grid min-w-0 grid-cols-1 items-center gap-x-2 @min-[36rem]:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+				<div className="flex min-w-0 flex-wrap items-center gap-x-2">
 					<strong className="inline-flex min-w-0 items-center gap-2 font-medium text-text-primary">
 						{monitor ? (
 							<MonitorIcon count={count} deviceName={deviceName} open={open} />
@@ -133,26 +134,21 @@ export function DeviceUsageLine({
 						<span className="min-w-0 [overflow-wrap:anywhere]">{providerTitle}</span>
 					</strong>
 
-					<span className="order-last ml-auto flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px] text-text-secondary">
+					<span className="order-last flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px] text-text-secondary">
 						{stale && <span>上次读数</span>}
 						{presentation?.details}
 						{monitor && <span>{labels[monitor.status]}</span>}
 					</span>
 					{identity && <span className="break-all text-[11px] text-text-secondary">{identity}</span>}
 					{shared.length > 0 && (
-						<span className="max-w-full break-words text-[11px] text-accent">
+						<span className="max-w-full [overflow-wrap:anywhere] text-[11px] text-accent">
 							{shared.length + 1} 台共用 · 与{shared.map((d) => d.name).join("、")}共享账号用量
 						</span>
 					)}
 				</div>
-				<div className="grid min-w-0 gap-x-6 gap-y-3 @md:grid-cols-2">
-					<UsageWindow
-						label={presentation?.label ?? "5h"}
-						sample={display}
-						now={now}
-						unknown={presentation ? "未知" : "—"}
-					/>
-					<UsageWindow label="周" sample={display} week now={now} unknown={presentation ? "未知" : "—"} />
+				<div className="grid min-w-0 @min-[24rem]:grid-cols-2">
+					<UsageWindow label="周" sample={display} week now={now} />
+					<UsageWindow label={presentation?.label ?? "5h"} sample={display} now={now} />
 				</div>
 			</div>
 		</div>
@@ -344,29 +340,9 @@ export function useDeviceUsage(
 		const unavailable = device?.error ?? (settledRevision === revision ? "暂时无法读取" : "读取中…");
 		if (!device?.accounts.length)
 			return (
-				<div className="mt-2 flex flex-wrap items-center gap-2.5 text-xs text-text-secondary">
-					<span className="inline-flex items-center gap-1" title={`Claude · ${unavailable}`}>
-						{id === localId ? (
-							<MonitorIcon count={0} deviceName="本机" open={open} />
-						) : (
-							<AgentBrandIcon agentId="claude" size={13} muted aria-label="Claude" />
-						)}
-						<span>{unavailable}</span>
-					</span>
-
-					{presenters.map(({ providerId }) => {
-						const providerLabel = resolveAgentShortName(providerId);
-						return (
-							<span
-								key={providerId}
-								className="inline-flex items-center gap-1"
-								title={`${providerLabel} · ${unavailable}`}
-							>
-								<AgentBrandIcon agentId={providerId} size={13} muted aria-label={providerLabel} />
-								<span>{unavailable}</span>
-							</span>
-						);
-					})}
+				<div className="flex items-center gap-2 py-2 text-xs text-text-secondary">
+					{id === localId && <MonitorIcon count={0} deviceName="本机" open={open} />}
+					<span>{unavailable}</span>
 				</div>
 			);
 		const occurrences = new Map<string, number>();

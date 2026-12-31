@@ -245,7 +245,7 @@ const labels = [
 function gb(bytes: number) {
 	return Number((bytes / 1024 ** 3).toFixed(1));
 }
-function DeviceColumn({
+function DeviceRow({
 	device,
 	selected,
 	stats,
@@ -290,36 +290,66 @@ function DeviceColumn({
 			aria-description={labels.map((label, i) => label + " " + metrics[i]).join("，")}
 			onClick={onSelect}
 			className={cn(
-				"grid min-w-0 cursor-pointer grid-cols-2 rounded-md border text-left tabular-nums hover:bg-surface-3 @lg:w-44 @lg:shrink-0 @lg:grid-cols-1",
+				"grid w-full min-w-0 cursor-pointer gap-2 rounded-md border p-2 text-left tabular-nums hover:bg-surface-3 @min-[46rem]:grid-cols-[1fr_1.5fr_1.3fr_1.7fr]",
 				selected ? "border-status-blue/60 bg-status-blue/5" : "border-border bg-surface-1",
 			)}
 		>
-			<span className="col-span-full flex h-9 items-center justify-between gap-1 px-2">
-				<strong className="truncate">{device.name}</strong>
-				<span className="shrink-0 text-[10px] text-status-orange">{message || (stale ? "已过期" : "")}</span>
-			</span>
-			{metrics.map((value, i) => (
+			<span className="flex min-w-0 flex-wrap content-start items-center gap-1 @min-[46rem]:flex-col @min-[46rem]:items-start">
+				<strong className="max-w-full truncate" title={device.name}>
+					{device.name}
+				</strong>
 				<span
-					key={labels[i]}
 					className={cn(
-						"flex h-8 min-w-0 items-center justify-between gap-1 border-t border-border/60 px-2 @lg:h-7 @lg:justify-end",
-						i === metrics.length - 1 && "col-span-full",
-						i === metrics.length - 1 &&
-							Boolean(
-								load?.stalled ||
-									data?.trainGate?.unmatchedActive ||
-									load?.unmatchedQueued ||
-									data?.trainIncomplete,
-							) &&
-							"text-status-orange",
-						stale && i < 3 && "text-status-orange",
-						i === 3 && Boolean(stats?.running) && "text-status-blue",
-						i === 4 && Boolean(stats?.warm) && "text-status-green",
-						labels[i] === "高负载并发" && "bg-status-blue/5 font-semibold text-status-blue",
+						"text-[11px]",
+						message || stale || data?.incomplete || data?.trainIncomplete || stats?.partial || load?.stalled
+							? "text-status-orange"
+							: "text-status-green",
 					)}
 				>
-					<span className="text-[10px] text-text-tertiary @lg:hidden">{labels[i]}</span>
-					<span className="truncate">{value}</span>
+					{message || (stale ? "已过期" : device.pending ? "待探测" : device.id ? "在线" : "本机")}
+					{load?.stalled && " · 可能停滞"}
+					{!message && (data?.incomplete || data?.trainIncomplete || stats?.partial) && " · 数据不完整"}
+				</span>
+			</span>
+			{(
+				[
+					["系统资源", 0, 3],
+					["活跃工作", 3, 7],
+					["高负载工作", 7, 11],
+				] as const
+			).map(([group, first, end]) => (
+				<span
+					key={group}
+					className="grid min-w-0 content-start gap-1 border-t border-border/60 pt-1 @min-[46rem]:border-t-0 @min-[46rem]:border-l @min-[46rem]:pt-0 @min-[46rem]:pl-2"
+				>
+					<span className="text-[11px] font-medium text-text-secondary">{group}</span>
+					{metrics.slice(first, end).map((value, index) => {
+						const i = index + first;
+						return (
+							<span key={labels[i]} className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1">
+								<span className="text-[11px] text-text-tertiary">{labels[i]}</span>
+								<span
+									className={cn(
+										"font-medium",
+										i === 7 && "text-status-blue",
+										i === 3 && Boolean(stats?.running) && "text-status-blue",
+										i === 4 && Boolean(stats?.warm) && "text-status-green",
+										((stale && i < 3) ||
+											(i === 10 &&
+												Boolean(
+													load?.stalled ||
+														data?.trainGate?.unmatchedActive ||
+														load?.unmatchedQueued ||
+														data?.trainIncomplete,
+												))) &&
+											"text-status-orange",
+									)}
+								>
+									{value}
+								</span>
+							</span>
+						);
+					})}
 				</span>
 			))}
 		</button>
@@ -346,19 +376,11 @@ export function DeviceComparison({
 	}, []);
 	const counts = useMemo(() => deviceTaskCounts(projects ?? [], now, localId), [projects, now, localId]);
 	return (
-		<div className="space-y-1">
-			<h3 className="font-medium">设备负载与高负载工作</h3>
-			<div className="flex min-w-0 flex-col gap-2 overflow-x-auto @lg:flex-row">
-				<div className="sticky left-0 z-10 hidden shrink-0 rounded border border-transparent bg-surface-2 text-text-secondary @lg:block">
-					<div className="flex h-9 items-center font-medium">各设备运行状况</div>
-					{labels.map((label) => (
-						<div key={label} className="flex h-7 items-center border-t border-border/60 pr-2">
-							{label}
-						</div>
-					))}
-				</div>
+		<div className="@container space-y-2">
+			<h3 className="py-2 text-sm font-semibold">设备负载与高负载工作</h3>
+			<div className="grid min-w-0 gap-2">
 				{devices.map((device) => (
-					<DeviceColumn
+					<DeviceRow
 						key={device.id}
 						device={device}
 						selected={selected === device.id}
@@ -378,17 +400,16 @@ export function DeviceComparison({
 function Train({
 	run,
 	now,
-	expanded,
 	project,
 	gateKnown,
 }: {
 	run: TrainActivity;
 	now: number;
-	expanded: boolean;
+
 	project?: string;
 	gateKnown?: boolean;
 }) {
-	const [open, setOpen] = useState(expanded);
+	const [open, setOpen] = useState(false);
 	return (
 		<details
 			open={open}
@@ -412,6 +433,7 @@ function Train({
 				<span className="max-w-40 truncate">{project}</span>
 				<code>{run.target.slice(0, 8)}</code>
 				<span>{progress(run)} 节点</span>
+				{run.failures > 0 && <span className="text-status-red">{run.failures} 个测试文件失败</span>}
 				<span className="ml-auto text-text-secondary">{duration((run.ended ?? now) - run.started)}</span>
 			</summary>
 			<div className="space-y-2 border-t border-border px-3 py-2">
@@ -421,7 +443,7 @@ function Train({
 					</span>
 					<code className="break-all">{run.target}</code>
 				</div>
-				{run.failures > 0 && <p className="text-status-red">{run.failures} 个测试文件失败</p>}
+
 				{run.nodes.length === 0 ? (
 					<p className="text-text-tertiary">阶段未记录</p>
 				) : (
@@ -473,7 +495,6 @@ function History({ device, projectName }: { device: ActivityDevice; projectName:
 				<Train
 					key={run.workspaceId + run.runId}
 					run={run}
-					expanded={false}
 					now={data.sampledAt}
 					project={projectName(run.workspaceId)}
 				/>
@@ -661,7 +682,6 @@ export function TestAndTrainDetails({
 					{data.trains.map((run) => (
 						<Train
 							run={run}
-							expanded
 							gateKnown={Boolean(data.trainGate) && !data.incomplete}
 							key={run.workspaceId + run.runId}
 							now={data.sampledAt}
