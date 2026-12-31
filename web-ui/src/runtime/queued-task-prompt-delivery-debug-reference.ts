@@ -76,6 +76,9 @@ export function buildQueuedTaskPromptDeliveryDebugReference(input: {
 		dispatchBlockReason:
 			projectedSnapshot?.dispatchBlockReason ?? (candidate ? null : projection.dispatchBlockReason),
 		...(agentTurnFailureDeliveryHold ? { agentTurnFailureDeliveryHold } : {}),
+		...((candidate ? projectedSnapshot : projection)?.waitsForNextAgentTurnAfterEarlierDeliveryAttempt
+			? { waitsForNextAgentTurnAfterEarlierDeliveryAttempt: true }
+			: {}),
 		deliveryAttemptCount: metadata.deliveryAttemptCount,
 		enqueuedAt: describeDebugReferenceTimestamp(metadata.enqueuedAt),
 		lastAttemptedAt: describeDebugReferenceTimestamp(metadata.lastAttemptedAt),
