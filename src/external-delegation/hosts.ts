@@ -167,6 +167,28 @@ function* messages(raw: string): Generator<unknown> {
 		}
 	}
 }
+// 只认对应宿主协议原件，不从提示、报告正文或错误信息猜测会话。
+function observeSession(agent: Host["agent"], raw: string, save: (id: string) => void) {
+	for (const message of messages(raw)) {
+		const event = eventSchema.safeParse(message).data;
+		if (!event) continue;
+		if (agent === "agy" && event.event === "init" && event.conversation_id) save(event.conversation_id);
+		if (
+			agent === "agy" &&
+			event.event === "result" &&
+			typeof event.result === "object" &&
+			event.result.conversation_id
+		)
+			save(event.result.conversation_id);
+		if (agent === "codex" && event.type === "thread.started" && event.thread_id) save(event.thread_id);
+		if (agent === "claude" && event.type === "result" && event.session_id) save(event.session_id);
+		if (agent === "kimi" && (event.role === "meta" || event.role === "assistant")) {
+			const id = event.sessionId || event.session_id;
+			if (id) save(id);
+		}
+	}
+}
+
 export function parseHostReport(agent: Host["agent"], raw: string): Outcome {
 	let nativeId: string | undefined,
 		model: string | undefined,
@@ -188,9 +210,10 @@ export function parseHostReport(agent: Host["agent"], raw: string): Outcome {
 			if (event.type === "item.completed" && event.item?.type === "agent_message") report = event.item.text ?? "";
 			if (event.type === "turn.completed") complete = true;
 		} else if (agent === "agy" && event.event === "result" && typeof event.result === "object") {
-			if (event.result.denied_actions?.length) throw new Error("Antigravity 工具操作被拒绝，无法确认报告完整。");
-			if (event.result.status !== "SUCCESS") throw new Error(String(event.result.error || event.result.status));
 			nativeId = event.result.conversation_id || nativeId;
+			if (event.result.denied_actions?.length) throw new Error("Antigravity 工具操作被拒绝，无法确认报告完整。");
+			if (event.result.status !== "SUCCESS")
+				throw new Error(JSON.stringify(event.result.error ?? event.result.status));
 			report = event.result.response ?? "";
 			complete = true;
 		} else if (agent === "kimi") {
@@ -213,6 +236,7 @@ export function executeProcess(
 	signal: AbortSignal,
 	input = "",
 	env: NodeJS.ProcessEnv = hostEnvironment(),
+	onLine?: (line: string) => void,
 ): Promise<string> {
 	signal.throwIfAborted();
 	return new Promise((resolve, reject) => {
@@ -221,6 +245,8 @@ export function executeProcess(
 			stderr = "",
 			overflow = false;
 		let timer: NodeJS.Timeout | undefined;
+		let offset = 0;
+		let observationError: Error | undefined;
 		const kill = (kind: NodeJS.Signals) => {
 			if (child.pid)
 				try {
@@ -244,6 +270,16 @@ export function executeProcess(
 				overflow = true;
 				stop();
 			}
+			if (!onLine || overflow || observationError || !data.includes("\n")) return;
+			try {
+				for (let end = raw.indexOf("\n", offset); end >= 0; end = raw.indexOf("\n", offset)) {
+					onLine(raw.slice(offset, end));
+					offset = end + 1;
+				}
+			} catch (error) {
+				observationError = error instanceof Error ? error : new Error(String(error));
+				stop();
+			}
 		});
 		child.stderr.setEncoding("utf8").on("data", (data: string) => {
 			stderr = (stderr + data).slice(-4000);
@@ -255,7 +291,8 @@ export function executeProcess(
 				clearTimeout(timer);
 				kill("SIGKILL");
 			}
-			if (signal.aborted || overflow || code !== 0)
+			if (observationError) reject(Object.assign(observationError, { raw }));
+			else if (signal.aborted || overflow || code !== 0)
 				reject(Object.assign(new Error(overflow ? "输出超限" : stderr || `宿主退出 ${code}`), { raw }));
 			else resolve(raw);
 		});
@@ -264,7 +301,15 @@ export function executeProcess(
 
 export async function runHost(
 	host: Host,
-	options: { cwd: string; owner: string; model?: string; prompt: string; nativeId?: string; write: boolean },
+	options: {
+		cwd: string;
+		owner: string;
+		model?: string;
+		prompt: string;
+		nativeId?: string;
+		write: boolean;
+		onNativeId?: (id: string) => void;
+	},
 	signal: AbortSignal,
 ) {
 	const { model, prompt, nativeId, write } = options;
@@ -286,9 +331,18 @@ export async function runHost(
 		(host.agent === "kimi" || host.agent === "agy") && Buffer.byteLength(prompt) > 32 * 1024
 			? join(cwd, `.delegation-${randomUUID()}.md`)
 			: undefined;
-	const text = promptPath
+	const body = promptPath
 		? `请先完整读取工作区中的 ${promptPath}，以其内容作为本轮完整任务请求。此文件仅为传输材料，勿修改或纳入报告。`
 		: prompt;
+	// 权限提示须在 argv 内可见，即使正文单独放在材料文件里。
+	const tools = host.agent === "agy" ? readTools.join("、") : "可用的文件与搜索工具";
+	const restriction =
+		host.agent === "codex"
+			? "仅可在只读沙箱中查阅候选文件。禁止执行测试或写入。"
+			: `仅可使用${tools}查阅候选文件。禁止执行命令、测试或写入。`;
+	const text = write
+		? body
+		: `只读冻结副本，没有 Git 仓库。${restriction}如任务要求不调用工具，请遵守更严格的限制。缺少的证据请在报告中注明。\n${body}`;
 	const args = {
 		claude: [
 			"-p",
@@ -431,14 +485,30 @@ export async function runHost(
 			["-p", policy, executablePath, ...args],
 			cwd,
 			signal,
-			host.agent === "codex" || host.agent === "claude" ? prompt : "",
+			host.agent === "codex" || host.agent === "claude" ? text : "",
 			env,
+			options.onNativeId
+				? (line) => {
+						if (options.onNativeId && /session_id|sessionId|thread_id|conversation_id/.test(line))
+							observeSession(host.agent, line, options.onNativeId);
+					}
+				: undefined,
 		);
 		try {
 			return parseHostReport(host.agent, raw);
 		} catch (error) {
-			throw Object.assign(new Error(String(error)), { raw });
+			throw Object.assign(error instanceof Error ? error : new Error(String(error)), { raw });
 		}
+	} catch (error) {
+		// 非零退出或没有尾换行时，完整失败流仍可能给出了原生身份。
+		if (options.onNativeId && error instanceof Error && "raw" in error && typeof error.raw === "string") {
+			try {
+				observeSession(host.agent, error.raw, options.onNativeId);
+			} catch (identityError) {
+				error.message += `；核实原生身份失败：${String(identityError)}`;
+			}
+		}
+		throw error;
 	} finally {
 		if (promptPath) await rm(promptPath, { force: true });
 		await rm(scratch, { recursive: true, force: true });

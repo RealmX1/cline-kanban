@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as kanbanCommand from "../../../src/core/kanban-command";
 import {
 	cancel,
 	directory,
@@ -13,6 +14,7 @@ import {
 	resume,
 	run,
 } from "../../../src/external-delegation/engine";
+import { executeReadOnlyTurn, waitForReadOnlyTurn } from "../../../src/external-delegation/foreground";
 import { parseHostReport, runHost } from "../../../src/external-delegation/hosts";
 import { ensureManaged, resumeManaged, startManaged, worker } from "../../../src/external-delegation/managed";
 import { materialText, workspaceTool } from "../../../src/external-delegation/workspace";
@@ -68,6 +70,82 @@ it("freezes new files, preserves first report, resumes by native identity and re
 	]);
 	expect(readFileSync(join(directory(record.id), "turn-1.raw"), "utf8")).toContain("before");
 });
+it("只读席在拒绝命令后保留 init 身份，原生会话续接后才交付", async () => {
+	writeFileSync(
+		join(dir, "agy"),
+		`#!/bin/sh
+if [ "$1" = models ]; then echo fake-model; exit 0; fi
+case "$*" in *"禁止执行命令"* ) ;; *) exit 6;; esac
+grep -q 'frozen-marker' .delegation-*.md || exit 7
+echo '{"event":"init","conversation_id":"original"}'
+case "$*" in
+*"--conversation original"*) echo '{"event":"result","result":{"status":"SUCCESS","response":"complete"}}';;
+*) echo '{"event":"result","result":{"status":"SUCCESS","response":"partial","denied_actions":[{"action":"command"}]}}';;
+esac
+`,
+		{ mode: 0o700 },
+	);
+	writeFileSync(join(root, "patch.txt"), "frozen-marker".repeat(4000));
+	const input = { ...request("denied"), agent: "agy" as const, materials: ["patch.txt"] };
+	const original = await run(input);
+	expect(original).toMatchObject({ status: "failed", nativeId: "original", error: expect.stringContaining("拒绝") });
+	expect(original.report).toBeUndefined();
+	writeFileSync(join(root, "patch.txt"), "changed");
+	expect(await resume(original.id, "继续")).toMatchObject({
+		status: "completed",
+		nativeId: "original",
+		report: "complete",
+	});
+});
+
+it("只读执行端不接管托管任务或写席，重复接手仅执行原回合", async () => {
+	for (const input of [
+		{ ...request("owned-read"), taskId: "card" },
+		{ ...request("write"), access: "isolated-write" as const },
+	]) {
+		const entry = await prepare(input);
+		await expect(executeReadOnlyTurn(entry.id, 1)).rejects.toThrow("只读委派");
+	}
+	const entry = await prepare(request("foreground"));
+	await expect(executeReadOnlyTurn(entry.id, 2)).rejects.toThrow("回合");
+	const completed = await executeReadOnlyTurn(entry.id, 1);
+	expect(completed.report).toBe("before");
+	expect(await executeReadOnlyTurn(entry.id, 1)).toEqual(completed);
+});
+
+it("只读进程接手失败时收口原回合，不再显示运行中", async () => {
+	const record = await prepare(request("unclaimed"));
+	expect(record.awaitingWorker).toBe(true);
+	vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "240000");
+	vi.stubEnv("KANBAN_CLI_TRPC_TIMEOUT_MS", "215000");
+	const command = vi
+		.spyOn(kanbanCommand, "buildKanbanCommandParts")
+		.mockReturnValue([
+			process.execPath,
+			"-e",
+			"process.exitCode=process.env.KANBAN_CLI_HARD_TIMEOUT_MS||process.env.KANBAN_CLI_TRPC_TIMEOUT_MS?3:7",
+		]);
+	try {
+		const failed = await waitForReadOnlyTurn(record);
+		expect(failed).toMatchObject({ status: "failed", error: expect.stringContaining("7") });
+		expect(failed.awaitingWorker).toBeUndefined();
+		expect(await executeReadOnlyTurn(record.id, 1)).toEqual(failed);
+	} finally {
+		command.mockRestore();
+	}
+});
+
+it("观察进程退出时即使原生 ID 已知也不能续接或释放", async () => {
+	const entry = await prepare(request("orphan"));
+	const file = join(directory(entry.id), "record.json");
+	const state = JSON.parse(readFileSync(file, "utf8"));
+	writeFileSync(file, JSON.stringify({ ...state, prepared: false, pid: 2147483647, nativeId: "native" }));
+	expect(get(entry.id)).toMatchObject({ executionUnconfirmed: true, failure: "interrupted" });
+	await expect(resume(entry.id, "again")).rejects.toThrow("无法安全续接");
+	await expect(release(entry.id)).rejects.toThrow("已结束");
+	expect(get(entry.id).history).toHaveLength(1);
+});
+
 it("returns a patch without changing the original worktree", async () => {
 	const record = await run({ ...request("patch"), access: "isolated-write" });
 	expect(record.status, record.error).toBe("completed");

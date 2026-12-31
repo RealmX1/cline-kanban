@@ -370,6 +370,118 @@ function setupReview() {
 }
 
 describe("简化 RVF 远程委派", () => {
+	it("默认 Codex 席先核对显式模型委派，已取消才允许原生补位", () => {
+		const { harness, round } = setupReview();
+		const seat = join(round, "seats", "codex");
+		mkdirSync(seat, { recursive: true });
+		writeFileSync(
+			join(seat, "meta.json"),
+			JSON.stringify({
+				seat: "codex",
+				seatName: "codex",
+				worktree: harness.worktreePath,
+				requestedModel: "gpt-6.3-astra",
+				status: "interrupted",
+				delegation: { id: "original" },
+				invocations: [{ kind: "launch", status: "interrupted" }],
+			}),
+		);
+		const command = join(harness.controlDirectoryPath, "kanban");
+		writeFileSync(
+			command,
+			`${nodeScriptHeader()}
+console.log(JSON.stringify({version:1, id:"original", agent:"codex",status:"cancelled",executionUnconfirmed:process.env.TEST_UNCONFIRMED==="yes"}));
+`,
+		);
+		chmodSync(command, 0o755);
+		const replace = (unconfirmed: string) =>
+			harness.runLauncher(
+				[
+					"launch",
+					"--seat",
+					"codex",
+					"--seat-name",
+					"codex-2",
+					"--worktree",
+					harness.worktreePath,
+					"--round-dir",
+					round,
+					"--prompt-file",
+					harness.promptFilePath,
+				],
+				{ [KEPT_RUNTIME_CLI_PATH_VARIABLE]: command, TEST_UNCONFIRMED: unconfirmed },
+			);
+		expect(replace("yes").status).toBe(2);
+		expect(replace("no").status).toBe(0);
+		expect(harness.readCalls("codex")).toHaveLength(1);
+	}, 60_000);
+
+	it("换名及切换原生均回查原委派，未确认时禁补，迟报只收一次", () => {
+		const { harness, round } = setupReview();
+		const seat = join(round, "seats", "agy");
+		mkdirSync(seat, { recursive: true });
+		const command = join(harness.controlDirectoryPath, "kanban");
+		writeFileSync(
+			command,
+			`${nodeScriptHeader()}
+if (process.argv[3] !== "get" || process.env.KANBAN_CLI_HARD_TIMEOUT_MS || process.env.KANBAN_CLI_TRPC_TIMEOUT_MS) process.exit(1);
+const mode=process.env.TEST_DELEGATION_STATUS;
+if (mode === "lost") process.exit(1);
+console.log(JSON.stringify({ version:1, id:mode==="wrong"?"wrong":"original", agent:"agy",
+	status: mode==="running"||mode==="completed"?mode:"failed",
+	nativeId:mode==="resume"||mode==="completed"?"session":undefined, failure:mode==="orphan"?"interrupted":"execution",
+	error:mode==="completed"?undefined:"原失败", report:mode==="completed"?"迟报":undefined }));
+`,
+		);
+		chmodSync(command, 0o755);
+		writeFileSync(
+			join(seat, "meta.json"),
+			JSON.stringify({
+				seat: "agy",
+				seatName: "agy",
+				worktree: harness.worktreePath,
+				requestedModel: "gemini-4-neon-xhigh",
+				status: "interrupted",
+				delegation: { id: "original" },
+				invocations: [{ kind: "launch", status: "interrupted", statusReason: "超时" }],
+			}),
+		);
+		const replace = (mode: string, delegated = false) =>
+			harness.runLauncher(
+				[
+					"launch",
+					"--seat",
+					"agy",
+					"--seat-name",
+					"agy-2",
+					"--model",
+					"gemini-4-neon-xhigh",
+					"--worktree",
+					harness.worktreePath,
+					"--round-dir",
+					round,
+					"--prompt-file",
+					harness.promptFilePath,
+					...(delegated ? ["--delegate"] : []),
+				],
+				{
+					[KEPT_RUNTIME_CLI_PATH_VARIABLE]: command,
+					TEST_DELEGATION_STATUS: mode,
+					KANBAN_CLI_HARD_TIMEOUT_MS: "240000",
+					KANBAN_CLI_TRPC_TIMEOUT_MS: "215000",
+				},
+			);
+		for (const mode of ["lost", "wrong", "running", "orphan"])
+			expect(replace(mode, mode === "running").status).toBe(2);
+		expect(replace("resume").stderr).toContain("请先 resume");
+		expect(harness.readMeta("agy").invocations[0]).toMatchObject({ statusReason: "超时" });
+		expect(replace("completed").status).toBe(0);
+		expect(readFileSync(join(seat, "report.md"), "utf8")).toBe("迟报");
+		expect(replace("completed").status).toBe(2);
+		expect(existsSync(join(round, "seats", "agy-2"))).toBe(false);
+		expect(existsSync(join(harness.controlDirectoryPath, "agy.calls.jsonl"))).toBe(false);
+	}, 60_000);
+
 	it("续接启动器退出后对账原回合，持久记录运行状态并收回已完成首报", () => {
 		const { harness, round } = setupReview();
 		const seat = join(round, "seats", "claude");
@@ -445,7 +557,7 @@ const id = crypto.createHash("sha256").update(request.key).digest("hex");
 const source = fs.readFileSync(path.join(request.cwd, "source.txt"), "utf8");
 const patch = fs.readFileSync(request.materials[0], "utf8");
 if (fs.existsSync(path.join(request.cwd, ".git")) || request.executionInstance !== "ws-a") process.exit(1);
-console.log(JSON.stringify({version:1, agent:"claude", id, nativeId:"reviewer", status:"completed", report:source+patch}));
+console.log(JSON.stringify({version:1, agent:"claude", executionInstance:"ws-a", id, nativeId:"reviewer", status:"completed", report:source+patch}));
 `,
 		);
 		chmodSync(command, 0o755);
