@@ -4,6 +4,7 @@ import type {
 	RuntimeTaskWorkspaceGitStatusesRequest,
 	RuntimeTaskWorkspaceGitStatusesResponse,
 } from "../core/api-contract";
+import { loadWorkspaceBoardById } from "../state/workspace-state";
 import { readTaskCommitIntegrationProvenanceVersionsByTaskId } from "../workspace/task-commit-integration-provenance";
 import {
 	type CachedTaskWorkspaceMetadata,
@@ -285,3 +286,7 @@ export function createTaskWorkspaceGitStatusQueryCache(deps: {
 		};
 	};
 }
+
+export const readTaskWorkspaceGitStatusesThroughSharedQueryCache = createTaskWorkspaceGitStatusQueryCache({
+	loadWorkspaceBoardById,
+});

@@ -137,6 +137,8 @@ const persistedTaskWorkspaceGitSnapshotSchema = z.object({
 type PersistedTaskWorkspaceGitSnapshot = z.infer<typeof persistedTaskWorkspaceGitSnapshotSchema>;
 
 const taskCommitIntegrationProvenanceEntrySchema = z.object({
+	// 创建时间来自卡片本身，不能用浏览器和运行时的时钟先后推定新记录的归属。
+	taskCreatedAt: z.number().optional(),
 	taskId: z.string(),
 	baseRef: z.string(),
 	declaredBaseRef: z.string().optional(),
@@ -277,6 +279,7 @@ async function mutateProvenanceFile<T>(
 }
 
 export async function recordTaskWorktreeCreationCommitProvenance(input: {
+	taskCreatedAt?: number;
 	workspaceId: string;
 	taskId: string;
 	baseRef: string;
@@ -325,6 +328,7 @@ export async function recordTaskWorktreeCreationCommitProvenance(input: {
 		};
 		file.tasks[input.taskId] = {
 			taskId: input.taskId,
+			taskCreatedAt: preservesExistingHistory ? existing.taskCreatedAt : input.taskCreatedAt,
 			baseRef: nextEntryBaseRef,
 			...(input.declaredBaseRef !== undefined
 				? { declaredBaseRef: input.declaredBaseRef }
@@ -1777,35 +1781,50 @@ export interface RetainedTaskCommitCoverageInput {
 // 此处只读持久事实；worktree 删除后仍可用，统计失败留下的旧明细不能冒充最新完整集合。
 export async function readRetainedTaskCommitCoverageInputsByTaskId(
 	workspaceId: string,
+	requested?: ReadonlySet<string>,
+	observe?: (
+		taskId: string,
+		snapshot: PersistedTaskWorkspaceGitSnapshot | null,
+		entry: TaskCommitIntegrationProvenanceEntry,
+		version: string | null,
+	) => void,
 ): Promise<Map<string, RetainedTaskCommitCoverageInput>> {
 	const file = await readProvenanceFile(workspaceId);
 	return new Map(
-		Object.values(file.tasks).map((entry) => {
-			const history = entry.retainedCommittedLineChangeHistory;
-			const observedBySha = new Map(
-				deduplicateObservedTaskCommits(entry.incarnations).map((commit) => [commit.commitSha, commit]),
-			);
-			const retainedShas = new Set(history?.commits.map((commit) => commit.commitSha));
-			const reachable = entry.lastWorkspaceGitSnapshot?.taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead;
-			const complete =
-				history?.summary.status === "complete" &&
-				history.commits.every((commit) => observedBySha.has(commit.commitSha)) &&
-				(reachable?.every((commit) => retainedShas.has(commit.commitSha)) ?? true);
-			return [
-				entry.taskId,
-				{
-					knownTaskCommits: complete
-						? history.commits.flatMap((commit) => {
-								const observed = observedBySha.get(commit.commitSha);
-								return observed ? [observed] : [];
-							})
-						: null,
-					provenanceFloorCommits: [
-						...new Set(entry.incarnations.map((incarnation) => incarnation.initialBaseCommit)),
-					],
-				},
-			];
-		}),
+		Object.values(file.tasks)
+			.filter((entry) => !requested || requested.has(entry.taskId))
+			.map((entry) => {
+				observe?.(
+					entry.taskId,
+					entry.lastWorkspaceGitSnapshot,
+					entry,
+					taskCommitIntegrationProvenanceEntryVersion(entry),
+				);
+				const history = entry.retainedCommittedLineChangeHistory;
+				const observedBySha = new Map(
+					deduplicateObservedTaskCommits(entry.incarnations).map((commit) => [commit.commitSha, commit]),
+				);
+				const retainedShas = new Set(history?.commits.map((commit) => commit.commitSha));
+				const reachable = entry.lastWorkspaceGitSnapshot?.taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead;
+				const complete =
+					history?.summary.status === "complete" &&
+					history.commits.every((commit) => observedBySha.has(commit.commitSha)) &&
+					(reachable?.every((commit) => retainedShas.has(commit.commitSha)) ?? true);
+				return [
+					entry.taskId,
+					{
+						knownTaskCommits: complete
+							? history.commits.flatMap((commit) => {
+									const observed = observedBySha.get(commit.commitSha);
+									return observed ? [observed] : [];
+								})
+							: null,
+						provenanceFloorCommits: [
+							...new Set(entry.incarnations.map((incarnation) => incarnation.initialBaseCommit)),
+						],
+					},
+				];
+			}),
 	);
 }
 
@@ -1901,6 +1920,7 @@ export async function importTaskCommitIntegrationProvenanceFromPeerInstanceClaim
 		file.tasks[input.targetTaskId] = {
 			...source,
 			taskId: input.targetTaskId,
+			taskCreatedAt: existing?.taskCreatedAt,
 			baseRef: existing?.baseRef ?? source.baseRef,
 			incarnations:
 				existing && existingHasOwnObservations

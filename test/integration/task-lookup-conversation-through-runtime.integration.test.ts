@@ -132,6 +132,17 @@ it("真实 HTTP、共享 Context 与 API 执行器支持多轮查卡、预览和
 			router: runtimeAppRouter,
 			createContext: () =>
 				({
+					queryTaskDeployment: async ({ tasks }) =>
+						tasks.map((task) => ({
+							...task,
+							deployment: {
+								targetInstance: "本机",
+								targetInstanceId: null,
+								status: "partial" as const,
+								knownCommits: 3,
+								matchedCommits: 2,
+							},
+						})),
 					taskLookupConversationApi: service,
 					kanbanRequestOriginActorEvidence: {
 						decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
@@ -259,7 +270,14 @@ it("真实 HTTP、共享 Context 与 API 执行器支持多轮查卡、预览和
 		const output = JSON.parse(chunks.join(""));
 		expect(output).toMatchObject({
 			ok: true,
-			cards: [{ taskId: "def34", sessionId: "def34", workspaceId: workspace.workspaceId }],
+			cards: [
+				{
+					taskId: "def34",
+					sessionId: "def34",
+					workspaceId: workspace.workspaceId,
+					deployment: { status: "partial", knownCommits: 3, matchedCommits: 2 },
+				},
+			],
 		});
 		expect(new URL(output.cards[0].url).searchParams.get("task")).toBe("def34");
 		expect(output.cards[0].evidence[0]).toContain("支持自然语言查卡");

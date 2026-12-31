@@ -143,6 +143,7 @@ import {
 	resolveTaskCreateEffectiveSettings,
 	type TaskCreateRequestedSettings,
 } from "./task-create-effective-settings-resolution";
+import { createDeploymentLookup, type DeploymentOptions } from "./task-deployment";
 import {
 	addTaskEstimatedCostCliOptions,
 	type ResolvedTaskEstimatedCostCliRequest,
@@ -681,11 +682,19 @@ function findTasksInColumn(
 	}));
 }
 
+const lookupDeployment = createDeploymentLookup((input, signal) =>
+	createRuntimeTrpcClient(null, { retryWhileKanbanRuntimeRestarts: false }).support.taskDeployment.mutate(input, {
+		signal,
+	}),
+);
+
 async function listTasks(input: {
 	cwd: string;
 	projectPath?: string;
 	column?: ListTaskColumn;
 	closureOutcome?: TaskClosureOutcome;
+	includeDeployment?: boolean;
+	targetInstance?: string;
 	includeMovedOut?: boolean;
 	summary?: boolean;
 	verbose?: boolean;
@@ -779,6 +788,18 @@ async function listTasks(input: {
 			}
 		}
 	}
+	const ref = (task: RuntimeBoardCard) => ({
+		workspaceId: workspace.workspaceId,
+		taskId: task.id,
+		createdAt: task.createdAt,
+	});
+	const deployment =
+		input.includeDeployment || input.targetInstance !== undefined
+			? await lookupDeployment(
+					selectedTasks.map(({ task }) => ref(task)),
+					{ targetInstance: input.targetInstance, list: true, offline: Boolean(lastReadBoardFallback) },
+				)
+			: null;
 	const tasks = selectedTasks.map(({ task, columnId }) => ({
 		...formatTaskRecord(
 			state,
@@ -787,6 +808,7 @@ async function listTasks(input: {
 			taskWorkspaceGitStatusesResponse.taskWorkspaceGitStatuses[task.id] ?? null,
 			ownedBackgroundWorkWaitingByTaskId.get(task.id) ?? false,
 		),
+		...(deployment ? { deployment: deployment(ref(task)) } : {}),
 		...(estimatedCostByTaskId
 			? { estimatedCost: estimatedCostByTaskId.get(`${task.id}\0${task.createdAt}`) ?? null }
 			: {}),
@@ -820,6 +842,7 @@ async function getTask(input: {
 	cwd: string;
 	taskId: string;
 	projectPath?: string;
+	deployment?: DeploymentOptions;
 	estimatedCostRequest?: ResolvedTaskEstimatedCostCliRequest;
 }): Promise<JsonRecord> {
 	const explicitProjectPath = input.projectPath?.trim() || undefined;
@@ -832,6 +855,7 @@ async function getTask(input: {
 			undefined,
 			false,
 			input.estimatedCostRequest,
+			input.deployment,
 		);
 		if (!taskOnOwningInstance) throw new Error(`Task "${input.taskId}" was not found in ${target.repoPath}`);
 		return taskOnOwningInstance;
@@ -853,6 +877,7 @@ async function getTask(input: {
 			undefined,
 			false,
 			input.estimatedCostRequest,
+			input.deployment,
 		);
 		if (taskInWorkspace) {
 			return taskInWorkspace;
@@ -888,6 +913,7 @@ async function getTask(input: {
 		(candidate) => candidate.permanentlyRemovedFromBoardAt === null,
 	);
 	if (liveCandidates.length === 0) {
+		if (input.deployment?.detail) throw new Error("任务已永久删除，无法查询当前部署覆盖。");
 		// 墓碑：卡已永久删除，id 仍能解析出它是什么、在哪、何时删的。
 		return {
 			ok: true,
@@ -921,6 +947,7 @@ async function getTask(input: {
 			undefined,
 			false,
 			input.estimatedCostRequest,
+			input.deployment,
 		);
 	} catch (error) {
 		throw new Error(describeCrossProjectReadFailure(toErrorMessage(error)));
@@ -941,6 +968,7 @@ async function getTaskFromRuntimeWorkspace(
 	currentTaskConversationSessionId?: string,
 	includeSourceRequest = false,
 	estimatedCostRequest?: ResolvedTaskEstimatedCostCliRequest,
+	deploymentOptions?: DeploymentOptions,
 ): Promise<JsonRecord | null> {
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
 	const { state, lastReadBoardFallback } = await readWorkspaceStateForTaskReadCommand(workspace);
@@ -968,6 +996,9 @@ async function getTaskFromRuntimeWorkspace(
 		);
 	}
 
+	const ref = { workspaceId: workspace.workspaceId, taskId, createdAt: found.task.createdAt };
+	const deploymentRead = lookupDeployment([ref], { ...deploymentOptions, offline: Boolean(lastReadBoardFallback) });
+	if (deploymentOptions?.detail) return { ok: true, ...ref, deployment: (await deploymentRead)(ref) };
 	// worktree 路径与 HEAD 状态由运行时给出而非本地拼接：调用方通常正是为了「进到那个目录去」才来查的，
 	// 顺带还能知道 worktree 是否仍然存在。取不到时不让整条命令失败——任务本身的信息仍然有用。
 	const taskWorkspaceInfo = lastReadBoardFallback
@@ -1068,7 +1099,10 @@ async function getTaskFromRuntimeWorkspace(
 		workspacePath: workspace.repoPath,
 		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget ?? null),
 		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
-		task: formatTaskRecord(state, found.task, found.columnId, null, hasOwnedBackgroundWorkWaiting),
+		task: {
+			...formatTaskRecord(state, found.task, found.columnId, null, hasOwnedBackgroundWorkWaiting),
+			deployment: (await deploymentRead)(ref),
+		},
 		taskWorkspace: taskWorkspaceInfo,
 		initialPromptStructure: readTaskInitialPromptStructure(found.task.prompt),
 		...(found.task.independentTaskCreationProvenance
@@ -3249,6 +3283,8 @@ export function registerTaskCommand(program: Command): void {
 				subcommandNames.unshift(command.name());
 			}
 			try {
+				const target = actionCommand.opts<{ targetInstance?: string }>().targetInstance;
+				if (target !== undefined && !target.trim()) throw new Error("--target-instance 不能为空");
 				await activatePeerInstanceTaskTargetFromCommandOptions({
 					options: task.opts<{ instance?: string; project?: string; expectTaskIncarnation?: string }>(),
 					taskSubcommandPath: subcommandNames.join(" "),
@@ -3272,6 +3308,7 @@ export function registerTaskCommand(program: Command): void {
 			: resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd()));
 	task
 		.command("lookup")
+		.option("--target-instance <name|id>", "核对指定机器的部署覆盖，默认本机。")
 		.description(
 			"一次性查卡，不保留会话。默认调用常规模型，已启用热索引时优先加 --hot。原文用 conversation-session inspect-history 下探。",
 		)
@@ -3279,50 +3316,61 @@ export function registerTaskCommand(program: Command): void {
 		.option("--status", "只检查本机运行时是否启用热索引，无需登记项目，不调用模型。")
 		.option("--hot", "试用本机热索引单轮分身，未连接时回退常规查卡并说明。")
 		.option("--project-path <path>", "已登记的上下文项目路径，默认取当前任务或所在项目。")
-		.action((question: string | undefined, options: { status?: boolean; hot?: boolean; projectPath?: string }) =>
-			runTaskCommand(async () => {
-				if (!options.status && !question?.trim()) return { ok: false, error: "需要非空的查卡问题。" };
-				if (options.status && (options.hot || question !== undefined))
-					return { ok: false, error: "请单独使用 --status 检查热索引。" };
-				let contextWorkspaceId: string | null = null;
-				if (!options.status) {
-					try {
-						contextWorkspaceId = (
-							await resolveRuntimeWorkspace(
-								options.projectPath ?? process.env.KANBAN_PROJECT_PATH,
-								process.cwd(),
-							)
-						).workspaceId;
-					} catch {
-						return { ok: false, error: "项目未登记或无法定位，请用 --project-path 指定已登记项目。" };
+		.action(
+			(
+				question: string | undefined,
+				options: { targetInstance?: string; status?: boolean; hot?: boolean; projectPath?: string },
+			) =>
+				runTaskCommand(async () => {
+					if (!options.status && !question?.trim()) return { ok: false, error: "需要非空的查卡问题。" };
+					if (options.status && (options.targetInstance !== undefined || options.hot || question !== undefined))
+						return { ok: false, error: "请单独使用 --status 检查热索引。" };
+					let contextWorkspaceId: string | null = null;
+					if (!options.status) {
+						try {
+							contextWorkspaceId = (
+								await resolveRuntimeWorkspace(
+									options.projectPath ?? process.env.KANBAN_PROJECT_PATH,
+									process.cwd(),
+								)
+							).workspaceId;
+						} catch {
+							return { ok: false, error: "项目未登记或无法定位，请用 --project-path 指定已登记项目。" };
+						}
 					}
-				}
-				try {
-					const client = createRuntimeTrpcClient(contextWorkspaceId, { retryWhileKanbanRuntimeRestarts: false });
-					if (contextWorkspaceId === null)
-						return { ok: true, hotIndexEnabled: (await client.support.taskLookupStatus.query()).hotIndexEnabled };
-					const timeoutMs = Math.floor(
-						Math.min(
-							210000,
-							resolveCliHardTimeoutMs() - process.uptime() * 1000 - 3000,
-							resolveCliTrpcTimeoutMs() - 1000,
-						),
-					);
-					if (timeoutMs < 1) return { ok: false, error: "查卡请求超时。" };
-					const response = taskLookupOnceOutputSchema.parse(
-						await client.support.lookupTaskOnce.mutate({
-							contextWorkspaceId,
-							questionText: question ?? "",
-							timeoutMs,
-							...(options.hot ? { hotIndex: true as const } : {}),
-						}),
-					);
-					if (!response.ok) return response;
-					return compactTaskLookupResult(response.conversationId, response.result);
-				} catch (error) {
-					return { ok: false, error: taskLookupFailureMessage(error) };
-				}
-			}),
+					try {
+						const client = createRuntimeTrpcClient(contextWorkspaceId, {
+							retryWhileKanbanRuntimeRestarts: false,
+						});
+						if (contextWorkspaceId === null)
+							return {
+								ok: true,
+								hotIndexEnabled: (await client.support.taskLookupStatus.query()).hotIndexEnabled,
+							};
+						const timeoutMs = Math.floor(
+							Math.min(
+								210000,
+								resolveCliHardTimeoutMs() - process.uptime() * 1000 - 3000,
+								resolveCliTrpcTimeoutMs() - 1000,
+							),
+						);
+						if (timeoutMs < 1) return { ok: false, error: "查卡请求超时。" };
+						const response = taskLookupOnceOutputSchema.parse(
+							await client.support.lookupTaskOnce.mutate({
+								contextWorkspaceId,
+								questionText: question ?? "",
+								timeoutMs,
+								...(options.hot ? { hotIndex: true as const } : {}),
+							}),
+						);
+						if (!response.ok) return response;
+						const result = compactTaskLookupResult(response.conversationId, response.result);
+						const deployment = await lookupDeployment(result.cards, { targetInstance: options.targetInstance });
+						return { ...result, cards: result.cards.map((card) => ({ ...card, deployment: deployment(card) })) };
+					} catch (error) {
+						return { ok: false, error: taskLookupFailureMessage(error) };
+					}
+				}),
 		);
 	registerTaskVisualizationCommand(task);
 	task
@@ -3524,6 +3572,7 @@ export function registerTaskCommand(program: Command): void {
 			createRuntimeTrpcClient(null, {
 				retryWhileKanbanRuntimeRestarts: false,
 			}).dailyWorkProgressStatistics.getTaskEstimatedCostBatch.query(input, { signal }),
+		lookupDeployment,
 		listSingleProjectTasks: (options) => listTasks({ cwd: process.cwd(), ...options }),
 		runTaskCommand,
 	});
@@ -3565,6 +3614,7 @@ export function registerTaskCommand(program: Command): void {
 	addTaskEstimatedCostCliOptions(
 		task
 			.command("get-current-task")
+			.option("--target-instance <name|id>", "核对指定机器的部署覆盖，默认本机。")
 			.description("按当前会话绑定查询宿主任务；不从 cwd 推测身份，返回结构与 task get 相同。")
 			.option("--include-source-request", "显式读取建卡时记录的来源原文。无可核实记录时返回 null。")
 			.option(
@@ -3576,6 +3626,7 @@ export function registerTaskCommand(program: Command): void {
 		async (
 			options: {
 				includeSourceRequest?: boolean;
+				targetInstance?: string;
 				includePromptStructure?: boolean;
 				verbose?: boolean;
 			} & TaskEstimatedCostCliFlagOptions,
@@ -3599,6 +3650,7 @@ export function registerTaskCommand(program: Command): void {
 					conversationSessionId,
 					options.includeSourceRequest,
 					estimatedCostRequest,
+					{ targetInstance: options.targetInstance },
 				);
 				if (!result)
 					throw new Error(`当前会话绑定的 Task "${taskId}" 不在 ${workspace.repoPath}，请显式查询任务。`);
@@ -3686,6 +3738,7 @@ export function registerTaskCommand(program: Command): void {
 	addTaskEstimatedCostCliOptions(
 		task
 			.command("get")
+			.option("--target-instance <name|id>", "核对指定机器的部署覆盖，默认本机。")
 			.description("Look up a single Kanban task by its task ID, including its task worktree path and state.")
 			.requiredOption("--task-id <id>", "Task ID.")
 			.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
@@ -3696,6 +3749,7 @@ export function registerTaskCommand(program: Command): void {
 			options: {
 				taskId: string;
 				projectPath?: string;
+				targetInstance?: string;
 				includePromptStructure?: boolean;
 				verbose?: boolean;
 			} & TaskEstimatedCostCliFlagOptions,
@@ -3707,6 +3761,7 @@ export function registerTaskCommand(program: Command): void {
 						cwd: process.cwd(),
 						taskId: options.taskId,
 						projectPath: options.projectPath,
+						deployment: { targetInstance: options.targetInstance },
 						estimatedCostRequest,
 					}),
 					{
@@ -3718,6 +3773,22 @@ export function registerTaskCommand(program: Command): void {
 		},
 	);
 
+	task
+		.command("deployment-status")
+		.description("只读核对任务在目标机器当前登记部署中的提交覆盖和未匹配提交。")
+		.requiredOption("--task-id <id>", "任务 ID")
+		.option("--project-path <path>", "来源项目的主仓路径")
+		.option("--target-instance <name|id>", "部署目标，默认本机。与来源 --instance 独立。")
+		.action(async (options: { taskId: string; projectPath?: string; targetInstance?: string }) =>
+			runTaskCommand(() =>
+				getTask({
+					cwd: process.cwd(),
+					taskId: options.taskId,
+					projectPath: options.projectPath,
+					deployment: { detail: true, targetInstance: options.targetInstance },
+				}),
+			),
+		);
 	task
 		.command("record-current-task-progress")
 		.description("为当前会话增量记录进展，可同时核对更新任务名称与独立简介。")

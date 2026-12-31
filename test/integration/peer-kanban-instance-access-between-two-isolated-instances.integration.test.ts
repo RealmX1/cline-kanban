@@ -89,6 +89,7 @@ interface CliResult {
 }
 
 interface IsolatedInstance {
+	initialHead: string;
 	runtimePort: number;
 	repositoryPath: string;
 	isolatedHomeDirectoryPath: string;
@@ -101,7 +102,11 @@ interface IsolatedInstance {
 	restartRuntime: () => Promise<void>;
 }
 
-async function startIsolatedInstance(packagedCli?: string, captureInput = false): Promise<IsolatedInstance> {
+async function startIsolatedInstance(
+	packagedCli?: string,
+	captureInput = false,
+	mockOrigin = false,
+): Promise<IsolatedInstance> {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	const repository = fixture.createNonBareRepository({
 		repositoryDirectoryName: SHARED_PROJECT_DIRECTORY_NAME,
@@ -112,6 +117,7 @@ async function startIsolatedInstance(packagedCli?: string, captureInput = false)
 		message: "建立隔离仓库",
 		authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
 	});
+
 	const runtimePort = await findFreeLoopbackPort();
 	// 假 agent：回答 --version，其余时候保持存活。只用来让任务有一个活会话可以接收消息。
 	const fakeAgentDirectory = join(fixture.fixtureRootDirectoryPath, "isolated-fake-native-agent");
@@ -127,6 +133,21 @@ async function startIsolatedInstance(packagedCli?: string, captureInput = false)
 		}process.stdin.resume();setInterval(()=>{},1000)\n`,
 	);
 	await chmod(join(fakeAgentDirectory, "claude"), 0o755);
+	// 仅模拟目录读取 origin 的输出。仓库没有网络远端，所有真实 Git 操作保留夹具的 file 限制。
+	if (mockOrigin) {
+		const git = join(fakeAgentDirectory, "git");
+		await writeFile(
+			git,
+			`#!/bin/sh
+if [ "$*" = "-c core.quotepath=false config --get remote.origin.url" ]; then
+ echo https://example.invalid/isolated/project.git
+ exit 0
+fi
+exec /usr/bin/git "$@"
+`,
+		);
+		await chmod(git, 0o755);
+	}
 	const environment = fixture.createIsolatedChildProcessEnvironment();
 	// 测试进程自己可能就跑在一个 Kanban 任务会话里：任何指向那台常驻 runtime 或它的会话的变量都不能带进隔离实例。
 	for (const key of Object.keys(environment)) {
@@ -215,6 +236,7 @@ async function startIsolatedInstance(packagedCli?: string, captureInput = false)
 	});
 	expect(added.status, await added.clone().text()).toBe(200);
 	const instance: IsolatedInstance = {
+		initialHead: repository.runGit(["rev-parse", "HEAD"]).stdout.trim(),
 		runtimePort,
 		repositoryPath: repository.repositoryPath,
 		isolatedHomeDirectoryPath: fixture.isolatedHomeDirectoryPath,
@@ -1741,6 +1763,7 @@ describe(
 				supportsTaskInterruptionDetails: true,
 				supportsTaskEvidenceSearch: true,
 				supportsTaskEvidenceFilter: true,
+				supportsTaskDeployment: true,
 				defaultAgentId: "claude",
 				installedAgentIds: expect.arrayContaining(["claude"]),
 			});
@@ -3344,6 +3367,138 @@ describe(
 				owning.stopRuntimeTerminatingHostedSessions(),
 				accessor.stopRuntimeTerminatingHostedSessions(),
 			]);
+		});
+
+		it("任务部署覆盖跨设备只读比对，目标机无需来源卡", async () => {
+			const [owner, visitor] = await Promise.all([
+				startIsolatedInstance(undefined, false, true),
+				startIsolatedInstance(undefined, false, true),
+			]);
+			expect(visitor.initialHead).toBe(owner.initialHead);
+
+			const { owningInstanceId } = await pairForScenario(owner, visitor, {
+				accessorDisplayName: "来访端",
+				permissionLevel: "read",
+			});
+			const workspaceId = SHARED_PROJECT_DIRECTORY_NAME;
+			const taskId = "c0ffe";
+			const sha = owner.initialHead;
+			const home = (instance: IsolatedInstance) => join(instance.isolatedHomeDirectoryPath, ".cline", "kanban");
+			const saved = await fetch(`http://127.0.0.1:${owner.runtimePort}/api/trpc/workspace.saveState`, {
+				method: "POST",
+				headers: {
+					"x-kanban-workspace-id": workspaceId,
+					"content-type": "application/json",
+					"x-kanban-web-ui-page-load-request-origin-nonce": await issueWebUiPageLoadNonce(owner.runtimePort),
+				},
+				body: JSON.stringify({
+					board: {
+						columns: [
+							{
+								id: "in_progress",
+								title: "进行中",
+								cards: [
+									{
+										id: taskId,
+										title: "来源",
+										prompt: "测试",
+										baseRef: "main",
+										startInPlanMode: false,
+										createdAt: 1,
+										updatedAt: 1,
+									},
+								],
+							},
+						],
+					},
+					sessions: {},
+				}),
+			});
+			expect(saved.status).toBe(200);
+			const observedTaskCommits = [{ commitSha: sha, stablePatchId: null }];
+			await writeFile(
+				join(home(owner), "workspaces", workspaceId, "task-commit-integration-provenance.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					tasks: {
+						[taskId]: {
+							taskId,
+							baseRef: "main",
+							incarnations: [
+								{
+									incarnationId: "first",
+									initialBaseCommit: sha,
+									captureSource: "worktree_creation",
+									startedAt: 1,
+									observedTaskCommits,
+								},
+							],
+							lastWorkspaceGitSnapshot: {
+								path: owner.repositoryPath,
+								headCommit: sha,
+								baseRefTipCommit: sha,
+								taskCommitProvenanceIncarnationId: "first",
+								commitsAheadOfBaseRef: 0,
+								commitsBehindBaseRef: 0,
+								taskCommitsIntegratedIntoBaseRef: 1,
+								isDetached: false,
+								observedAt: 1,
+								taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead: observedTaskCommits,
+							},
+							retainedCommittedLineChangeHistory: {
+								summary: {
+									status: "complete",
+									commitCount: 1,
+									additions: 1,
+									deletions: 0,
+									historyVersion: "one",
+									unavailableReason: null,
+								},
+								commits: [{ commitSha: sha, subject: "测试", committedAtMs: 1, additions: 1, deletions: 0 }],
+							},
+						},
+					},
+				}),
+			);
+			const deploymentId = randomUUID();
+			await writeFile(
+				join(home(visitor), "post-deploy-verification-state.json"),
+				JSON.stringify({
+					deploymentGroups: [
+						{
+							workspaceId,
+							deploymentId,
+							deployedSourceCommit: sha,
+							previousDeployedSourceCommit: null,
+							deployedAtIso: "2026-10-23T09:00:00.000Z",
+							foldedAtIso: null,
+							tasks: [],
+						},
+					],
+				}),
+			);
+			const args = [
+				"task",
+				"deployment-status",
+				"--instance",
+				owningInstanceId,
+				"--project",
+				workspaceId,
+				"--task-id",
+				taskId,
+			];
+			expect((await visitor.cli(...args)).json).toMatchObject({
+				ok: true,
+				deployment: { deploymentId, status: "all", knownCommits: 1, matchedCommits: 1 },
+			});
+			expect((await visitor.cli(...args, "--target-instance", owningInstanceId)).json).toMatchObject({
+				ok: true,
+				deployment: {
+					targetInstanceId: owningInstanceId,
+					status: "unknown",
+					unavailableReason: "current_deployment_record_unavailable",
+				},
+			});
 		});
 
 		it("6c8e1 端到端：跨实例只读 PDV 预检转发与 ID 改写、PDV 写操作拒绝、CLI 跨实例单卡结案与服务端门禁", async () => {

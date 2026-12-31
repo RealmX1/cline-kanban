@@ -1,4 +1,16 @@
-import { externalSessionAction, externalSessionQuery, externalSessionResponse } from "../core/api-contract";
+import {
+	type DeploymentEvidenceRequest,
+	type DeploymentEvidenceResult,
+	deploymentEvidenceRequest,
+	deploymentEvidenceResult,
+	externalSessionAction,
+	externalSessionQuery,
+	externalSessionResponse,
+	type TaskDeploymentRequest,
+	type TaskDeploymentResult,
+	taskDeploymentRequest,
+	taskDeploymentResult,
+} from "../core/api-contract";
 import {
 	type DeviceActivity,
 	type DeviceActivityQuery,
@@ -1269,6 +1281,11 @@ export interface RuntimeTrpcContext {
 	peerTaskClaimApi?: PeerTaskClaimService;
 	taskLookupConversationApi?: TaskLookupConversationService;
 	searchTaskEvidence?: (input: TaskEvidenceSearch, signal?: AbortSignal) => Promise<EvidenceResult>;
+	queryTaskDeployment?: (input: TaskDeploymentRequest, signal?: AbortSignal) => Promise<TaskDeploymentResult[]>;
+	readDeploymentEvidence?: (
+		input: DeploymentEvidenceRequest,
+		signal?: AbortSignal,
+	) => Promise<DeploymentEvidenceResult>;
 	searchWorkspaceEvidence?: (
 		workspaceId: string,
 		input: EvidenceQuery,
@@ -2230,6 +2247,7 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 				path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH ||
 				path === "deviceUsagePeer.checkClaudeActivity" ||
 				path === "runtime.searchWorkspaceEvidence" ||
+				path === "support.deploymentEvidence" ||
 				(path === "cockpit.serve" && isCockpitRead(rawInput)) ||
 				(path === "projects.serveCreation" &&
 					["environment", "directories"].includes(
@@ -3319,6 +3337,22 @@ const runtimeApplicationSupportProcedureRouter = t.router({
 						? "cli"
 						: "unknown";
 			return measureEvidenceSearch(source, input, ctx.searchTaskEvidence, signal);
+		}),
+	taskDeployment: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(taskDeploymentRequest)
+		.output(z.array(taskDeploymentResult))
+		.mutation(({ ctx, input, signal }) => {
+			if (ctx.peerKanbanInstanceAccessorPrincipal || !ctx.queryTaskDeployment)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			return ctx.queryTaskDeployment(input, signal);
+		}),
+	deploymentEvidence: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(deploymentEvidenceRequest)
+		.output(deploymentEvidenceResult)
+		.mutation(({ ctx, input, signal }) => {
+			if (!ctx.peerKanbanInstanceAccessorPrincipal || !ctx.readDeploymentEvidence)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			return ctx.readDeploymentEvidence(input, signal);
 		}),
 	taskLookupStatus: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.output(z.object({ hotIndexEnabled: z.boolean() }))
