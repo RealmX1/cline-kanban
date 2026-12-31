@@ -1,5 +1,5 @@
 import { isRuntimeAgentSessionSummaryRenderedAsConversationPanel } from "@runtime-agent-catalog";
-import { resolveSessionFacets } from "@runtime-session-activity";
+import { currentTaskInterruptionEvidence, resolveSessionFacets } from "@runtime-session-activity";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
 // 「用户打开 / 回到一个任务时，要不要静默把它的 PTY agent 会话按原对话接回来」的纯判定。
@@ -96,6 +96,19 @@ export function decideStaleAgentTerminalSessionAutomaticResumeEligibility({
 		"conversation_never_established_in_agent_native_store"
 	) {
 		return { kind: "ineligible", reason: "agent_conversation_never_established_in_native_store" };
+	}
+	if (summary.agentId === "codex" && !wasCurrentRuntimeSessionIncarnationEndedByKanbanInactivityReclamation(summary)) {
+		const kind = currentTaskInterruptionEvidence(summary)?.kind;
+		if (
+			kind === "routing_failed" ||
+			kind === "routing_timeout" ||
+			(!summary.agentNativeConversationSessionIdentity &&
+				summary.runtimeSessionIncarnationId &&
+				summary.startedAt != null &&
+				summary.agentConversationPromptSubmissionAcceptance?.status !== "accepted")
+		) {
+			return { kind: "ineligible", reason: "agent_session_failed_to_start" };
+		}
 	}
 	if (latestRestoreSnapshotTrustedAsEvidenceOfServerTerminalMirrorLoss) {
 		return { kind: "eligible", reason: "terminal_mirror_lost_with_previous_runtime" };

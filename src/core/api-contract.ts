@@ -1293,6 +1293,7 @@ export const runtimeTaskInterruptionKindSchema = z.enum([
 	"startup_exit",
 	"resume_timeout",
 	"routing_timeout",
+	"routing_failed",
 	"connection_timeout",
 	"connection_lost",
 	"session_missing",
@@ -2498,7 +2499,16 @@ export const runtimeTaskEstimatedCostDetailResponseSchema = z.object({
 });
 export type RuntimeTaskEstimatedCostDetailResponse = z.infer<typeof runtimeTaskEstimatedCostDetailResponseSchema>;
 
+const initialPromptRecoverySchema = z.object({
+	runtimeSessionIncarnationId: z.string().min(1),
+	startFingerprint: z.string().length(64),
+	appendedReadinessNotice: z.string().max(2048).optional(),
+	delivery: z.enum(["not_delivered", "unknown"]),
+});
+export type InitialPromptRecovery = z.infer<typeof initialPromptRecoverySchema>;
+
 export const runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema = z.object({
+	includeInitialPromptRecovery: z.boolean().optional(),
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
 	includeEstimatedCost: z.boolean().optional(),
@@ -2512,6 +2522,7 @@ export const runtimeTaskCardActionReadTaskCardWithBoardColumnResponseSchema = z.
 	[
 		z.object({
 			taskCardLookupOutcome: z.literal("task_card_found_on_workspace_board"),
+			initialPromptRecovery: initialPromptRecoverySchema.optional(),
 			taskCardSnapshot: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
 			estimatedCost: runtimeTaskEstimatedCostSummarySchema.nullable().optional(),
 			estimatedCostUnavailableReason: z.string().optional(),
@@ -2543,6 +2554,8 @@ export const runtimeTaskCardActionStartAgentSessionRequestSchema = z.object({
 	// 显式放弃既往对话、以 Initial Prompt 全新开局（CLI `task start --discard-prior-conversation`）。只给旧对话确实
 	// 接不上（例如转录已不在）且用户同意时用；缺省时已有对话的卡一律拒绝（agent_session_has_prior_conversation_…）。
 	discardPriorAgentConversationAndStartFresh: z.literal(true).optional(),
+	// 仅授权本代未确认首发的人工重开，不得存入后台启动请求。
+	confirmInitialPromptRecovery: initialPromptRecoverySchema.optional(),
 });
 export type RuntimeTaskCardActionStartAgentSessionRequest = z.infer<
 	typeof runtimeTaskCardActionStartAgentSessionRequestSchema

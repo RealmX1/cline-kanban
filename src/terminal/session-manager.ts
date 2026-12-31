@@ -1050,6 +1050,7 @@ function now(): number {
 // 必须在闸门外取：在闸门内取的话，排队等待过的并发请求会被记成「更晚才开始」，区间自然不重叠——
 // 于是复发现场会拿到一个「请求没有并发」的错误证据，而这条证据恰恰是归因通道存在的理由之一。
 interface TaskSessionStartRequestArrival {
+	codexRoutingRetryNativeId?: string;
 	taskSessionStartRequestId: string;
 	taskSessionStartRequestStartedAtIso: string;
 }
@@ -7452,7 +7453,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// Cursor 续跑预检排在寻址解析之前：它可能把桶里唯一那段已建立的对话钉成身份，解析器随后就按 id 续跑。
 		request = await this.resolveTaskSessionRequestWithCodexConversationStorageHome(request, entry);
 		if (isTaskSessionStartCancelled()) return cloneSummary(entry.summary);
-		if (await this.deferTaskSessionResumeWaitingForNativeConversationIdentity(entry, request))
+		// 路由退避只允许尝试已记录的原 ID。缺少转录时由下方预检拒绝，不能另存恢复意图。
+		const routingRetry = arrival.codexRoutingRetryNativeId;
+		if (!routingRetry && (await this.deferTaskSessionResumeWaitingForNativeConversationIdentity(entry, request)))
 			return cloneSummary(entry.summary);
 		if (isTaskSessionStartCancelled()) return cloneSummary(entry.summary);
 		await this.refuseCodexResumeWithoutPersistedConversationBeforeAnyDestructiveStep(entry, request);
@@ -7466,6 +7469,17 @@ export class TerminalSessionManager implements TerminalSessionService {
 			request,
 			entry,
 		);
+		if (
+			routingRetry &&
+			(resumeAddressingResolvedBeforeAnyDestructiveStep.kind !== "addressed_by_observed_agent_native_session_id" ||
+				resumeAddressingResolvedBeforeAnyDestructiveStep.taskAgentSessionInitialization.sourceSessionId !==
+					routingRetry)
+		)
+			this.refuseResumeBeforeSpawnWithExplanationInTerminalStateMirror(
+				entry,
+				request,
+				"原生会话寻址已变化，已停止路由重试。请核对会话身份后手动续接。",
+			);
 		if (resumeAddressingResolvedBeforeAnyDestructiveStep.kind === "refused_ambiguous_execution_working_directory") {
 			this.refuseResumeAddressingWithoutDisturbingExistingSession(
 				entry,
@@ -8185,6 +8199,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			(hasCodexLaunchSignature && effectiveWorkspaceTrustDecision.trusted);
 		const active: ActiveProcessState = {
 			session,
+			isCodexRoutingRetry: Boolean(routingRetry),
 			workspaceTrustBuffer:
 				shouldAutoConfirmWorkspaceTrust ||
 				request.agentId === "codex" ||
@@ -9539,6 +9554,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 				previousIncarnationLifetimeMs,
 				event.exitCode,
 				currentActive.establishedProgressInThisIncarnation === true,
+				interruptionKind,
+				currentActive.isCodexRoutingRetry,
 			);
 		}
 
@@ -15209,8 +15226,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		previousIncarnationLifetimeMs: number | null,
 		exitCode: number | null = null,
 		previousIncarnationEstablishedProgressBeforeExit = false,
+		interruptionKind?: RuntimeTaskInterruptionKind | null,
+		isCodexRoutingRetry = false,
 	): void {
-		if (entry.pendingAutoRestart || entry.pendingAutoRestartBackoffTimer) {
+		if ((entry.pendingAutoRestart && !isCodexRoutingRetry) || entry.pendingAutoRestartBackoffTimer) {
 			return;
 		}
 		const restartRequest = entry.restartRequest;
@@ -15227,7 +15246,31 @@ export class TerminalSessionManager implements TerminalSessionService {
 			currentTime,
 		);
 
+		const isRoutingFailure =
+			restartRequest.request.agentId === "codex" &&
+			entry.summary.agentId === "codex" &&
+			(interruptionKind === "routing_failed" || interruptionKind === "routing_timeout");
+		const generation = entry.summary.runtimeSessionIncarnationId;
+		const nativeId = entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId;
+		const routingRetryId =
+			isRoutingFailure &&
+			generation &&
+			nativeId?.trim() &&
+			this.hasIndependentTaskNativeConversationIdentity(entry) &&
+			!isForkChildIdentityMissing(restartRequest.request, entry.summary) &&
+			!isCodexRoutingRetry
+				? nativeId
+				: undefined;
 		const decision = deriveTaskSessionAutoRestartDecision({
+			codexRoutingFailure: routingRetryId
+				? "retry"
+				: isRoutingFailure
+					? "stop"
+					: isCodexRoutingRetry &&
+							!previousIncarnationEstablishedProgressBeforeExit &&
+							isImmediateStartupErrorExitCode(exitCode)
+						? "retry_startup_error"
+						: undefined,
 			previousIncarnationLifetimeMs,
 			exitCode,
 			previousIncarnationEstablishedProgressBeforeExit,
@@ -15275,6 +15318,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.runAutoRestartNow(entry, restartRequest.request);
 			return;
 		}
+		const retryStillTargetsOriginalSession = routingRetryId
+			? () =>
+					entry.summary.runtimeSessionIncarnationId === generation &&
+					entry.summary.agentId === "codex" &&
+					entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId === routingRetryId &&
+					this.hasIndependentTaskNativeConversationIdentity(entry) &&
+					!entry.summary.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover &&
+					!isParkedAwaitingDispatchedBackgroundWork(entry.summary)
+			: undefined;
 		entry.pendingAutoRestartBackoffTimer = setTimeout(() => {
 			entry.pendingAutoRestartBackoffTimer = null;
 			// 醒来后重新校验，而不是照着当初的判断硬跑：退避这几秒里用户完全可能已经自己把会话拉起来
@@ -15283,7 +15335,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (entry.active !== null || entry.listeners.size === 0 || entry.restartRequest?.kind !== "task") {
 				return;
 			}
-			this.runAutoRestartNow(entry, entry.restartRequest.request);
+			if (routingRetryId) {
+				if (entry.restartRequest !== restartRequest || !retryStillTargetsOriginalSession?.()) return;
+			}
+			this.runAutoRestartNow(entry, entry.restartRequest.request, retryStillTargetsOriginalSession);
 		}, decision.backoffMs);
 	}
 
@@ -15336,10 +15391,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 		this.emitSummary(summary);
 	}
 
-	private runAutoRestartNow(entry: SessionEntry, request: StartTaskSessionRequest): void {
+	private runAutoRestartNow(
+		entry: SessionEntry,
+		request: StartTaskSessionRequest,
+		retryStillTargetsOriginalSession?: () => boolean,
+	): void {
 		const cancellationGenerationWhenScheduled = entry.autoRestartCancellationGeneration;
 		const metadataWhenScheduled = entry.summary.taskConversationSessionMetadata;
 		const isAutoRestartStillRequested = () =>
+			retryStillTargetsOriginalSession?.() !== false &&
 			!this.taskSessionNativeConversationIdentityRecoveryStoppedForRuntimeShutdown &&
 			this.entries.get(request.taskId) === entry &&
 			entry.autoRestartCancellationGeneration === cancellationGenerationWhenScheduled &&
@@ -15347,6 +15407,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			!entry.suppressAutoRestartOnExit &&
 			entry.listeners.size > 0;
 		const arrival = createTaskSessionStartRequestArrival();
+		if (retryStillTargetsOriginalSession)
+			arrival.codexRoutingRetryNativeId = entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId;
 		let pendingAutoRestart: Promise<void> | null = null;
 		pendingAutoRestart = (async () => {
 			try {
@@ -15355,7 +15417,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				// 用户完全可能已经把会话停掉、或自己重新起了一条。等待期间 entry.active 是 null，
 				// 停止入口会在各自的空守卫处早退，唯一能拦住这一次的就是这里的复查。
 				await this.runTaskSessionStartExclusivelyPerTask(request.taskId, async () => {
-					if (entry.autoRestartCancellationGeneration !== cancellationGenerationWhenScheduled) {
+					if (!isAutoRestartStillRequested()) {
 						return;
 					}
 					if (entry.active !== null || entry.listeners.size === 0 || entry.restartRequest?.kind !== "task") {
@@ -15396,6 +15458,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 						}
 					}
 					if (requestForRestart.agentId === "codex") {
+						if (retryStillTargetsOriginalSession) {
+							requestForRestart.taskAgentSessionInitialization = undefined;
+							requestForRestart.taskConversationSessionContextForkSourceNativeSessionId = undefined;
+						}
 						// 异常恢复接回当前原生对话；原始需求与 Plan 起步只属于首次启动。
 						requestForRestart.prompt = "";
 						requestForRestart.images = undefined;
@@ -15411,13 +15477,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 								removeCodexConversationSelectionAndPromptFromStartupArguments(
 									requestForRestart.additionalAgentStartupArgumentsForThisRestart,
 								);
-						// 自动恢复始终保留持久意图；迟到身份使本次准备失效后，由同一补证流程按新 ID 接续。
+						// 路由重试只跟随本次退避和原 ID，不创建可在监听者离开或身份改变后另行执行的持久意图。
 						if (
-							await this.deferTaskSessionResumeWaitingForNativeConversationIdentity(
+							!retryStillTargetsOriginalSession &&
+							(await this.deferTaskSessionResumeWaitingForNativeConversationIdentity(
 								entry,
 								requestForRestart,
 								true,
-							)
+							))
 						)
 							return;
 					}
@@ -15453,6 +15520,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
+				if (retryStillTargetsOriginalSession && entry.summary.warningMessage === message) return;
 				const summary = updateSummary(entry, {
 					warningMessage: message,
 				});
