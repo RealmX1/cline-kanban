@@ -10,6 +10,19 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { TaskMessageDraftTarget } from "@/hooks/use-task-message-draft";
 import { taskMessageDraftDelivery } from "@/state/task-message-draft-delivery";
 import { taskMessageDraftSession } from "@/state/task-message-draft-session";
+import type * as PlatformModule from "@/utils/platform";
+import * as recording from "@/voice/record";
+
+const platform = vi.hoisted(() => ({ mac: null as boolean | null }));
+vi.mock("@/utils/platform", async (importOriginal) => {
+	const actual = (await importOriginal()) as typeof PlatformModule;
+	return {
+		...actual,
+		get isMacPlatform() {
+			return platform.mac ?? actual.isMacPlatform;
+		},
+	};
+});
 
 // 组件接的是全站共用的草稿实例；每个用例用新的任务 ID，互不影响。没有启动同步，所以不发网络请求。
 let ordinal = 0;
@@ -39,6 +52,7 @@ describe("任务页长消息输入栏", () => {
 	afterEach(async () => {
 		await act(async () => root.unmount());
 		container.remove();
+		platform.mac = null;
 		vi.restoreAllMocks();
 	});
 
@@ -98,6 +112,61 @@ describe("任务页长消息输入栏", () => {
 		expect(send).toHaveBeenCalledExactlyOnceWith(expect.anything(), "after_agent_turn");
 	});
 
+	it.each([true, false])(
+		"仅终端浮层响应录音快捷键，组字、长按和多余修饰键不会开录（Mac %s）",
+		async (isMacPlatform) => {
+			platform.mac = isMacPlatform;
+			const target = createTarget();
+			const chord = { key: "m", code: "KeyM", ctrlKey: true, altKey: true };
+			const stop = vi.fn();
+			const start = vi.spyOn(recording, "startRecording").mockReturnValue(stop);
+			await render(<TaskMessageComposer target={target} isAgentTurnRunning={false} />);
+			await expand();
+			expect((await press(chord)).defaultPrevented).toBe(false);
+			await render(
+				<TaskMessageComposer
+					target={target}
+					isAgentTurnRunning={false}
+					terminalOverlay={{ isExpanded: true, onExpandedChange: vi.fn(), voiceShortcutEnabled: false }}
+				/>,
+			);
+			expect((await press(chord)).defaultPrevented).toBe(false);
+			expect(findButton("开始录音")?.hasAttribute("aria-keyshortcuts")).toBe(false);
+			await render(
+				<TaskMessageComposer
+					target={target}
+					isAgentTurnRunning={false}
+					terminalOverlay={{ isExpanded: true, onExpandedChange: vi.fn() }}
+				/>,
+			);
+			for (const extra of [
+				{ isComposing: true },
+				{ shiftKey: true },
+				{ metaKey: true },
+				{ key: "n" },
+				{ altKey: false },
+			]) {
+				expect((await press({ ...chord, ...extra })).defaultPrevented).toBe(false);
+			}
+			const altGr = new KeyboardEvent("keydown", { ...chord, bubbles: true, cancelable: true });
+			vi.spyOn(altGr, "getModifierState").mockImplementation((key) => key === "AltGraph");
+			if (!isMacPlatform) {
+				await act(async () => textarea()!.dispatchEvent(altGr));
+				expect(altGr.defaultPrevented).toBe(false);
+			}
+			expect((await press({ ...chord, repeat: true })).defaultPrevented).toBe(true);
+			expect(start).not.toHaveBeenCalled();
+			if (!isMacPlatform) expect((await press({ ...chord, key: "," })).defaultPrevented).toBe(false);
+			expect((await press({ ...chord, key: isMacPlatform ? "µ" : "m" })).defaultPrevented).toBe(true);
+			expect(start).toHaveBeenCalledTimes(1);
+			expect(findButton("取消录音")).toBeDefined();
+			await press({ ...chord, repeat: true });
+			expect(stop).not.toHaveBeenCalled();
+			await press(chord);
+			expect(stop).toHaveBeenCalledTimes(1);
+		},
+	);
+
 	it("拖动结束时面板隐藏、反向取整或没有移动均保留放大前的高度", async () => {
 		await render(
 			<TaskMessageComposer
@@ -107,7 +176,7 @@ describe("任务页长消息输入栏", () => {
 			/>,
 		);
 		const handle = container.querySelector<HTMLElement>('[role="separator"]')!;
-		const row = handle.nextElementSibling!;
+		const row = textarea()!.parentElement!.parentElement!;
 		let height = 96;
 		vi.spyOn(row, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 320, height));
 		const drag = async (delta: number, endHeight: number) => {

@@ -1,5 +1,5 @@
 import { ChevronDown, Clock, Maximize2, Minimize2, PenLine, SendHorizontal } from "lucide-react";
-import { type KeyboardEvent, type ReactElement, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactElement, type Ref, useImperativeHandle, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { isTrialNotice, trialManaged, useTrialMessageGuard } from "@/chief-of-staff/trial";
 import {
@@ -12,6 +12,7 @@ import { cn } from "@/components/ui/cn";
 import { type TaskMessageDraftTarget, useTaskMessageDraft } from "@/hooks/use-task-message-draft";
 import { useLayoutResetEffect } from "@/resize/layout-customizations";
 import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session";
+import { isAltGraphCharacterInputKeyboardEvent } from "@/utils/keyboard-event-alt-graph-detection";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { isMacPlatform } from "@/utils/platform";
 import { VoiceInput } from "@/voice/input";
@@ -44,6 +45,8 @@ export function TaskMessageComposer({
 		onExpandedChange: (expanded: boolean) => void;
 		onVoiceBusyChange?: (busy: boolean) => void;
 		voiceBusy?: boolean;
+		voiceShortcutEnabled?: boolean;
+		voiceShortcutRef?: Ref<(event: KeyboardEvent<HTMLDivElement>) => boolean>;
 	};
 }): ReactElement | null {
 	const draft = useTaskMessageDraft(target);
@@ -62,13 +65,65 @@ export function TaskMessageComposer({
 		if (isOverlay) setIsTall(false);
 	});
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+	const expandButton = useRef<HTMLButtonElement | null>(null);
 	const setIsExpanded = (nextIsExpanded: boolean) => {
 		if (!nextIsExpanded && voiceBusy) return;
-		if (terminalOverlay) return terminalOverlay.onExpandedChange(nextIsExpanded);
+		if (terminalOverlay) {
+			if (nextIsExpanded) return terminalOverlay.onExpandedChange(true);
+			// 主动收起时焦点留在入口，下一次录音快捷键仍属于本会话。
+			flushSync(() => terminalOverlay.onExpandedChange(false));
+			expandButton.current?.focus({ preventScroll: true });
+			return;
+		}
 		if (nextIsExpanded) expandedDraftKeys.add(serializedKey);
 		else expandedDraftKeys.delete(serializedKey);
 		setInlineExpanded(nextIsExpanded);
 	};
+	const expandAndFocus = () => {
+		// 在点击调用栈内聚焦，手机才会弹出软键盘。
+		flushSync(() => setIsExpanded(true));
+		const textarea = textareaRef.current;
+		textarea?.focus();
+		textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
+	};
+	const toggleVoice = useRef<(() => void) | null>(null);
+	const handleVoiceShortcut = (event: KeyboardEvent<HTMLDivElement>) => {
+		if (
+			!terminalOverlay ||
+			terminalOverlay.voiceShortcutEnabled === false ||
+			!toggleVoice.current ||
+			trialGuard.blocked ||
+			event.defaultPrevented ||
+			!event.ctrlKey ||
+			!event.altKey ||
+			event.metaKey ||
+			event.shiftKey ||
+			isKeyboardEventEmittedDuringImeComposition(event) ||
+			isAltGraphCharacterInputKeyboardEvent(event.nativeEvent) ||
+			!(event.target instanceof Element) ||
+			event.target.closest("[inert]")
+		)
+			return false;
+		// 语音面板经 Portal 冒泡，搜索和校正等文本框保留自己的按键。
+		const inPanel = !event.currentTarget.contains(event.target);
+		if (
+			inPanel &&
+			(!event.target.closest("[data-terminal-voice-panel]") ||
+				event.target.closest('textarea, input:not([type="checkbox"]), [contenteditable="true"], [role="textbox"]'))
+		)
+			return false;
+		// macOS 的 Option 可能把 M 变成特殊字符。其他字母布局优先尊重逻辑键。
+		const key = event.key.toLowerCase();
+		if (key !== "m" && (!isMacPlatform || event.code !== "KeyM" || /^[a-z]$/.test(key))) return false;
+		event.preventDefault();
+		event.stopPropagation();
+		if (!event.repeat) {
+			if (!isExpanded) expandAndFocus();
+			toggleVoice.current?.();
+		}
+		return true;
+	};
+	useImperativeHandle(terminalOverlay?.voiceShortcutRef, () => handleVoiceShortcut);
 	const hasUnsentContent =
 		draft.text.trim().length > 0 || draft.outgoingMessages.length > 0 || draft.conflictingText !== null;
 	if (isShownOnlyWithUnsentContent && !hasUnsentContent && !isExpanded) return trialGuard.notice;
@@ -105,7 +160,7 @@ export function TaskMessageComposer({
 		/>
 	);
 
-	if (!isExpanded) {
+	const collapsed = () => {
 		const draftPreview = draft.text.trim();
 		const needsAttention = sync?.isWarning || draft.conflictingText !== null || draft.notice !== null;
 		return (
@@ -116,12 +171,14 @@ export function TaskMessageComposer({
 						: "flex shrink-0 flex-col gap-1.5 border-t border-border bg-surface-1 px-2 py-1"
 				}
 				data-testid="task-message-composer"
+				onKeyDownCapture={isOverlay ? handleVoiceShortcut : undefined}
 				data-expanded="false"
 			>
 				{trialGuard.notice}
 				{!isOverlay && status}
 				<button
 					type="button"
+					ref={expandButton}
 					aria-expanded={false}
 					aria-label={isOverlay ? "写长消息" : undefined}
 					title={isOverlay ? draftPreview || "写长消息，断网也不会丢" : undefined}
@@ -129,13 +186,7 @@ export function TaskMessageComposer({
 						"flex w-full min-w-0 cursor-pointer items-center justify-center gap-2 rounded-md px-1 text-left text-xs text-text-secondary hover:bg-surface-2 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent max-[769px]:h-11",
 						isOverlay ? "h-7 min-w-7 max-[769px]:min-w-11" : "h-6",
 					)}
-					onClick={() => {
-						// 在点击调用栈内聚焦，手机才会弹出软键盘。
-						flushSync(() => setIsExpanded(true));
-						const textarea = textareaRef.current;
-						textarea?.focus();
-						textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
-					}}
+					onClick={expandAndFocus}
 				>
 					<PenLine size={13} className="shrink-0" />
 					{isOverlay ? (
@@ -156,13 +207,18 @@ export function TaskMessageComposer({
 				</button>
 			</div>
 		);
-	}
+	};
+	if (!isExpanded && !isOverlay) return collapsed();
 
-	const actionClassName = isOverlay ? "w-7 px-0! max-[769px]:h-11 max-[769px]:w-11" : "max-md:h-11";
+	const actionClassName = isOverlay
+		? "w-7 px-0! max-[769px]:h-11 max-[769px]:w-[clamp(30px,13cqw,44px)]"
+		: "max-md:h-11";
 	const iconSize = isOverlay ? 16 : 13;
 	const voice = !isShownOnlyWithUnsentContent && (
 		<VoiceInput
 			floating={isOverlay}
+			toggleRef={isOverlay && terminalOverlay.voiceShortcutEnabled !== false ? toggleVoice : undefined}
+			buttonClassName={isOverlay ? actionClassName : undefined}
 			onBusyChange={terminalOverlay?.onVoiceBusyChange ?? setInlineBusy}
 			value={draft.text}
 			originalLength={draft.voiceInput?.original.length}
@@ -176,7 +232,7 @@ export function TaskMessageComposer({
 		/>
 	);
 	const editor = (
-		<div className={isOverlay ? "relative h-full min-w-0 flex-1" : "contents"}>
+		<div className={isOverlay ? "h-full min-w-0 flex-1" : "contents"}>
 			<textarea
 				ref={textareaRef}
 				aria-label="给这个会话写消息"
@@ -187,34 +243,19 @@ export function TaskMessageComposer({
 					isOverlay ? "写长消息，断网也不会丢" : "写给 agent 的消息。写到一半切走、刷新或断网都会留在这张卡上。"
 				}
 				className={cn(
-					"block w-full resize-none rounded-md border border-border-bright bg-surface-2 px-2.5 text-sm leading-5 text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none",
+					"block w-full resize-none rounded-md border px-2.5 text-sm leading-5 text-text-primary placeholder:text-text-tertiary focus:outline-none",
 					// 手机上不足 16px 会让 iOS 在聚焦时放大页面。
 					"max-md:text-base max-md:leading-6",
-					isOverlay ? "py-1" : "py-2",
+					isOverlay
+						? "border-transparent bg-transparent py-1"
+						: "border-border-bright bg-surface-2 py-2 focus:border-border-focus",
 					isOverlay ? "h-full" : isTall ? "h-[min(55svh,30rem)]" : "h-32",
-					isOverlay && sync && !sync.isWarning && "pr-12",
 				)}
 			/>
-			{isOverlay && sync && !sync.isWarning ? (
-				<span
-					role="status"
-					title={sync.text}
-					className="pointer-events-none absolute right-3 bottom-1 text-[10px] text-text-secondary"
-				>
-					{draft.syncStatus === "pending" ? "同步中" : sync.text}
-				</span>
-			) : null}
 		</div>
 	);
-	const actions = (
-		<div
-			className={
-				isOverlay
-					? "pointer-events-none absolute bottom-full right-0 z-20 flex max-w-full items-center gap-0.5 rounded-lg border border-border-bright bg-surface-1 p-0.5 opacity-0 shadow-md transition-opacity delay-100 group-hover/draft:delay-0 group-focus-within/draft:delay-0 group-focus-within/draft:pointer-events-auto group-focus-within/draft:opacity-100 group-hover/draft:pointer-events-auto group-hover/draft:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 has-[[data-voice-active]]:pointer-events-auto has-[[data-voice-active]]:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100"
-					: "flex min-w-0 flex-wrap items-center gap-1.5"
-			}
-		>
-			{isOverlay && voice}
+	const sizeActions = (
+		<>
 			<Button
 				size="sm"
 				variant="ghost"
@@ -235,6 +276,10 @@ export function TaskMessageComposer({
 				className={isOverlay ? actionClassName : "max-md:h-11 max-md:w-11"}
 				onClick={() => setIsTall(!isTall)}
 			/>
+		</>
+	);
+	const sendActions = (
+		<>
 			{!isOverlay && (
 				<span
 					role="status"
@@ -271,38 +316,75 @@ export function TaskMessageComposer({
 			>
 				{!isOverlay && "发送"}
 			</Button>
-		</div>
+		</>
 	);
+	if (isOverlay) {
+		return (
+			<>
+				{!isExpanded && collapsed()}
+				{/* 收起时保留录音实例，快捷键可立即开录，待重试的录音也不会丢失。 */}
+				<div
+					className={
+						isExpanded
+							? "@container pointer-events-auto relative flex min-h-0 flex-col rounded-lg border border-border-bright bg-surface-1 p-[3px] shadow-lg"
+							: "hidden"
+					}
+					data-testid={isExpanded ? "task-message-composer" : undefined}
+					data-expanded={isExpanded || undefined}
+					onKeyDownCapture={handleVoiceShortcut}
+				>
+					<TerminalDraftRow
+						isTall={isTall}
+						onResize={() => setIsTall(false)}
+						notices={
+							isExpanded && (
+								<>
+									{trialGuard.notice}
+									{status}
+								</>
+							)
+						}
+					>
+						{isExpanded && editor}
+						<div className="flex shrink-0 flex-col items-end justify-between">
+							<div role="group" aria-label="输入栏大小" className="flex items-center">
+								<span className="flex w-11 items-center justify-center">
+									{sync && !sync.isWarning ? (
+										<span
+											role="status"
+											title={sync.text}
+											className="pointer-events-none truncate px-0.5 text-[10px] text-text-secondary"
+										>
+											{draft.syncStatus === "pending" ? "同步中" : sync.text}
+										</span>
+									) : null}
+								</span>
+								{sizeActions}
+							</div>
+							<div role="group" aria-label="录音与发送" className="flex items-center">
+								{voice}
+								{sendActions}
+							</div>
+						</div>
+					</TerminalDraftRow>
+				</div>
+			</>
+		);
+	}
 	return (
 		<div
-			className={
-				isOverlay
-					? "group/draft pointer-events-auto relative flex min-h-0 flex-col gap-1 rounded-lg border border-border-bright bg-surface-1 p-[3px] shadow-lg"
-					: "flex shrink-0 flex-col gap-1.5 border-t border-border bg-surface-1 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
-			}
+			className="flex shrink-0 flex-col gap-1.5 border-t border-border bg-surface-1 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5"
 			data-testid="task-message-composer"
 			data-expanded="true"
 		>
-			{isOverlay ? (
-				<>
-					<div className="flex min-h-0 flex-col gap-1 overflow-y-auto">
-						{trialGuard.notice}
-						{status}
-						<TerminalDraftRow isTall={isTall} onResize={() => setIsTall(false)}>
-							{editor}
-						</TerminalDraftRow>
-					</div>
-					{actions}
-				</>
-			) : (
-				<>
-					{trialGuard.notice}
-					{status}
-					{voice}
-					{editor}
-					{actions}
-				</>
-			)}
+			{trialGuard.notice}
+			{status}
+			{voice}
+			{editor}
+			<div className="flex min-w-0 flex-wrap items-center gap-1.5">
+				{sizeActions}
+				{sendActions}
+			</div>
 		</div>
 	);
 }
