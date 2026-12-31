@@ -48,7 +48,7 @@ export async function runTaskRetainedCommittedLineChangeRealBrowserCheck(input: 
 	// 单项目首页的精简行就带目录 / git 摘要与已提交累计。
 	const card = viewingSystemMainTaskRow(page, workspaceId, taskId);
 	const indicator = card.locator("[data-task-retained-committed-line-change-indicator]").getByRole("button").first();
-	await observeUntil(async () => (await indicator.textContent()) === "—", "缺少提交证据时仍显示未知");
+	await observeUntil(async () => (await indicator.textContent()) === "?", "缺少提交证据时仍显示未知");
 	writeFileSync(reflogPath, reflog);
 	await observeUntil(
 		async () => (await input.readHistory()).summary.additions === 4,
