@@ -199,7 +199,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 					compatible: false,
 					failureReason: "better-sqlite3 ABI mismatch on node 24",
 				}),
-				discoverNode22Paths: () => ["/isolated/node22/bin/node"],
+				discoverNodePaths: () => ["/isolated/node22/bin/node"],
 				probeExternalNode: (nodePath, _repoRoot, env) => {
 					probedEnvs.push(env);
 					return {
