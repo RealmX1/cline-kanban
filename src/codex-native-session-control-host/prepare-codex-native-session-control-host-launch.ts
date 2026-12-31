@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { currentNativeChatSwitch } from "../agent-conversation/native-chat-switch-guard";
 import {
 	isDefaultCodexBinaryRequest,
 	readCodexLaunchVersion,
@@ -169,6 +170,21 @@ export async function prepareCodexNativeSessionControlHostLaunch(input: {
 		input.workingDirectoryPath,
 	);
 
+	const transaction = currentNativeChatSwitch(input.workspaceId, input.conversationSessionId);
+	if (transaction?.target === "pty_terminal" && transaction.source) {
+		const source = transaction.source;
+		if (
+			remoteConversationLaunchPlan?.operation !== "resume" ||
+			remoteConversationLaunchPlan.sourceNativeSessionId !== source.nativeSessionId ||
+			remoteConversationLaunchPlan.startupPromptArguments.length > 0
+		)
+			throw new Error("界面切换必须按原生 ID 无输入恢复。");
+		remoteConversationLaunchPlan.verifiedSwitchSettings = {
+			mode: source.mode,
+			model: source.model,
+			effort: source.effort,
+		};
+	}
 	const endpointIdentity = codexNativeSessionControlEndpointSchema.omit({ socketPath: true }).parse({
 		workspaceId: input.workspaceId,
 		conversationSessionId: input.conversationSessionId,

@@ -1527,6 +1527,99 @@ describe("CardDetailView", () => {
 		},
 	);
 
+	async function renderSwitchState(
+		sourceChat: boolean,
+		phase: "waiting" | "switching" | "failed" | null,
+		requiresStop = false,
+	) {
+		const selection = createSelection();
+		selection.column = { ...selection.column, id: "in_progress" };
+		selection.card.agentId = "codex";
+		selection.card.mostRecentlyLaunchedAgentSessionAgentId = "codex";
+		const source = sourceChat ? "codex_app_server_subprocess" : "pty_terminal";
+		const target = sourceChat ? "pty_terminal" : "codex_app_server_subprocess";
+		selection.card.resumeSessionTransport = source;
+		if (phase)
+			selection.card.sessionTransportSwitch = {
+				id: "reservation",
+				phase,
+				targetSessionTransport: target,
+				requiresStop,
+			};
+		const summary = createSessionSummary(selection.card.id, {
+			sessionTransport: phase === "waiting" || !phase ? source : target,
+			runtimeSessionIncarnationId: "gen",
+		});
+		const control = vi.fn().mockResolvedValue({ ok: true });
+		await act(async () =>
+			root.render(
+				<CardDetailView
+					selection={selection}
+					currentProjectId="workspace-1"
+					selectedAgentId="codex"
+					sessionSummary={summary}
+					taskSessions={{ [selection.card.id]: summary }}
+					onSessionSummary={() => {}}
+					onMoveToTrash={() => {}}
+					onStartTask={() => {}}
+					onControlNativeChatSession={control}
+					onStartFreshTaskSessionWithOriginalPrompt={async () => {}}
+					onSendAgentConversationChatMessage={async () => ({ ok: true })}
+					onCancelAgentConversationChatTurn={async () => ({ ok: true })}
+					bottomTerminalOpen={false}
+					bottomTerminalTaskId={null}
+					bottomTerminalSummary={null}
+					onBottomTerminalClose={() => {}}
+				/>,
+			),
+		);
+		return control;
+	}
+	it.each(["switching", "failed"] as const)("目标终端进程 %s 的摘要不取代来源 GUI 或开启目标控制", async (phase) => {
+		const control = await renderSwitchState(true, phase);
+		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
+		expect(mockAgentConversationChatPanel.mock.calls.at(-1)?.[0]).toMatchObject({
+			isReadOnly: true,
+			summary: null,
+			sessionControl: undefined,
+			onSendMessage: undefined,
+			onCancelTurn: undefined,
+			onResolveUserDecision: undefined,
+		});
+		expect(control).not.toHaveBeenCalled();
+	});
+	it.each(["switching", "failed"] as const)("目标 GUI %s 的摘要不取代来源终端，不允许提前续接", async (phase) => {
+		await renderSwitchState(false, phase);
+		expect(mockAgentConversationChatPanel).not.toHaveBeenCalled();
+		expect(mockAgentTerminalPanel.mock.calls.at(-1)?.[0]).toMatchObject({
+			terminalEnabled: false,
+			disableTerminalInput: true,
+			isRestartHotkeyEnabled: false,
+			summary: null,
+			onStartFreshAgentSessionWithOriginalTaskPrompt: undefined,
+		});
+	});
+	it.each([true, false])("目标进程退出未确认时在来源界面保留停止入口，来源 GUI %s", async (sourceChat) => {
+		await renderSwitchState(sourceChat, "failed", true);
+		expect(container.textContent).toContain("停止任务（含侧会话）");
+		expect(container.textContent).toContain("请先停止任务");
+		expect(container.textContent).not.toMatch(/重试切换|返回原界面/);
+	});
+	it("预约切换期间保留原 GUI 主会话的显式 Stop", async () => {
+		const control = await renderSwitchState(true, "waiting");
+		const panel = getLastMockFirstArg<{ sessionControl: { action: string; run: () => Promise<unknown> } }>(
+			mockAgentConversationChatPanel,
+		);
+		expect(panel.sessionControl.action).toBe("stop");
+		await panel.sessionControl.run();
+		expect(control).toHaveBeenCalledWith("stop");
+	});
+	it("已切回终端的主会话在手机上只读且不连接终端", async () => {
+		mockUseIsMobile.mockReturnValue(true);
+		await renderSwitchState(false, null);
+		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
+		expect(mockTaskConversationTranscriptDocumentReaderPanel).toHaveBeenCalled();
+	});
 	it("ACP 会话渲染共享聊天面板", async () => {
 		await act(async () => {
 			root.render(

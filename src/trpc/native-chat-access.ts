@@ -2,7 +2,8 @@ import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import { TRPCError } from "@trpc/server";
 import { getRequest } from "../cockpit/records";
-import { isCodexNativeChatSession } from "../core/agent-catalog";
+import { isLocalNativeChatSession } from "../core/agent-catalog";
+import { isNativeChatTransport } from "../core/agent-session-transport-selection";
 import type {
 	CockpitAction,
 	RuntimeBoardData,
@@ -19,7 +20,15 @@ import {
 } from "../state/agent-raised-pending-user-decision-store";
 import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
 
-const nativeTransport = "codex_app_server_subprocess";
+const isDedicatedTransport = (value: unknown) =>
+	value === "codex_app_server_subprocess" || value === "claude_agent_sdk_subprocess";
+export function isLocalChatProtectedCard(card: {
+	initialSessionTransport?: unknown;
+	resumeSessionTransport?: unknown;
+	sessionTransportSwitch?: unknown;
+}) {
+	return !!(card.initialSessionTransport || card.resumeSessionTransport || card.sessionTransportSwitch);
+}
 type Target = { sessionIds: string[] } | { decisionId: string } | { columnId: string };
 export type NativeChatTargetLookup = (workspaceId: string, target: Target) => Promise<boolean>;
 
@@ -69,7 +78,7 @@ export async function targetsNativeChat(
 		const resolved = resolveAgentRaisedPendingUserDecisionThroughDuplicateSupersession(records, target.decisionId);
 		for (const record of [original, resolved]) {
 			if (!record) continue;
-			if (record.sessionTransport === nativeTransport) return true;
+			if (isDedicatedTransport(record.sessionTransport)) return true;
 			ids.add(record.binding?.conversationSessionId ?? record.taskId);
 		}
 	}
@@ -78,17 +87,17 @@ export async function targetsNativeChat(
 		for (const card of column.cards) {
 			if ("columnId" in target && target.columnId === column.id) ids.add(card.id);
 			if (!ids.has(card.id)) continue;
-			if (card.initialSessionTransport === nativeTransport) return true;
+			if (isLocalChatProtectedCard(card)) return true;
 			ids.add(resolveMainTaskConversationSessionId(card));
 		}
 	}
 	return [...ids].some(
-		(id) => isCodexNativeChatSession(live(id) ?? undefined) || isCodexNativeChatSession(sessions[id]),
+		(id) => isLocalNativeChatSession(live(id) ?? undefined) || isLocalNativeChatSession(sessions[id]),
 	);
 }
 
 export function denyNativeChatWrite(): never {
-	throw new TRPCError({ code: "FORBIDDEN", message: "请在运行设备的本机浏览器中操作 Codex 对话。" });
+	throw new TRPCError({ code: "FORBIDDEN", message: "请在运行设备的本机浏览器中操作原生对话。" });
 }
 
 // 清单会移除已处理的事项。归属无法从清单恢复时，仅允许相同提交读取已落定的回执。
@@ -113,12 +122,17 @@ export function protectNativeChatSnapshot(
 	const cards = (board: RuntimeBoardData) =>
 		board.columns.flatMap(({ cards, id }) => cards.map((card) => ({ card, column: id })));
 	const existing = new Map(cards(persisted.board).map((entry) => [entry.card.id, entry]));
-	const nativeCards = new Map([...existing].filter(([, { card }]) => card.initialSessionTransport));
+	const nativeCards = new Map([...existing].filter(([, { card }]) => isLocalChatProtectedCard(card)));
 	const remaining = new Set(nativeCards.keys());
 	const stale = new Set<string>();
 	for (const { card, column } of cards(incoming.board)) {
 		const before = nativeCards.get(card.id);
-		if (!before && !card.initialSessionTransport) continue;
+		// 运行时才有权提交切换。窗口缓存的旧快照不能撤销预约、改变续接通道或伪造接管。
+		if (before && card.createdAt === before.card.createdAt && localBrowser) {
+			card.resumeSessionTransport = before.card.resumeSessionTransport;
+			card.sessionTransportSwitch = before.card.sessionTransportSwitch;
+		}
+		if (!before && !isLocalChatProtectedCard(card)) continue;
 		if (!before) {
 			// 本机已将未启动的卡改回终端。远端仍夹带旧通道时只回填本机新版本，不重新启用对话。
 			const saved = existing.get(card.id)?.card;
@@ -133,7 +147,9 @@ export function protectNativeChatSnapshot(
 				existing.has(card.id) ||
 				persisted.sessions[card.id] ||
 				column !== "backlog" ||
-				card.agentId !== "codex" ||
+				!isNativeChatTransport(card.agentId, card.initialSessionTransport) ||
+				card.resumeSessionTransport ||
+				card.sessionTransportSwitch ||
 				card.taskAgentSessionInitialization ||
 				card.parentSessionId
 			)
@@ -142,7 +158,7 @@ export function protectNativeChatSnapshot(
 			continue;
 		}
 		if (!remaining.delete(card.id) || card.createdAt !== before.card.createdAt) denyNativeChatWrite();
-		if (!localBrowser && card.updatedAt < before.card.updatedAt && card.initialSessionTransport === nativeTransport) {
+		if (!localBrowser && card.updatedAt < before.card.updatedAt) {
 			stale.add(card.id);
 			continue;
 		}
@@ -177,8 +193,8 @@ export function protectNativeChatSnapshot(
 		if (
 			nativeCards.has(key) ||
 			nativeCards.has(proposed.taskId) ||
-			isCodexNativeChatSession(proposed) ||
-			isCodexNativeChatSession(persisted.sessions[key])
+			isLocalNativeChatSession(proposed) ||
+			isLocalNativeChatSession(persisted.sessions[key])
 		) {
 			const actual = current.get(key) ?? persisted.sessions[key];
 			if (!actual) delete incoming.sessions[key];
@@ -188,10 +204,10 @@ export function protectNativeChatSnapshot(
 	// 首启失败没有 startedAt，通用的已启动会话保全不会回填。只保护本次保存后仍在的同代对话。
 	for (const column of incoming.board.columns) {
 		for (const card of column.cards) {
-			if (card.initialSessionTransport !== nativeTransport || !existing.has(card.id)) continue;
+			if (!isLocalChatProtectedCard(card) || !existing.has(card.id)) continue;
 			const observed = current.get(card.id);
-			const actual = isCodexNativeChatSession(observed) ? observed : persisted.sessions[card.id];
-			if (actual?.taskId === card.id && isCodexNativeChatSession(actual)) incoming.sessions[card.id] = actual;
+			const actual = isLocalNativeChatSession(observed) ? observed : persisted.sessions[card.id];
+			if (actual?.taskId === card.id && isLocalNativeChatSession(actual)) incoming.sessions[card.id] = actual;
 		}
 	}
 }
@@ -330,10 +346,17 @@ export async function checkNativeChatWrite(
 	const card = data.newTaskCard as { initialSessionTransport?: unknown } | undefined;
 	const batch = data.newBacklogTaskCardsCreatedFromWebUi;
 	if (
-		card?.initialSessionTransport === nativeTransport ||
-		data.initialSessionTransport === nativeTransport ||
-		data.requestedAgentSessionTransport === nativeTransport ||
-		(Array.isArray(batch) && batch.some((item) => item?.initialSessionTransport === nativeTransport))
+		card?.initialSessionTransport ||
+		data.initialSessionTransport ||
+		data.resumeSessionTransport ||
+		data.sessionTransportSwitch ||
+		isDedicatedTransport(data.requestedAgentSessionTransport) ||
+		isDedicatedTransport(data.targetSessionTransport) ||
+		(data.agentId === "antigravity" && data.requestedAgentSessionTransport === "acp_stdio_subprocess") ||
+		(Array.isArray(batch) &&
+			batch.some(
+				(item) => item?.initialSessionTransport || item?.resumeSessionTransport || item?.sessionTransportSwitch,
+			))
 	)
 		denyNativeChatWrite();
 	if (localCli && localCliActions.has(path)) return;

@@ -7,8 +7,9 @@ import xterm, { type Terminal } from "@xterm/headless";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RawData } from "ws";
 import { WebSocket } from "ws";
-
+import { reserveNativeChatSwitch } from "../../../src/agent-conversation/native-chat-switch-guard";
 import {
+	type RuntimeBoardData,
 	type RuntimeTaskSessionSummary,
 	type RuntimeTerminalWsServerMessage,
 	TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT,
@@ -17,16 +18,24 @@ import {
 } from "../../../src/core/api-contract";
 import { getKanbanRuntimePort, setKanbanRuntimePort } from "../../../src/core/runtime-endpoint";
 import * as tuiFreezeLogger from "../../../src/diagnostics/tui-freeze-logger";
+import type { subscribeToCommittedBoardChanges } from "../../../src/state/workspace-state";
 import type { TerminalSessionListener, TerminalSessionService } from "../../../src/terminal/terminal-session-service";
 import { TerminalStateMirror } from "../../../src/terminal/terminal-state-mirror";
 import { createTerminalWebSocketBridge, type TerminalWebSocketBridge } from "../../../src/terminal/ws-server";
 
+type CommittedBoardListener = Parameters<typeof subscribeToCommittedBoardChanges>[0];
+const boardListeners = vi.hoisted(() => new Set<CommittedBoardListener>());
 const persistedWorkspaceStateMocks = vi.hoisted(() => ({
+	loadWorkspaceBoardById: vi.fn(async (): Promise<RuntimeBoardData> => ({ columns: [] })),
+	subscribeToCommittedBoardChanges: (listener: CommittedBoardListener) => {
+		boardListeners.add(listener);
+		return () => boardListeners.delete(listener);
+	},
 	loadPersistedWorkspaceStateById: vi.fn(
 		async (
 			_workspaceId: string,
 		): Promise<{
-			board: { columns: { cards: { id: string; agentId: string }[] }[] };
+			board: { columns: { cards: { id: string; agentId?: string; resumeSessionTransport?: string }[] }[] };
 			sessions: Record<string, { agentId: string }>;
 		}> => ({ board: { columns: [] }, sessions: {} }),
 	),
@@ -282,6 +291,7 @@ async function attemptUpgradeAndReadResponse(
 	url: string,
 	cookieHeader?: string,
 	timeoutMs = TERMINAL_WEBSOCKET_EVENTUAL_ARRIVAL_WAIT_TIMEOUT_MS,
+	forwarded = false,
 ): Promise<{ statusLine: string }> {
 	return await new Promise((resolve, reject) => {
 		const timeoutId = setTimeout(() => {
@@ -289,7 +299,10 @@ async function attemptUpgradeAndReadResponse(
 		}, timeoutMs);
 
 		const ws = new WebSocket(url, {
-			headers: cookieHeader ? { cookie: cookieHeader } : undefined,
+			headers: {
+				...(cookieHeader ? { cookie: cookieHeader } : {}),
+				...(forwarded ? { "x-forwarded-for": "192.0.2.1" } : {}),
+			},
 		});
 
 		let statusLine = "";
@@ -393,6 +406,102 @@ describe("createTerminalWebSocketBridge – passcode gate", () => {
 		expect(statusLine).toContain("410 Gone");
 	});
 
+	it.each(["io", "control"])("切回终端的受保护会话阻止转发连接 %s，仍允许本机操作和独立侧会话", async (channel) => {
+		persistedWorkspaceStateMocks.loadPersistedWorkspaceStateById.mockResolvedValue({
+			board: { columns: [{ cards: [{ id: TASK_ID, agentId: "claude", resumeSessionTransport: "pty_terminal" }] }] },
+			sessions: {},
+		});
+		const upgrade = (taskId: string, forwarded: boolean) =>
+			attemptUpgradeAndReadResponse(
+				`${runtimeUrl}/api/terminal/${channel}?taskId=${encodeURIComponent(taskId)}&workspaceId=${WORKSPACE_ID}`,
+				"kanban_session=valid-token",
+				undefined,
+				forwarded,
+			);
+		expect((await upgrade(TASK_ID, true)).statusLine).toContain("403");
+		expect((await upgrade(`__detail_terminal__:${TASK_ID}`, true)).statusLine).toContain("403");
+		expect(terminalManager.recoverStaleSession).not.toHaveBeenCalled();
+		expect((await upgrade(TASK_ID, false)).statusLine).toContain("101");
+		expect((await upgrade("another-session", true)).statusLine).toContain("101");
+	});
+	it.each(["switching", "failed"] as const)("接管状态 %s 仍禁止本机旧视图提前连接新 PTY", async (phase) => {
+		const board: RuntimeBoardData = {
+			columns: [
+				{
+					id: "review",
+					title: "Review",
+					cards: [
+						{
+							id: TASK_ID,
+							agentId: "codex",
+							title: "test",
+							prompt: "test",
+							baseRef: "main",
+							startInPlanMode: false,
+							createdAt: 1,
+							updatedAt: 2,
+							sessionTransportSwitch: { id: "request", targetSessionTransport: "pty_terminal", phase },
+						},
+					],
+				},
+			],
+		};
+		const url = `${runtimeUrl}/api/terminal/io?taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}`;
+		persistedWorkspaceStateMocks.loadWorkspaceBoardById.mockResolvedValueOnce(board);
+		expect((await attemptUpgradeAndReadResponse(url, "kanban_session=valid-token")).statusLine).toContain("403");
+		expect(terminalManager.recoverStaleSession).not.toHaveBeenCalled();
+	});
+	it("申请切换时撤销已经通过身份检查的远端 IO 和控制连接", async () => {
+		const connect = async (channel: string) => {
+			const ws = new WebSocket(
+				`${runtimeUrl}/api/terminal/${channel}?taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}`,
+				{ headers: { cookie: "kanban_session=valid-token", "x-forwarded-for": "192.0.2.1" } },
+			);
+			await once(ws, "open");
+			return ws;
+		};
+		const io = await connect("io");
+		const control = await connect("control");
+		try {
+			io.send("ok");
+			await waitForAssertion(() => expect(terminalManager.writeInput).toHaveBeenCalledTimes(1));
+			const closed = Promise.all([once(io, "close"), once(control, "close")]);
+			const next: RuntimeBoardData = {
+				columns: [
+					{
+						id: "in_progress",
+						title: "In Progress",
+						cards: [
+							{
+								id: TASK_ID,
+								agentId: "codex",
+								title: "test",
+								prompt: "test",
+								baseRef: "main",
+								startInPlanMode: false,
+								createdAt: 1,
+								updatedAt: 2,
+								sessionTransportSwitch: {
+									id: "req1",
+									targetSessionTransport: "codex_app_server_subprocess",
+									phase: "waiting",
+								},
+							},
+						],
+					},
+				],
+			};
+			for (const listener of boardListeners) listener(WORKSPACE_ID, { columns: [] }, next, {});
+			io.send("late");
+			control.send(JSON.stringify({ type: "stop" }));
+			expect((await closed).map(([code]) => code)).toEqual([1008, 1008]);
+			expect(terminalManager.writeInput).toHaveBeenCalledTimes(1);
+			expect(terminalManager.stopTaskSession).not.toHaveBeenCalled();
+		} finally {
+			await closeSocket(io);
+			await closeSocket(control);
+		}
+	});
 	it("allows /api/terminal/io upgrade when a valid session cookie is present", async () => {
 		const url = `${runtimeUrl}/api/terminal/io?taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}`;
 		const { statusLine } = await attemptUpgradeAndReadResponse(url, "kanban_session=valid-token");
@@ -1113,6 +1222,33 @@ describe("createTerminalWebSocketBridge", { timeout: TEST_TIMEOUT_MS_COVERING_NI
 		await closeSocket(control.socket);
 	});
 
+	it("预约时保留本机答复，停止交给显式 Stop，接管期间拒绝已连接浏览器的迟到写入", async () => {
+		const qs = `?taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=local-switch`;
+		const io = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/io${qs}`);
+		const control = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/control${qs}`);
+		const lock = reserveNativeChatSwitch(WORKSPACE_ID, TASK_ID, "codex_app_server_subprocess");
+		try {
+			io.socket.send("answer");
+			control.socket.send(JSON.stringify({ type: "stop" }));
+			control.socket.send(JSON.stringify({ type: "resize", cols: 90, rows: 35 }));
+			await waitForAssertion(() => {
+				expect(terminalManager.writeInput).toHaveBeenCalledTimes(1);
+				expect(terminalManager.resize).toHaveBeenCalledTimes(1);
+			});
+			expect(terminalManager.stopTaskSession).not.toHaveBeenCalled();
+			lock.phase = "switching";
+			io.socket.send("late");
+			control.socket.send(JSON.stringify({ type: "resize", cols: 91, rows: 36 }));
+			await closeSocket(io.socket);
+			await closeSocket(control.socket);
+			expect(terminalManager.writeInput).toHaveBeenCalledTimes(1);
+			expect(terminalManager.resize).toHaveBeenCalledTimes(1);
+		} finally {
+			lock.cancel();
+			await closeSocket(io.socket);
+			await closeSocket(control.socket);
+		}
+	});
 	it("无进程时丢弃鼠标报告但保留连接，恢复后同一连接可继续输入", async () => {
 		const ioSocket = await openQueuedWebSocket(
 			`${runtimeUrl}/api/terminal/io?taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=reclaimed-viewer`,
