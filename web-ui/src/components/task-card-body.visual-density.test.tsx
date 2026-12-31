@@ -332,10 +332,21 @@ describe("TaskCardBody 的视觉密度", () => {
 		}
 	});
 
-	it("未知已提交统计继续显示为不可用，不当作零值隐藏", () => {
-		workspaceSnapshotMock.mockReturnValue({ path: "/isolated/task-1", changedFiles: 0, additions: 0, deletions: 0 });
+	it("提交归属不完整时合入数、部署覆盖和累计均显示问号，保留已知领先数量", () => {
+		workspaceSnapshotMock.mockReturnValue({
+			path: "/isolated/task-1",
+			changedFiles: 0,
+			additions: 0,
+			deletions: 0,
+			commitsAheadOfBaseRef: 2,
+			taskCommitsIntegratedIntoBaseRef: null,
+			taskCommitIntegrationTrackingStatus: "task_commit_ownership_history_incomplete",
+		});
 		const host = renderWithDensity("compact_row_in_focus_view_left_column");
-		expect(host.querySelector('[data-task-card-summary-cell="committed_diff"]')?.textContent).toBe("—");
+		expect(host.querySelector('[data-task-card-summary-cell="base_relation"]')?.textContent).toContain("2");
+		expect(host.querySelector("[data-task-commits-integrated-into-base-ref]")?.textContent).toBe("?");
+		expect(host.querySelector('[data-task-card-summary-cell="deployment_coverage"]')?.textContent).toBe("?");
+		expect(host.querySelector('[data-task-card-summary-cell="committed_diff"]')?.textContent).toBe("?");
 	});
 
 	it.each(["standard_bordered_task_card", "compact_row_in_focus_view_left_column"] as const)(
