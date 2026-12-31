@@ -107,7 +107,11 @@ export async function bootstrapCodexRemoteConversationBeforeTuiAttach(
 ): Promise<CodexRemoteConversationBootstrapReceipt> {
 	const sourceNativeSessionId = await selectSourceNativeSessionId(port, plan);
 	const overrides = plan.nativeThreadRequestOverrides;
-	const config = { ...overrides.config };
+	const desired = plan.verifiedSwitchSettings;
+	const config = {
+		...overrides.config,
+		...(desired?.effort ? { model_reasoning_effort: desired.effort } : {}),
+	} as Record<string, unknown>;
 	if (plan.additionalWritableDirectoryPaths.length) {
 		const roots = config["sandbox_workspace_write.writable_roots"];
 		config["sandbox_workspace_write.writable_roots"] = [
@@ -121,6 +125,7 @@ export async function bootstrapCodexRemoteConversationBeforeTuiAttach(
 		excludeTurns: true,
 		...(plan.operation === "fork" ? { deferGoalContinuation: true } : {}),
 		...overrides,
+		...(desired ? { model: desired.model } : {}),
 		...(Object.keys(config).length ? { config } : {}),
 	};
 	// 首次装载就携带限制，不能让只读 fork 在高权限状态下接收正文。非幂等 fork 不重试。
@@ -154,6 +159,30 @@ export async function bootstrapCodexRemoteConversationBeforeTuiAttach(
 		) {
 			throw new Error("Codex 有效权限与任务要求不一致，未启动 TUI 或投递正文。");
 		}
+	}
+	if (desired) {
+		// TUI 的无输入 resume 不应用起步 Plan 旗标。接入终端前在同一宿主中同步核验过的协作模式。
+		await port.request("thread/settings/update", {
+			threadId: nativeSessionId,
+			collaborationMode: {
+				mode: desired.mode,
+				settings: { model: desired.model, reasoning_effort: desired.effort, developer_instructions: null },
+			},
+		});
+		const applied = nativeConversationResponseSchema
+			.extend({
+				model: z.literal(desired.model),
+				reasoningEffort: z.literal(desired.effort),
+				collaborationMode: z.object({ mode: z.literal(desired.mode) }),
+			})
+			.parse(await port.request("thread/resume", { threadId: nativeSessionId, excludeTurns: true }));
+		if (
+			applied.thread.id !== nativeSessionId ||
+			(await canonicalPath(applied.thread.cwd)) !== (await canonicalPath(plan.workingDirectoryPath)) ||
+			!(await matchesRequestedPermissions(applied, plan))
+		)
+			throw new Error("切换后的 Codex 线程设置核验失败。");
+		response = applied;
 	}
 	return {
 		nativeSessionId,

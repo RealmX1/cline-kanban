@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { readBacklogTaskStartReadinessOperation } from "../backlog-task-start-readiness/backlog-task-start-readiness-operation-store";
+import { isNativeChatTransport } from "../core/agent-session-transport-selection";
 import type {
 	RuntimeBoardCard,
 	RuntimeCreationResolvedSettings,
@@ -388,10 +389,9 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 									agentId,
 									startInPlanMode: settings.startInPlanMode.value,
 									taskAgentPermissionMode: settings.effectiveTaskAgentPermissionMode.value,
-									initialSessionTransport:
-										agentId === "codex" && settings.sessionTransport.value === "codex_app_server_subprocess"
-											? settings.sessionTransport.value
-											: undefined,
+									initialSessionTransport: isNativeChatTransport(agentId, settings.sessionTransport.value)
+										? settings.sessionTransport.value
+										: undefined,
 									ompAgentSessionTransport:
 										agentId === "omp"
 											? (settings.sessionTransport.value as "pty_terminal" | "acp_stdio_subprocess")
@@ -731,9 +731,12 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 				if (
 					!localBrowser &&
 					(record.request.newTaskCard.initialSessionTransport ||
-						record.status.resolvedSettings?.sessionTransport.value === "codex_app_server_subprocess")
+						isNativeChatTransport(
+							record.request.newTaskCard.agentId,
+							record.status.resolvedSettings?.sessionTransport.value,
+						))
 				)
-					throw new TRPCError({ code: "FORBIDDEN", message: "请在运行设备的本机浏览器中重试 Codex 对话。" });
+					throw new TRPCError({ code: "FORBIDDEN", message: "请在运行设备的本机浏览器中重试原生对话。" });
 				if (record.status.phase === "waiting_for_authorization") {
 					if (Object.keys(record.legacyEditorDraft?.invalidReferenceRelationDetailsFormsByDraftId ?? {}).length)
 						throw new TRPCError({

@@ -128,7 +128,11 @@ describe("AgentConversationChatPanel", () => {
 		}
 	});
 
-	it("原生表单保留自由文本和多选题的独立答案，忽略旧代题目", async () => {
+	it.each([
+		["codex", "codex_app_server_subprocess"],
+		["claude", "claude_agent_sdk_subprocess"],
+		["antigravity", "acp_stdio_subprocess"],
+	] as const)("%s 原生表单保留自由文本和多选题的独立答案，忽略旧代题目", async (agentId, sessionTransport) => {
 		const answer = vi.fn().mockResolvedValue({ ok: true });
 		const question: AgentConversationChatMessage = {
 			id: "request",
@@ -163,8 +167,8 @@ describe("AgentConversationChatPanel", () => {
 				<AgentConversationChatPanel
 					taskId="task-1"
 					summary={createSummary("awaiting_review", null, {
-						agentId: "codex",
-						sessionTransport: "codex_app_server_subprocess",
+						agentId,
+						sessionTransport,
 						runtimeSessionIncarnationId: "new",
 					})}
 					incomingMessages={[question]}

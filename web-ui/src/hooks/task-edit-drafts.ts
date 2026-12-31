@@ -27,7 +27,7 @@ export interface TaskEditDraft {
 	prompt: string;
 	images: TaskImage[];
 	startInPlanMode: boolean;
-	initialSessionTransport?: "codex_app_server_subprocess";
+	initialSessionTransport?: RuntimeTaskEditDraft["initialSessionTransport"];
 	taskConversationMode?: RuntimeTaskConversationMode;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
 	taskAgentPermissionModeExplicitlySelected?: boolean;
