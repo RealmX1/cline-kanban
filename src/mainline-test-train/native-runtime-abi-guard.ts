@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
 
 export const MINIMUM_SUPPORTED_NODE_MAJOR = 22;
@@ -73,49 +73,53 @@ export function probeBetterSqlite3InMemory(): void {
 	}
 }
 
-export function discoverPreferredNode22ExecutablePaths(env: NodeJS.ProcessEnv = process.env): string[] {
+export function discoverPreferredNodeExecutablePaths(env: NodeJS.ProcessEnv = process.env): string[] {
 	const home = resolve(env.HOME?.trim() || homedir());
 	const candidates: string[] = [];
 
-	const piNodeDir = join(home, ".local", "share", "pi-node");
-	if (existsSync(piNodeDir)) {
+	const roots = [
+		join(home, ".local", "share", "kanban-local-service", "toolchains"),
+		join(home, ".local", "share", "pi-node"),
+		join(home, ".nvm", "versions", "node"),
+	];
+	for (const directory of roots) {
 		try {
-			const entries = readdirSync(piNodeDir, { withFileTypes: true })
-				.filter((entry) => entry.isDirectory() && /^node-v22\./u.test(entry.name))
+			const entries = readdirSync(directory, { withFileTypes: true })
+				.filter((entry) => entry.isDirectory() && /^(?:node-)?v(?:22|24|26)\./u.test(entry.name))
 				.map((entry) => entry.name)
 				.sort(compareNodeVersionDirNamesDescending);
-			for (const entryName of entries) {
-				const nodePath = join(piNodeDir, entryName, "bin", "node");
-				if (existsSync(nodePath)) candidates.push(nodePath);
+			for (const entry of entries) {
+				const path = join(directory, entry, "bin", "node");
+				if (existsSync(path)) candidates.push(path);
 			}
 		} catch {
-			// 忽略目录不可读
+			// 未安装或目录不可读时继续探测其他安装。
 		}
 	}
+	for (const version of ["26", "24", "22"]) {
+		for (const prefix of ["/opt/homebrew/opt", "/usr/local/opt"]) {
+			const path = join(prefix, `node@${version}`, "bin", "node");
+			if (existsSync(path)) candidates.push(path);
+		}
+	}
+	return candidates.sort((a, b) => candidateMajor(b) - candidateMajor(a));
+}
 
-	const nvmVersionsDir = join(home, ".nvm", "versions", "node");
-	if (existsSync(nvmVersionsDir)) {
+function candidateMajor(path: string) {
+	const folder = basename(dirname(dirname(path)));
+	return Number(/^(?:node-v|v|node@)(\d+)/u.exec(folder)?.[1] ?? 0);
+}
+
+function differentExecutable(path: string, candidates: readonly string[]) {
+	const canonical = (file: string) => {
 		try {
-			const entries = readdirSync(nvmVersionsDir, { withFileTypes: true })
-				.filter((entry) => entry.isDirectory() && /^v22\./u.test(entry.name))
-				.map((entry) => entry.name)
-				.sort(compareNodeVersionDirNamesDescending);
-			for (const entryName of entries) {
-				const nodePath = join(nvmVersionsDir, entryName, "bin", "node");
-				if (existsSync(nodePath)) candidates.push(nodePath);
-			}
+			return realpathSync(file);
 		} catch {
-			// 忽略目录不可读
+			return resolve(file);
 		}
-	}
-
-	for (const wellKnownPath of ["/opt/homebrew/opt/node@22/bin/node", "/usr/local/opt/node@22/bin/node"]) {
-		if (existsSync(wellKnownPath)) {
-			candidates.push(wellKnownPath);
-		}
-	}
-
-	return [...new Set(candidates)];
+	};
+	const current = canonical(path);
+	return candidates.find((candidate) => canonical(candidate) !== current) ?? null;
 }
 
 export function resolveSiblingNpmPath(nodeExecutablePath: string | null): string | null {
@@ -133,15 +137,17 @@ export function probeExternalNodeExecutableAbi(
 	env: NodeJS.ProcessEnv = process.env,
 ): NativeRuntimeAbiProbeResult {
 	const resolvedExecutable = resolve(nodeExecutablePath);
+	const suggest = () => differentExecutable(resolvedExecutable, discoverPreferredNodeExecutablePaths(env));
 	if (!existsSync(resolvedExecutable)) {
+		const fallback = suggest();
 		return {
 			compatible: false,
 			nodeVersion: "unknown",
 			nodeMajor: null,
 			modulesAbi: "unknown",
 			executablePath: resolvedExecutable,
-			suggestedNodePath: discoverPreferredNode22ExecutablePaths(env)[0] ?? null,
-			suggestedNpmPath: resolveSiblingNpmPath(discoverPreferredNode22ExecutablePaths(env)[0] ?? null),
+			suggestedNodePath: fallback,
+			suggestedNpmPath: resolveSiblingNpmPath(fallback),
 			failureReason: `指定的 Node 可执行文件不存在：${resolvedExecutable}`,
 		};
 	}
@@ -165,7 +171,7 @@ export function probeExternalNodeExecutableAbi(
 	});
 	if (probe.status !== 0) {
 		const stderr = (probe.stderr || probe.stdout || probe.error?.message || "unknown error").trim();
-		const fallback = discoverPreferredNode22ExecutablePaths(env)[0] ?? null;
+		const fallback = suggest();
 		return {
 			compatible: false,
 			nodeVersion: "unknown",
@@ -184,7 +190,7 @@ export function probeExternalNodeExecutableAbi(
 		const major = parseNodeMajorVersion(version);
 		const abi = parsed.modules ?? "unknown";
 		if (major === null || major < MINIMUM_SUPPORTED_NODE_MAJOR) {
-			const fallback = discoverPreferredNode22ExecutablePaths(env)[0] ?? null;
+			const fallback = suggest();
 			return {
 				compatible: false,
 				nodeVersion: version,
@@ -207,7 +213,7 @@ export function probeExternalNodeExecutableAbi(
 			failureReason: null,
 		};
 	} catch (error) {
-		const fallback = discoverPreferredNode22ExecutablePaths(env)[0] ?? null;
+		const fallback = suggest();
 		return {
 			compatible: false,
 			nodeVersion: "unknown",
@@ -233,12 +239,10 @@ export function probeNativeRuntimeAbiCompatibility(
 	const nodeMajor = parseNodeMajorVersion(nodeVersion);
 	const modulesAbi = options.modulesAbi ?? process.versions.modules ?? "unknown";
 	const executablePath = options.executablePath ?? process.execPath;
-	const discover = options.discoverCandidateNodePaths ?? (() => discoverPreferredNode22ExecutablePaths(env));
+	const discover = options.discoverCandidateNodePaths ?? (() => discoverPreferredNodeExecutablePaths(env));
 
 	const resolveSuggestions = (): { suggestedNodePath: string | null; suggestedNpmPath: string | null } => {
-		const candidates = discover();
-		const suggestedNodePath =
-			candidates.find((candidate) => resolve(candidate) !== resolve(executablePath)) ?? candidates[0] ?? null;
+		const suggestedNodePath = differentExecutable(executablePath, discover());
 		return {
 			suggestedNodePath,
 			suggestedNpmPath: resolveSiblingNpmPath(suggestedNodePath),
@@ -298,9 +302,9 @@ export function formatNativeRuntimeAbiFailureMessage(
 	];
 	if (result.suggestedNodePath) {
 		const suggestedBinDir = dirname(result.suggestedNodePath);
-		lines.push(`检测到可用候选 Node 22：${result.suggestedNodePath}`);
+		lines.push(`本机其他候选 Node 路径（须核实 ABI）：${result.suggestedNodePath}`);
 		lines.push(
-			`请改用：PATH="${suggestedBinDir}:$PATH" 后重新执行（不要在共享 node_modules 的任务工作树中覆盖重编 better-sqlite3）。`,
+			`请先确认原生模块可用，再设置 PATH="${suggestedBinDir}:$PATH" 后重新执行（不要在共享 node_modules 的任务工作树中覆盖重编 better-sqlite3）。`,
 		);
 	} else {
 		lines.push("请切换到与当前 node_modules 中 better-sqlite3 编译 ABI 一致的 Node >=22 环境后重试。");

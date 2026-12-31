@@ -149,12 +149,14 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 | `autoRefresh` | `true` | runtime 是否自动 ff-only 拉取 |
 | `publishBaseOnLanding` | `false` | 旧技能落地时是否先条件推送主线远端，启用 Remote-first 前须关闭 |
 | `autoDeploy` / `autoDeployAuthorizationQuote` | `false` / 无 | deploy-ready 前进后是否派发「跟进部署」agent 任务；开启时必须登记用户授权原话 |
-| `deployReadyPlatforms` | darwin-arm64-node22 | 发布必需平台，逗号分隔，独立于设备配对。写法无效时暂停 |
+| `deployReadyPlatforms` | darwin-arm64-node26 | 发布必需平台，逗号分隔，独立于设备配对。写法无效时暂停 |
 | `requiredValidationEnvironments` | 空 | 额外固定必需环境，逗号分隔，每项为平台键、根环境 SHA256 和 Web 环境 SHA256，以冒号分隔 |
 | `preferredValidationDevice` | 空 | 验收后指定首选实例 ID。未配置时合格设备竞争 |
 | `autoDeployIntervalMinutes` | 1440 | 每台设备每仓库两次普通自动跟进启动之间的最少分钟数 |
 
 `setup --coordination-remote` 还会把部署影响 notes 加进 `notes.rewriteRef`，让 rebase/amend 带走声明；`setup --auto-deploy false` 会同时撤销登记的授权原话。
+
+迁移到 Node 26 时，先逐机验证相同补丁版本和原生依赖，待新平台有同一提交的严格绿证后，协调所有发布端与消费端显式设置 `deployReadyPlatforms=darwin-arm64-node26`。同时列出两个平台要求两者都通过。旧版默认值为 Node 22。未迁移设备升级前及回退到旧平台时，都要显式设置 `darwin-arm64-node22`，清空配置会采用新版默认值。保留原配置和历史绿灯。
 
 每台设备各自配置。主仓添加私有远端的命令：
 
@@ -167,7 +169,7 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
 
 - **ff-only 拉取**（`refresh.ts`）：只做三种安全推进。
   - 本地与远端相同，或本地领先：不改动。
-  - 本地是远端的祖先：快进。分支已被检出时，要求工作树干净、没有进行中的 git 操作，且快进区间新增的路径在工作树里不存在（git 会静默覆盖被忽略的文件，例如本机 `.env`）；分支没被任何工作树检出时用 `update-ref` CAS。任一工作树正在 rebase 该 base 时一律跳过。
+  - 本地是远端的祖先时仅做快进。检出的工作树可保留与快进路径不重叠的已暂存和未暂存改动。重命名检查两端，同一路径或父子路径重叠会提示冲突。未跟踪和忽略的文件、隐藏索引标记、有本地删除的空索引、子模块改动、未合并路径、待对账登记和进行中的 Git 操作仍受保护。不会自动 stash。确认分支未检出时用 `update-ref` CAS。任一工作树正在 rebase 该 base 时跳过。
   - 分叉：只报告，交给 base-branch-sync 吸收。
 - **写入时机**：写入只在与 skill 共用的 base ref 锁内进行。锁是 git common dir 下的 atomic mkdir，runtime 只做非阻塞尝试，绝不等待、绝不偷锁。skill 独立备用路线接管时也跳过。
 - **何时拉**：
