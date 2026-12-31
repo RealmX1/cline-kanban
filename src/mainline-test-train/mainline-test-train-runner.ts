@@ -125,7 +125,13 @@ import { packagedTargets } from "./packaged-targets";
 import { observeTrainSelection } from "./selection-shadow";
 import { measureStage, type StageMetrics } from "./stage-performance";
 import { createTrainProgress } from "./train-progress";
-import { isRetiredTrain, observeTrainOutcome, registerTrain, withTrainStateLock } from "./train-supervision";
+import {
+	isRetiredTrain,
+	observeTrainOutcome,
+	registerTrain,
+	type TrainEnvironmentCause,
+	withTrainStateLock,
+} from "./train-supervision";
 
 export interface MainlineTrainStageExecutionInput {
 	reuseRootPolicy?: boolean;
@@ -1264,7 +1270,10 @@ export async function runMainlineTestTrain(options: {
 	};
 	try {
 		await progress.mark("checkout", "running");
-		const recordHealth = async (kind: "green" | "failed" | "interrupted" | "environment_blocked" | "integrity") => {
+		const recordHealth = async (
+			kind: "green" | "failed" | "interrupted" | "environment_blocked" | "integrity",
+			causes?: TrainEnvironmentCause[],
+		) => {
 			if (options.stages || targetCommitSha !== baseRefCommitSha) return;
 			// 触发器始终按主仓计算快照键；从自带依赖的工作树启动时也须一致，否则主仓补装后会误命中本次退避。
 			const environmentSourcePath = resolveValidationDependencySource(repositoryPath, gitCommonDirectory);
@@ -1282,7 +1291,14 @@ export async function runMainlineTestTrain(options: {
 						}).environmentKeySha256
 					: null,
 			});
-			await observeTrainOutcome(scope, { target: targetCommitSha, snapshot, started: startedAtMs, runId, kind });
+			await observeTrainOutcome(scope, {
+				target: targetCommitSha,
+				snapshot,
+				started: startedAtMs,
+				runId,
+				kind,
+				causes,
+			});
 		};
 		const existingState = await readPlatformMainlineTrainStateDetailed(scope);
 		const existingPlatformSlot = existingState.slot.kind === "valid" ? existingState.slot.value : null;
@@ -1389,17 +1405,20 @@ export async function runMainlineTestTrain(options: {
 			...findInstalledDependencyLockfileMismatches(isolatedWorktreePath),
 		];
 		// 回退进程加载的是封存的原生模块，不能用自身的 ABI 探针替代候选依赖检查。
+		const causes: TrainEnvironmentCause[] = missingHostTools.map(({ tool }) => tool);
 		if (stable) {
 			const probe = probeExternalNodeExecutableAbi(process.execPath, isolatedWorktreePath, env);
-			if (!probe.compatible)
+			if (!probe.compatible) {
+				causes.push("native_abi");
 				missingHostTools.push({ tool: "node_modules", reason: "当前候选的原生依赖无法在列车 Node 环境中加载" });
+			}
 		}
 		if (
 			stable &&
 			(!compatibleTrainController(isolatedWorktreePath) ||
 				(requiresPackagedBrowserStage && !hasPackagedBrowserAcceptanceHarness(isolatedWorktreePath)))
 		) {
-			await recordHealth("environment_blocked");
+			await recordHealth("environment_blocked", ["coordination"]);
 			return {
 				outcome: "environment_blocked",
 				targetCommitSha,
@@ -1417,6 +1436,7 @@ export async function runMainlineTestTrain(options: {
 				env,
 			});
 			if (!browserPreflight.ok) {
+				causes.push("chromium");
 				missingHostTools.push({
 					tool: "chromium",
 					reason: browserPreflight.message ?? "Chromium 无法启动",
@@ -1424,7 +1444,7 @@ export async function runMainlineTestTrain(options: {
 			}
 		}
 		if (missingHostTools.length > 0) {
-			await recordHealth("environment_blocked");
+			await recordHealth("environment_blocked", causes);
 			return { outcome: "environment_blocked", targetCommitSha, missingHostTools };
 		}
 		const baselineEnvByScope: Record<ValidationDependencyScope, ValidationRuntimeEnvironment> = {
@@ -1465,7 +1485,7 @@ export async function runMainlineTestTrain(options: {
 					return { outcome: "already_running", holder: null, coordinationDeferred: lease.reason };
 				finishLease = lease.finish;
 			} catch (error) {
-				await recordHealth("environment_blocked");
+				await recordHealth("environment_blocked", ["coordination"]);
 				return {
 					outcome: "environment_blocked",
 					targetCommitSha,

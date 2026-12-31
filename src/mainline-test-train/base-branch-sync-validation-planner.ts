@@ -111,6 +111,7 @@ export const mainlineTestTrainPolicyFileSchema = z.object({
 	handbackReviewPathGlobs: z.array(z.string()).optional(),
 	platformSpecificPathGlobs: z.array(z.string()).optional(),
 	alertRemediationDispatch: alertRemediationDispatchPolicySchema.optional(),
+	environmentRemediation: z.boolean().optional(),
 	idleDispatchPolicy: idleDispatchPolicySchema.optional(),
 	redRecoveryPolicy: redRecoveryPolicySchema.optional(),
 });

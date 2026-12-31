@@ -10,7 +10,10 @@ import {
 	runDebouncedMainlineTestTrainTrigger,
 	wakeTrainAgent,
 } from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
-import { writeMainlineTestTrainWarning } from "../src/mainline-test-train/mainline-test-train-warning";
+import {
+	recordNativeProbe,
+	writeMainlineTestTrainWarning,
+} from "../src/mainline-test-train/mainline-test-train-warning";
 import { resolveMainlineTestTrainRepoStateDirectory } from "../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
 	formatNativeRuntimeAbiFailureMessage,
@@ -18,11 +21,11 @@ import {
 	probeNativeRuntimeAbiCompatibility,
 } from "../src/mainline-test-train/native-runtime-abi-guard";
 import {
-	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
+	validationPlatformKey,
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concurrency-gate";
-import { isStableController, startTrainCommand } from "./train-controller.mjs";
+import { isStableController, mainControllerGitDirectory, startTrainCommand } from "./train-controller.mjs";
 
 interface TriggerCliArgs {
 	help: boolean;
@@ -254,20 +257,15 @@ export async function main(): Promise<void> {
 		return;
 	}
 
-	const warn = async (reason: "environment_blocked" | "stalled") => {
-		if (!args.dryRun && !args.dispatchRecordedFailureOnly)
-			await writeMainlineTestTrainWarning({
-				gitCommonDirectory,
-				baseRef: args.baseRef,
-				platformKey: computeValidationRuntimeEnvironment(canonicalRepoRoot, { dependencyScope: "root" })
-					.platformKey,
-				pending: true,
-				reason,
-			}).catch(() => {});
-	};
 	const abiProbe = probeNativeRuntimeAbiCompatibility();
+	const publishObservation =
+		!args.dryRun &&
+		!args.dispatchRecordedFailureOnly &&
+		args.baseRef === "main" &&
+		mainControllerGitDirectory(invokedRepoRoot) === gitCommonDirectory;
+	const scope = { gitCommonDirectory, baseRef: args.baseRef, platformKey: validationPlatformKey() };
+	if (publishObservation) await recordNativeProbe(scope, abiProbe.compatible).catch(() => {});
 	if (!abiProbe.compatible) {
-		await warn("environment_blocked");
 		process.stderr.write(formatNativeRuntimeAbiFailureMessage("train:trigger", abiProbe));
 		process.exit(2);
 	}
@@ -335,7 +333,8 @@ export async function main(): Promise<void> {
 	if (result.requestImmediateFollowup && !wakeTrainAgent(canonicalRepoRoot, args.baseRef)) {
 		process.stderr.write("未能唤醒专机 LaunchAgent，等待巡检。\n");
 	}
-	if (result.outcome === "base_ref_unresolvable") await warn("stalled");
+	if (result.outcome === "base_ref_unresolvable" && !args.dryRun && !args.dispatchRecordedFailureOnly)
+		await writeMainlineTestTrainWarning({ ...scope, pending: true, reason: "stalled" }).catch(() => {});
 	const integrationTests = result.lastRunId
 		? integrationSummary(
 				await readIntegrationResults(

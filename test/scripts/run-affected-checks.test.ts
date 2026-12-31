@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
-
 import {
 	analyzeAffectedChecksPlan,
 	analyzeAlwaysSkippedTestFile,
@@ -26,6 +25,7 @@ import { isIncrementalTscDisabled } from "../../scripts/run-resource-gated-comma
 import { globMatchesRelativePath, selectAffectedIntegrationTests } from "../affected-integration-test-mapping";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
+import { judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
 
 const SAMPLE_POLICY: MainlineTestTrainPolicy = {
 	schemaVersion: 1,
@@ -531,66 +531,83 @@ describe("run-affected-checks", () => {
 		expect(negativePolicyPlan.maxPrecommitFiles).toBe(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
 	});
 
-	it("真实仓库运行时依赖图不过度扇出 app-router/孤立服务，且对中心契约与全局 setup 正确按 60 文件收敛", () => {
-		const repoRoot = process.cwd();
-		const reverseIndex = buildRootReverseImportIndex(repoRoot);
+	it(
+		"真实仓库运行时依赖图不过度扇出 app-router/孤立服务，且对中心契约与全局 setup 正确按 60 文件收敛",
+		{ timeout: 100_000 },
+		async (context) => {
+			const started = performance.now();
+			const repoRoot = process.cwd();
+			const reverseIndex = buildRootReverseImportIndex(repoRoot);
 
-		// 1. 只改 app-router.ts：排除 import type 后仅命中极少运行时单测，直接走 related 完整覆盖（不漏测）
-		const routerPlan = analyzeAffectedChecksPlan({
-			changedFiles: ["src/trpc/app-router.ts"],
-			rootReverseDependenciesByTarget: reverseIndex.reverseDependenciesByTarget,
-			existingPrecommitTestFiles: reverseIndex.existingPrecommitTestFiles,
-			policy: SAMPLE_POLICY,
-			allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
-		});
-		expect(routerPlan.precommitTestMode).toBe("related");
-		expect(routerPlan.totalAffectedPrecommitCount).toBeLessThanOrEqual(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
-		expect(routerPlan.selectedPrecommitTestFiles).toContain(
-			"test/runtime/peer-kanban-instance-access/peer-kanban-instance-ingress-server-lifecycle.test.ts",
-		);
+			// 1. 只改 app-router.ts：排除 import type 后仅命中极少运行时单测，直接走 related 完整覆盖（不漏测）
+			const routerPlan = analyzeAffectedChecksPlan({
+				changedFiles: ["src/trpc/app-router.ts"],
+				rootReverseDependenciesByTarget: reverseIndex.reverseDependenciesByTarget,
+				existingPrecommitTestFiles: reverseIndex.existingPrecommitTestFiles,
+				policy: SAMPLE_POLICY,
+				allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
+			});
+			expect(routerPlan.precommitTestMode).toBe("related");
+			expect(routerPlan.totalAffectedPrecommitCount).toBeLessThanOrEqual(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
+			expect(routerPlan.selectedPrecommitTestFiles).toContain(
+				"test/runtime/peer-kanban-instance-access/peer-kanban-instance-ingress-server-lifecycle.test.ts",
+			);
 
-		// 2. 只改中心契约：运行时扇出仍超 60，正确收敛至 60 并优先保留直接域单测
-		const contractPlan = analyzeAffectedChecksPlan({
-			changedFiles: ["src/core/peer-kanban-instance-access-contract.ts"],
-			rootReverseDependenciesByTarget: reverseIndex.reverseDependenciesByTarget,
-			existingPrecommitTestFiles: reverseIndex.existingPrecommitTestFiles,
-			policy: SAMPLE_POLICY,
-			allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
-		});
-		expect(contractPlan.totalAffectedPrecommitCount).toBeGreaterThan(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
-		expect(contractPlan.precommitTestMode).toBe("budgeted-explicit");
-		expect(contractPlan.selectedPrecommitTestFiles).toHaveLength(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
-		expect(contractPlan.truncatedPrecommitOverflowFiles.length).toBe(
-			contractPlan.totalAffectedPrecommitCount - DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES,
-		);
-		expect(contractPlan.selectedPrecommitTestFiles.some((file) => file.includes("peer-kanban-instance"))).toBe(true);
+			// 2. 只改中心契约：运行时扇出仍超 60，正确收敛至 60 并优先保留直接域单测
+			const contractPlan = analyzeAffectedChecksPlan({
+				changedFiles: ["src/core/peer-kanban-instance-access-contract.ts"],
+				rootReverseDependenciesByTarget: reverseIndex.reverseDependenciesByTarget,
+				existingPrecommitTestFiles: reverseIndex.existingPrecommitTestFiles,
+				policy: SAMPLE_POLICY,
+				allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
+			});
+			expect(contractPlan.totalAffectedPrecommitCount).toBeGreaterThan(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
+			expect(contractPlan.precommitTestMode).toBe("budgeted-explicit");
+			expect(contractPlan.selectedPrecommitTestFiles).toHaveLength(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
+			expect(contractPlan.truncatedPrecommitOverflowFiles.length).toBe(
+				contractPlan.totalAffectedPrecommitCount - DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES,
+			);
+			expect(contractPlan.selectedPrecommitTestFiles.some((file) => file.includes("peer-kanban-instance"))).toBe(
+				true,
+			);
 
-		// 3. 直接改全局 setupFiles：展开全部实存单测并按 60 文件上限截断；
-		// 仅改 setupFiles 导入的依赖 src/diagnostics/runtime-process-stderr-mirror.ts：与 Vitest 一致，不误触发全局展开。
-		const setupPlan = analyzeAffectedChecksPlan({
-			changedFiles: ["test/vitest-setup-diagnostic-event-journal-isolation.ts"],
-			rootReverseDependenciesByTarget: reverseIndex.reverseDependenciesByTarget,
-			existingPrecommitTestFiles: reverseIndex.existingPrecommitTestFiles,
-			policy: SAMPLE_POLICY,
-			allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
-		});
-		expect(setupPlan.precommitTestMode).toBe("budgeted-explicit");
-		expect(setupPlan.selectedPrecommitTestFiles).toHaveLength(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
-		expect(setupPlan.totalAffectedPrecommitCount).toBe(reverseIndex.existingPrecommitTestFiles.size);
+			// 3. 直接改全局 setupFiles：展开全部实存单测并按 60 文件上限截断；
+			// 仅改 setupFiles 导入的依赖 src/diagnostics/runtime-process-stderr-mirror.ts：与 Vitest 一致，不误触发全局展开。
+			const setupPlan = analyzeAffectedChecksPlan({
+				changedFiles: ["test/vitest-setup-diagnostic-event-journal-isolation.ts"],
+				rootReverseDependenciesByTarget: reverseIndex.reverseDependenciesByTarget,
+				existingPrecommitTestFiles: reverseIndex.existingPrecommitTestFiles,
+				policy: SAMPLE_POLICY,
+				allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
+			});
+			expect(setupPlan.precommitTestMode).toBe("budgeted-explicit");
+			expect(setupPlan.selectedPrecommitTestFiles).toHaveLength(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
+			expect(setupPlan.totalAffectedPrecommitCount).toBe(reverseIndex.existingPrecommitTestFiles.size);
 
-		const setupDepPlan = analyzeAffectedChecksPlan({
-			changedFiles: ["src/diagnostics/runtime-process-stderr-mirror.ts"],
-			rootReverseDependenciesByTarget: reverseIndex.reverseDependenciesByTarget,
-			existingPrecommitTestFiles: reverseIndex.existingPrecommitTestFiles,
-			policy: SAMPLE_POLICY,
-			allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
-		});
-		expect(setupDepPlan.precommitTestMode).toBe("related");
-		expect(setupDepPlan.totalAffectedPrecommitCount).toBeLessThan(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
-		expect(setupDepPlan.selectedPrecommitTestFiles).toContain(
-			"test/runtime/diagnostics/runtime-process-stderr-mirror.test.ts",
-		);
-	});
+			const setupDepPlan = analyzeAffectedChecksPlan({
+				changedFiles: ["src/diagnostics/runtime-process-stderr-mirror.ts"],
+				rootReverseDependenciesByTarget: reverseIndex.reverseDependenciesByTarget,
+				existingPrecommitTestFiles: reverseIndex.existingPrecommitTestFiles,
+				policy: SAMPLE_POLICY,
+				allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
+			});
+			expect(setupDepPlan.precommitTestMode).toBe("related");
+			expect(setupDepPlan.totalAffectedPrecommitCount).toBeLessThan(DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES);
+			expect(setupDepPlan.selectedPrecommitTestFiles).toContain(
+				"test/runtime/diagnostics/runtime-process-stderr-mirror.test.ts",
+			);
+			await judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline(
+				context,
+				{
+					waitedForDescription: "扫描真实仓库并校验受影响测试的收敛范围",
+					softDeadlineMsExpectedOnUncontendedHost: 15_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 90_000,
+					strictAtSoftDeadlineWhenRunningInContinuousIntegration: true,
+				},
+				performance.now() - started,
+			);
+		},
+	);
 
 	it("Web 双图分离：纯后端类型传递依赖仅触发 web:typecheck 而跳过 web:test，真实值依赖仍触发 related", () => {
 		const repoRoot = process.cwd();

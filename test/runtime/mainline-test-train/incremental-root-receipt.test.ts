@@ -405,8 +405,26 @@ it("内部直通入口同样受看板任务裸全量拦截", async () => {
 });
 
 // 夹具真实调用全量入口，审核席只验证上面的拦截行为。
+// 这些场景串行启动多轮真实 CLI。保留原来的整例计时告警和 CI 上限，单次子进程仍按原预算退出。
+async function checkReceiptTiming(
+	context: Parameters<typeof judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline>[0],
+	started: number,
+) {
+	await judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline(
+		context,
+		{
+			waitedForDescription: "多轮 CLI 构建、复验并核对根测试收据",
+			softDeadlineMsExpectedOnUncontendedHost: 60_000,
+			hardDeadlineMsOnlyExplainedByRealHangOrRegression: 240_000,
+			strictAtSoftDeadlineWhenRunningInContinuousIntegration: true,
+		},
+		performance.now() - started,
+	);
+}
+
 describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享收据", { timeout: 60_000 }, () => {
-	it("同树续跑只补本账本的失败与未执行文件，保留整树失败原件且不签复合通过", async () => {
+	it("同树续跑只补本账本的失败与未执行文件，保留整树失败原件且不签复合通过", { timeout: 250_000 }, async (context) => {
+		const started = performance.now();
 		const f = createFixture(false, true);
 		const first = await f.check("fail");
 		expect(first.status, first.output).toBe(1);
@@ -430,8 +448,10 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		const corrupt = await f.check();
 		expect(corrupt.status, corrupt.output).toBe(1);
 		expect(f.events()).toEqual(events);
+		await checkReceiptTiming(context, started);
 	});
-	it("同批多项失败必须全部实跑，不能以跳过其中一项或外部更新失败结束本账本", async () => {
+	it("同批多项失败必须全部实跑，不能以跳过其中一项或外部更新失败结束本账本", { timeout: 250_000 }, async (context) => {
+		const started = performance.now();
 		const f = createFixture(false, true);
 		const first = await f.check("two-failures");
 		expect(first.status, first.output).toBe(1);
@@ -452,8 +472,10 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		expect(stale.status, stale.output).toBe(1);
 		expect(stale.output).toContain("后发失败");
 		expect(f.events()).toEqual(events);
+		await checkReceiptTiming(context, started);
 	});
-	it("复合轮次中后续新失败也要重跑原断言，不得以部分跳过结束账本", async () => {
+	it("复合轮次中后续新失败也要重跑原断言，不得以部分跳过结束账本", { timeout: 250_000 }, async (context) => {
+		const started = performance.now();
 		const f = createFixture(false, true, true);
 		const first = await f.check("fail");
 		expect(first.status, first.output).toBe(1);
@@ -471,8 +493,10 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		expect(complete.status, complete.output).toBe(0);
 		expect(f.events().filter((event) => event.startsWith("later-proof|"))).toHaveLength(2);
 		expect(await f.discover()).toEqual([failure]);
+		await checkReceiptTiming(context, started);
 	});
-	it("新树首轮直接结转且无整树收据时，仍须完整复测新失败文件", async () => {
+	it("新树首轮直接结转且无整树收据时，仍须完整复测新失败文件", { timeout: 250_000 }, async (context) => {
+		const started = performance.now();
 		const f = createFixture(false, false, true);
 		const first = await f.check();
 		expect(first.status, first.output).toBe(0);
@@ -494,6 +518,7 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		const complete = await f.check();
 		expect(complete.status, complete.output).toBe(0);
 		expect(await f.discover()).toEqual([]);
+		await checkReceiptTiming(context, started);
 	});
 	async function runWhileQueued(
 		f: ReturnType<typeof createFixture>,
@@ -594,91 +619,103 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		expect(f.events()).toEqual(events);
 		expect((await f.ledger())?.roundHistory.at(-1)?.allPassed).toBe(false);
 	});
-	it("普通全量在原树补测并从隔离树签发严格收据，普通和增量入口复用时仍执行打包态义务", async () => {
-		const f = createFixture();
-		const inherited = {
-			KANBAN_COMMAND_EXECUTION_ID: "old-operation",
-			KANBAN_3484_SERVICE_RUNTIME_PORT: "3484",
-			KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: "/unused/dist",
-		};
-		const initial = await f.check("supervised", inherited, "check:full");
-		expect(initial.status, initial.output).toBe(0);
-		const receiptPath = initial.output.match(/已签发整树共享验证收据：(.+)/u)?.[1]?.trim();
-		expect(receiptPath, initial.output).toBeTruthy();
-		const receipt = sharedValidationReceiptSchema.parse(JSON.parse(readFileSync(receiptPath ?? "", "utf8")));
-		expect(receipt).toMatchObject({
-			producerKind: "manual-check",
-			suiteScope: "root-tests",
-			status: "passed",
-			commitSha: f.candidate,
-		});
-		expect(readFileSync(receipt.stdoutPath, "utf8")).not.toContain("packaged-output-only");
-		expect(f.events()[2]).toMatch(/^default\|.+\|false$/u);
-		const warm = await f.check("supervised", inherited, "check:full");
-		expect(warm.status, warm.output).toBe(0);
-		expect(warm.output).toContain("biome-proof");
-		expect(warm.output).toContain("typecheck-proof");
-		expect(warm.output).toContain(`0s 复用 root-tests (full-tree) 通过收据：${receiptPath}`);
-		const repair = await f.check("supervised", inherited);
-		expect(repair.status, repair.output).toBe(0);
-		expect(repair.output).toContain(`0s 复用 root-tests (full-tree) 通过收据：${receiptPath}`);
-		expect((await f.ledger())?.fileRecordsByPath).toEqual({});
-		const changedPackage = await f.check("packaged-fail", inherited, "test:full");
-		expect(changedPackage.status, changedPackage.output).not.toBe(0);
-		expect(changedPackage.output).not.toContain("0s 复用 root-tests");
-		expect(f.events().map((event) => event.split("|")[0])).toEqual([
-			"collect",
-			"packaged",
-			"default",
-			"collect",
-			"collect",
-			"packaged",
-			"collect",
-			"packaged",
-			"collect",
-			"packaged",
-		]);
-	});
-	it("重新执行确证的失败覆盖旧绿，修复后各入口只发现新树收据并保留原失败账本", async () => {
-		const f = createFixture();
-		const initial = await f.check("", {}, "test:full");
-		expect(initial.status, initial.output).toBe(0);
-		const [before] = await f.discover();
-		expect(before).toBeTruthy();
-		expect(f.inspectForDeployment(f.candidate, before, "original")).toBe("reused_source_evidence");
-		const forced = await f.check("fail", {}, "reset");
-		expect(forced.status, forced.output).toBe(1);
-		expect(forced.output).not.toContain("0s 复用 root-tests");
-		const [failure] = await f.discover();
-		expect(failure, forced.output).not.toBe(before);
-		expect(f.inspectForDeployment(f.candidate, before, "old-proof")).not.toBe("reused_source_evidence");
-		expect(f.inspectForDeployment(f.candidate, failure, "failure")).toBe("quality_validation_failed");
-		expect(sharedValidationReceiptSchema.parse(JSON.parse(readFileSync(failure, "utf8")))).toMatchObject({
-			status: "failed",
-			commitSha: f.candidate,
-		});
-		const path = join(f.task, "test/default.test.ts");
-		writeFileSync(path, `${readFileSync(path, "utf8")}\n// repair\n`);
-		const fixed = f.repo.commitAllRepositoryFilesAtDate({
-			message: "repair",
-			authorAndCommitterIsoDate: "2026-12-02T00:00:00Z",
-			workingDirectoryPath: f.task,
-		});
-		expect(await f.discover()).toEqual([]);
-		const reverified = await f.check("", {}, "test:full");
-		expect(reverified.status, reverified.output).toBe(0);
-		const [current] = await f.discover();
-		expect(f.inspectForDeployment(fixed, current, "fixed")).toBe("reused_source_evidence");
-		expect(sharedValidationReceiptSchema.parse(JSON.parse(readFileSync(current, "utf8")))).toMatchObject({
-			status: "passed",
-			commitSha: fixed,
-		});
-		const resumed = await f.check();
-		expect(resumed.status, resumed.output).toBe(0);
-		expect(resumed.output).toContain(`0s 复用 root-tests (full-tree) 通过收据：${current}`);
-		expect(f.events().filter((event) => event.startsWith("default|"))).toHaveLength(3);
-		expect((await f.ledger())?.roundHistory.at(-1)?.failedFiles).toEqual(["test/default.test.ts"]);
-	});
+	it(
+		"普通全量在原树补测并从隔离树签发严格收据，普通和增量入口复用时仍执行打包态义务",
+		{ timeout: 250_000 },
+		async (context) => {
+			const started = performance.now();
+			const f = createFixture();
+			const inherited = {
+				KANBAN_COMMAND_EXECUTION_ID: "old-operation",
+				KANBAN_3484_SERVICE_RUNTIME_PORT: "3484",
+				KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: "/unused/dist",
+			};
+			const initial = await f.check("supervised", inherited, "check:full");
+			expect(initial.status, initial.output).toBe(0);
+			const receiptPath = initial.output.match(/已签发整树共享验证收据：(.+)/u)?.[1]?.trim();
+			expect(receiptPath, initial.output).toBeTruthy();
+			const receipt = sharedValidationReceiptSchema.parse(JSON.parse(readFileSync(receiptPath ?? "", "utf8")));
+			expect(receipt).toMatchObject({
+				producerKind: "manual-check",
+				suiteScope: "root-tests",
+				status: "passed",
+				commitSha: f.candidate,
+			});
+			expect(readFileSync(receipt.stdoutPath, "utf8")).not.toContain("packaged-output-only");
+			expect(f.events()[2]).toMatch(/^default\|.+\|false$/u);
+			const warm = await f.check("supervised", inherited, "check:full");
+			expect(warm.status, warm.output).toBe(0);
+			expect(warm.output).toContain("biome-proof");
+			expect(warm.output).toContain("typecheck-proof");
+			expect(warm.output).toContain(`0s 复用 root-tests (full-tree) 通过收据：${receiptPath}`);
+			const repair = await f.check("supervised", inherited);
+			expect(repair.status, repair.output).toBe(0);
+			expect(repair.output).toContain(`0s 复用 root-tests (full-tree) 通过收据：${receiptPath}`);
+			expect((await f.ledger())?.fileRecordsByPath).toEqual({});
+			const changedPackage = await f.check("packaged-fail", inherited, "test:full");
+			expect(changedPackage.status, changedPackage.output).not.toBe(0);
+			expect(changedPackage.output).not.toContain("0s 复用 root-tests");
+			expect(f.events().map((event) => event.split("|")[0])).toEqual([
+				"collect",
+				"packaged",
+				"default",
+				"collect",
+				"collect",
+				"packaged",
+				"collect",
+				"packaged",
+				"collect",
+				"packaged",
+			]);
+			await checkReceiptTiming(context, started);
+		},
+	);
+	it(
+		"重新执行确证的失败覆盖旧绿，修复后各入口只发现新树收据并保留原失败账本",
+		{ timeout: 250_000 },
+		async (context) => {
+			const started = performance.now();
+			const f = createFixture();
+			const initial = await f.check("", {}, "test:full");
+			expect(initial.status, initial.output).toBe(0);
+			const [before] = await f.discover();
+			expect(before).toBeTruthy();
+			expect(f.inspectForDeployment(f.candidate, before, "original")).toBe("reused_source_evidence");
+			const forced = await f.check("fail", {}, "reset");
+			expect(forced.status, forced.output).toBe(1);
+			expect(forced.output).not.toContain("0s 复用 root-tests");
+			const [failure] = await f.discover();
+			expect(failure, forced.output).not.toBe(before);
+			expect(f.inspectForDeployment(f.candidate, before, "old-proof")).not.toBe("reused_source_evidence");
+			expect(f.inspectForDeployment(f.candidate, failure, "failure")).toBe("quality_validation_failed");
+			expect(sharedValidationReceiptSchema.parse(JSON.parse(readFileSync(failure, "utf8")))).toMatchObject({
+				status: "failed",
+				commitSha: f.candidate,
+			});
+			const path = join(f.task, "test/default.test.ts");
+			writeFileSync(path, `${readFileSync(path, "utf8")}\n// repair\n`);
+			const fixed = f.repo.commitAllRepositoryFilesAtDate({
+				message: "repair",
+				authorAndCommitterIsoDate: "2026-12-02T00:00:00Z",
+				workingDirectoryPath: f.task,
+			});
+			expect(await f.discover()).toEqual([]);
+			const reverified = await f.check("", {}, "test:full");
+			expect(reverified.status, reverified.output).toBe(0);
+			const [current] = await f.discover();
+			expect(f.inspectForDeployment(fixed, current, "fixed")).toBe("reused_source_evidence");
+			expect(sharedValidationReceiptSchema.parse(JSON.parse(readFileSync(current, "utf8")))).toMatchObject({
+				status: "passed",
+				commitSha: fixed,
+			});
+			const resumed = await f.check();
+			expect(resumed.status, resumed.output).toBe(0);
+			expect(resumed.output).toContain(`0s 复用 root-tests (full-tree) 通过收据：${current}`);
+			expect(f.events().filter((event) => event.startsWith("default|"))).toHaveLength(3);
+			expect((await f.ledger())?.roundHistory.at(-1)?.failedFiles).toEqual(["test/default.test.ts"]);
+			await checkReceiptTiming(context, started);
+		},
+	);
 	it("交回采证遇已审查 Web 断言失败仍跑完根分段，退出 1 且不签发通过收据", async () => {
 		const f = createFixture();
 		const { status, output } = await f.check("capture");
@@ -696,7 +733,8 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		expect((await f.ledger())?.roundHistory.at(-1)?.allPassed).toBe(false);
 		expect(output).not.toContain("已签发整树共享验证收据");
 	});
-	it("部分文件可结转时复用本候选已有严格收据，不把复合账本签成整树通过", async () => {
+	it("部分文件可结转时复用本候选已有严格收据，不把复合账本签成整树通过", { timeout: 250_000 }, async (context) => {
+		const started = performance.now();
 		const f = createFixture();
 		const initial = await f.check();
 		expect(initial.status, initial.output).toBe(0);
@@ -717,6 +755,7 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		expect(resumed.output).not.toContain("已签发整树共享验证收据");
 		expect(await f.discover()).toEqual([receipt]);
 		expect(f.events().filter((event) => event.startsWith("default|"))).toHaveLength(2);
+		await checkReceiptTiming(context, started);
 	});
 	it("补齐已失败 Web 后的根分段仍先跑打包态，默认根测试在隔离树执行", async () => {
 		const f = createFixture(true);
