@@ -41,7 +41,21 @@ const ompAcpLaunchDefinition: AcpAgentLaunchDefinition = {
 	},
 };
 
-const ACP_AGENT_LAUNCH_DEFINITIONS: readonly AcpAgentLaunchDefinition[] = [ompAcpLaunchDefinition];
+const antigravityAcpLaunchDefinition: AcpAgentLaunchDefinition = {
+	agentId: "antigravity",
+	planModeSessionModeId: "plan",
+	buildSpawnCommand({ permissionMode }) {
+		// 独立 stdio 进程。不启用共享服务、交互登录、账户切换或项目自定义的服务端路由。
+		const args = ["acp", "--stdio", "--include-default-customizations=false"];
+		if (permissionMode === "bypass_all_permission_prompts") args.push("--dangerously-skip-permissions");
+		return { binary: getRuntimeAgentCatalogEntry("antigravity")?.binary ?? "agy", args, env: {} };
+	},
+};
+
+const ACP_AGENT_LAUNCH_DEFINITIONS: readonly AcpAgentLaunchDefinition[] = [
+	ompAcpLaunchDefinition,
+	antigravityAcpLaunchDefinition,
+];
 
 export function getAcpAgentLaunchDefinition(agentId: RuntimeAgentId): AcpAgentLaunchDefinition | null {
 	return ACP_AGENT_LAUNCH_DEFINITIONS.find((definition) => definition.agentId === agentId) ?? null;

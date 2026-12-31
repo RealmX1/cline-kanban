@@ -117,6 +117,7 @@ async function evidenceFiles(channel: Channel, query: EvidenceQuery) {
 
 // 诊断文件含旧记录和任意未知字段。仅对已知的结构化通道接受没有退出码的进程信号。
 function structuredConversationName(transport: unknown): string | null {
+	if (transport === "claude_agent_sdk_subprocess") return "Claude Code 对话";
 	if (transport === "codex_app_server_subprocess") return "Codex 对话";
 	if (transport === "acp_stdio_subprocess") return "ACP";
 	return null;

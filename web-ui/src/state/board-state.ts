@@ -59,7 +59,7 @@ export interface TaskDraft {
 	// override，用户没在建卡对话框里挑 agent 时它是空的——但这张卡照样会跑工作区默认 agent，
 	// 而「要不要固化会话通道」正是看后者。漏传它就等于「工作区默认是 omp」建出来的卡不落固化值。
 	workspaceDefaultAgentIdForNewTasks?: RuntimeAgentId;
-	initialSessionTransport?: "codex_app_server_subprocess";
+	initialSessionTransport?: RuntimeBoardCard["initialSessionTransport"];
 	// 建卡那一刻的全局「omp 新任务默认通道」。由调用方从 runtimeProjectConfig 取，
 	// 域函数决定要不要固化到卡上（只对可切换 agent 落值）。
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -278,6 +278,8 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	taskPinboardPinReason: true,
 	agentId: true,
 	initialSessionTransport: true,
+	resumeSessionTransport: true,
+	sessionTransportSwitch: true,
 	ompAgentSessionTransport: true,
 	taskConversationMode: true,
 	mostRecentlyLaunchedAgentSessionAgentId: true,
@@ -334,6 +336,15 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 		: undefined;
 	const parsedAgentId = runtimeAgentIdSchema.safeParse(card.agentId);
 	const normalizedCardAgentId = parsedAgentId.success ? parsedAgentId.data : undefined;
+	const initialSessionTransport = runtimeBoardCardSchema.in.shape.initialSessionTransport.safeParse(
+		card.initialSessionTransport,
+	).data;
+	const resumeSessionTransport = runtimeBoardCardSchema.in.shape.resumeSessionTransport.safeParse(
+		card.resumeSessionTransport,
+	).data;
+	const sessionTransportSwitch = runtimeBoardCardSchema.in.shape.sessionTransportSwitch.safeParse(
+		card.sessionTransportSwitch,
+	).data;
 	if (
 		!prompt &&
 		!runtimeTaskState.doesTaskCardAllowEmptyPrompt({
@@ -522,9 +533,9 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 		...(taskInitiativeId !== undefined ? { taskInitiativeId } : {}),
 		baseRef,
 		...(typeof card.agentId === "string" && card.agentId ? { agentId: card.agentId as RuntimeAgentId } : {}),
-		...(card.initialSessionTransport === "codex_app_server_subprocess"
-			? { initialSessionTransport: card.initialSessionTransport }
-			: {}),
+		...(initialSessionTransport !== undefined ? { initialSessionTransport } : {}),
+		...(resumeSessionTransport !== undefined ? { resumeSessionTransport } : {}),
+		...(sessionTransportSwitch !== undefined ? { sessionTransportSwitch } : {}),
 		...(ompAgentSessionTransport !== undefined ? { ompAgentSessionTransport } : {}),
 		...(taskConversationMode !== undefined ? { taskConversationMode } : {}),
 		...(mostRecentlyLaunchedAgentSessionAgentId !== undefined ? { mostRecentlyLaunchedAgentSessionAgentId } : {}),

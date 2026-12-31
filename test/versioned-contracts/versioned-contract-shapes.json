@@ -99,7 +99,7 @@
 		"shapeSha256": "d623e83843695cf47a90eecc7c0a74819b174c53427112fb73b48c7d3c46d262"
 	},
 	"src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events.ts#RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION": {
-		"version": 10,
+		"version": 11,
 		"shapeSha256": "57a6585ef79cec425705405cd1ab6f6d5333df830f57584a4445f2f559eb0f3a"
 	},
 	"src/mainline-test-train/mainline-test-train-health-and-reverify.ts#REVERIFY_BUDGET_SCHEMA_VERSION": {
@@ -123,17 +123,16 @@
 		"shapeSha256": "419a21a5fd5686be6131c04a0d8808fd17d35501ffc372da0ef3ce3891235f57"
 	},
 	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
-		"version": 4,
-		"shapeSha256": "ad77691463aec8db05de2be88f0c04beec480e22364edf087d983e4a7a200748",
-		"compatibleChangeReason": "仅为驾驶舱评论新增本机可选语音来源。待答问题与答案存储无变化，跨设备仍只发送既有评论字段。"
+		"version": 5,
+		"shapeSha256": "5848a596d8d79208e22b2e96b701080df7a38b48d72c5a269d3fb203c39165a8"
 	},
 	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "2db952191b28cf241b9e31bd2fc8ca82d0a11bf7e7ab59930393d7df377261fd"
 	},
 	"src/state/agent-session-reclamation-deadline-store.ts#AGENT_SESSION_RECLAMATION_DEADLINE_SCHEMA_VERSION": {
-		"version": 1,
-		"shapeSha256": "b0c4b83dd88673f618a9991db2c6f518f76e40a3b660f9c2249645503627e634"
+		"version": 2,
+		"shapeSha256": "167cc07378db62672ab5e4db95797f5653f5cfccd963e80af0cf148dc74d9972"
 	},
 	"src/state/exploratory-findings-store.ts#EXPLORATORY_FINDINGS_SCHEMA_VERSION": {
 		"version": 1,

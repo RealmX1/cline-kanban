@@ -473,6 +473,12 @@ export const runtimeAgentSessionTransportSchema = z.enum([
 	"acp_stdio_subprocess",
 	// 新建 Codex 主会话可选，保留 catalog 的终端默认值。
 	"codex_app_server_subprocess",
+	"claude_agent_sdk_subprocess",
+]);
+const nativeChatTransportSchema = z.enum([
+	"codex_app_server_subprocess",
+	"claude_agent_sdk_subprocess",
+	"acp_stdio_subprocess",
 ]);
 export type RuntimeAgentSessionTransport = z.infer<typeof runtimeAgentSessionTransportSchema>;
 
@@ -637,7 +643,19 @@ export const runtimeBoardCardSchema = z
 		// **建卡时固化**的快照：建卡那一刻把全局默认写死在卡上，之后改全局默认不追溯已有卡片。
 		// 只在 spawn 那一刻被消费；活会话实际用的通道读 summary.sessionTransport，不读这里。
 		// 本机新建的 Codex 对话单独固化，缺值时沿用原终端路径。
-		initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
+		initialSessionTransport: nativeChatTransportSchema.optional(),
+		// 创建快照保留原选择，只有运行时确认同一会话已接管后才写续接通道。
+		resumeSessionTransport: runtimeAgentSessionTransportSchema.optional(),
+		sessionTransportSwitch: z
+			.object({
+				id: z.string().min(1),
+				targetSessionTransport: runtimeAgentSessionTransportSchema,
+				phase: z.enum(["waiting", "switching", "failed"]),
+				requiresStop: z.boolean().optional(),
+				sourceGeneration: z.string().nullable().optional(),
+				error: z.string().optional(),
+			})
+			.optional(),
 		ompAgentSessionTransport: runtimeAgentSessionTransportSchema.optional(),
 		// 这张卡的会话模式声明（探索/操作，蓝图 §A.1）：用户建卡/编辑卡片时声明；缺省 =
 		// operational，legacy 卡片零迁移。与 ompAgentSessionTransport 同为**建卡时固化**的快照——
@@ -5192,6 +5210,7 @@ export const authorizedUnretainableHandoverSessionSchema = z.object({
 		"ownership_unknown_pty",
 		"acp_stdio_subprocess",
 		"codex_app_server_subprocess",
+		"claude_agent_sdk_subprocess",
 		"in_process_cline_sdk",
 	]),
 });
@@ -5969,6 +5988,8 @@ export type RuntimeTaskSessionStopResponse = z.infer<typeof runtimeTaskSessionSt
 export const runtimeAgentSessionTransportSwitchRequestSchema = z.object({
 	taskId: z.string(),
 	targetSessionTransport: runtimeAgentSessionTransportSchema,
+	action: z.enum(["switch", "cancel"]).optional(),
+	switchId: z.string().min(1).optional(),
 });
 export type RuntimeAgentSessionTransportSwitchRequest = z.infer<typeof runtimeAgentSessionTransportSwitchRequestSchema>;
 
@@ -5978,6 +5999,7 @@ export const runtimeAgentSessionTransportSwitchResponseSchema = z.object({
 	// 失败时会话**停在已停止**（不自动回滚、不降级到旧通道）；卡片的下次启动通道仍是你选的那条，
 	// 修好问题后点 Start 就能起来。这个字段告诉前端「旧会话确实已经停了」，好把提示写准。
 	priorAgentSessionStopped: z.boolean(),
+	waiting: z.boolean().optional(),
 	error: z.string().optional(),
 });
 export type RuntimeAgentSessionTransportSwitchResponse = z.infer<
@@ -7451,7 +7473,7 @@ export type RuntimePromptLibraryMutateRequest = z.infer<typeof runtimePromptLibr
 // **不进 board.json**：草稿带内联 base64 图片，而 board.json 是每次看板改动都整体读写 + 广播的最热
 // 路径，把易膨胀数据塞进去等于把膨胀直接打在那条链上。
 export const runtimeTaskEditDraftSchema = z.object({
-	initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
+	initialSessionTransport: nativeChatTransportSchema.optional(),
 	codexReasoningEffortOverride: z.string().trim().min(1).optional(),
 	taskTitleOverride: z.string().optional(),
 	taskDescription: z.string().max(4000).optional(),

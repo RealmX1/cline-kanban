@@ -18,7 +18,7 @@ import { resolveRecordedCodexConversationHome } from "../codex-conversation-stor
 import type { RuntimeConfigState } from "../config/runtime-config";
 import {
 	getRuntimeAgentCatalogEntry,
-	isCodexNativeChatSession,
+	isLocalNativeChatSession,
 	resolveRuntimeAgentSessionTransportFromSummary,
 } from "../core/agent-catalog";
 import { splitAgentPromptImageAttachmentReferences } from "../core/agent-prompt-image-attachment-reference";
@@ -615,10 +615,14 @@ function resolveHandoverSourceSummary(
 	const sessionId = resolveMainTaskConversationSessionId(card);
 	const existing = sessions[sessionId];
 	// 原生对话宿主与原任务 ID 绑定，尚不能降为可恢复的前主会话。须在停止或更换绑定前拒绝。
-	if ((sessionId === card.id && card.initialSessionTransport) || isCodexNativeChatSession(existing)) {
+	if (
+		(sessionId === card.id &&
+			(card.initialSessionTransport || card.resumeSessionTransport || card.sessionTransportSwitch)) ||
+		isLocalNativeChatSession(existing)
+	) {
 		throw new TRPCError({
 			code: "PRECONDITION_FAILED",
-			message: "Codex 原生对话暂不支持交接主会话。可用全新上下文创建协作会话。",
+			message: "原生对话暂不支持交接主会话。可用全新上下文创建协作会话。",
 		});
 	}
 	if (existing && isTaskMainSessionHandoverAgentSupported(existing.agentId)) {

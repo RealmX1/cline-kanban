@@ -14,10 +14,33 @@ import type { RuntimeAgentId, RuntimeAgentSessionTransport } from "./api-contrac
 // 新任务在建卡时固化。catalog 的 PTY 仍用于辨认没有通道标记的旧会话。
 export const DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS = "acp_stdio_subprocess";
 
-// 每个「有第二条通道」的 agent 的可选通道全集（含它的 catalog 默认）。
-// omp 是目前唯一一个：TUI（PTY）与 ACP 两条通道共用同一份磁盘会话存储（omp 的 SessionManager
-// 按 cwd 建库，ACP 的 session/new 与 TUI 走的是同一条路径），所以「同一段对话」在两条通道上
-// 都读得到，切换才有意义。别的 agent 加进来之前必须先确认这一点，否则切换只是换个空会话。
+/** 新建默认值与能否手选分开，真实订阅验收后逐家启用。 */
+export function shouldDefaultToNativeChat(agentId: RuntimeAgentId | null | undefined) {
+	return agentId === "codex" || agentId === "antigravity";
+}
+
+/** 仅限本机本人订阅的结构化主会话。能新建不等于能接管其他通道的历史。 */
+export function getNativeChatTransport(agentId: RuntimeAgentId | null | undefined) {
+	switch (agentId) {
+		case "codex":
+			return "codex_app_server_subprocess" as const;
+		case "claude":
+			return "claude_agent_sdk_subprocess" as const;
+		case "antigravity":
+			return "acp_stdio_subprocess" as const;
+		default:
+			return null;
+	}
+}
+
+export function isNativeChatTransport(
+	agentId: RuntimeAgentId | null | undefined,
+	transport: RuntimeAgentSessionTransport | null | undefined,
+): transport is NonNullable<ReturnType<typeof getNativeChatTransport>> {
+	return !!transport && transport === getNativeChatTransport(agentId);
+}
+
+// 这里仅供原来的通用 OMP 停机重开入口使用。订阅通道额外需要校验具体卡片和原生线程。
 const SWITCHABLE_AGENT_SESSION_TRANSPORTS: ReadonlyMap<RuntimeAgentId, readonly RuntimeAgentSessionTransport[]> =
 	new Map<RuntimeAgentId, readonly RuntimeAgentSessionTransport[]>([
 		["omp", ["pty_terminal", "acp_stdio_subprocess"]],
@@ -41,7 +64,7 @@ export function doesAgentSupportSessionTransport(
 	agentId: RuntimeAgentId,
 	transport: RuntimeAgentSessionTransport,
 ): boolean {
-	if (agentId === "codex" && transport === "codex_app_server_subprocess") return true;
+	if (isNativeChatTransport(agentId, transport)) return true;
 	const switchable = getSwitchableAgentSessionTransportsForAgent(agentId);
 	if (switchable.length > 0) {
 		return switchable.includes(transport);
@@ -135,6 +158,7 @@ const AGENT_SESSION_TRANSPORT_LABELS: Record<RuntimeAgentSessionTransport, strin
 	in_process_cline_sdk: "Cline SDK",
 	acp_stdio_subprocess: "ACP",
 	codex_app_server_subprocess: "Codex App Server",
+	claude_agent_sdk_subprocess: "Claude Agent SDK",
 };
 
 export function getAgentSessionTransportLabel(transport: RuntimeAgentSessionTransport): string {

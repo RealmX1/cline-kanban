@@ -64,6 +64,40 @@ afterEach(() => {
 });
 
 describe("board state", () => {
+	it("普通任务水合时不添加空通道键，无效选择也不参与整板比较", () => {
+		const card = {
+			id: "abcde",
+			prompt: "历史任务",
+			title: "历史任务",
+			baseRef: "main",
+			startInPlanMode: false,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const board = normalizeBoardData({
+			columns: [
+				{
+					id: "backlog",
+					title: "Backlog",
+					cards: [
+						card,
+						{
+							...card,
+							id: "abcd2",
+							initialSessionTransport: "unknown",
+							resumeSessionTransport: null,
+							sessionTransportSwitch: {},
+						},
+					],
+				},
+			],
+		});
+		const restored = board?.columns.find((column) => column.id === "backlog")?.cards;
+		expect(restored).toHaveLength(2);
+		for (const task of restored ?? [])
+			for (const key of ["initialSessionTransport", "resumeSessionTransport", "sessionTransportSwitch"])
+				expect(Object.hasOwn(task, key)).toBe(false);
+	});
 	it("编辑新建对话卡时保留原选择，改 Agent 或绑定历史时清除", () => {
 		const draft = { prompt: "原始需求", baseRef: "main" };
 		const { board, task } = addTaskToColumnWithResult(
@@ -896,7 +930,14 @@ describe("normalizeBoardData 的白名单铁律（水合后的 board 会被整�
 		taskPinboardPinRevisitWithinMs: 259_200_000,
 		taskInitiativeId: "019a0000-0000-7000-8000-000000000000",
 		agentId: "claude",
-		initialSessionTransport: "codex_app_server_subprocess",
+		initialSessionTransport: "claude_agent_sdk_subprocess",
+		resumeSessionTransport: "pty_terminal",
+		sessionTransportSwitch: {
+			id: "pending-1",
+			targetSessionTransport: "claude_agent_sdk_subprocess",
+			phase: "failed",
+			requiresStop: true,
+		},
 		ompAgentSessionTransport: "acp_stdio_subprocess",
 		taskConversationMode: "exploratory",
 		mostRecentlyLaunchedAgentSessionAgentId: "claude",
