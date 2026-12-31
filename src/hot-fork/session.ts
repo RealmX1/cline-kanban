@@ -77,6 +77,8 @@ export async function captureForMeasurement(
 		hostInstance: parent.hostInstance,
 		turnId: parent.turnId,
 		generation: parent.generation,
+		responseId: parent.responseId,
+		parentRequest: parent.lastRequest,
 		waitMs: performance.now() - started,
 		config: parent.config,
 		evidence,
@@ -150,7 +152,12 @@ export async function captureForMeasurement(
 					first &&
 					(Math.min(parent.cacheExpiresAt, active.cacheExpiresAt) <= Date.now() ||
 						active.generation !== parent.generation ||
-						active.turnId !== parent.turnId)
+						active.turnId !== parent.turnId ||
+						active.responseId !== parent.responseId ||
+						active.lastUsageAt !== parent.lastUsageAt ||
+						active.lastTurnRequestCount !== parent.lastTurnRequestCount ||
+						active.contextWindow !== parent.contextWindow ||
+						!isDeepStrictEqual(active.lastRequest, parent.lastRequest))
 				)
 					throw new Error("捕获边界已过期");
 				await reserve(resultDir);

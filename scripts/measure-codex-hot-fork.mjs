@@ -22,9 +22,9 @@ assert(!options.includes("--boundaries") || options.length === 1);
 const readOnly = process.argv.includes("--read-only");
 const builtin = readOnly || options.includes("--builtin");
 const label = readOnly ? "readonly" : builtin ? "builtin" : "subscription";
-const binary = execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim();
+const binary = process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim();
 const version = execFileSync(binary, ["--version"], { encoding: "utf8" }).trim();
-assert.equal(version, "codex-cli 0.172.0");
+assert.match(version, /^codex-cli \d+\.\d+\.\d+$/);
 const scratch = process.env.KANBAN_TASK_SCRATCH_DIR;
 const root = mkdtempSync("/tmp/kanban-hot-");
 const socketPath = join(root, "native.sock"),
@@ -84,6 +84,7 @@ try {
 		toolCalls = 0;
 	await connect(
 		async (port) => {
+			assert.equal(port.serverVersion, version.split(" ")[1]);
 			const start = async () =>
 				codexSession.parse(
 					await port.request("thread/start", {
@@ -161,7 +162,7 @@ try {
 				const before = await run(parent, "before", "Reply with OK only. Do not use tools. " + randomUUID());
 				const observation = {
 					session: parent,
-					config: { ...measuredCodex, tools: builtin ? "builtin" : measuredCodex.tools },
+					config: { ...measuredCodex, version: port.serverVersion, tools: builtin ? "builtin" : measuredCodex.tools },
 					generation: 0,
 					turnId: before.turnId,
 					lastRequest: before.requests[0],

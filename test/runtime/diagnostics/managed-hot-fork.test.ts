@@ -7,9 +7,18 @@ import * as launch from "../../../src/codex-native-session-control-host/prepare-
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { projectLegacyState } from "../../../src/core/session-activity";
 import { assessCalibration, type RequestUsage } from "../../../src/hot-fork/cache";
-import { nativeTaskCodex, requireMeasuredParent } from "../../../src/hot-fork/capability";
+import {
+	managedApplications,
+	nativeTaskCodex,
+	queryHotFork,
+	requireMeasuredParent,
+} from "../../../src/hot-fork/capability";
 import { childShellExclusions } from "../../../src/hot-fork/codex";
-import { completedParentRequest, createCodexTaskForkBinding } from "../../../src/hot-fork/parent-observation";
+import {
+	completedParentRequest,
+	createCodexTaskForkBinding,
+	verifyControlVersion,
+} from "../../../src/hot-fork/parent-observation";
 import { readNativeToolProfile } from "../../../src/hot-fork/tool-profile";
 
 const source = {
@@ -80,8 +89,91 @@ function transcript() {
 	];
 }
 describe("受管 Codex 自然计量", () => {
+	it("只认实际启动版本与当前连接，历史创建者可早于升级，PATH 与版本名单不参与", () => {
+		expect(verifyControlVersion({ serverVersion: "0.180.0" }, "0.180.0")).toBe("0.180.0");
+		expect(verifyControlVersion({ serverVersion: "0.199.1" }, "0.199.1")).toBe("0.199.1");
+		for (const [launch, serverVersion] of [
+			["0.172.0", "0.180.0"],
+			["0.180.0", "0.172.0"],
+			["", "0.180.0"],
+			["0.180.0", undefined],
+			["dev", "dev"],
+		]) {
+			expect(() => verifyControlVersion({ serverVersion }, launch)).toThrow("版本");
+		}
+		const lines = transcript();
+		const { collaboration_mode: _mode, ...newContext } = context;
+		lines[3] = row("turn_context", { ...newContext, comp_hash: "native" });
+		lines[4] = row("token_usage_record", { ...meter, model: source.model });
+		expect(completedParentRequest(lines, { ...source, version: "0.180.0" }).turnId).toBe("completed");
+		lines[1] = event("thread_settings_applied", {
+			thread_id: source.threadId,
+			thread_settings: { ...settings, collaboration_mode: { mode: "plan" } },
+		});
+		expect(() => completedParentRequest(lines, source)).toThrow();
+	});
+	it("跨宿主、压缩代次及长工具回合只核对压缩后最新请求", () => {
+		const lines = transcript();
+		const complete = lines.pop();
+		if (!complete) throw new Error("fixture");
+		// 丢弃上个进程的旧计量，当前轮在自动压缩后可继续。
+		lines.splice(
+			1,
+			0,
+			row("event_msg", { type: "task_started", turn_id: "earlier" }, 10),
+			event("turn_aborted"),
+			row("compacted", { replacement_history: [] }),
+			event("context_compacted"),
+		);
+		lines.push(row("compacted", { replacement_history: [] }), event("context_compacted"));
+		expect(() => completedParentRequest([...lines, complete], source)).toThrow();
+		for (let i = 1; i <= 250; i++) {
+			const usageNow = { ...usage, input_tokens: 378133 + i, cached_input_tokens: 376000 + i };
+			lines.push(
+				row("token_usage_record", { ...meter, response_id: `request-${i}`, usage: usageNow }),
+				event("token_count", { info: { model_context_window: 400000, last_token_usage: usageNow } }),
+			);
+		}
+		lines.push(complete);
+		expect(completedParentRequest(lines, source)).toMatchObject({
+			generation: 2,
+			responseId: "request-250",
+			lastTurnRequestCount: 251,
+			lastRequest: { inputTokens: 378383, cachedInputTokens: 376250 },
+			contextWindow: 400000,
+		});
+		for (const k of [
+			"thread_rolled_back",
+			"thread_reverted",
+			"conversation_reverted",
+			"turn_aborted",
+			"error",
+			"context_compacted",
+		])
+			expect(() => completedParentRequest([...lines, event(k)], source)).toThrow();
+	});
+	it("手动压缩本身没有父热读，下一正常轮重新核验配置与计量", () => {
+		const lines = [
+			...transcript(),
+			event("task_started", { turn_id: "manual" }),
+			row("compacted", { replacement_history: [] }),
+			event("task_complete", { turn_id: "manual" }),
+		];
+		expect(() => completedParentRequest(lines, source)).toThrow();
+		const next = transcript()
+			.slice(1)
+			.map((s) => s.replaceAll("completed", "new").replaceAll("resp-A", "resp-B"));
+		expect(completedParentRequest([...lines, ...next], source)).toMatchObject({
+			generation: 1,
+			responseId: "resp-B",
+			turnId: "new",
+		});
+	});
 	it("以原生单请求为准，保留实际服务档位", () => {
 		expect(completedParentRequest(transcript(), source)).toEqual({
+			generation: 0,
+			responseId: "resp-A",
+			protocol: "turn_context.model",
 			turnId: "completed",
 			finishedAt: 150,
 			lastUsageAt: 150,
@@ -245,10 +337,84 @@ it("默认工具目录四个首请求逐个核验，父热读不足者先拒绝"
 	expect(outcomes).toEqual(["hit", "unknown", "hit", "hit"]);
 });
 
+it("重算受管订阅三组证据，仅依据实际协议、工具和生效配置匹配", () => {
+	type Entry = {
+		role?: string;
+		observed?: string;
+		thread?: string;
+		requests?: RequestUsage[];
+		inventory?: string;
+		childInventory?: string;
+		protocol?: string;
+		window?: number;
+		version?: string;
+		control?: string;
+		parent?: string;
+		child?: string;
+		recalled?: boolean;
+		childTool?: boolean;
+		extraIngests?: number;
+	};
+	const capability = queryHotFork(managedApplications);
+	const rows = readFileSync(`docs/measurement-evidence/${capability.evidence}`, "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line) as Entry);
+	const empty = rows.find((row) => row.role === "empty")?.requests?.[0];
+	if (!empty) throw Error("缺少同配置空历史对照");
+	expect(capability.calibration?.upper).toBe(empty.inputTokens);
+	for (const row of rows) {
+		if (row.inventory || row.childInventory)
+			expect(row.inventory ?? row.childInventory).toBe(managedApplications.tools);
+		if (row.version) expect(row.version.replace("codex-cli ", "")).toBe(capability.calibration?.measuredVersion);
+		if (row.protocol) expect(row.protocol).toBe(managedApplications.protocol);
+	}
+	const cold: number[] = [];
+	for (const proof of rows.filter((row) => row.childTool)) {
+		expect(proof.parent).not.toBe(proof.child);
+		expect(proof.extraIngests).toBe(0);
+		const last = (role: string, thread = proof.parent) => {
+			const r = rows.find((row) => row.thread === thread && row.role === role)?.requests;
+			if (!r?.length) throw Error("缺少独立单次请求");
+			return r[r.length - 1];
+		};
+		const before = last("before");
+		const requests = rows.find((row) => row.thread === proof.child && row.role === "first")?.requests;
+		if (!requests || requests.length !== 2) throw Error("需要首轮工具证据");
+		const checked = assessCalibration({
+			empty,
+			seed: last("seed"),
+			before,
+			after: last("after"),
+			first: requests[0],
+			recalled: proof.recalled === true,
+		});
+		expect(checked.status).toBe("hit");
+		cold.push(requests[0].inputTokens - requests[0].cachedInputTokens);
+	}
+	expect(cold).toEqual([108, 85, 85]);
+	expect(rows.filter((row) => row.childInventory)).toHaveLength(3);
+	expect(rows.filter((row) => row.role === "continue")).toHaveLength(1);
+	// 模拟将来版本仍满足相同的连接、工具和计量协议；仅报版本号不签发资格。
+	const upgrade = { ...managedApplications, version: "0.199.0" };
+	expect(queryHotFork(upgrade).calibration?.measuredVersion).toBe("0.180.0");
+	for (const config of [
+		{ ...upgrade, protocol: undefined },
+		{ ...upgrade, tools: nativeTaskCodex.tools },
+		{ ...upgrade, model: "other" },
+		{ ...upgrade, route: "loopback" },
+		{ ...upgrade, system: "custom" },
+		{ ...upgrade, policy: "never" },
+		{ ...upgrade, protocol: "turn_context.model" as const },
+	])
+		expect(queryHotFork(config).findings.cache).toBe("unknown");
+});
+
 it("真实摘要适配使用同代 socket、原生单次记录与生效配置，不恢复父线程", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "measured-native-source-"));
 	const path = join(dir, "source.jsonl");
 	const endpoint = {
+		cliVersion: source.version,
 		workspaceId: "workspace",
 		conversationSessionId: "task",
 		runtimeSessionIncarnationId: "host",
@@ -351,6 +517,11 @@ it("真实摘要适配使用同代 socket、原生单次记录与生效配置，
 			contextWindow: 258400,
 		});
 		await expect(binding.read({ ...port, serverVersion: "new" })).rejects.toThrow("版本");
+		const large = transcript();
+		large.splice(4, 0, row("response_item", { type: "message", role: "assistant", text: "汉字🙂".repeat(860000) }));
+		await writeFile(path, `${large.join("\n")}\n`);
+		expect((await binding.read(port))?.observation.lastRequest.inputTokens).toBe(42445);
+		await writeFile(path, `${transcript().join("\n")}\n`);
 		config.features.plugins = true;
 		await expect(binding.read(port)).rejects.toThrow("插件");
 		config.features.plugins = false;

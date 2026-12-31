@@ -16,6 +16,7 @@ import type { CodexNativeSessionControlEndpoint } from "../core/codex-native-ses
 import { resolveSessionFacets } from "../core/session-activity";
 import { type Capability, hotForkObservationWindowMs, type ParentObservation } from "./capability";
 import { CodexForkTurns } from "./codex";
+import { verifyControlVersion } from "./parent-observation";
 import { openHotFork } from "./session";
 
 export interface TaskForkBinding {
@@ -108,6 +109,7 @@ export async function recoverDisconnectedChild(
 		throw new Error("原宿主不可核实");
 	return withRunningCodexAppServerControlSocketConnection(
 		async (repair) => {
+			if (endpoint.cliVersion) verifyControlVersion(repair, endpoint.cliVersion);
 			const state = z
 				.object({
 					thread: z.object({
@@ -139,6 +141,10 @@ export async function withCodexTaskHotFork<T>(
 	let disconnected = false;
 	return withRunningCodexAppServerControlSocketConnection(
 		async (connection) => {
+			if (endpoint.cliVersion || source.config.protocol) {
+				if (verifyControlVersion(connection, endpoint.cliVersion) !== source.config.version)
+					throw new Error("原生绑定已变化");
+			}
 			const port: CodexAppServerRequestPort = {
 				...connection,
 				request: async (method, params) => {

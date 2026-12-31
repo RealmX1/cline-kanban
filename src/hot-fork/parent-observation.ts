@@ -9,7 +9,7 @@ import { withCodexNativeObservationReadSlot } from "../agent-session-history/cod
 import {
 	codexTranscriptMetadataMatchesPersistentMainConversation,
 	openCodexTranscriptReadSource,
-	readCodexTranscriptCompleteLinesFromSource,
+	scanNativeTranscriptPrefix,
 	statCodexTranscriptReadSource,
 } from "../agent-session-history/codex-transcript-read-source";
 import { readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification } from "../codex-native-session-control-host/prepare-codex-native-session-control-host-launch";
@@ -27,8 +27,6 @@ import { childShellExclusions } from "./codex";
 import type { TaskForkBinding } from "./task-host";
 import { readNativeToolProfile } from "./tool-profile";
 
-// 只校准了新建、未分片、未压缩的受管 TUI。拒绝超预算转录，不能由尾窗推断绝对代次。
-const maximumBytes = 8 * 1024 * 1024;
 const nativeUsage = z
 	.object({ input_tokens: z.int(), cached_input_tokens: z.int(), output_tokens: z.int() })
 	.transform((x) => ({
@@ -56,42 +54,27 @@ type Source = {
 	effort: string;
 };
 
-function checkSettings(settings: Record<string, unknown> | null, source: Source) {
+function checkSettings(settings: Record<string, unknown> | null, source: Source, context = false) {
 	return (
 		settings?.cwd === source.cwd &&
 		settings.model === source.model &&
 		settings.approval_policy === "never" &&
 		settings.approvals_reviewer === "user" &&
 		readTranscriptRecord(settings.permission_profile)?.type === "disabled" &&
-		readTranscriptRecord(settings.collaboration_mode)?.mode === "default" &&
+		// 新转录仅在 thread_settings_applied 中保存协作模式。两处都给值时必须一致。
+		((context && settings.collaboration_mode === undefined) ||
+			readTranscriptRecord(settings.collaboration_mode)?.mode === "default") &&
 		isDeepStrictEqual(settings.disabled_plugin_ids, [])
 	);
 }
 
-// 只提取协议元数据，绝不把原文、累计用量、继承计数或子回合当成本轮单次请求。
-export function completedParentRequest(lines: readonly string[], source: Source) {
-	const meta = parseTranscriptJsonRecord(lines[0] ?? "");
-	const head = readTranscriptRecord(meta?.payload);
-	const tools = tuiTools.safeParse(head?.dynamic_tools);
-	if (
-		!meta ||
-		!codexTranscriptMetadataMatchesPersistentMainConversation(source.threadId, meta) ||
-		!head ||
-		head.history_base != null ||
-		head.forked_from_id != null ||
-		head.originator !== "codex-tui" ||
-		head.thread_source !== "user" ||
-		head.cwd !== source.cwd ||
-		head.cli_version !== source.version ||
-		head.model_provider !== source.provider ||
-		!isDeepStrictEqual(head.runtime_workspace_roots, [source.cwd]) ||
-		!tools.success ||
-		!isDeepStrictEqual(
-			tools.data[0].tools.map((x) => x.name),
-			nativeTools,
-		)
-	)
-		throw new Error("未识别的 TUI 工具或历史来源");
+// 会话头描述创建者。续接后真实执行版本由本代启动描述和连接握手确认。
+// 逐行归约，只保留当前轮计量。compacted 与相邻的 context_compacted 描述同一次压缩。
+function parentHistory(source: Source) {
+	let taggedModel = false;
+	let header = false,
+		generation = 0,
+		marker: "record" | "event" | undefined;
 	let settings: Record<string, unknown> | null = null;
 	let turnId: string | undefined,
 		context = false,
@@ -99,46 +82,93 @@ export function completedParentRequest(lines: readonly string[], source: Source)
 		startedAt = 0,
 		finishedAt = 0,
 		lastRequest: RequestUsage | undefined,
-		confirmed = false;
+		confirmed = false,
+		lastUsageAt = 0,
+		lastTurnRequestCount = 0,
+		responseId: string | undefined;
 	const responses = new Set<string>();
-	let lastUsageAt = 0,
-		lastTurnRequestCount = 0;
-	for (let i = 1; i < lines.length; i++) {
-		const row = parseTranscriptJsonRecord(lines[i]);
+
+	function clearMeter() {
+		confirmed = false;
+		contextWindow = undefined;
+		lastRequest = undefined;
+		responseId = undefined;
+		lastUsageAt = 0;
+	}
+	function invalidate() {
+		clearMeter();
+		turnId = undefined;
+		context = false;
+		finishedAt = 0;
+	}
+	function consume(line: string) {
+		const row = parseTranscriptJsonRecord(line);
 		const p = readTranscriptRecord(row?.payload);
-		if (!row || row.synthetic || row.isSidechain || !p || row.type === "session_meta" || row.type === "compacted")
-			throw new Error("转录不完整或不属于已校准的未压缩主线");
+		if (!row || !p || row.synthetic || row.isSidechain || p.synthetic || p.isSidechain)
+			throw new Error("转录不完整或不属于主线");
+		if (!header) {
+			const tools = tuiTools.safeParse(p.dynamic_tools);
+			if (
+				!codexTranscriptMetadataMatchesPersistentMainConversation(source.threadId, row) ||
+				p.history_base != null ||
+				p.forked_from_id != null ||
+				p.originator !== "codex-tui" ||
+				p.thread_source !== "user" ||
+				p.cwd !== source.cwd ||
+				typeof p.cli_version !== "string" ||
+				!p.cli_version ||
+				p.model_provider !== source.provider ||
+				!isDeepStrictEqual(p.runtime_workspace_roots, [source.cwd]) ||
+				!tools.success ||
+				!isDeepStrictEqual(
+					tools.data[0].tools.map((x) => x.name),
+					nativeTools,
+				)
+			)
+				throw new Error("未识别的 TUI 工具或历史来源");
+			header = true;
+			return;
+		}
+		if (row.type === "session_meta") throw new Error("主线历史身份发生变化");
+		if (row.type === "compacted" || (row.type === "event_msg" && p.type === "context_compacted")) {
+			const kind = row.type === "compacted" ? "record" : "event";
+			if (!marker || marker === kind) {
+				generation++;
+				marker = kind;
+			} else marker = undefined;
+			// 自动压缩可以发生在同一轮。必须再次看到此代的完整单请求和对应窗口。
+			if (finishedAt) invalidate();
+			else clearMeter();
+			return;
+		}
 		if (row.type === "event_msg") {
 			switch (p.type) {
 				case "thread_settings_applied":
 					settings = p.thread_id === source.threadId ? readTranscriptRecord(p.thread_settings) : null;
-					if (finishedAt) turnId = undefined;
-					finishedAt = 0;
+					if (finishedAt) invalidate();
 					break;
 				case "task_started":
-					if (turnId && !finishedAt) throw new Error("上个父轮尚未闭合");
+					invalidate();
+					marker = undefined;
 					turnId = typeof p.turn_id === "string" ? p.turn_id : undefined;
 					startedAt = Date.parse(String(row.timestamp));
-					context = false;
 					lastTurnRequestCount = 0;
-					lastUsageAt = 0;
-					contextWindow = undefined;
-					lastRequest = undefined;
-					confirmed = false;
-					finishedAt = 0;
-					if (!turnId || !(startedAt >= source.startedAt)) throw new Error("启动回合不属于当前宿主");
 					break;
-				case "token_count":
+				case "token_count": {
 					if (p.info == null) break;
-					if (!turnId || finishedAt) throw new Error("计量越过回合边界");
-					if (p.info != null) {
-						const info = readTranscriptRecord(p.info);
-						const usage = nativeUsage.safeParse(info?.last_token_usage);
-						if (info?.model_context_window != null)
-							contextWindow = z.int().positive().safeParse(info.model_context_window).data;
-						confirmed = usage.success && isDeepStrictEqual(usage.data, lastRequest);
+					if (!turnId || finishedAt) {
+						invalidate();
+						break;
 					}
+					const info = readTranscriptRecord(p.info);
+					const usage = nativeUsage.safeParse(info?.last_token_usage);
+					contextWindow = z.int().positive().safeParse(info?.model_context_window).data;
+					confirmed =
+						usage.success &&
+						isDeepStrictEqual(usage.data, lastRequest) &&
+						(p.turn_id == null || p.turn_id === turnId);
 					break;
+				}
 				case "task_complete":
 					if (
 						!turnId ||
@@ -150,17 +180,18 @@ export function completedParentRequest(lines: readonly string[], source: Source)
 						!lastRequest ||
 						!contextWindow
 					)
-						throw new Error("父回合未正常完成");
-					finishedAt = Date.parse(String(row.timestamp));
-					if (!(finishedAt >= startedAt)) throw new Error("父轮时间顺序不可确认");
+						invalidate();
+					else finishedAt = Date.parse(String(row.timestamp));
 					break;
-				case "context_compacted":
 				case "thread_rolled_back":
+				case "thread_reverted":
+				case "conversation_reverted":
 				case "turn_aborted":
 				case "error":
-					throw new Error("压缩、回退或异常历史未校准");
+					invalidate();
+					break;
 				case "user_message":
-					if (finishedAt) throw new Error("存在尚未完成的新输入");
+					if (finishedAt) invalidate();
 					break;
 			}
 		} else if (row.type === "turn_context") {
@@ -168,75 +199,121 @@ export function completedParentRequest(lines: readonly string[], source: Source)
 				!turnId ||
 				finishedAt ||
 				p.turn_id !== turnId ||
-				!checkSettings(p, source) ||
+				!checkSettings(p, source, true) ||
 				p.effort !== source.effort ||
 				readTranscriptRecord(p.sandbox_policy)?.type !== "danger-full-access"
 			)
-				throw new Error("实际父回合的模型、工具或权限与实测不符");
-			context = true;
+				invalidate();
+			else context = true;
 		} else if (row.type === "token_usage_record") {
+			marker = undefined;
+			if (typeof p.response_id !== "string" || !p.response_id || responses.has(p.response_id))
+				throw new Error("单次计量归属不明");
+			responses.add(p.response_id);
 			if (
 				!turnId ||
 				!context ||
 				finishedAt ||
 				p.thread_id !== source.threadId ||
 				p.turn_id !== turnId ||
-				typeof p.response_id !== "string" ||
-				!p.response_id ||
-				responses.has(p.response_id)
-			)
-				throw new Error("单次计量归属不明");
-			responses.add(p.response_id);
-			lastTurnRequestCount++;
-			lastUsageAt = Date.parse(String(row.timestamp));
+				(p.model != null && p.model !== source.model)
+			) {
+				invalidate();
+				return;
+			}
 			const usage = nativeUsage.safeParse(p.usage);
-			if (!usage.success) throw new Error("缺少有效单次计量");
+			if (!usage.success) {
+				invalidate();
+				return;
+			}
+			clearMeter();
+			lastTurnRequestCount++;
+			responseId = p.response_id;
+			taggedModel = p.model === source.model;
+			lastUsageAt = Date.parse(String(row.timestamp));
 			lastRequest = usage.data;
-			confirmed = false;
-		} else if (finishedAt && row.type === "response_item") throw new Error("父历史已有后续追加");
+		} else if (finishedAt && row.type === "response_item") invalidate();
 	}
-	if (
-		!turnId ||
-		!finishedAt ||
-		!(lastUsageAt >= startedAt && lastUsageAt <= finishedAt && finishedAt <= Date.now()) ||
-		!confirmed ||
-		!lastRequest ||
-		!settings ||
-		!checkSettings(settings, source) ||
-		settings.model_provider_id !== source.provider ||
-		settings.reasoning_effort !== source.effort ||
-		(settings.service_tier != null && settings.service_tier !== "default") ||
-		!isDeepStrictEqual(settings.runtime_workspace_roots, [source.cwd])
-	)
-		throw new Error("缺少可交叉核验的父轮、配置或单次用量");
-	return {
-		turnId,
-		lastRequest,
-		finishedAt,
-		lastUsageAt,
-		lastTurnRequestCount,
-		contextWindow,
-		serviceTier: settings.service_tier === "default" ? "default" : null,
-	};
+
+	function finish() {
+		if (
+			!turnId ||
+			!finishedAt ||
+			!(
+				startedAt >= source.startedAt &&
+				lastUsageAt >= startedAt &&
+				lastUsageAt <= finishedAt &&
+				finishedAt <= Date.now()
+			) ||
+			!confirmed ||
+			!lastRequest ||
+			!responseId ||
+			!contextWindow ||
+			!settings ||
+			!checkSettings(settings, source) ||
+			settings.model_provider_id !== source.provider ||
+			settings.reasoning_effort !== source.effort ||
+			(settings.service_tier != null && settings.service_tier !== "default") ||
+			!isDeepStrictEqual(settings.runtime_workspace_roots, [source.cwd])
+		)
+			throw new Error("缺少可交叉核验的父轮、配置或单次用量");
+		return {
+			turnId,
+			generation,
+			responseId,
+			protocol: taggedModel ? ("token_usage_record.model" as const) : ("turn_context.model" as const),
+			lastRequest,
+			finishedAt,
+			lastUsageAt,
+			lastTurnRequestCount,
+			contextWindow,
+			serviceTier: settings.service_tier === "default" ? "default" : null,
+		};
+	}
+	return { consume, finish };
 }
 
-async function readCompletion(path: string, source: Source) {
+export function completedParentRequest(lines: readonly string[], source: Source) {
+	const history = parentHistory(source);
+	for (const line of lines) history.consume(line);
+	return history.finish();
+}
+
+async function readCompletion(path: string, source: Source, signal?: AbortSignal) {
 	const file = await openCodexTranscriptReadSource(path, source.threadId);
 	try {
 		const stat = await file.stat();
-		if (stat.size > maximumBytes) throw new Error("父转录超过热分身核验范围");
-		const { completeLines, nextByteOffset } = await readCodexTranscriptCompleteLinesFromSource(file, 0, maximumBytes);
-		const evidence = completedParentRequest(completeLines, source);
+		const history = parentHistory(source);
+		const decoder = new TextDecoder("utf-8", { fatal: true });
+		// 读取器复用块内存。跨块只保留尚未结束的行，换行后一次解码完整 UTF-8。
+		const tail: Buffer[] = [];
+		await scanNativeTranscriptPrefix(file, stat.size, (chunk) => {
+			signal?.throwIfAborted();
+			let start = 0;
+			for (;;) {
+				const eol = chunk.indexOf(10, start);
+				if (eol < 0) break;
+				const part = chunk.subarray(start, eol);
+				if (tail.length) {
+					const bytes = Buffer.concat([...tail, part]);
+					tail.length = 0;
+					history.consume(decoder.decode(bytes));
+				} else history.consume(decoder.decode(part));
+				start = eol + 1;
+			}
+			if (start < chunk.length) tail.push(Buffer.from(chunk.subarray(start)));
+		});
+		signal?.throwIfAborted();
 		const latest = await statCodexTranscriptReadSource(path, source.threadId);
 		if (
-			nextByteOffset !== stat.size ||
+			tail.length ||
 			latest.size !== stat.size ||
 			latest.mtimeMs !== stat.mtimeMs ||
 			latest.ino !== stat.ino ||
 			latest.dev !== stat.dev
 		)
 			throw new Error("父转录未写完或核验期间已变化");
-		return evidence;
+		return history.finish();
 	} finally {
 		await file.close();
 	}
@@ -299,6 +376,14 @@ async function samePath(left: string, right: string) {
 	return left === right || (await realpath(left)) === (await realpath(right));
 }
 
+// cliVersion 在启动时从实际选定的可执行文件取得。不得用当前 PATH 或会话创建者替代。
+export function verifyControlVersion(port: Pick<CodexAppServerRequestPort, "serverVersion">, launchVersion?: string) {
+	const version = port.serverVersion;
+	if (!version || !/^\d+\.\d+\.\d+$/u.test(version) || !launchVersion || version !== launchVersion)
+		throw new Error("控制握手与绑定的可执行文件版本不一致或缺证");
+	return version;
+}
+
 export async function observeManagedParent(
 	port: CodexAppServerRequestPort,
 	summary: RuntimeTaskSessionSummary,
@@ -320,8 +405,7 @@ export async function observeManagedParent(
 	)
 		throw new Error("没有同代父缓存锚点");
 	const startedAt = summary.startedAt;
-	const version = port.serverVersion;
-	if (version !== "0.172.0") throw new Error("未校准当前控制宿主版本");
+	const version = verifyControlVersion(port, summary.codexNativeSessionControlEndpoint?.cliVersion);
 	await assertCodexNativeConversationLoadedByCurrentHost(port, threadId);
 	const read = idleThread.safeParse(await port.request("thread/read", { threadId, includeTurns: false }));
 	if (!read.success) throw new Error("原生来源不符合受管 TUI 身份或模型要求");
@@ -376,9 +460,20 @@ export async function observeManagedParent(
 			.safeParse(await port.request("account/read", { refreshToken: false }));
 		if (!account.success) throw new Error("未确认 ChatGPT 订阅通道");
 	}
-	const { turnId, lastRequest, lastUsageAt, lastTurnRequestCount, serviceTier, contextWindow } =
-		await withCodexNativeObservationReadSlot(() =>
-			readCompletion(t.path, {
+	const {
+		turnId,
+		generation,
+		responseId,
+		protocol,
+		lastRequest,
+		lastUsageAt,
+		lastTurnRequestCount,
+		serviceTier,
+		contextWindow,
+	} = await withCodexNativeObservationReadSlot(() =>
+		readCompletion(
+			t.path,
+			{
 				threadId,
 				cwd: t.cwd,
 				startedAt,
@@ -386,11 +481,14 @@ export async function observeManagedParent(
 				provider,
 				model: t.model,
 				effort: t.reasoningEffort,
-			}),
-		);
+			},
+			signal,
+		),
+	);
 	const config: ForkConfiguration = {
 		harness: "codex",
 		version,
+		protocol,
 		model: t.model,
 		effort: t.reasoningEffort,
 		route: provider === "openai" ? "chatgpt/openai/standard" : "unverified",
@@ -410,7 +508,8 @@ export async function observeManagedParent(
 		turnId,
 		lastRequest,
 		hostInstance,
-		generation: 0,
+		generation,
+		responseId,
 		lastUsageAt,
 		lastTurnRequestCount,
 		contextWindow,

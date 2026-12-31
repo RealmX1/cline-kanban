@@ -3,6 +3,23 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 
+// 新控制端将工具放在 developer 的 additional_tools 里。消息正文提到名字不等于实际声明。
+export function modelPrefix(body) {
+	const tools = body.tools ?? body.input.filter((x) => x.type === "additional_tools" && x.role === "developer")
+		.flatMap((x) => x.tools);
+	const instructions = body.instructions ?? body.input.filter((x) => x.type === "message" && x.role === "developer")
+		.map((x) => x.content);
+	if (!tools?.length || !instructions?.length) throw Error("missing tools or instructions");
+	return { tools, instructions };
+}
+export function declaresTool(body, name) {
+	const {tools} = modelPrefix(body);
+	return tools.some((tool) => tool.name === name || (tool.type === "namespace" && tool.name === "functions" &&
+		tool.tools.some((entry) => entry.name === "exec" &&
+			entry.description.includes("### `" + name + "`\n") &&
+			entry.description.includes("declare const tools: { " + name + "("))));
+}
+
 export async function fixture() {
 	let n = 0;
 	const control = {};
@@ -76,7 +93,8 @@ export async function fixture() {
 								: JSON.stringify(last).includes("ATTEMPT_WRITE")
 									? "echo bad > should-not-exist"
 									: null;
-		if (cmd && !body.tools.some((t) => t.name === "exec_command")) throw Error("missing exec_command");
+		if (cmd && !declaresTool(body,"exec_command")) throw Error("missing exec_command");
+		if (!cmd && call && !declaresTool(body,"fixture_read")) throw Error("missing fixture_read");
 		const item = cmd
 			? {
 					id: "fc_" + n,

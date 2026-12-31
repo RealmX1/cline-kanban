@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { captureCodexFork, codexSession } from "../src/hot-fork/codex.ts";
+import { declaresTool, modelPrefix } from "./hot-fork-loopback.mjs";
 
 const prefix = (body) =>
 	body.input.slice(0, -1).map((item) => {
@@ -30,7 +31,7 @@ export async function boundaries({ start, turns, port, mock }) {
 			deferGoalContinuation: true,
 		}),
 	);
-	const direct = await Promise.all([rpc(active), rpc(active)]);
+	const direct = await Promise.all([0,1].map(() => captureCodexFork(port,active,seed.turnId)));
 	const viaSeed = await Promise.all([rpc(fixed), rpc(fixed)]);
 	assert.equal(new Set([active, fixed, ...direct, ...viaSeed].map((s) => s.thread.id)).size, 6);
 	assert.equal(mock.inputs.length, count);
@@ -51,8 +52,8 @@ export async function boundaries({ start, turns, port, mock }) {
 	const compare = (a, b) => ({
 		projected: isDeepStrictEqual(prefix(a), prefix(b)),
 		literal: isDeepStrictEqual(a.input.slice(0, -1), b.input.slice(0, -1)),
-		tools: isDeepStrictEqual(a.tools, b.tools),
-		instructions: a.instructions === b.instructions,
+		tools: isDeepStrictEqual(modelPrefix(a).tools,modelPrefix(b).tools),
+		instructions: isDeepStrictEqual(modelPrefix(a).instructions,modelPrefix(b).instructions),
 	});
 	console.log(
 		JSON.stringify({
@@ -64,18 +65,18 @@ export async function boundaries({ start, turns, port, mock }) {
 	for (const copy of copies.slice(1)) {
 		const same = compare(copies[0], copy);
 		assert(same.projected && same.instructions && same.tools);
-		assert(copy.tools?.some((t) => t.name === "fixture_read"));
+		assert(declaresTool(copy,"fixture_read"));
 	}
 	console.log(
 		JSON.stringify(
 			copies.map((b) => ({
-				tool: b.tools?.some((x) => x.name === "fixture_read"),
+				tool: declaresTool(b,"fixture_read"),
 				messages: prefix(b).length,
 				cacheKey: b.prompt_cache_key === copies[0].prompt_cache_key,
 			})),
 		),
 	);
-	for (const [index, target] of [direct[0], viaSeed[0]].entries()) {
+	for (const [index, target] of [...direct, ...viaSeed].entries()) {
 		let calls = 0;
 		mock.tool = async (p) => {
 			assert.equal(p.threadId, target.thread.id);

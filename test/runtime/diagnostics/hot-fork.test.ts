@@ -228,6 +228,15 @@ describe("热分身隔离、取消和恢复", () => {
 		await expect(openHotFork(host, "test")).rejects.toThrow();
 		expect(request.mock.calls.some(([m]) => m === "turn/start" || m === "thread/unsubscribe")).toBe(false);
 	});
+	it("同一轮追加计量或窗口漂移不能发送到旧快照", async () => {
+		const { source, host, request } = await setup();
+		source.responseId = "original";
+		const child = await openHotFork(host, "meter-changed");
+		source.responseId = "new";
+		await expect(child.send("first", "stop")).rejects.toThrow("边界");
+		expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+		await child.close();
+	});
 	it("压缩代次变化拒绝首次发送", async () => {
 		const { host, source } = await setup();
 		const child = await openHotFork(host, "test");
@@ -478,7 +487,20 @@ describe("受管 TUI 真实订阅校准与公开入口", () => {
 		}
 		expect(request).not.toHaveBeenCalled();
 		expect(() => requireMeasuredParent({ ...source, contextWindow: 43000 }, [])).toThrow();
-		expect(() => requireMeasuredParent({ ...source, generation: 1 }, [])).toThrow();
+		expect(() => requireMeasuredParent({ ...source, generation: 1 }, [])).not.toThrow();
+		expect(() => requireMeasuredParent({ ...source, generation: -1 }, [])).toThrow();
+		const large = {
+			...source,
+			generation: 3,
+			contextWindow: 400000,
+			lastTurnRequestCount: 251,
+			lastRequest: usage(377001, 378383),
+		};
+		expect(requireMeasuredParent(large, ["cache"]).findings.cache).toBe("verified");
+		for (const lastTurnRequestCount of [-1, 0, NaN, 1.5, Infinity])
+			expect(() => requireMeasuredParent({ ...large, lastTurnRequestCount }, [])).toThrow();
+		expect(() => requireMeasuredParent({ ...large, contextWindow: 380000 }, [])).toThrow();
+		expect(() => requireMeasuredParent({ ...large, lastRequest: usage(80000, 378383) }, [])).toThrow();
 		expect(() => requireMeasuredParent({ ...source, lastRequest: usage(0, 42418) }, [])).toThrow();
 		expect(() =>
 			requireMeasuredParent({ ...source, session: { ...source.session, approvalPolicy: "on-request" } }, []),

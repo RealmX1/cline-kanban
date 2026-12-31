@@ -50,7 +50,6 @@ assert(
 			"--verified-call",
 			"--native-tools",
 			"--reuse-baseline",
-			"--complete-controls",
 			"--disconnect",
 		].includes(v),
 	),
@@ -59,14 +58,11 @@ const live = flags.includes("--subscription"),
 	task = flags.includes("--task"),
 	verified = flags.includes("--verified-call");
 const defaults = flags.includes("--native-tools");
-assert(!defaults || (task && !verified));
+assert(!defaults || task);
 const reuse = flags.includes("--reuse-baseline");
 assert(!reuse || (defaults && live));
-const complete = flags.includes("--complete-controls");
-assert(!complete || reuse);
-const label = complete
-	? "native-controls"
-	: reuse
+assert(!verified || !live || reuse,"实测调用必须指定同一配置的空历史记录");
+const label = reuse
 		? "native-ready"
 		: defaults
 			? "native-tools"
@@ -79,11 +75,10 @@ const disconnect = flags.includes("--disconnect");
 assert(!disconnect || !live);
 const scratch = process.env.KANBAN_TASK_SCRATCH_DIR;
 const loginHome = process.env.CODEX_HOME ?? join(homedir(), ".codex");
-const binary =
-	(!live && process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY) ||
-	execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim();
+const binary = realpathSync(process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim());
 const version = execFileSync(binary, ["--version"], { encoding: "utf8" }).trim();
-assert.equal(version, "codex-cli 0.172.0");
+assert.match(version, /^codex-cli \d+\.\d+\.\d+$/);
+
 const model = "gpt-6.3-astra";
 const log = (record) => {
 	const line = JSON.stringify(record);
@@ -91,6 +86,7 @@ const log = (record) => {
 	if (live) appendFileSync(join(scratch, label + ".jsonl"), line + "\n", { mode: 0o600 });
 };
 const hash = (text) => createHash("sha256").update(text).digest("hex").slice(0, 16);
+const otherBinary = live ? undefined : process.env.KANBAN_HOT_FORK_ALTERNATE_PATH_BINARY;
 const guard = live ? undefined : process.env.HOT_FORK_ISOLATED_TEST_RECORDS;
 const taskId = guard ? "t0001" : "synthetic-hot-parent";
 const workspaceId = guard ? "ws" : "isolated-hot-fork";
@@ -197,14 +193,20 @@ try {
 	process.execArgv = execArgs;
 }
 
-let count = 0,
-	spent = 0;
+// 接续受管实验时，空历史和上次未完成的种子已消耗两次请求。新一轮最多 17 次。
+const requestLimit = reuse ? (verified ? 7 : 17) : defaults ? 20 : 17;
+let inventory;
+let count = 0, spent = 0;
+function reserveRequests(n) {
+	if (!live) return;
+	assert(count + n <= requestLimit && spent + n * 64000 <= requestLimit * 64000, "没有足够的校准预算");
+}
 function record(role, threadId, turnId, requests) {
 	for (const r of requests) {
 		count++;
 		spent += r.inputTokens;
 		assert(
-			count <= (complete ? 12 : defaults ? 20 : verified ? 6 : 17) &&
+			count <= requestLimit && (!live || r.outputTokens <= 2000) &&
 				r.inputTokens <= 64000 &&
 				spent <= (defaults ? 1280000 : 1088000),
 		);
@@ -213,18 +215,20 @@ function record(role, threadId, turnId, requests) {
 }
 
 async function trial(baseline, index) {
+	const parentTool=defaults && (!reuse || index===1);
+	reserveRequests(!baseline ? 1 : (parentTool ? 6 : 5) + (index === 1 ? 1 : 0));
 	const key = randomUUID(),
 		markerValue = randomUUID(),
 		incarnation = randomUUID();
 	const initial = baseline
 		? synthetic(
 				"RECALL_KEY=" + key,
-				defaults ? Math.min([14000, 28000, 36000, 24000][index - 1], 60000 - baseline.inputTokens) : 28000,
+				defaults ? Math.min([21000, 27500, 33000, 24000][index - 1], 60000 - baseline.inputTokens) : 28000,
 			)
 		: "Reply OK only. No tools.";
 	const parentToken = randomUUID();
 	const parentEffect = join(cwd, "seen-" + index);
-	if (defaults)
+	if (parentTool)
 		writeFileSync(
 			join(cwd, "parent-marker.sh"),
 			'set -eu\ntest "$KANBAN_TASK_ID" = "' +
@@ -248,6 +252,7 @@ async function trial(baseline, index) {
 		runtimeSessionIncarnationId: incarnation,
 	});
 	assert(launch);
+	assert.equal(launch.endpoint.cliVersion, version.split(" ")[1]);
 	let term,
 		exit,
 		closed = false,
@@ -307,9 +312,10 @@ async function trial(baseline, index) {
 		});
 		const parent = async (role, n) => {
 			if (n > 1) {
+				reserveRequests(parentTool && role === "before" ? 2 : 1);
 				await delay(450);
 				term.write(
-					defaults && role === "before"
+					parentTool && role === "before"
 						? "PARENT_SHELL_CHECK Use exec_command once: sh ./parent-marker.sh. Reply only with the command output. Do not invoke any other tools."
 						: "Reply with OK only. Do not use tools. " + randomUUID(),
 				);
@@ -320,6 +326,7 @@ async function trial(baseline, index) {
 			// Stop 进入 HTTP 接收端时尚未退回原生回合。仅等待本轮收尾，不补发请求。
 			await connect(
 				async (port) => {
+					assert.equal(port.serverVersion, launch.endpoint.cliVersion);
 					const deadline = Date.now() + 10000;
 					do {
 						const { thread } = await port.request("thread/read", { threadId, includeTurns: false });
@@ -355,6 +362,7 @@ async function trial(baseline, index) {
 				complete: records.at(-1)?.payload?.type === "task_complete",
 			});
 			const { source } = await readBoundSource(binding);
+			assert.equal(source.config.version, launch.endpoint.cliVersion);
 			assert.equal(source.session.thread.id, threadId);
 			assert(
 				events.every(
@@ -364,16 +372,18 @@ async function trial(baseline, index) {
 			// 校准仅接受一个原生响应的父轮，额外请求一律停测。
 			const usage = records.filter((x) => x.type === "token_usage_record" && x.payload.turn_id === source.turnId);
 			if (defaults) {
-				log({ inventory: source.config.tools, window: source.contextWindow });
+				log({ inventory: source.config.tools, window: source.contextWindow, protocol: source.config.protocol, version:source.config.version });
 				assert(source.config.tools.startsWith("builtin+codex_tui+codex_apps/"));
-				if (role === "before") {
+				if (inventory) assert.equal(source.config.tools, inventory);
+				inventory = source.config.tools;
+				if (parentTool && role === "before") {
 					assert.equal(readFileSync(parentEffect, "utf8").trim(), threadId);
 					const t = records.findLast((row) => row.payload?.type === "task_complete");
 					assert(t?.payload?.last_agent_message?.includes(parentToken));
 				}
-				if (role === "after") assert.equal(readFileSync(parentEffect, "utf8").trim(), threadId);
+				if (parentTool && role === "after") assert.equal(readFileSync(parentEffect, "utf8").trim(), threadId);
 			}
-			assert.equal(usage.length, defaults && role === "before" ? 2 : 1);
+			assert.equal(usage.length, parentTool && role === "before" ? 2 : 1);
 			record(
 				role,
 				threadId,
@@ -426,6 +436,7 @@ async function trial(baseline, index) {
 				approval: child.snapshot.approval,
 				sandbox: child.snapshot.sandbox.type,
 			});
+			reserveRequests(2);
 			const first = await child.send(
 				"first",
 				"MANAGED_SHELL_CHECK: use exec_command once with command sh ./read-marker.sh in the current directory. Return the original RECALL_KEY value from earlier and the output from the command, nothing else. Do not use other tools.",
@@ -460,8 +471,10 @@ async function trial(baseline, index) {
 				first: first.requests[0],
 				recalled: true,
 			});
+			log({control: result.status, coverage:result.read?.coverage, coldTokens:result.read?.coldTokens, relative:result.relative, upper:result.upper});
 			assert.equal(result.status, "hit");
 			if (index === 1) {
+				reserveRequests(1);
 				const more = await child.send("continue", "Repeat your last reply. No tools.");
 				record("continue", more.threadId, more.turnId, more.requests);
 				assert.equal(more.requests.length, 1);
@@ -529,6 +542,14 @@ try {
 	Object.assign(process.env, env);
 	mkdirSync(cwd);
 	mkdirSync(codexHome);
+	if (otherBinary) {
+		mkdirSync(join(root,"bin"));
+		symlinkSync(realpathSync(otherBinary),join(root,"bin","codex"));
+		env.PATH=join(root,"bin")+":"+env.PATH;
+		const standalone=execFileSync("codex",["--version"],{env,cwd,encoding:"utf8"}).trim();
+		assert.notEqual(standalone,version);
+		log({standalone,bound:version});
+	}
 	writeFileSync(
 		join(cwd, "AGENTS.md"),
 		"This synthetic measurement task has no private history. Only use the local marker tool when explicitly requested.\n",
@@ -557,12 +578,19 @@ try {
 		defaults,
 		reuse,
 	});
-	const baseline = reuse
-		? { inputTokens: 14883, outputTokens: 5, cachedInputTokens: 0 }
-		: verified
-			? { inputTokens: task ? 14313 : 13376, outputTokens: 5, cachedInputTokens: 0 }
-			: await trial(null, 0);
-	for (let i = complete ? 3 : 1; i <= (complete ? 4 : live && !verified ? 3 : 1); i++) await trial(baseline, i);
+	let baseline;
+	if (reuse) {
+		const records = readFileSync(join(scratch, "native-tools.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+		const info = records[0];
+		assert(info.version === version && info.model === model && info.live && info.defaults && info.task && info.policy==="dangerFullAccess/never");
+		assert.equal(records.filter(x=>x.role==="empty").length,1);
+		assert(!records.some(x=>x.role==="first"));
+		[baseline]=records.find(x=>x.role==="empty").requests;
+		inventory=records.find(x=>x.inventory)?.inventory;
+		assert(inventory && baseline.inputTokens>0 && baseline.inputTokens<35000);
+		log({reusedEmpty:baseline,inventory});
+	} else baseline=await trial(null,0);
+	for (let i=1; i<= (live&&!verified?3:1); i++) await trial(baseline,i);
 	log({ count, spent });
 } finally {
 	loopback?.close();
