@@ -477,7 +477,11 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const interruption = notice?.entry.interruption;
 	// 旧端只有回合分类也能给出标签；失联条目的显示状态要沿用列表降级后的回合，不能回读磁盘上的活会话。
 	const showsInterruptionNotice = !!notice;
-	const unclaimed = interruption?.kind === "runtime_lost";
+	const unclaimed =
+		interruption?.kind === "runtime_lost" ||
+		(isRelatedTaskPreviewCopy &&
+			relatedPreviewHasNoLiveSummary &&
+			sessionSummary?.startupBlocker === "claude_workspace_trust");
 	const runtimeSummary = unclaimed ? undefined : sessionSummary;
 	const recovery = runtimeSummary?.automaticAgentFailureContinuation;
 	const recoveryNowMs = useSharedFineClockTimestampMs(isAutomaticAgentFailureContinuationWaiting(recovery));

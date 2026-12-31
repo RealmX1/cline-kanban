@@ -26,6 +26,7 @@ export type SessionTransitionEvent =
 	  }
 	| {
 			type: "agent.terminal-status-user-turn";
+			startupBlocker?: RuntimeTaskSessionSummary["startupBlocker"];
 			reviewReason: "attention" | "error" | "hook";
 			userTurnKindOverride?: "permission" | "question";
 	  }
@@ -33,6 +34,7 @@ export type SessionTransitionEvent =
 	| { type: "agent.prompt-ready" }
 	| {
 			type: "process.exit";
+			startupBlocker?: RuntimeTaskSessionSummary["startupBlocker"];
 			exitCode: number | null;
 			interrupted: boolean;
 			preserveExistingUserTurn?: boolean;
@@ -113,6 +115,9 @@ export function reduceSessionTransition(
 				changed: true,
 				patch: {
 					reviewReason,
+					...(event.type === "agent.terminal-status-user-turn" && event.startupBlocker
+						? { startupBlocker: event.startupBlocker }
+						: {}),
 					...buildFacetPatch(
 						summary,
 						"awaiting_review",
@@ -179,6 +184,7 @@ export function reduceSessionTransition(
 				changed: true,
 				patch: {
 					reviewReason: reason,
+					...(event.startupBlocker ? { startupBlocker: event.startupBlocker } : {}),
 					exitCode: event.exitCode,
 					pid: null,
 					...(event.interruptionEvidence ? { interruptionEvidence: event.interruptionEvidence } : {}),

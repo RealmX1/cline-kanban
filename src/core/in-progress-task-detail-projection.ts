@@ -61,6 +61,7 @@ export interface TaskSessionFactsForCrossProjectTaskViews {
 	userTurnKind: RuntimeTaskSessionUserTurnKind;
 	agentTurnFailureType?: string;
 	interruption?: RuntimeTaskInterruption;
+	startupBlocker?: RuntimeTaskSessionSummary["startupBlocker"];
 	isParkedAwaitingDispatchedBackgroundWork: boolean;
 	activeBackgroundWork?: RuntimeActiveBackgroundWorkSummary | null;
 	stoppedMainTurnOwnedCommandExecutionIds?: readonly string[];
@@ -137,6 +138,7 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 		liveness: facets.liveness,
 		userTurnKind: facets.userTurnKind,
 		interruption: resolveTaskInterruption(summary),
+		startupBlocker: summary.startupBlocker,
 		...(summary.agentTurnFailureReportedByHarness
 			? { agentTurnFailureType: summary.agentTurnFailureReportedByHarness.failureType }
 			: {}),
