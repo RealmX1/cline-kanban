@@ -332,7 +332,11 @@ import {
 	readRecordedCreationNameSuggestionResult,
 	suggestTaskNamesFromTaskDescription,
 } from "../task-name-suggestion/suggest-task-names-from-task-description";
-import { buildRuntimeConfigResponse, resolveAgentCommand } from "../terminal/agent-registry";
+import {
+	buildRuntimeConfigResponse,
+	describeUnresolvableAgentCommand,
+	resolveAgentCommand,
+} from "../terminal/agent-registry";
 import { isAgentUserQuestionSelectorDismissedAndTerminalInputBoxVisible } from "../terminal/agent-user-question-selector-dismissal-before-programmatic-answer-delivery";
 import {
 	reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess,
@@ -750,6 +754,28 @@ async function persistMostRecentlyLaunchedAgentSessionAgentIdOntoCard(options: {
 	}
 }
 
+/** 找不到 agent 命令时记一条诊断（含脱敏后的运行时 PATH），返回给界面看的说明。续接类入口的失败常被调用方忽略，只能靠诊断查。 */
+function recordUnresolvableAgentCommand(input: {
+	workspaceId: string;
+	taskId: string;
+	runtimeConfig: RuntimeConfigState;
+	elapsedMs: number;
+}): string {
+	const { userFacingMessage, diagnosticMessage } = describeUnresolvableAgentCommand(input.runtimeConfig);
+	void recordTaskSessionStartDiagnostic({
+		event: "failed",
+		phase: "resolve_agent_command",
+		elapsedMs: input.elapsedMs,
+		workspaceId: input.workspaceId,
+		taskId: input.taskId,
+		requestedAgentId: input.runtimeConfig.selectedAgentId,
+		effectiveAgentId: input.runtimeConfig.selectedAgentId,
+		error: diagnosticMessage,
+		session: null,
+	});
+	return userFacingMessage;
+}
+
 export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 	const sessionOperations = createTaskConversationSessionOperationStore();
 	const debugResetTargetPaths = [join(homedir(), ".cline", "kanban"), join(homedir(), ".cline", "worktrees")] as const;
@@ -949,6 +975,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				: { ...scopedRuntimeConfig, selectedAgentId: effectiveAgentId };
 		const resolved = resolveAgentCommand(resolvedConfig);
 		if (!resolved) {
+			const failureMessage = recordUnresolvableAgentCommand({
+				workspaceId: workspaceScope.workspaceId,
+				taskId,
+				runtimeConfig: resolvedConfig,
+				elapsedMs: 0,
+			});
+			reportStartFailure?.(failureMessage);
 			return false;
 		}
 		const usesLegacyCodexProfilePermissions =
@@ -3100,11 +3133,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						: scopedRuntimeConfig;
 				const resolved = resolveAgentCommand(resolvedConfig);
 				if (!resolved) {
-					recordStartDiagnostic("failed", "resolve_agent_command", "No runnable agent command is configured.");
+					const unresolvable = describeUnresolvableAgentCommand(resolvedConfig);
+					recordStartDiagnostic("failed", "resolve_agent_command", unresolvable.diagnosticMessage);
 					return {
 						ok: false,
 						summary: null,
-						error: "No runnable agent command is configured. Open Settings, install a supported CLI, and select it.",
+						error: unresolvable.userFacingMessage,
 					};
 				}
 				// 从 trash 拖回同样走 `--continue`（见 claudeAdapter），故与「Restart terminal session」同规则：
@@ -3433,11 +3467,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						: scopedRuntimeConfig;
 				const resolved = resolveAgentCommand(resolvedConfig);
 				if (!resolved) {
-					return {
-						ok: false,
-						summary: null,
-						error: "No runnable agent command is configured.",
-					};
+					const error = recordUnresolvableAgentCommand({
+						workspaceId: workspaceScope.workspaceId,
+						taskId: body.taskId,
+						runtimeConfig: resolvedConfig,
+						elapsedMs: Date.now() - receivedAtMs,
+					});
+					return { ok: false, summary: null, error };
 				}
 				// 用 workspaceTaskId 解析工作目录：侧问会话与宿主任务共用同一个 worktree。用会话 id 解析会
 				// 让 resolveExistingTaskCwdOrEnsure 的 ensure 以 session id 另造一个空 worktree，

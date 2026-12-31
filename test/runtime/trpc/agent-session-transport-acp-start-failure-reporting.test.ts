@@ -17,6 +17,7 @@ import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 
 const agentRegistryMocks = vi.hoisted(() => ({
 	resolveAgentCommand: vi.fn(),
+	describeUnresolvableAgentCommand: vi.fn(() => ({ userFacingMessage: "缺少 agent 命令", diagnosticMessage: "" })),
 	buildRuntimeConfigResponse: vi.fn(),
 }));
 
@@ -43,6 +44,7 @@ const workspaceStateMocks = vi.hoisted(() => ({
 
 vi.mock("../../../src/terminal/agent-registry.js", () => ({
 	resolveAgentCommand: agentRegistryMocks.resolveAgentCommand,
+	describeUnresolvableAgentCommand: agentRegistryMocks.describeUnresolvableAgentCommand,
 	buildRuntimeConfigResponse: agentRegistryMocks.buildRuntimeConfigResponse,
 }));
 

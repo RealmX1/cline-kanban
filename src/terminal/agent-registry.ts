@@ -12,6 +12,7 @@ import {
 	type RuntimeConfigResponse,
 	type RuntimeHostRemoteEditorAccessIdentity,
 } from "../core/api-contract";
+import { redactSecretShapedSubstringsInCommandLineText } from "../diagnostics/process-command-line-text-truncation-and-secret-redaction";
 import { readAmbientAntigravityAutoCompactOverrideEnvValue } from "./antigravity-auto-compact-override-env";
 import { readAmbientClaudeAutoCompactWindowOverrideSync } from "./claude-auto-compact-window-env";
 import { readAmbientCodexContextWindowAutoCompactConfigSync } from "./codex-context-window-auto-compact-config";
@@ -105,6 +106,28 @@ export function resolveAgentCommand(runtimeConfig: RuntimeConfigState): Resolved
 		};
 	}
 	return null;
+}
+
+export interface UnresolvableAgentCommandDescription {
+	/** 面向用户的报错：点名缺的是哪个 agent 的哪个命令，不含 PATH 原文。 */
+	userFacingMessage: string;
+	/** 只进诊断日志：附上运行时实际继承的 PATH（已脱敏），用来对照命令为何找不到。 */
+	diagnosticMessage: string;
+}
+
+/** `resolveAgentCommand` 返回 null 后调用，说明缺什么。检测只认运行时启动时继承的 PATH，改 PATH 要重启看板。 */
+export function describeUnresolvableAgentCommand(
+	runtimeConfig: RuntimeConfigState,
+): UnresolvableAgentCommandDescription {
+	const agentId = runtimeConfig.selectedAgentId;
+	const selected = getRuntimeLaunchSupportedAgentCatalog().find((entry) => entry.id === agentId);
+	const userFacingMessage = selected
+		? `No runnable agent command is configured: the ${selected.label} CLI ("${selected.binary}") was not found on the Kanban runtime PATH. Install it if needed, then restart Kanban with a PATH that includes it.`
+		: `No runnable agent command is configured: agent "${agentId}" can no longer be launched. Existing sessions stay bound to their agent; start a new one with a supported CLI.`;
+	return {
+		userFacingMessage,
+		diagnosticMessage: `${userFacingMessage} runtimePath=${redactSecretShapedSubstringsInCommandLineText(process.env.PATH ?? "")}`,
+	};
 }
 
 export function buildRuntimeConfigResponse(runtimeConfig: RuntimeConfigState): RuntimeConfigResponse {

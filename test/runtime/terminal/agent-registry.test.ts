@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type * as OperatingSystemModule from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET } from "../../../src/config/user-interface-preferences-shared-across-browser-origins";
 
 const commandDiscoveryMocks = vi.hoisted(() => ({
@@ -24,6 +24,7 @@ import type { RuntimeConfigState } from "../../../src/config/runtime-config";
 import { RUNTIME_AGENT_CATALOG } from "../../../src/core/agent-catalog";
 import {
 	buildRuntimeConfigResponse,
+	describeUnresolvableAgentCommand,
 	detectInstalledCommands,
 	resolveAgentCommand,
 } from "../../../src/terminal/agent-registry";
@@ -100,6 +101,31 @@ describe("agent-registry", () => {
 			installed: true,
 			defaultArgs: [],
 		});
+	});
+});
+
+describe("describeUnresolvableAgentCommand", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	it("点名缺的命令并提示重启看板，PATH 只进诊断且先脱敏", () => {
+		const fakeToken = `sk-${"x".repeat(12)}`;
+		vi.stubEnv("PATH", `/usr/bin:/opt/${fakeToken}/bin`);
+
+		const description = describeUnresolvableAgentCommand(createRuntimeConfigState({ selectedAgentId: "codex" }));
+
+		expect(description.userFacingMessage).toContain('("codex")');
+		expect(description.userFacingMessage).toContain("restart Kanban");
+		expect(description.userFacingMessage).not.toContain("/usr/bin");
+		expect(description.diagnosticMessage).toContain("runtimePath=/usr/bin:");
+		expect(description.diagnosticMessage).not.toContain(fakeToken);
+	});
+
+	it("已退役的 agent 说明不能再启动，不误报成缺命令", () => {
+		const description = describeUnresolvableAgentCommand(createRuntimeConfigState({ selectedAgentId: "cline" }));
+
+		expect(description.userFacingMessage).toContain('agent "cline" can no longer be launched');
 	});
 });
 
