@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { resolveRecordedCodexConversationHome } from "../codex-conversation-storage/codex-conversation-storage-home";
-import { isCodexNativeChatSession, resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
+import { isLocalNativeChatSession, resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../core/api-contract";
 import {
 	doesConversationSessionBelongToTask,
@@ -21,7 +21,7 @@ export function getTaskMainSessionHandoverExistingPeerUnavailableReason(
 	if (!doesConversationSessionBelongToTask(target, card.id)) return "会话不属于当前任务。";
 	if (target.taskId === resolveMainTaskConversationSessionId(card)) return "当前主会话不能接任自身。";
 	const metadata = target.taskConversationSessionMetadata;
-	if (isCodexNativeChatSession(target)) return "Codex 原生对话暂不支持接任主会话。";
+	if (isLocalNativeChatSession(target)) return "原生对话暂不支持接任主会话。";
 	if (
 		metadata?.taskConversationSessionRole !== "task_collaborator" ||
 		metadata.taskConversationSessionRoleAtCreation === "by_the_way"

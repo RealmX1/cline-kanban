@@ -65,7 +65,7 @@ const AGENT_RAISED_PENDING_USER_DECISION_FILENAME = "agent-raised-pending-user-d
 // 每 workspace 上限。已回答 / 已放弃的记录留作审计与「答案是否已送达」追踪，超限丢最旧。
 const MAX_RECORDS_PER_WORKSPACE = 200;
 
-export const AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION = 4;
+export const AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION = 5;
 
 // ⚠️ 有意不包含 plan_review：计划审批不做 durable carry-forward。新增取值前请回读本文件头部注释。
 export const agentRaisedPendingUserDecisionKindSchema = z.enum([

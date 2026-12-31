@@ -1,6 +1,7 @@
 // Frontend facade for task-scoped runtime actions.
 // It owns how the board and detail view start, stop, resize, and route task
 // sessions across native Cline and PTY-backed agents.
+import { isNativeChatTransport } from "@runtime-agent-session-transport-selection";
 import { resolveMainTaskConversationSessionId } from "@runtime-session-activity";
 import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useRef } from "react";
@@ -225,13 +226,13 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 			const startRequestSentAt = Date.now();
 			try {
 				const restart = intent === "restart_native_chat";
+				const transport = task.resumeSessionTransport ?? task.initialSessionTransport;
+				const agentId = restart ? (task.mostRecentlyLaunchedAgentSessionAgentId ?? task.agentId) : task.agentId;
 				if (
 					restart &&
-					(task.initialSessionTransport !== "codex_app_server_subprocess" ||
-						resolveMainTaskConversationSessionId(task) !== task.id ||
-						task.agentId !== "codex")
+					(!isNativeChatTransport(agentId, transport) || resolveMainTaskConversationSessionId(task) !== task.id)
 				) {
-					return { ok: false, message: "当前任务不支持恢复原生 Codex 主会话。" };
+					return { ok: false, message: "当前任务不支持恢复原生主会话。" };
 				}
 				const trpcClient = getRuntimeTrpcClient(currentProjectId);
 				// 估算口径（实测几何优先、否则按持久化面板宽度并以窗口宽度为上界）见该函数注释；经 taskCardAction
@@ -243,7 +244,7 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 					...(restart
 						? {
 								prompt: "",
-								requestedAgentSessionTransport: task.initialSessionTransport,
+								requestedAgentSessionTransport: transport,
 								priorAgentConversationResumption: {
 									resumptionCause: "user_requested_agent_session_restart" as const,
 								},
@@ -257,7 +258,7 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 					taskConversationMode: task.taskConversationMode,
 					baseRef: task.baseRef,
 					...(geometry ? { cols: geometry.cols, rows: geometry.rows } : {}),
-					agentId: task.agentId,
+					agentId,
 					codexReasoningEffortOverride: task.codexReasoningEffortOverride,
 					terminalAgentModelOverrideSettings: task.terminalAgentModelOverrideSettings,
 					...(task.parentSessionId ? { parentSessionId: task.parentSessionId } : {}),

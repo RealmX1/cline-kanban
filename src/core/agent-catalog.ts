@@ -280,17 +280,30 @@ export function isRuntimeAgentSessionSummaryRenderedAsConversationPanel(
 
 /** 共用会话服务的独立执行通道。只有 ACP 进程需要 ACP 握手。 */
 export function usesStructuredConversationService(transport: RuntimeAgentSessionTransport | null | undefined) {
-	return transport === "acp_stdio_subprocess" || transport === "codex_app_server_subprocess";
+	return (
+		transport === "acp_stdio_subprocess" ||
+		transport === "codex_app_server_subprocess" ||
+		transport === "claude_agent_sdk_subprocess"
+	);
 }
 
 /** 交接或复刻前也要检查未启动的持久设置，避免把只属于本机原任务的宿主交给新会话。 */
-export function isCodexNativeChatSession(
-	summary: Pick<RuntimeTaskSessionSummary, "sessionTransport" | "taskConversationSessionMetadata"> | null | undefined,
+export function isLocalNativeChatSession(
+	summary:
+		| (Pick<RuntimeTaskSessionSummary, "sessionTransport" | "taskConversationSessionMetadata"> & {
+				agentId?: RuntimeAgentId | null;
+		  })
+		| null
+		| undefined,
 ) {
-	return (
-		summary?.sessionTransport === "codex_app_server_subprocess" ||
-		summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ===
-			"codex_app_server_subprocess"
+	return [
+		summary?.sessionTransport,
+		summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport,
+	].some(
+		(t) =>
+			t === "codex_app_server_subprocess" ||
+			t === "claude_agent_sdk_subprocess" ||
+			(t === "acp_stdio_subprocess" && summary?.agentId === "antigravity"),
 	);
 }
 
