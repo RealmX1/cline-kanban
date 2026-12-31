@@ -25,7 +25,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 - 各席同份 prompt（[review-prompt-template.md](references/review-prompt-template.md)）后台启动：
   `node "$L" launch --seat <codex|agy|claude> --worktree <工作树> --round-dir "$R" --prompt-file "$R/material/prompt.md"`（`claude` 加 `--claude-permission-mode <taskAgentPermissionMode>`）。脚本细节见 [reviewer-harnesses.md](references/reviewer-harnesses.md)。
 - 审核者只报告、不改工作树、不写运行中 Kanban、禁全量/E2E（注 `KANBAN_RVF_REVIEWER_SESSION=1`）；不设时限，靠后台通知等（禁 sleep；轮询 ≥5 分）。
-- `interrupted` 先 `resume --seat-dir "$R/seats/<席位>"`，失败再 `--seat-name <席位>-2`；`unavailable` 写 30 分钟缓存（`--force-recheck-seat` 复探）。**不足两席属降级，须补足 ≥2 席才收尾**。
+- `interrupted` 先 `resume --seat-dir "$R/seats/<席位>"`。委派先查原回合，已完成直接收回；确认失败且可续接时在原会话恢复一次。仍在运行、身份不符、查询失败或终态未知时禁止补派，保留原席等待核实。只有确认已结束且不能再续接才用 `--seat-name <席位>-2` 补位，不能根据命令非零退出或缺少报告直接重开。原生 `unavailable` 写 30 分钟缓存（`--force-recheck-seat` 复探）。**不足两席属降级，须补足 ≥2 席才收尾**。
 - `node "$L" summary --round-dir "$R"` 核对席位表，「工作树变化」有标记须查明并汇报。
 
 ## 3. 整合与 4. 核实修复
