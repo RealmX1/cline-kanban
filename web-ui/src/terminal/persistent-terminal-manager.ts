@@ -21,6 +21,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import { getTerminalThemeColors, type ThemeTerminalColors } from "@/hooks/use-theme";
+import { startBrowserMeasurement } from "@/runtime/browser-performance";
 import {
 	isWebSocketClosedBecauseKanbanRuntimeIsHotRestarting,
 	KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE,
@@ -164,6 +165,11 @@ interface EnsurePersistentTerminalInput extends PersistentTerminalAppearance {
 	taskId: string;
 	workspaceId: string;
 }
+
+const VIEWER_INPUT_WINDOW_MS = 30_000;
+// 相邻小帧共用一次 xterm 调度，仍由解析器逐帧处理 UTF-8、ANSI 和回调。
+const LIVE_WRITE_BATCH_BYTES = 16 * 1024;
+const LIVE_WRITE_BATCH_FRAMES = 64;
 
 interface TerminalRestoreIdentity {
 	terminalRestoreGeneration: number;
@@ -368,6 +374,13 @@ class PersistentTerminal {
 	} | null = null;
 	private outputAcknowledgementTimer: ReturnType<typeof setTimeout> | null = null;
 	private terminalWriteQueue: Promise<void> = Promise.resolve();
+	private pendingLiveWrites: {
+		tail: Promise<void>;
+		bytes: number;
+		writes: Array<() => Promise<void>>;
+	} | null = null;
+	private visibleOutputEpoch = 0;
+	private inputMeasurement?: { started: number; finish: () => void };
 	// 排队时编号。开始等待提示符之前已经收到的输出，即使稍后才解析，也不能证明 Shell 已返回。
 	private outputWriteSequence = 0;
 	// 写队列的代次。discardStalledTerminalWriteQueue 换得掉 terminalWriteQueue 这个「队尾指针」，却取消不了
@@ -562,6 +575,18 @@ class PersistentTerminal {
 		this.terminal.loadAddon(this.unicode11Addon);
 		this.terminal.unicode.activeVersion = "11";
 		this.terminal.open(this.hostElement);
+		// onData 还包含焦点、鼠标和协议应答。只在 xterm 即将发送实际编辑键时起算。
+		this.terminal.onKey(({ key }) => {
+			if (!this.isTerminalCurrentlyVisiblyMounted() || !this.isReadyForInput()) return;
+			if (key === "\r" || key === "\n") {
+				this.inputMeasurement = undefined;
+				return;
+			}
+			const started = performance.now();
+			if (this.inputMeasurement && started - this.inputMeasurement.started <= VIEWER_INPUT_WINDOW_MS) return;
+			const finish = startBrowserMeasurement("terminal.inputToNextOutput");
+			this.inputMeasurement = finish ? { started, finish } : undefined;
+		});
 		this.terminal.onData((data) => {
 			this.sendIoData(data);
 		});
@@ -731,6 +756,11 @@ class PersistentTerminal {
 		this.staleAgentTerminalSessionAutomaticResumeScheduler.evaluateOnUserOpenSignal();
 	};
 
+	private endVisibleOutputMeasurements(): void {
+		this.visibleOutputEpoch++;
+		this.inputMeasurement = undefined;
+	}
+
 	private isTerminalCurrentlyVisiblyMounted(): boolean {
 		return this.visibleContainer !== null && this.isMountedContainerVisible && this.documentVisible;
 	}
@@ -801,6 +831,7 @@ class PersistentTerminal {
 		}
 		this.documentVisible = visible;
 		this.renderingSuspended = !visible;
+		if (!visible) this.endVisibleOutputMeasurements();
 		if (visible) {
 			this.recordDiscreteVisibleViewerActivity();
 			this.resumeTerminalRestoreAfterRecoverySignal();
@@ -1023,6 +1054,8 @@ class PersistentTerminal {
 	// 「我已经被丢弃了」——否则那些陈旧字节会插进 sliceRestoreSnapshotForIncrementalWrite 按固定字符数
 	// 硬切出来的快照分片之间，把跨片的 ANSI 序列截断成重影或乱码。
 	private discardStalledTerminalWriteQueue(): void {
+		this.pendingLiveWrites = null;
+		this.endVisibleOutputMeasurements();
 		this.terminalWriteQueue = Promise.resolve();
 		this.discardedTerminalWriteQueueGeneration += 1;
 		this.terminalRestoreGeneration += 1;
@@ -1217,6 +1250,7 @@ class PersistentTerminal {
 			return;
 		}
 		this.scrolledAwayFromLatest = nextScrolledAwayFromLatest;
+		if (nextScrolledAwayFromLatest) this.pendingScrollToBottomAnimationFrameRestoreGeneration = null;
 		for (const subscriber of this.subscribers) {
 			subscriber.onScrolledAwayFromLatestChange?.(nextScrolledAwayFromLatest);
 		}
@@ -1372,6 +1406,13 @@ class PersistentTerminal {
 		const writeSequence = notifyText ? ++this.outputWriteSequence : undefined;
 		const enqueuedAt = performance.now();
 		const generationAtEnqueue = this.discardedTerminalWriteQueueGeneration;
+		const visibleEpoch = this.visibleOutputEpoch;
+		const finishParse =
+			ackBytes > 0 && this.isTerminalCurrentlyVisiblyMounted()
+				? startBrowserMeasurement("terminal.outputToParsed")
+				: undefined;
+		const stream = this.outputDemandStreamGenerationId;
+		const restoreSequence = this.restoreRequestSequenceNumber;
 		const controlSocketAtEnqueue = this.controlSocket;
 		const ioSocketAtEnqueue = this.ioSocket;
 		const isWriteCurrent = (): boolean =>
@@ -1380,52 +1421,79 @@ class PersistentTerminal {
 			(!options.restoreIdentity || this.isCurrentTerminalRestore(options.restoreIdentity));
 		const acknowledgeOutput = (): void => {
 			// IO 替换会重建服务端背压记账；旧输出的 ACK 不能扣减新 IO 的未确认字节。
-			if (ackBytes > 0 && this.controlSocket === controlSocketAtEnqueue && this.ioSocket === ioSocketAtEnqueue) {
+			if (
+				ackBytes > 0 &&
+				stream === this.outputDemandStreamGenerationId &&
+				restoreSequence === this.restoreRequestSequenceNumber &&
+				this.controlSocket === controlSocketAtEnqueue &&
+				this.ioSocket === ioSocketAtEnqueue
+			) {
 				this.acknowledgeProcessedOutput(ackBytes, ioSocketAtEnqueue, controlSocketAtEnqueue);
 			}
 		};
-		this.terminalWriteQueue = this.terminalWriteQueue
-			.catch(() => undefined)
-			.then(
-				async () =>
-					await new Promise<void>((resolve) => {
-						if (this.disposed) {
-							resolve();
-							return;
+		const write = () =>
+			new Promise<void>((resolve) => {
+				if (this.disposed) {
+					resolve();
+					return;
+				}
+				if (!isWriteCurrent()) {
+					// 淘汰的旧链不得补写；IO 尚未替换时仍须结清原连接的背压。
+					acknowledgeOutput();
+					resolve();
+					return;
+				}
+				const shouldKeepScrolledToBottom =
+					options.keepScrolledToBottom === false ? false : this.shouldKeepScrolledToBottom();
+				this.terminal.write(data, () => {
+					acknowledgeOutput();
+					if (!isWriteCurrent()) {
+						resolve();
+						return;
+					}
+					if (visibleEpoch === this.visibleOutputEpoch) finishParse?.();
+					const elapsed = performance.now() - enqueuedAt;
+					if (elapsed > VIEWER_QUEUE_STALL_MS) {
+						if (!this.slowFlushLogged) {
+							console.warn(`[tui-freeze] viewer-queue taskId=${this.taskId} elapsedMs=${Math.round(elapsed)}`);
+							this.slowFlushLogged = true;
 						}
-						if (!isWriteCurrent()) {
-							// 淘汰的旧链不得补写；IO 尚未替换时仍须结清原连接的背压。
-							acknowledgeOutput();
-							resolve();
-							return;
-						}
-						const shouldKeepScrolledToBottom =
-							options.keepScrolledToBottom === false ? false : this.shouldKeepScrolledToBottom();
-						this.terminal.write(data, () => {
-							acknowledgeOutput();
-							if (!isWriteCurrent()) {
-								resolve();
-								return;
-							}
-							const elapsed = performance.now() - enqueuedAt;
-							if (elapsed > VIEWER_QUEUE_STALL_MS) {
-								if (!this.slowFlushLogged) {
-									console.warn(
-										`[tui-freeze] viewer-queue taskId=${this.taskId} elapsedMs=${Math.round(elapsed)}`,
-									);
-									this.slowFlushLogged = true;
-								}
-							} else if (this.slowFlushLogged) {
-								this.slowFlushLogged = false;
-							}
-							if (notifyText) {
-								this.notifyOutputText(notifyText, writeSequence);
-							}
-							this.keepScrolledToBottom(shouldKeepScrolledToBottom);
-							resolve();
-						});
-					}),
-			);
+					} else if (this.slowFlushLogged) {
+						this.slowFlushLogged = false;
+					}
+					if (notifyText) {
+						this.notifyOutputText(notifyText, writeSequence);
+					}
+					// 同一批写入可能跨多个解析时间片，期间用户上滚应立即停止跟随。
+					if (!this.scrolledAwayFromLatest) this.keepScrolledToBottom(shouldKeepScrolledToBottom);
+					resolve();
+				});
+			});
+		// 只追加到尚未执行的实时队尾。reset、clear、快照及系统消息都替换队尾，不能跨越。
+		const pending = this.pendingLiveWrites;
+		if (
+			ackBytes > 0 &&
+			pending?.tail === this.terminalWriteQueue &&
+			pending.bytes + ackBytes <= LIVE_WRITE_BATCH_BYTES &&
+			pending.writes.length < LIVE_WRITE_BATCH_FRAMES
+		) {
+			pending.writes.push(write);
+			pending.bytes += ackBytes;
+			return pending.tail;
+		}
+		const previous = this.terminalWriteQueue.catch(() => undefined);
+		if (ackBytes === 0) {
+			this.terminalWriteQueue = previous.then(write);
+		} else {
+			const writes = [write];
+			const tail = previous.then(async () => {
+				if (this.pendingLiveWrites?.writes === writes) this.pendingLiveWrites = null;
+				if (writes.length === 1) await write();
+				else await Promise.allSettled(writes.map((start) => start()));
+			});
+			this.pendingLiveWrites = { tail, bytes: ackBytes, writes };
+			this.terminalWriteQueue = tail;
+		}
 		return this.terminalWriteQueue;
 	}
 
@@ -1607,6 +1675,14 @@ class PersistentTerminal {
 				}
 				return;
 			}
+			const input = this.inputMeasurement;
+			this.inputMeasurement = undefined;
+			if (
+				input &&
+				this.isTerminalCurrentlyVisiblyMounted() &&
+				performance.now() - input.started <= VIEWER_INPUT_WINDOW_MS
+			)
+				input.finish();
 			void this.enqueueTerminalWrite(writeData, {
 				ackBytes,
 				notifyText: decoded || null,
@@ -1703,6 +1779,8 @@ class PersistentTerminal {
 						payload.restoreRequestSequenceNumber > this.restoreRequestSequenceNumber)
 				) {
 					this.cancelPendingOutputAcknowledgement();
+					this.pendingLiveWrites = null;
+					this.endVisibleOutputMeasurements();
 					this.restoreRequestSequenceNumber = payload.restoreRequestSequenceNumber;
 				}
 				if (payload.demand === "continuous_output" && this.awaitingRestoreSnapshot) {
@@ -1788,6 +1866,7 @@ class PersistentTerminal {
 				payload = { ...pending.begin, type: "restore", snapshot: pending.snapshotParts.join("") };
 			}
 			if (payload.type === "restore") {
+				this.endVisibleOutputMeasurements();
 				this.chunkedRestoreActive = browserParseStartedAt !== null;
 				this.browserRestoreParseMs = null;
 				this.cancelPendingOutputAcknowledgement();
@@ -2013,6 +2092,7 @@ class PersistentTerminal {
 		this.ensureConnected();
 		this.updateAppearance(appearance);
 		this.isMountedContainerVisible = options.isVisible !== false;
+		if (!this.isMountedContainerVisible || this.visibleContainer !== container) this.endVisibleOutputMeasurements();
 		this.isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView =
 			options.isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView === true;
 		const shouldKeepScrolledToBottom = this.shouldKeepScrolledToBottom();
@@ -2086,6 +2166,7 @@ class PersistentTerminal {
 			return;
 		}
 		this.visibleContainer = null;
+		this.endVisibleOutputMeasurements();
 		this.pendingVisibleViewerActivityNotification = false;
 		this.updateOutputDemandForVisibility();
 		this.isMountedContainerVisible = false;

@@ -1,8 +1,56 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { formatTaskSessionStartDiagnosticLine } from "../../../src/diagnostics/task-session-start-diagnostics-logger";
+import {
+	formatTaskSessionStartDiagnosticLine,
+	measureTaskSessionStartupPhase,
+	startTaskSessionPhaseTimer,
+} from "../../../src/diagnostics/task-session-start-diagnostics-logger";
+
+// 这个文件只核对诊断内容与调用方返回值，不让异步追加跨过测试结束边界。
+vi.mock("node:fs/promises", () => ({
+	mkdir: vi.fn(async () => undefined),
+	appendFile: vi.fn(async () => undefined),
+}));
 
 describe("task-session-start diagnostics logger", () => {
+	it("锁等待、返回失败和抛错各留一条失败计时，保留原响应与异常且不写私有正文", async () => {
+		const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		const phase = {
+			workspaceId: "workspace",
+			taskId: "task",
+			requestedAgentId: null,
+			effectiveAgentId: null,
+			phase: "test_phase",
+		};
+		try {
+			startTaskSessionPhaseTimer(phase)(false);
+			const result = { ok: false, output: "private-data" };
+			expect(await measureTaskSessionStartupPhase(phase, async () => result, { failed: (value) => !value.ok })).toBe(
+				result,
+			);
+			const error = new Error("private-data");
+			await expect(
+				measureTaskSessionStartupPhase(
+					phase,
+					async () => {
+						throw error;
+					},
+					{ omitErrorDetails: true },
+				),
+			).rejects.toBe(error);
+			const lines = write.mock.calls
+				.map(([value]) => String(value))
+				.filter((line) => line.includes("phase=test_phase"));
+			expect(lines).toHaveLength(3);
+			for (const line of lines) {
+				expect(line).toContain("event=phase_failed");
+				expect(line).toMatch(/phaseDurationMs=\d+/u);
+				expect(line).not.toContain("private-data");
+			}
+		} finally {
+			write.mockRestore();
+		}
+	});
 	it("formats the launch phase, elapsed time, error, and observed live session on one searchable line", () => {
 		const line = formatTaskSessionStartDiagnosticLine(
 			{

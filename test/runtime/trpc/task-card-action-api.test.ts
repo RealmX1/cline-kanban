@@ -30,6 +30,7 @@ import type { TaskClosureRecord } from "../../../src/core/task-closure-contract"
 import type { KanbanRequestOriginActorEvidence } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type * as TaskMutationCapturePort from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import type { TaskMutationIntentWithResolvedActor } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
+import { loadPersistedWorkspaceStateById, loadWorkspaceBoardById } from "../../../src/state/workspace-state";
 import type { TaskClosureOperation } from "../../../src/task-closure/task-closure-operation-store";
 import * as ProcessSupervisor from "../../../src/task-command-execution/task-command-execution-supervisor";
 
@@ -228,14 +229,14 @@ vi.mock("../../../src/state/workspace-state.js", () => ({
 			harness.callOrder.push(`boardWrite:${taskMutationIntentWithResolvedActor.taskMutationIntentKind}`);
 		return { value: mutation.value, state: { ...currentState, board: mutation.board }, saved: true };
 	},
-	loadPersistedWorkspaceStateById: async (workspaceId: string) => ({
+	loadPersistedWorkspaceStateById: vi.fn(async (workspaceId: string) => ({
 		workspaceId,
 		statePath: "/tmp/state",
 		board: harness.workspaceState.board,
 		sessions: harness.workspaceState.sessions,
 		revision: 1,
-	}),
-	loadWorkspaceBoardById: async () => harness.workspaceState.board,
+	})),
+	loadWorkspaceBoardById: vi.fn(async () => harness.workspaceState.board),
 	loadWorkspaceContextById: async () => ({ repoPath: "/isolated/review-recovery" }),
 }));
 
@@ -1083,6 +1084,8 @@ describe("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress", () =>
 		const { api, runtimeApi } = createApiForTest();
 		const innerBeforeAgentProcessLaunch = vi.fn(async () => undefined);
 		runtimeApi.startTaskSession.mockImplementationOnce(async (_scope, _input, beforeAgentProcessLaunch) => {
+			vi.mocked(loadPersistedWorkspaceStateById).mockClear();
+			vi.mocked(loadWorkspaceBoardById).mockClear();
 			await beforeAgentProcessLaunch?.(
 				createSummary("task-agy-fork", {
 					agentId: "antigravity",
@@ -1095,6 +1098,9 @@ describe("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress", () =>
 					beforeNativeForkPreparation: true,
 				},
 			);
+			// 准备前与 Stop 门禁分别读取新看板，不附带解析全量会话。
+			expect(loadWorkspaceBoardById).toHaveBeenCalledTimes(2);
+			expect(loadPersistedWorkspaceStateById).not.toHaveBeenCalled();
 			// 在 fork 准备期尚未写入 launching / agentProcessLaunchMayHaveBegunAtEpochMs，也未触发创建提交的 inner 门禁
 			expect(readinessRecord.review.phase).toBe("ready_to_start");
 			expect(readinessRecord.agentProcessLaunchMayHaveBegunAtEpochMs).toBeNull();

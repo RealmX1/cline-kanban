@@ -29,7 +29,7 @@ import {
 	getTaskEntries,
 	readWorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../state/queued-task-prompt-delivery-store";
-import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
+import { loadWorkspaceBoardById } from "../state/workspace-state";
 import {
 	readTaskEditorCreationExplicitStop,
 	readTaskEditorCreationExplicitStopAtLaunchBoundary,
@@ -739,9 +739,9 @@ export async function assertBacklogTaskReadinessReportStillCurrent(
 	} else if (!assessedExecutionRepository && assessedPlannedCleanWorktreeBaseCommit) {
 		evidenceRepositoryTreeCommit = assessedPlannedCleanWorktreeBaseCommit;
 	}
-	const currentState = await loadPersistedWorkspaceStateById(record.workspaceId);
+	const currentBoard = await loadWorkspaceBoardById(record.workspaceId);
 	if (
-		fingerprintRelatedBacklogTaskWorkSummaries(collectRelatedBacklogTaskWorkSummaries(currentState.board, card)) !==
+		fingerprintRelatedBacklogTaskWorkSummaries(collectRelatedBacklogTaskWorkSummaries(currentBoard, card)) !==
 		fingerprintRelatedBacklogTaskWorkSummaries(report.evidence.relatedTaskSummaries)
 	)
 		throw new TRPCError({ code: "CONFLICT", message: "复核期间相关任务发生变化，旧结果失效。" });
@@ -755,7 +755,7 @@ export async function assertBacklogTaskReadinessReportStillCurrent(
 				repositoryPath: evidenceRepositoryPath,
 				projectRepositoryPath: record.workspacePath,
 				repositoryTreeCommit: evidenceRepositoryTreeCommit,
-				board: currentState.board,
+				board: currentBoard,
 				...request,
 			}),
 		})),

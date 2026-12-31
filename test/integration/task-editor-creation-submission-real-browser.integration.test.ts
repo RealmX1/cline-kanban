@@ -5,6 +5,7 @@ import { buildAllProjectsTaskGroupQueryResult } from "../../src/core/all-project
 import { lockedFileSystem } from "../../src/fs/locked-file-system";
 import { loadWorkspaceContext } from "../../src/state/workspace-state";
 import type { Browser } from "../../web-ui/node_modules/playwright-core";
+import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -22,7 +23,7 @@ afterEach(async () => {
 
 it.skipIf(!packagedCliPath)(
 	"打包浏览器：保存即关闭、跨项目独立创建、响应丢失、批量与重启恢复",
-	async () => {
+	async (testContext) => {
 		if (!packagedCliPath) throw new Error("缺少本任务隔离构建的 CLI");
 		const browserFixture = await createTaskEditorPackagedRuntimeBrowserTestFixture(packagedCliPath, children);
 		const { fixture, evidenceDirectory, client, origin } = browserFixture;
@@ -143,6 +144,7 @@ it.skipIf(!packagedCliPath)(
 
 			const editorA = await openCreate(sourceId, "任务 A 的原始正文", "[TEST]独立任务 A");
 			await editorA.getByRole("button", { name: "More start options", exact: true }).click();
+			const submitStartedAt = Date.now();
 			await page.getByRole("menuitem", { name: /^创建、启动并打开/u }).click();
 			await editorA.waitFor({ state: "hidden" });
 			const savedConfirmationObservedAt = Date.now();
@@ -209,17 +211,25 @@ it.skipIf(!packagedCliPath)(
 			releaseWorktreeSetup();
 			await heldWorktreeSetup;
 
-			await expect
-				.poll(
-					async () =>
-						(
-							await sourceClient.taskEditorCreation.listForTask.query({
-								taskId: cardA.id,
-								taskIncarnationCreatedAtEpochMs: cardA.createdAt,
-							})
-						)[0]?.phase,
-				)
-				.toBe("waiting_for_dependency");
+			// 释放工作树锁后仍要完成本轮有限次启动。保留原软档，单独等待缺少可执行文件的恢复状态。
+			let lastPhase: string | undefined;
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "工作树解锁后，缺少 Codex 的隔离任务进入等待依赖状态",
+					softDeadlineMsExpectedOnUncontendedHost: 1_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+				},
+				async () => {
+					const [status] = await sourceClient.taskEditorCreation.listForTask.query({
+						taskId: cardA.id,
+						taskIncarnationCreatedAtEpochMs: cardA.createdAt,
+					});
+					lastPhase = status?.phase;
+					return lastPhase === "waiting_for_dependency";
+				},
+				{ describeLastObservedStateForFailureMessage: () => lastPhase ?? "没有提交记录" },
+			);
 			await page.goto(`${origin}/${sourceId}?task=${cardA.id}`);
 			await page
 				.locator(`[data-verification-anchor="task-editor-creation-progress:${cardA.id}"]`)
@@ -316,7 +326,7 @@ it.skipIf(!packagedCliPath)(
 				"仅运行隔离 PTY fixture，不调用真实模型",
 				"[TEST]真实进程接管启动展示",
 			);
-			await liveEditor.getByRole("button", { name: "Agent：codex", exact: true }).click();
+			await liveEditor.getByRole("button", { name: /^Agent：/u }).click();
 			await liveEditor.getByRole("button", { name: "Claude Code", exact: true }).click();
 			await liveEditor.getByRole("button", { name: /^创建.*启动/u }).click();
 			await liveEditor.waitFor({ state: "hidden" });
@@ -358,6 +368,7 @@ it.skipIf(!packagedCliPath)(
 						targetTaskCount: 4,
 						droppedSubmissionResponse,
 						pageErrors,
+						submitToConfirmationMs: savedConfirmationObservedAt - submitStartedAt,
 						savedConfirmationToVisibleMs,
 						blockedStartupDurationMs,
 					},
