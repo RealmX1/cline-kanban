@@ -4,6 +4,8 @@ import { z } from "zod";
 export const codexNativeSessionControlEndpointSchema = z.object({
 	socketPath: z.string().min(1),
 	cliVersion: z.string().optional(),
+	// 启动时核实的压缩回退协议，旧端点和无法探测的宿主均缺省。
+	compactionRecovery: z.literal("revert_before_turn").optional(),
 	workspaceId: z.string().min(1),
 	conversationSessionId: z.string().min(1),
 	runtimeSessionIncarnationId: z.string().uuid(),

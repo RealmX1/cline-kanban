@@ -185,9 +185,14 @@ export class ReflectionRunner {
 			release = res;
 		});
 		let timedOut = false;
+		let detached = false;
 		const timeout =
 			deadline === undefined
-				? undefined
+				? // 只交还扫表线程。历史读取、工具就绪和预算仍按原作业上限核验，不因大上下文取消。
+					setTimeout(() => {
+						detached = true;
+						release();
+					}, 2500)
 				: setTimeout(() => {
 						timedOut = true;
 						abort.abort();
@@ -378,7 +383,12 @@ export class ReflectionRunner {
 				});
 				if (!entered) store.observe(request, timedOut ? "snapshot_expired" : "unverified_configuration");
 			} catch (e) {
-				if (!entered && e instanceof Rejected && e.reason === "parent_not_ready") retryWhenIdle = true;
+				if (
+					!entered &&
+					e instanceof Rejected &&
+					(e.reason === "parent_not_ready" || e.reason === "native_observation_timeout")
+				)
+					retryWhenIdle = true;
 				if (!entered)
 					store.observe(
 						request,
@@ -388,6 +398,7 @@ export class ReflectionRunner {
 				unlock();
 				stop.dispose();
 				this.running.delete(key);
+				if (detached && retryWhenIdle && !lifetime.aborted) request.reconsider?.();
 			}
 		};
 		const work = Promise.resolve()
