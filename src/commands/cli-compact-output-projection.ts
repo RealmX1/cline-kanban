@@ -260,6 +260,7 @@ function projectCompactTaskRecord(task: JsonRecord, options?: { summary?: boolea
 	const projectedTask = omitNullishFields(cleaned, {
 		omitEmptyArrayKeys: COMPACT_TASK_OMIT_EMPTY_ARRAY_KEYS,
 	});
+	if (task.deployment !== undefined) projectedTask.deployment = task.deployment;
 	if (preservedWorkspaceGitStatus !== undefined) {
 		projectedTask.workspaceGitStatus = preservedWorkspaceGitStatus;
 	}

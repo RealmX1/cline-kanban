@@ -62,7 +62,7 @@ export function attachEstimatedCostToAllProjectsQueryResult(
 	result: AllProjectsTaskGroupQueryResult,
 	batchResponse: RuntimeTaskEstimatedCostBatchResponse | null,
 	unavailableReason?: string,
-): Record<string, unknown> {
+) {
 	const summaryByKey = new Map<string, RuntimeTaskEstimatedCostSummary>();
 	for (const item of batchResponse?.items ?? []) {
 		summaryByKey.set(`${item.workspaceId}\0${item.taskId}\0${item.taskIncarnationCreatedAtEpochMs}`, item);

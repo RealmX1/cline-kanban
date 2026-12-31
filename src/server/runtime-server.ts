@@ -114,6 +114,8 @@ import {
 } from "../deployment/post-deploy-verification-done-entry-gate";
 import { startPostDeployVerificationRecovery } from "../deployment/post-deploy-verification-recovery";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
+import { readDeploymentEvidence } from "../deployment/task-deployment-evidence";
+import { queryTaskDeployment } from "../deployment/task-deployment-query";
 import { startVerificationExecutionRecoveryLifecycle } from "../deployment/verification-execution-recovery";
 import { startEventLoopDelayMonitor } from "../diagnostics/event-loop-delay-monitor";
 import { startExternallyAppendedDiagnosticLogRotation } from "../diagnostics/externally-appended-diagnostic-log-rotation";
@@ -3191,6 +3193,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
 			searchWorkspaceEvidence,
+			readDeploymentEvidence,
+			queryTaskDeployment: (input, signal) =>
+				queryTaskDeployment(
+					input,
+					async () =>
+						(await deps.workspaceRegistry.buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability(null))
+							.projects,
+					signal,
+				),
 			searchTaskEvidence: async (input, signal) =>
 				searchTaskEvidence(
 					input,

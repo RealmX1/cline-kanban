@@ -3137,6 +3137,7 @@ export const runtimeProjectSummarySchema = z.object({
 			supportsTaskInterruptionDetails: z.boolean().optional(),
 			supportsTaskEvidenceSearch: z.boolean().optional(),
 			supportsTaskEvidenceFilter: z.boolean().optional(),
+			supportsTaskDeployment: z.boolean().optional(),
 			// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时为 null/undefined）。
 			defaultAgentId: runtimeAgentIdSchema.nullable().optional(),
 			installedAgentIds: z.array(runtimeAgentIdSchema).optional(),
@@ -3270,6 +3271,72 @@ export type RuntimeTaskCommitCoverageInCurrentDeployment = z.infer<
 	typeof runtimeTaskCommitCoverageInCurrentDeploymentSchema
 >;
 
+const deploymentTaskRef = z.object({
+	workspaceId: z.string().min(1),
+	taskId: z.string().min(1),
+	createdAt: z.number().finite(),
+});
+const deploymentSha = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
+export const taskDeploymentRequest = z.object({
+	tasks: z.array(deploymentTaskRef).min(1).max(100),
+	targetInstance: z.string().trim().min(1).optional(),
+	detail: z.boolean().optional(),
+});
+export const taskDeploymentResult = deploymentTaskRef.extend({
+	deployment: z.object({
+		targetInstance: z.string(),
+		targetInstanceId: z.string().nullable(),
+		targetWorkspaceId: z.string().optional(),
+		status: z.enum(["all", "partial", "none", "no_commits", "unknown"]),
+		matchedCommits: z.number().int().nonnegative().nullable(),
+		knownCommits: z.number().int().nonnegative().nullable(),
+		deployedSourceCommit: deploymentSha.optional(),
+		deployedAt: z.string().optional(),
+		deploymentId: z.string().optional(),
+		unmatchedCommits: z.array(deploymentSha).optional(),
+		unavailableReason: z.string().optional(),
+	}),
+});
+export type TaskDeploymentRequest = z.infer<typeof taskDeploymentRequest>;
+export type TaskDeploymentResult = z.infer<typeof taskDeploymentResult>;
+const deploymentVersion = z.object({
+	deploymentId: z.string(),
+	deployedSourceCommit: deploymentSha,
+	deployedAt: z.string(),
+});
+export const deploymentEvidenceRequest = z.object({
+	workspaceId: z.string().min(1),
+	repository: z.string().length(64).nullable(),
+	compare: z
+		.object({
+			version: deploymentVersion.nullable(),
+			tasks: z
+				.array(deploymentTaskRef.pick({ taskId: true, createdAt: true }))
+				.min(1)
+				.max(100),
+			detail: z.boolean(),
+		})
+		.optional(),
+});
+export const deploymentEvidenceResult = z.object({
+	workspaceId: z.string(),
+	repository: z.string().nullable(),
+	version: deploymentVersion.nullable(),
+	matches: z
+		.array(
+			z.object({
+				taskId: z.string(),
+				createdAt: z.number(),
+				known: z.number().int().nonnegative().nullable(),
+				matched: z.number().int().nonnegative().nullable(),
+				unmatched: z.array(deploymentSha).optional(),
+				reason: z.string().optional(),
+			}),
+		)
+		.max(100),
+});
+export type DeploymentEvidenceRequest = z.infer<typeof deploymentEvidenceRequest>;
+export type DeploymentEvidenceResult = z.infer<typeof deploymentEvidenceResult>;
 export const runtimeTaskWorkspaceMetadataSchema = z.object({
 	taskId: z.string(),
 	path: z.string(),

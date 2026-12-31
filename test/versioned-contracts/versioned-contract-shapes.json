@@ -40,8 +40,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "c92929c8ba78d1b6af516acc7d0451780f6b65474f209ed77b7ce3094d821d7c",
-		"compatibleChangeReason": "本人驾驶舱握手增加可选的 cockpitHost.supportsConversation。旧端忽略，新端在每次请求前确认已配置且能力明确为真，否则不发送对话操作。"
+		"shapeSha256": "ccfe863b8dac0d24fb7d625adc59ebeb54ca0ba05b506c72b06a7059cc8dec80",
+		"compatibleChangeReason": "握手仅新增可选 supportsTaskDeployment。旧端忽略新字段，新端只在对端显式声明支持时发送只读请求，缺失则返回未知，原有协议和权限不变。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
@@ -177,6 +177,7 @@
 	},
 	"src/workspace/task-commit-integration-provenance.ts#TASK_COMMIT_INTEGRATION_PROVENANCE_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "c1baa4853d25384c8808b1580446c0512de88c643a44c2f0ce88b9098dfe2593"
+		"shapeSha256": "23356c4bea185ef205d8626fc262f907a5b3096fb199edc4396a67090cd99799",
+		"compatibleChangeReason": "新增可选 taskCreatedAt 绑定卡片创建时间，旧记录缺省沿用保守的世代检查。旧端可忽略新字段，无需迁移。"
 	}
 }

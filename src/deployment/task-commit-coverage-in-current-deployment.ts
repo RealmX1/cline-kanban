@@ -8,6 +8,7 @@ import type {
 	RuntimeTaskWorkspaceMetadata,
 } from "../core/api-contract";
 import { runtimePostDeployVerificationStateSchema } from "../core/api-contract";
+import { createGitProcessEnv } from "../core/git-process-env";
 import { createParsedPersistedJsonFileReadCache } from "../state/parsed-persisted-json-file-read-cache";
 import { computeStablePatchIdsOfNonMergeCommitsInRevisionRange, runGit } from "../workspace/git-utils";
 import { matchTaskCommitsOneToOneIntoBaseRefCommits } from "../workspace/shared-task-commit-landing-criterion-against-local-base";
@@ -97,9 +98,15 @@ async function loadReachableDeploymentCommits(repositoryPath: string, sha: strin
 		`${repositoryPath}\0${sha}`,
 		async () => {
 			if (!/^[a-f0-9]{40,64}$/.test(sha)) return null;
-			const shallow = await runGit(repositoryPath, ["rev-parse", "--is-shallow-repository"], { timeoutMs: 10_000 });
+			const shallow = await runGit(repositoryPath, ["rev-parse", "--is-shallow-repository"], {
+				timeoutMs: 10_000,
+				env: createGitProcessEnv({ GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" }),
+			});
 			if (!shallow.ok || shallow.stdout !== "false") return null;
-			const history = await runGit(repositoryPath, ["rev-list", sha, "--"], { timeoutMs: 10_000 });
+			const history = await runGit(repositoryPath, ["rev-list", sha, "--"], {
+				timeoutMs: 10_000,
+				env: createGitProcessEnv({ GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" }),
+			});
 			return history.ok ? new Set(history.stdout.split("\n").filter(Boolean)) : null;
 		},
 	);
@@ -117,11 +124,13 @@ async function loadDeploymentPatchIdsAfterTaskProvenanceFloors(
 		// 只取该任务锚点与当前部署的共同祖先；其他任务不能扩大其匹配范围或使其历史检查失败。
 		const floor = await runGit(repositoryPath, ["merge-base", "--octopus", deployedSha, ...floors], {
 			timeoutMs: 10_000,
+			env: createGitProcessEnv({ GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" }),
 		});
 		if (!floor.ok || !/^[a-f0-9]{40,64}$/.test(floor.stdout)) return null;
 		return await computeStablePatchIdsOfNonMergeCommitsInRevisionRange(
 			repositoryPath,
 			`${floor.stdout}..${deployedSha}`,
+			{ localOnly: true },
 		);
 	});
 }
@@ -154,7 +163,31 @@ async function computeTaskCommitCoverageInCurrentDeploymentForWorkspace(
 		else if (retained) candidates.set(taskId, retained);
 	}
 	if (!deployment || candidates.size === 0) return results;
-	const reachable = await loadReachableDeploymentCommits(input.repositoryPath, deployment.deployedSourceCommit);
+	const missing = await unmatchedDeploymentCommits(input.repositoryPath, deployment.deployedSourceCommit, candidates);
+	for (const [id, retained] of candidates) {
+		const count = retained.knownTaskCommits?.length ?? 0;
+		const unmatched = missing.get(id);
+		results.set(
+			id,
+			buildCoverage(
+				deployment,
+				count,
+				unmatched ? count - unmatched.length : null,
+				unmatched ? null : "deployment_git_history_unavailable",
+			),
+		);
+	}
+	return results;
+}
+
+// 缺少结果表示历史不完整，空数组才代表全部匹配。
+export async function unmatchedDeploymentCommits(
+	repositoryPath: string,
+	deployedSha: string,
+	candidates: Map<string, RetainedTaskCommitCoverageInput>,
+) {
+	const results = new Map<string, string[]>();
+	const reachable = await loadReachableDeploymentCommits(repositoryPath, deployedSha);
 	const patchIdsByTaskId = new Map(
 		await Promise.all(
 			[...candidates].map(async ([taskId, retained]) => {
@@ -163,11 +196,7 @@ async function computeTaskCommitCoverageInCurrentDeploymentForWorkspace(
 				);
 				const patchIds =
 					reachable && needsPatchMatching
-						? await loadDeploymentPatchIdsAfterTaskProvenanceFloors(
-								input.repositoryPath,
-								deployment.deployedSourceCommit,
-								retained,
-							)
+						? await loadDeploymentPatchIdsAfterTaskProvenanceFloors(repositoryPath, deployedSha, retained)
 						: new Map<string, string>();
 				return [taskId, patchIds] as const;
 			}),
@@ -177,7 +206,6 @@ async function computeTaskCommitCoverageInCurrentDeploymentForWorkspace(
 		const commits = retained.knownTaskCommits ?? [];
 		const patchIds = patchIdsByTaskId.get(taskId);
 		if (!reachable || patchIds === null) {
-			results.set(taskId, buildCoverage(deployment, commits.length, null, "deployment_git_history_unavailable"));
 			continue;
 		}
 		const matchingDeploymentCommits = new Map(
@@ -192,7 +220,10 @@ async function computeTaskCommitCoverageInCurrentDeploymentForWorkspace(
 			taskCommits: commits,
 			baseRefCommits: [...matchingDeploymentCommits.values()],
 		});
-		results.set(taskId, buildCoverage(deployment, commits.length, matched.taskCommitsIntegratedIntoBaseRef.length));
+		results.set(
+			taskId,
+			matched.taskCommitsNotIntegratedIntoBaseRef.map((c) => c.commitSha),
+		);
 	}
 	return results;
 }
