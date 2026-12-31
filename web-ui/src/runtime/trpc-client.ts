@@ -21,6 +21,7 @@ import {
 	reacquireKanbanWebUiPageLoadRequestOriginNonceUnlessAlreadyReplacedSince,
 	readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests,
 } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
+import { startBrowserMeasurement } from "./browser-performance";
 
 interface TrpcErrorDataWithConflictRevision {
 	code?: string;
@@ -96,6 +97,7 @@ function createKanbanWebUiPageLoadRequestOriginNonceReacquireAndRetryOnceLink():
 	return () =>
 		({ op, next }) =>
 			observable((observer) => {
+				const finish = startBrowserMeasurement(op.path);
 				let activeSubscription: Unsubscribable | null = null;
 				let isUnsubscribed = false;
 				const sendOperation = (isRetryAfterNonceReacquisition: boolean) => {
@@ -103,6 +105,11 @@ function createKanbanWebUiPageLoadRequestOriginNonceReacquireAndRetryOnceLink():
 						readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests();
 					activeSubscription = next(op).subscribe({
 						next(envelope) {
+							const result = envelope.result;
+							if (finish && "data" in result) {
+								const value: unknown = result.data;
+								finish(!!value && typeof value === "object" && "ok" in value && value.ok === false);
+							}
 							observer.next(envelope);
 						},
 						error(error) {
@@ -110,6 +117,7 @@ function createKanbanWebUiPageLoadRequestOriginNonceReacquireAndRetryOnceLink():
 								isRetryAfterNonceReacquisition ||
 								!isKanbanWebUiPageLoadRequestOriginNonceUnknownToRuntimeError(error)
 							) {
+								finish?.(true);
 								observer.error(error);
 								return;
 							}
@@ -122,6 +130,7 @@ function createKanbanWebUiPageLoadRequestOriginNonceReacquireAndRetryOnceLink():
 									}
 								},
 								() => {
+									if (!isUnsubscribed) finish?.(true);
 									observer.error(error);
 								},
 							);

@@ -70,6 +70,7 @@ import {
 	readWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,
 	subscribeToWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,
 } from "@/stores/workspace-metadata-probe-scope-declaration-inputs-of-browser-tab-store";
+import { startBrowserMeasurement } from "./browser-performance";
 
 const STREAM_RECONNECT_BASE_DELAY_MS = 500;
 const STREAM_RECONNECT_MAX_DELAY_MS = 5_000;
@@ -684,6 +685,7 @@ export function useRuntimeStateStream(
 	// WS 回调经此 ref 读最新 applier，避免把回调身份编进连接 effect 的依赖（那会每次渲染都重连）。
 	const onTaskSessionSummariesRef = useRef<StreamedTaskSessionSummariesApplier | undefined>(undefined);
 	onTaskSessionSummariesRef.current = onTaskSessionSummaries;
+	const snapshotMeasurement = useRef<ReturnType<typeof startBrowserMeasurement>>(undefined);
 	const activeSocketRef = useRef<WebSocket | null>(null);
 	const currentProjectIdRef = useRef<string | null>(requestedWorkspaceId);
 	currentProjectIdRef.current = state.currentProjectId;
@@ -844,6 +846,7 @@ export function useRuntimeStateStream(
 		let detachTaskVisualizationStreamSender: (() => void) | null = null;
 		let nonceRetryTimer: number | undefined;
 		const cleanupSocket = () => {
+			snapshotMeasurement.current = undefined;
 			window.clearTimeout(nonceRetryTimer);
 			nonceRetryTimer = undefined;
 			versionedReceiver?.dispose();
@@ -887,6 +890,9 @@ export function useRuntimeStateStream(
 			if (cancelled) {
 				return;
 			}
+			const finishSnapshot = startBrowserMeasurement(
+				hasOpenedRuntimeStream ? "reconnectSnapshot" : "initialSnapshot",
+			);
 			updateRuntimeSystemStatusStreamConnectionState(hasOpenedRuntimeStream ? "reconnecting" : "connecting");
 			if (reconnectTimer !== null) {
 				window.clearTimeout(reconnectTimer);
@@ -1059,6 +1065,7 @@ export function useRuntimeStateStream(
 						return;
 					}
 					if (payload.type === "snapshot") {
+						snapshotMeasurement.current = finishSnapshot;
 						serverErrorPending = false;
 						interruptedInitialSnapshotAttempts = 0;
 						accessDenied = isPeerAccessDenied(
@@ -1323,6 +1330,13 @@ export function useRuntimeStateStream(
 	}, [requestedWorkspaceId, runtimeStreamConnectionGeneration]);
 
 	const isCurrentConnectionRequest = state.requestedWorkspaceId === requestedWorkspaceId;
+
+	useEffect(() => {
+		if (isCurrentConnectionRequest && state.streamSnapshotGeneration > 0) {
+			snapshotMeasurement.current?.();
+			snapshotMeasurement.current = undefined;
+		}
+	}, [isCurrentConnectionRequest, state.streamSnapshotGeneration]);
 	return {
 		currentProjectId: state.currentProjectId,
 		projects: state.projects,

@@ -23,6 +23,7 @@ import {
 	readCodexConversationTurns,
 } from "../codex-native-session-protocol/codex-native-conversation-history";
 import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
+import { performanceWindowsEnabled } from "../diagnostics/performance-window";
 import { CodexNativeInteractionError, handleNativeRequest } from "./codex-native-chat-decisions";
 import { acquireCodexChatOwner, type CodexChatOwner } from "./codex-native-chat-owner";
 import { createNativeChatRecovery } from "./codex-native-chat-recovery";
@@ -31,6 +32,7 @@ import {
 	projectCodexNativeNotification,
 	readNativeProtocolRecord,
 } from "./codex-native-conversation-event-projection";
+import { measureCodexTurn } from "./codex-turn-performance";
 import type {
 	StructuredAgentConversationConnectionRuntime,
 	StructuredAgentConversationTaskConnection,
@@ -46,6 +48,7 @@ const openedThreadSchema = z.object({
 	model: z.string(),
 });
 interface NativeActiveTurn {
+	measurement?: ReturnType<typeof measureCodexTurn>;
 	interactionError?: CodexNativeInteractionError;
 	early: Map<string, Record<string, unknown>>;
 	confirmed: boolean;
@@ -228,6 +231,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 				this.handlers.onNativeRequestExpired?.(input.taskId, id);
 			}
 			nativeRequests.clear();
+			active.measurement?.finish(active.interactionError ? "failed" : turn.status);
 			current.active = null;
 			if (active.interactionError) return active.reject(active.interactionError);
 			if (turn.status === "completed" || turn.status === "interrupted") {
@@ -375,6 +379,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								return await new Promise<AcpPromptResponse>((accept, reject) => {
 									const active: NativeActiveTurn = {
 										confirmed: false,
+										measurement: performanceWindowsEnabled() ? measureCodexTurn() : undefined,
 										early: new Map(),
 										id: null,
 										cancelRequested: false,
@@ -407,6 +412,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 											const turnId = z.object({ turn: z.object({ id: z.string().min(1) }) }).parse(response)
 												.turn.id;
 											active.id = turnId;
+											if (owner.active === active) active.measurement?.accepted(turnId);
 											if (binding?.state.input?.clientId === clientId) {
 												if (turnMode === "default") binding.state.awaitingHumanExecution = false;
 												binding.state.input.turn = turnId;
@@ -642,6 +648,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 							)
 								return;
 							if (binding && !record.active) return;
+							record.active?.measurement?.observe(method, parameters);
 							if (binding && record.active?.id && parameters.turnId && parameters.turnId !== record.active.id)
 								return;
 							if (

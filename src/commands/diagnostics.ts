@@ -6,6 +6,12 @@ import {
 } from "../core/agent-session-pty-host-diagnostics-contract";
 import { getKanbanRuntimePort } from "../core/runtime-endpoint";
 import { networkGroups, networkReport, renderNetworkReport } from "../diagnostics/network-usage-report";
+import {
+	type PerformanceMetric,
+	performanceMetrics,
+	performanceReport,
+	renderPerformanceReport,
+} from "../diagnostics/performance-report";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { createRuntimeTrpcClient } from "./task";
 // `kanban diagnostics …`：只读地汇总本机诊断 journal。直接读 ~/.cline/kanban/diagnostic-event-journals，
@@ -88,6 +94,48 @@ export function registerDiagnosticsCommand(program: Command): void {
 	const diagnostics = program
 		.command("diagnostics")
 		.description("Read Kanban's local diagnostic journals (read-only; works without the runtime running).");
+
+	const perf = diagnostics
+		.command("performance")
+		.description("从本机诊断分段汇总性能与待查线索，离线只读。")
+		.option("--since <duration>", "查询跨度，如 30m、6h、7d", "6h")
+		.option("--until <time>", "窗口结束时间，含时区的 ISO 时间")
+		.option("--compare", "比较相邻等长窗口")
+		.addOption(new Option("--group-by <group>", "按最近进程样本的存活会话数分组").choices(["workload"]))
+		.option("--json", "输出机器可读的汇总");
+	function runPerformance(metric?: PerformanceMetric) {
+		const o = perf.opts<{ since: string; until?: string; compare?: boolean; groupBy?: string; json?: boolean }>();
+		const span = parseReportWindowDurationTextToMs(o.since);
+		const until = o.until === undefined ? Date.now() : Date.parse(o.until);
+		if (
+			!span ||
+			!Number.isSafeInteger(span) ||
+			!Number.isFinite(until) ||
+			until < 2 * span ||
+			(o.until !== undefined && !/(?:Z|[+-]\d{2}:\d{2})$/iu.test(o.until))
+		)
+			return perf.error("请指定有效正时长，结束时间需含时区。");
+		const report = performanceReport({
+			until,
+			span,
+			compare: Boolean(o.compare),
+			groupByWorkload: o.groupBy === "workload",
+			metric,
+		});
+		process.stdout.write(o.json ? JSON.stringify(report) + "\n" : renderPerformanceReport(report));
+	}
+	perf.action(() => runPerformance());
+	perf
+		.command("overhead")
+		.configureHelp({ showGlobalOptions: true })
+		.description("检查采集、排队、Hook 和查询开销")
+		.action(() => runPerformance("overhead"));
+	perf
+		.command("explain")
+		.configureHelp({ showGlobalOptions: true })
+		.description("显示指定指标的来源与相关测量")
+		.addOption(new Option("--metric <name>").choices([...performanceMetrics]).makeOptionMandatory())
+		.action((o: { metric: PerformanceMetric }) => runPerformance(o.metric));
 
 	diagnostics
 		.command("network-usage")
