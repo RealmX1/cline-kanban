@@ -23,10 +23,12 @@ function readHeight({ key, min, initial }: typeof desktop | typeof mobile) {
 export function TerminalDraftRow({
 	isTall,
 	onResize,
+	notices,
 	children,
 }: {
 	isTall: boolean;
 	onResize: () => void;
+	notices: ReactNode;
 	children: ReactNode;
 }) {
 	const isMobile = useIsMobile();
@@ -102,6 +104,7 @@ export function TerminalDraftRow({
 				ref={measureLimit}
 				className="pointer-events-none invisible fixed left-0 top-0 h-[min(55svh,480px)] w-px"
 			/>
+			{/* 热区向浮层上方扩展，避开滚动容器裁剪、正文首行和右上按钮。 */}
 			<ResizeHandle
 				orientation="horizontal"
 				ariaLabel="调整草稿栏高度"
@@ -111,8 +114,8 @@ export function TerminalDraftRow({
 				ariaValueMax={max}
 				ariaValueNow={clamp(size.height || height)}
 				showBaseLine={false}
-				hitArea={2}
-				className="flex min-h-3 items-center justify-center rounded focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent after:h-1 after:w-10 after:rounded-full after:bg-border-bright hover:after:bg-accent max-[769px]:min-h-5"
+				hitArea={0}
+				className="absolute! inset-x-0 -top-2 z-10 h-3! rounded-t-lg focus-visible:outline-none after:absolute after:inset-x-1 after:bottom-[3px] after:h-0.5 after:rounded-full hover:after:bg-accent focus-visible:after:bg-accent max-[769px]:-top-4 max-[769px]:h-5!"
 				onDoubleClick={reset}
 				onMouseDown={(event) => {
 					if (event.button === 0) startDrag(event, { ...drag(event.clientY), cursor: "ns-resize" });
@@ -131,12 +134,15 @@ export function TerminalDraftRow({
 					event.stopPropagation();
 				}}
 			/>
-			<div
-				ref={bindRow}
-				className="flex max-h-[min(55svh,480px)] min-w-0 shrink-[1000] items-end gap-1"
-				style={{ height, minHeight: min }}
-			>
-				{children}
+			<div className="flex min-h-0 flex-col gap-1 overflow-y-auto">
+				{notices}
+				<div
+					ref={bindRow}
+					className="flex max-h-[min(55svh,480px)] min-w-0 shrink-[1000] gap-1 rounded-md bg-surface-2 ring-1 ring-inset ring-border-bright has-[textarea:focus]:ring-border-focus"
+					style={{ height, minHeight: min }}
+				>
+					{children}
+				</div>
 			</div>
 		</>
 	);

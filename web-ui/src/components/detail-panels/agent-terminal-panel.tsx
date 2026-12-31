@@ -917,6 +917,7 @@ function AgentTerminalPanelLayout({
 	if (collapsedComposerTaskKey !== null && collapsedComposerTaskKey !== composerTaskKey) {
 		setCollapsedComposerTaskKey(null);
 	}
+	const voiceShortcutRef = useRef<((event: KeyboardEvent<HTMLDivElement>) => boolean) | null>(null);
 	const [voiceBusy, setVoiceBusy] = useState(false);
 	const revealTerminalInput = useCallback(() => {
 		if (!voiceBusy) setCollapsedComposerTaskKey(composerTaskKey);
@@ -958,6 +959,7 @@ function AgentTerminalPanelLayout({
 	const isSyntheticHomeSession = taskId.startsWith("__home_");
 	// 合成 shell 终端（home / detail shell）不是 agent TUI，不需要代按 Ctrl+C / 方向键 / double-ESC。
 	const isSyntheticShellSession = isSyntheticHomeSession || taskId.startsWith("__detail_terminal__:");
+	const voiceShortcutEnabled = isVisible && terminalEnabled && !disableTerminalInput && !isSyntheticShellSession;
 	// detail shell 同样不是 agent 会话，「重启 agent 会话」对它没有意义（服务端也会以「找不到卡片」拒绝）。
 	// 只挡重启：旁边那个「重新同步画面」纯走 WebSocket、不需要卡片，合成 shell 冻住时照样要能救。
 	const showRefreshButton = !isSyntheticShellSession;
@@ -2118,6 +2120,7 @@ function AgentTerminalPanelLayout({
 							ref={containerRef}
 							className="kb-terminal-container"
 							onKeyDownCapture={(event) => {
+								if (voiceShortcutRef.current?.(event)) return;
 								if (!event.altKey && !event.metaKey && !["Shift", "Control"].includes(event.key))
 									revealTerminalInput();
 							}}
@@ -2143,9 +2146,9 @@ function AgentTerminalPanelLayout({
 									showEmptyTerminalRecoveryState
 										? "top-0"
 										: messageComposer
-											? isScrolledAwayFromLatest && collapsedComposerTaskKey !== composerTaskKey
-												? "max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-4.75rem))] max-[769px]:max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-7rem))]"
-												: "max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-2.5rem))] max-[769px]:max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-3.5rem))]"
+											? isScrolledAwayFromLatest
+												? "max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-2.5rem))] max-[769px]:max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-4rem))]"
+												: "max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-0.5rem))] max-[769px]:max-h-[min(85%,calc(100%-max(1.5rem,env(safe-area-inset-bottom))-1rem))]"
 											: "max-h-[85%]",
 									messageComposer
 										? "bottom-[max(1.5rem,env(safe-area-inset-bottom))] left-1"
@@ -2166,7 +2169,7 @@ function AgentTerminalPanelLayout({
 											"pointer-events-auto min-h-[40%] flex-1 overflow-y-auto p-2",
 											messageComposer &&
 												collapsedComposerTaskKey !== composerTaskKey &&
-												"mb-9 max-[769px]:mb-14",
+												"mb-2 max-[769px]:mb-4",
 										)}
 									>
 										<div className="flex min-h-full items-center justify-center">
@@ -2183,9 +2186,7 @@ function AgentTerminalPanelLayout({
 								<div
 									className={cn(
 										"relative shrink-0",
-										messageComposer &&
-											collapsedComposerTaskKey !== composerTaskKey &&
-											"bottom-9 max-[769px]:bottom-14",
+										messageComposer && collapsedComposerTaskKey !== composerTaskKey && "max-[769px]:bottom-2",
 									)}
 								>
 									<TerminalScrollToLatestButton
@@ -2200,6 +2201,8 @@ function AgentTerminalPanelLayout({
 										terminalOverlay={{
 											isExpanded: collapsedComposerTaskKey !== composerTaskKey,
 											voiceBusy,
+											voiceShortcutRef,
+											voiceShortcutEnabled,
 											onVoiceBusyChange: setVoiceBusy,
 											onExpandedChange: (expanded) =>
 												setCollapsedComposerTaskKey(expanded ? null : composerTaskKey),

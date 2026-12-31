@@ -10,6 +10,10 @@ for (const width of [1440, 390]) {
 		await page.setViewportSize({ width, height: 850 });
 		await page.route("**/api/**", (route) => route.abort());
 		await page.routeWebSocket("**/*", () => {});
+		let releaseFirst!: () => void;
+		const firstResult = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
 		let calls = 0;
 		let encoded = "";
 		let inserted = false;
@@ -96,6 +100,7 @@ for (const width of [1440, 390]) {
 				}
 				return { result: { data: null } };
 			});
+			if (calls === 1 && requests.some((r) => r.procedure === "voice.transcribe")) await firstResult;
 			await fulfillIsolatedRuntimeTrpcRequest(route, isBatch, replies);
 		});
 		await page.route("**/isolated-voice", (route) =>
@@ -119,20 +124,50 @@ for (const width of [1440, 390]) {
 		await open();
 		const composer = page.getByTestId("task-message-composer");
 		const field = composer.getByLabel("给这个会话写消息");
-		const panel = page.getByRole("dialog", { name: "语音输入与历史" });
+		const panel = page.getByRole("dialog");
 		const show = async () => {
-			await field.hover();
-			await composer.getByRole("button", { name: "语音输入与历史" }).click();
-			await expect(panel).toBeVisible();
+			await composer.getByRole("button", { name: "录音历史" }).click();
+			await expect(panel).toHaveAccessibleName("录音历史");
 		};
+		const mic = composer.getByRole("button", { name: "开始录音" });
+		const idleWidth = (await field.boundingBox())!.width;
+		await field.fill("语音");
+		await expect(composer.getByRole("status")).toBeVisible();
+		expect((await field.boundingBox())!.width).toBe(idleWidth);
+		await field.fill("");
+		await expect(mic).toHaveAttribute("aria-keyshortcuts", "Control+Alt+M");
+		await mic.click();
+		await expect(panel).toHaveAccessibleName("语音输入");
+		await expect(panel.getByRole("combobox")).toHaveCount(0);
+		await expect(panel.getByText(/录音、筛选后的任务关键词和确认过的术语会发送至 OpenAI/)).toBeVisible();
+		await expect(composer.getByRole("button", { name: "停止录音" })).toBeVisible();
 		await show();
-		const mic = panel.getByRole("button", { name: "开始录音" });
-		if (!(await panel.isVisible())) await show();
+		await panel.getByPlaceholder("搜索原文和校正").press("Control+Alt+m");
+		await expect(composer.getByRole("button", { name: "停止录音" })).toBeVisible();
+		await page.keyboard.press("Escape");
+		await expect(panel).toHaveAccessibleName("语音输入");
+		await expect(composer.getByRole("button", { name: "停止录音" })).toBeFocused();
+		await panel.getByRole("button", { name: "取消录音" }).click();
+		await expect(mic).toBeEnabled();
+		await expect(panel).toHaveCount(0);
+		await expect(field).toHaveValue("");
+		expect(calls).toBe(0);
 		await mic.click();
 		await expect(panel.getByText("保留本次 WAV 供下载")).toBeVisible();
 		// 给 Chrome 的合成音源留足一个音频缓冲区。
 		await page.waitForTimeout(500);
-		await panel.getByRole("button", { name: "停止录音" }).click();
+		if (width === 390) {
+			await composer.getByRole("button", { name: "停止录音" }).click();
+		} else {
+			await panel.focus();
+			await page.keyboard.press("Control+Alt+m");
+		}
+		await expect(panel.getByText(/识别中/)).toBeVisible();
+		const close = panel.getByRole("button", { name: "关闭语音面板" });
+		await close.press("Control+Alt+m");
+		await expect(close).toBeFocused();
+		await expect(panel).toHaveAccessibleName("语音输入");
+		releaseFirst();
 		await expect(panel.getByText(/无法连接识别服务/)).toBeVisible();
 		await open();
 		await show();
@@ -175,10 +210,10 @@ for (const width of [1440, 390]) {
 				text: "检查卡号 ab123 的 API",
 				deliveryOrigin: { messageType: "human_message", voiceInput: { original: "卡号 AB123", composed: true } },
 			});
-		if (!(await panel.isVisible())) await show();
-		await mic.click();
+		await field.press("Control+Alt+m");
 		await expect(panel.getByText("保留本次 WAV 供下载")).toBeVisible();
-		await panel.getByRole("button", { name: "停止录音" }).click();
+		await expect(field).toBeFocused();
+		await page.keyboard.press("Control+Alt+m");
 		await expect(panel.getByText(/这一段可能没识别全/)).toBeVisible();
 		await expect(field).toHaveValue("");
 		await field.pressSequentially("Hi ");
@@ -195,10 +230,10 @@ for (const width of [1440, 390]) {
 				throw new DOMException("denied", "NotAllowedError");
 			};
 		});
-		if (!(await panel.isVisible())) await show();
 		await mic.click();
 		await expect(panel.getByText(/麦克风权限被拒绝.*系统听写/)).toBeVisible();
 		expect(calls).toBe(3);
+		await show();
 		await panel.getByRole("combobox").selectOption("openvoice");
 		await expect(panel.getByText("local-model")).toBeVisible();
 		await latest.click();
