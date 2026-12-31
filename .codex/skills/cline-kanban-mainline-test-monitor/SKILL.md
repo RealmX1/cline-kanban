@@ -9,7 +9,7 @@ description: 运行基线集中测试列车（Mainline Test Train），推进按
 
 ## 1. 运行列车、防抖触发与查看水位/告警
 
-始终使用 Node 22（与共享 `node_modules` 的原生 ABI 一致），通过列车入口推进当前平台水位（不阻塞并行任务卡走 `medium-test` / `light-test` 的 `web:test` 与 `check:task`）：
+使用本机 Kanban 固定的 Node 解释器（统一目标为 Node 26，迁移期间保留旧平台）。跨机核对完整版本、原生 ABI 及安装摘要，禁止直接在共享 `node_modules` 上跨版本重编。通过列车入口推进当前平台水位（不阻塞并行任务卡走 `medium-test` / `light-test` 的 `web:test` 与 `check:task`）：
 
 ```bash
 npm run train:status                         # 只读查看当前平台水位、最近运行记录与 latestAlert（含 remediationDispatch 派单状态）

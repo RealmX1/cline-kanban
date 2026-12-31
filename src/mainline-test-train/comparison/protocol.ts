@@ -32,7 +32,7 @@ export const candidateSchema = z.strictObject({
 	policyOid: commit,
 	planSha256: z.literal(planSha256),
 	bundleSha256: digest.nullable(),
-	platform: z.literal("darwin-arm64-node22"),
+	platform: z.enum(["darwin-arm64-node22", "darwin-arm64-node26"]),
 	stages: z.array(mainlineTrainStageNameSchema).refine((value) => isDeepStrictEqual(value, stages)),
 });
 export type Candidate = z.infer<typeof candidateSchema>;

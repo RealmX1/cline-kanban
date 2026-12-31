@@ -223,7 +223,10 @@ describe("AddProjectDialog 自动收起、进度条与完成关闭时机", () =>
 		});
 		expect(provision).toHaveBeenCalledWith({
 			owner: "abcdefghijkl",
-			request: { action: "preview", draft: { mode: "new", parent: "/isolated/projects", name: "demo", github: true } },
+			request: {
+				action: "preview",
+				draft: { mode: "new", parent: "/isolated/projects", name: "demo", github: true },
+			},
 		});
 		await act(async () => {
 			findButton("仅登记本地项目")?.click();

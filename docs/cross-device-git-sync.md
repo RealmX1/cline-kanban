@@ -156,6 +156,8 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 
 `setup --coordination-remote` 还会把部署影响 notes 加进 `notes.rewriteRef`，让 rebase/amend 带走声明；`setup --auto-deploy false` 会同时撤销登记的授权原话。
 
+迁移到 Node 26 时，先记录原配置，逐机验证相同补丁版本和原生依赖。待新平台取得同一提交的严格绿证后，协调所有发布端与消费端显式设置 `deployReadyPlatforms=darwin-arm64-node26`。同时列出两个平台要求两者都通过。列车可能先于服务部署加载主仓源码，所以未设置或留空时仍要求 Node 22。回退时恢复原配置，保留历史绿灯。
+
 每台设备各自配置。主仓添加私有远端的命令：
 
 ```sh
@@ -167,7 +169,7 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
 
 - **ff-only 拉取**（`refresh.ts`）：只做三种安全推进。
   - 本地与远端相同，或本地领先：不改动。
-  - 本地是远端的祖先：快进。分支已被检出时，要求工作树干净、没有进行中的 git 操作，且快进区间新增的路径在工作树里不存在（git 会静默覆盖被忽略的文件，例如本机 `.env`）；分支没被任何工作树检出时用 `update-ref` CAS。任一工作树正在 rebase 该 base 时一律跳过。
+  - 本地是远端的祖先时仅做快进。检出的工作树可保留与快进路径不重叠的已暂存和未暂存改动。重命名检查两端，同一路径或父子路径重叠会提示冲突。未跟踪和忽略的文件、隐藏索引标记、有本地删除的空索引、子模块改动、未合并路径、待对账登记和进行中的 Git 操作仍受保护。不会自动 stash。确认分支未检出时用 `update-ref` CAS。任一工作树正在 rebase 该 base 时跳过。
   - 分叉：只报告，交给 base-branch-sync 吸收。
 - **写入时机**：写入只在与 skill 共用的 base ref 锁内进行。锁是 git common dir 下的 atomic mkdir，runtime 只做非阻塞尝试，绝不等待、绝不偷锁。skill 独立备用路线接管时也跳过。
 - **何时拉**：
