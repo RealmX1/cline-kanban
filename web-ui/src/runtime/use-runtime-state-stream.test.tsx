@@ -1,7 +1,6 @@
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import {
 	type PeerKanbanInstanceRecoveryEvent,
 	subscribeToPeerKanbanInstanceRecovery,
@@ -25,6 +24,7 @@ import {
 	resetWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,
 	writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,
 } from "@/stores/workspace-metadata-probe-scope-declaration-inputs-of-browser-tab-store";
+import { browserPerformanceSnapshot } from "./browser-performance";
 
 const reloadBrowserIfServedBuildAssetsChangedMock = vi.hoisted(() => vi.fn());
 const readClaudeSnapshot = vi.hoisted(() => vi.fn().mockRejectedValue(new Error("监测服务不可用")));
@@ -223,6 +223,7 @@ describe("useRuntimeStateStream", () => {
 	});
 
 	it("缺字段项目增量保留 Initiative 缓存但撤销权威标记", async () => {
+		const before = browserPerformanceSnapshot().operations.initialSnapshot?.count ?? 0;
 		const onSnapshot = vi.fn();
 		act(() => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
 		const socket = MockRuntimeStateWebSocket.instances[0];
@@ -234,6 +235,7 @@ describe("useRuntimeStateStream", () => {
 				snapshot: { ...emptyRuntimeSnapshot.snapshot, initiatives: [] },
 			});
 		});
+		expect(browserPerformanceSnapshot().operations.initialSnapshot?.count).toBe(before + 1);
 		expect(onSnapshot.mock.lastCall?.[0].hasAuthoritativeInitiativeSnapshot).toBe(true);
 		await act(async () => {
 			socket.triggerMessage({
