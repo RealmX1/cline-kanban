@@ -256,6 +256,7 @@ const PORTABLE_TASK_CARD_FIELD_NAMES = [
 	"taskStickerEntries",
 	"taskStickerDeletedEntryIds",
 	"agentId",
+	"initialSessionTransport",
 	"ompAgentSessionTransport",
 	"taskConversationMode",
 	"mostRecentlyLaunchedAgentSessionAgentId",

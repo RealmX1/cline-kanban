@@ -38,6 +38,7 @@ export function doesAgentSupportSessionTransport(
 	agentId: RuntimeAgentId,
 	transport: RuntimeAgentSessionTransport,
 ): boolean {
+	if (agentId === "codex" && transport === "codex_app_server_subprocess") return true;
 	const switchable = getSwitchableAgentSessionTransportsForAgent(agentId);
 	if (switchable.length > 0) {
 		return switchable.includes(transport);
@@ -130,7 +131,7 @@ const AGENT_SESSION_TRANSPORT_LABELS: Record<RuntimeAgentSessionTransport, strin
 	pty_terminal: "Terminal (TUI)",
 	in_process_cline_sdk: "Cline SDK",
 	acp_stdio_subprocess: "ACP",
-	codex_app_server_subprocess: "Codex App Server（原型）",
+	codex_app_server_subprocess: "Codex App Server",
 };
 
 export function getAgentSessionTransportLabel(transport: RuntimeAgentSessionTransport): string {

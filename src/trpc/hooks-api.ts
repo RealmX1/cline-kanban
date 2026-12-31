@@ -340,6 +340,9 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 
 			const manager = await deps.ensureTerminalManagerForWorkspace(workspaceId, workspacePath);
 			const summary = manager.getSummary(taskId);
+			// 独立 App Server 的生命周期只能由所属连接更新，冷水合的终端记录只供历史查询。
+			if (summary?.sessionTransport === "codex_app_server_subprocess")
+				return { ok: true } satisfies RuntimeHookIngestResponse;
 			hookIngestResourceUsageJournalContext = { body, summary };
 			if (!summary) {
 				await recordNotificationSignalDecision(notificationCandidateId, "session_not_found", {}, true);

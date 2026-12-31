@@ -1255,6 +1255,7 @@ export function ActivityGroupNarrativeBlock({
 export const AgentConversationChatMessageItem = React.memo(function AgentConversationChatMessageItem({
 	message,
 	taskId,
+	userDecisionDisabledReason,
 	onResolveUserDecision,
 	resolveConversationAnchor,
 	onConversationAnchorClick,
@@ -1265,10 +1266,12 @@ export const AgentConversationChatMessageItem = React.memo(function AgentConvers
 }: {
 	message: AgentConversationChatMessage;
 	taskId?: string | null;
+	userDecisionDisabledReason?: string;
 	onResolveUserDecision?: (
 		taskId: string,
 		decisionId: string,
 		optionId: string | null,
+		answers?: Record<string, string[]>,
 	) => Promise<{ ok: boolean; message?: string }>;
 	// Session Map 聊天内锚（蓝图 §C.2）：按 id 查服务端 map 集合的解析器与点击回调。
 	// 缺省（无集合上下文）时 marker 段不渲染 chip——整条 marker 按不可见处理。
@@ -1280,9 +1283,11 @@ export const AgentConversationChatMessageItem = React.memo(function AgentConvers
 	if (userDecision && taskId && onResolveUserDecision) {
 		return (
 			<TaskAgentUserDecisionBlock
+				key={JSON.stringify([taskId, message.projection?.generation, userDecision.decisionId])}
 				taskId={taskId}
 				decision={userDecision}
 				promptMarkdown={message.content}
+				disabledReason={userDecisionDisabledReason}
 				onResolveDecision={onResolveUserDecision}
 			/>
 		);

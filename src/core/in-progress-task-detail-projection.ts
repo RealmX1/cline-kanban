@@ -1,3 +1,4 @@
+import { usesStructuredConversationService } from "./agent-catalog";
 import {
 	resolveLastAgentConversationPromptCacheReferenceObservation,
 	resolveLastAgentConversationUserHandoffObservation,
@@ -103,7 +104,7 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 			: undefined;
 	return {
 		agentSessionHasNoEstablishedAcpConnection:
-			summary.sessionTransport === "acp_stdio_subprocess" &&
+			usesStructuredConversationService(summary.sessionTransport) &&
 			summary.pid === null &&
 			!summary.agentNativeConversationSessionIdentity &&
 			!resolveLastEffectiveAgentConversationActivityObservation(summary) &&

@@ -11,6 +11,7 @@ import {
 	type AcpTaskSessionService,
 	createAcpTaskSessionService,
 } from "../acp-client-session/acp-task-session-service";
+import { getCodexNativeChatAvailability } from "../agent-conversation/codex-native-chat-owner";
 import { createDeterministicHandoverUserIntentContextProvider } from "../agent-session-history/deterministic-handover-user-intent-context-provider";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
@@ -25,7 +26,11 @@ import { recoverHandlingRecords, refreshArchivedReceipt } from "../cockpit/handl
 import { prepareNativeReturn, queuedReplyOwner, taskQuestion, verifyQuestionOwner } from "../cockpit/questions";
 import { type CockpitProviders, type CockpitWriteGrant, registerSource } from "../cockpit/registry";
 import { collectItems, createCockpitService } from "../cockpit/service";
-import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
+import {
+	getRuntimeAgentCatalogEntry,
+	isStructuredConversationSession,
+	usesStructuredConversationService,
+} from "../core/agent-catalog";
 import { IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES } from "../core/agent-idle-context-compaction-policy";
 import type {
 	RuntimeAgentSessionCountsAffectedByRuntimeExit,
@@ -290,6 +295,7 @@ import { createConversationTreeApi } from "../trpc/conversation-tree-api";
 import { createDeploymentApi } from "../trpc/deployment-api";
 import { createExploratoryApi } from "../trpc/exploratory-api";
 import { createHooksApi } from "../trpc/hooks-api";
+import { isLocalChatRequest, targetsNativeChat } from "../trpc/native-chat-access";
 import { createProjectsApi } from "../trpc/projects-api";
 import { createRuntimeApi, type TaskSessionStopRequestScope } from "../trpc/runtime-api";
 import { createTaskCardActionApi } from "../trpc/task-card-action-api";
@@ -1381,7 +1387,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			);
 		},
 		isSessionStillEligibleForScheduledReclamationSynchronously: (workspaceId, record) => {
-			if (record.sessionTransport === "acp_stdio_subprocess") {
+			if (usesStructuredConversationService(record.sessionTransport)) {
 				return (
 					acpTaskSessionServiceByWorkspaceId
 						.get(workspaceId)
@@ -1410,6 +1416,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						.getTerminalManagerForWorkspace(workspaceId)
 						?.applyAgentSessionReclamationOutcome(record.taskId, outcome);
 					return;
+				case "codex_app_server_subprocess":
 				case "acp_stdio_subprocess":
 					acpTaskSessionServiceByWorkspaceId
 						.get(workspaceId)
@@ -2428,7 +2435,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				nativeSessionId,
 				worktreePath,
 				summary: summary ?? null,
-				isNativeInputSubmissionBusy: isRuntimeAgentSessionSummaryDrivenByAcpProtocol(summary)
+				isNativeInputSubmissionBusy: isStructuredConversationSession(summary)
 					? (
 							await getScopedAcpTaskSessionService({ workspaceId, workspacePath })
 						).getTaskSessionInputSubmissionReadiness(conversationSessionId).isBusy
@@ -2448,7 +2455,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			};
 			const acp = await getScopedAcpTaskSessionService(scope);
 			const conversationSessionId = record.originatingConversationSessionId;
-			const service = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(acp.getSummary(conversationSessionId))
+			const service = isStructuredConversationSession(acp.getSummary(conversationSessionId))
 				? acp
 				: await getScopedTerminalManager(scope);
 			const summary = service.getSummary(conversationSessionId);
@@ -2472,7 +2479,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					deps.workspaceRegistry.getWorkspacePathById(record.workspaceId) ?? record.worktreeIdentity.realPath,
 			};
 			const acp = await getScopedAcpTaskSessionService(scope);
-			if (isRuntimeAgentSessionSummaryDrivenByAcpProtocol(acp.getSummary(record.originatingConversationSessionId)))
+			if (isStructuredConversationSession(acp.getSummary(record.originatingConversationSessionId)))
 				acp.unparkTaskSession(record.originatingConversationSessionId, record.executionId);
 			else
 				(await getScopedTerminalManager(scope)).unparkTaskSession(
@@ -2544,7 +2551,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				deps.workspaceRegistry.getWorkspacePathById(record.workspaceId) ??
 				(await listWorkspaceIndexEntries()).find((entry) => entry.workspaceId === record.workspaceId)?.repoPath;
 			const acpInputSubmissionReadiness =
-				workspacePath && isRuntimeAgentSessionSummaryDrivenByAcpProtocol(summary)
+				workspacePath && isStructuredConversationSession(summary)
 					? (
 							await getScopedAcpTaskSessionService({ workspaceId: record.workspaceId, workspacePath })
 						).getTaskSessionInputSubmissionReadiness(record.originatingConversationSessionId)
@@ -3112,6 +3119,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		const chair = marked ? authenticateChair?.authenticate(req.headers[chairHeader]) : undefined;
 		return {
 			chair,
+			isLoopbackRequest: isLocalChatRequest(req),
+			getCodexNativeChatAvailability,
+			targetsNativeChat: (workspaceId, target) =>
+				targetsNativeChat(workspaceId, target, (id) =>
+					acpTaskSessionServiceByWorkspaceId.get(workspaceId)?.getSummary(id),
+				),
 			isManagedTask: authenticateChair
 				? async (workspace, id) =>
 						authenticateChair?.isManaged(workspace, await taskForTrial(workspace, id)) ?? true
@@ -3300,7 +3313,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					const card = board.columns.flatMap((column) => column.cards).find((entry) => entry.id === taskId);
 					const conversationSessionId = card ? resolveMainTaskConversationSessionId(card) : taskId;
 					const acpTaskSessionService = await getScopedAcpTaskSessionService(scope);
-					const isAcpTask = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(
+					const isAcpTask = isStructuredConversationSession(
 						acpTaskSessionService.getSummary(conversationSessionId),
 					);
 					if (isAcpTask) {

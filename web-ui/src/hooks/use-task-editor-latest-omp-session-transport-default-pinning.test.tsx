@@ -56,6 +56,7 @@ interface TaskEditorCreateHandles {
 	board: BoardData;
 	handleCreateTask: () => string | null;
 	handleCreateTasks: (prompts: string[]) => string[];
+	setNewTaskUsesNativeChat: (value: boolean) => void;
 	setNewTaskPrompt: (value: string) => void;
 	setNewTaskAgentId: (value: RuntimeAgentId | undefined) => void;
 }
@@ -94,6 +95,7 @@ function TaskEditorCreateHarness({
 			handleCreateTask: editor.handleCreateTask,
 			handleCreateTasks: editor.handleCreateTasks,
 			setNewTaskPrompt: editor.setNewTaskPrompt,
+			setNewTaskUsesNativeChat: editor.setNewTaskUsesNativeChat,
 			setNewTaskAgentId: editor.setNewTaskAgentId,
 		});
 	});
@@ -148,6 +150,46 @@ describe("useTaskEditor 建卡固化的 omp 通道默认值", () => {
 		localStorage.clear();
 	});
 
+	it("两个独立窗口同文创建 Codex 时，只有主动选对话的卡使用原生通道", async () => {
+		let left: TaskEditorCreateHandles | null = null;
+		let right: TaskEditorCreateHandles | null = null;
+		await act(async () => {
+			root.render(
+				<>
+					<TaskEditorCreateHarness
+						ompAgentSessionTransportForNewTasks="acp_stdio_subprocess"
+						onRenderHandles={(value) => {
+							left = value;
+						}}
+					/>
+					<TaskEditorCreateHarness
+						ompAgentSessionTransportForNewTasks="acp_stdio_subprocess"
+						onRenderHandles={(value) => {
+							right = value;
+						}}
+					/>
+				</>,
+			);
+		});
+		await act(async () => {
+			for (const controller of [requireHandles(left), requireHandles(right)]) {
+				controller.setNewTaskAgentId("codex");
+				controller.setNewTaskPrompt("同文");
+			}
+		});
+		await act(async () => {
+			requireHandles(left).setNewTaskUsesNativeChat(true);
+		});
+		await act(async () => {
+			requireHandles(left).handleCreateTask();
+			requireHandles(right).handleCreateTask();
+		});
+		expect(readBacklogCards(requireHandles(left).board)[0]).toMatchObject({
+			agentId: "codex",
+			initialSessionTransport: "codex_app_server_subprocess",
+		});
+		expect(readBacklogCards(requireHandles(right).board)[0]?.initialSessionTransport).toBeUndefined();
+	});
 	it("单条建卡固化的是切换后的全局默认", async () => {
 		let handles: TaskEditorCreateHandles | null = null;
 		const publishHandles = (next: TaskEditorCreateHandles): void => {

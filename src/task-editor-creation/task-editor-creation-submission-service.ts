@@ -388,6 +388,10 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 									agentId,
 									startInPlanMode: settings.startInPlanMode.value,
 									taskAgentPermissionMode: settings.effectiveTaskAgentPermissionMode.value,
+									initialSessionTransport:
+										agentId === "codex" && settings.sessionTransport.value === "codex_app_server_subprocess"
+											? settings.sessionTransport.value
+											: undefined,
 									ompAgentSessionTransport:
 										agentId === "omp"
 											? (settings.sessionTransport.value as "pty_terminal" | "acp_stdio_subprocess")
@@ -717,11 +721,19 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 				webUiUserDecisionClientCharacteristics: WebUiUserDecisionClientCharacteristics;
 			},
 			evidence: KanbanRequestOriginActorEvidence,
+			localBrowser = false,
 		) => {
 			assertWebUiUserDecisionRequestOrigin(evidence, input.webUiUserDecisionClientCharacteristics);
 			await withTaskEditorCreationSubmissionLock(scope.workspaceId, input.submissionId, async () => {
 				const record = await readTaskEditorCreationSubmission(scope.workspaceId, input.submissionId);
 				if (!record) throw new TRPCError({ code: "NOT_FOUND" });
+				// 首次尝试可能尚未生成 resolvedSettings，必须同时核对冻结的创建请求。
+				if (
+					!localBrowser &&
+					(record.request.newTaskCard.initialSessionTransport ||
+						record.status.resolvedSettings?.sessionTransport.value === "codex_app_server_subprocess")
+				)
+					throw new TRPCError({ code: "FORBIDDEN", message: "请在运行设备的本机浏览器中重试 Codex 对话。" });
 				if (record.status.phase === "waiting_for_authorization") {
 					if (Object.keys(record.legacyEditorDraft?.invalidReferenceRelationDetailsFormsByDraftId ?? {}).length)
 						throw new TRPCError({

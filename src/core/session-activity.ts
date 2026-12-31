@@ -791,12 +791,17 @@ export function nonPtySessionWouldEndWhenRuntimeExits(
 	const { liveness } = resolveSessionFacets(summary);
 	if (liveness === "starting" || liveness === "retrying") return true;
 	const hasLiveConnection = connectionOwnership?.hasLiveConnection;
-	if (summary.sessionTransport === "acp_stdio_subprocess" && typeof hasLiveConnection === "boolean") {
+	if (
+		(summary.sessionTransport === "acp_stdio_subprocess" ||
+			summary.sessionTransport === "codex_app_server_subprocess") &&
+		typeof hasLiveConnection === "boolean"
+	) {
 		return hasLiveConnection;
 	}
 	if (liveness === "live") return true;
 	return (
-		summary.sessionTransport === "acp_stdio_subprocess" &&
+		(summary.sessionTransport === "acp_stdio_subprocess" ||
+			summary.sessionTransport === "codex_app_server_subprocess") &&
 		liveness === "interrupted" &&
 		typeof summary.pid === "number" &&
 		Number.isInteger(summary.pid) &&

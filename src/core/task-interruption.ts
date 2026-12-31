@@ -1,3 +1,4 @@
+import { usesStructuredConversationService } from "./agent-catalog";
 import { classifyAgentTurnFailureType } from "./agent-turn-failure-reported-by-harness";
 import type { RuntimeTaskInterruption, RuntimeTaskInterruptionKind, RuntimeTaskSessionSummary } from "./api-contract";
 import {
@@ -7,6 +8,8 @@ import {
 	resolveSessionFacets,
 } from "./session-activity";
 import { classifyTaskInterruptionError } from "./task-interruption-message";
+
+export const CODEX_CHAT_LOGIN_WARNING = "请在运行设备重新登录 Codex 并检查订阅路由。";
 
 export const taskInterruptionLabels: Record<RuntimeTaskInterruptionKind, string> = {
 	rate_limit: "触限",
@@ -199,7 +202,7 @@ export function resolveTaskInterruption(summary: RuntimeTaskSessionSummary): Run
 	// 已回收只允许由下面的完整证据链推出，拒绝直接采信外来的展示标签。
 	if (current && current.kind !== "idle_reclaimed") return make(current.kind, current.observedAtMs);
 	if (facets.liveness === "failed")
-		return make(summary.sessionTransport === "acp_stdio_subprocess" ? "unknown" : "startup_failed", null);
+		return make(usesStructuredConversationService(summary.sessionTransport) ? "unknown" : "startup_failed", null);
 	if (facets.liveness === "exited") {
 		const line = readStartupFailureLine(summary);
 		if (line) return make(classifyTaskInterruptionError(line) ?? "startup_exit", null);

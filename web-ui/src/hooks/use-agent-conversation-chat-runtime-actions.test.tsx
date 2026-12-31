@@ -238,6 +238,11 @@ describe("useAgentConversationChatRuntimeActions", () => {
 			mode: "plan",
 		});
 		expect(getTaskChatMessagesQueryMock).toHaveBeenCalledWith({ taskId: "task-1" });
+		const notice = "原生对话历史尚未核验，请稍后重新核验。";
+		getTaskChatMessagesQueryMock.mockResolvedValueOnce({ ok: false, messages: [], error: notice });
+		await act(async () => {
+			await expect(latestSnapshot?.loadTaskChatMessages("task-1")).rejects.toThrow(notice);
+		});
 		expect(abortTaskChatTurnMutateMock).toHaveBeenCalledWith({ taskId: "task-1" });
 		expect(cancelTaskChatTurnMutateMock).toHaveBeenCalledWith({ taskId: "task-1" });
 		expect(onSessionSummary).toHaveBeenCalledTimes(3);

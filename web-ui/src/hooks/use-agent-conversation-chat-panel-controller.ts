@@ -21,6 +21,7 @@ import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session
 import { useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 
 interface UseAgentConversationChatPanelControllerInput {
+	refreshKey?: number | string;
 	taskId: string;
 	// 给出时，文字存进按卡绑定的共享草稿并经共享发送模块送达；缺省（没有任务卡的宿主）只存在本组件里。
 	messageDraftTarget?: TaskMessageDraftTarget | null;
@@ -52,6 +53,8 @@ interface UseAgentConversationChatPanelControllerResult {
 	messages: AgentConversationChatMessage[];
 	error: string | null;
 	isSending: boolean;
+	isSnapshotVerified: boolean;
+	retrySnapshot?: () => void;
 	isCanceling: boolean;
 	canSend: boolean;
 	canCancel: boolean;
@@ -64,6 +67,7 @@ interface UseAgentConversationChatPanelControllerResult {
 }
 
 export function useAgentConversationChatPanelController({
+	refreshKey,
 	taskId,
 	messageDraftTarget = null,
 	summary,
@@ -96,15 +100,30 @@ export function useAgentConversationChatPanelController({
 		[isDraftShared, setSharedDraft, taskId],
 	);
 	const reviewWorkspaceSnapshot = useTaskWorkspaceSnapshotValue(taskId);
-	const { messages, isSending, isSendInFlight, isCanceling, error, sendMessage, showAcceptedMessage, cancelTurn } =
-		useAgentConversationChatSession({
-			taskId,
-			onSendMessage,
-			onCancelTurn,
-			onLoadMessages,
-			incomingMessages,
-			incomingMessage,
-		});
+	const {
+		messages,
+		isSending,
+		isSendInFlight,
+		isSnapshotVerified,
+		retrySnapshot,
+		isCanceling,
+		error,
+		sendMessage,
+		showAcceptedMessage,
+		cancelTurn,
+	} = useAgentConversationChatSession({
+		refreshKey,
+		generation:
+			summary?.sessionTransport === "codex_app_server_subprocess"
+				? (summary.runtimeSessionIncarnationId ?? "cold")
+				: undefined,
+		taskId,
+		onSendMessage,
+		onCancelTurn,
+		onLoadMessages,
+		incomingMessages,
+		incomingMessage,
+	});
 	const canSend = Boolean(onSendMessage) && !isSending && !isCanceling;
 	const canEdit = Boolean(onSendMessage) && !isSendInFlight;
 	const serializedDraftKey = messageDraftTarget ? serializeTaskMessageDraftKey(messageDraftTarget) : null;
@@ -144,7 +163,12 @@ export function useAgentConversationChatPanelController({
 	const handleSendDraft = useCallback(
 		async (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]): Promise<boolean> => {
 			// 带图片的消息不进共享草稿（草稿不存附件），沿用面板自己的直接发送。
-			if (isDraftShared && !images?.length) return messageDraft.send("immediate");
+			if (isDraftShared && !images?.length)
+				return messageDraft.send(
+					isAgentTurn && summary?.sessionTransport === "codex_app_server_subprocess"
+						? "after_agent_turn"
+						: "immediate",
+				);
 			const sent =
 				localDraft && messageDraft.voiceInput && images?.length
 					? await sendMessage(draft, {
@@ -162,7 +186,17 @@ export function useAgentConversationChatPanelController({
 			}
 			return sent;
 		},
-		[draft, handleSendText, isDraftShared, localDraft, messageDraft, setDraft, sendMessage],
+		[
+			draft,
+			isAgentTurn,
+			summary?.sessionTransport,
+			handleSendText,
+			isDraftShared,
+			localDraft,
+			messageDraft,
+			setDraft,
+			sendMessage,
+		],
 	);
 
 	const handleCancelTurn = useCallback(() => {
@@ -177,6 +211,8 @@ export function useAgentConversationChatPanelController({
 		// 排队投递不对其他实例开放。
 		handleSendDraftAfterAgentTurn: localDraft ? () => void messageDraft.send("after_agent_turn") : undefined,
 		messages,
+		isSnapshotVerified,
+		retrySnapshot,
 		error,
 		isSending,
 		isCanceling,

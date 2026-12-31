@@ -42,6 +42,7 @@ export const taskEditorCreationSubmissionRequestSchema: z.ZodType<TaskEditorCrea
 			autoReviewMode: true,
 			images: true,
 			agentId: true,
+			initialSessionTransport: true,
 			ompAgentSessionTransport: true,
 			taskConversationMode: true,
 			terminalAgentModelOverrideSettings: true,
@@ -54,6 +55,13 @@ export const taskEditorCreationSubmissionRequestSchema: z.ZodType<TaskEditorCrea
 		})
 		.extend({ id: z.string().regex(/^[a-z0-9]{5}$/), prompt: z.string().trim(), baseRef: z.string().min(1) })
 		.superRefine((card, ctx) => {
+			if (card.initialSessionTransport && (card.agentId !== "codex" || card.taskAgentSessionInitialization)) {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					path: ["initialSessionTransport"],
+					message: "对话仅支持全新 Codex 主会话。",
+				});
+			}
 			if (!card.prompt && !doesTaskCardAllowEmptyPrompt(card)) {
 				ctx.addIssue({
 					code: z.ZodIssueCode.custom,

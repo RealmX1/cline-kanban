@@ -129,7 +129,7 @@ const agentSessionPtyHostDiagnosticsStructureSchema = z.object({
 			workspaceId: z.string(),
 			conversationSessionId: z.string(),
 			processId: z.number().nullable(),
-			sessionTransport: z.enum(["acp_stdio_subprocess", "in_process_cline_sdk"]),
+			sessionTransport: z.enum(["acp_stdio_subprocess", "codex_app_server_subprocess", "in_process_cline_sdk"]),
 			// 交接前登记 owner 中断回执要用这两项。旧快照没有它们时保持缺省，不能把缺省当成另一代会话。
 			nativeConversationSessionId: z.string().nullable().optional(),
 			runtimeSessionIncarnationId: z.string().nullable().optional(),

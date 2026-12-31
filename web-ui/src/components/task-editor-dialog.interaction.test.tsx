@@ -211,6 +211,9 @@ function makeProps(overrides: Partial<Props> = {}): Props {
 				baseRef: options.baseRefOverride ?? props.branchRef,
 				images: props.images,
 				startInPlanMode: props.startInPlanMode,
+				...(props.usesNativeChat
+					? { agentId: "codex" as const, initialSessionTransport: "codex_app_server_subprocess" as const }
+					: {}),
 				createdAt: 41,
 				updatedAt: 41,
 			});
@@ -255,6 +258,8 @@ function ControlledCreationRecoveryEditor({ input }: { input: Props }) {
 	const [title, setTitle] = useState(input.creatingTaskName ?? "");
 	const [images, setImages] = useState(input.images);
 	const [branchRef, setBranchRef] = useState(input.branchRef);
+	const [agentId, setAgentId] = useState(input.agentId);
+	const [usesNativeChat, setUsesNativeChat] = useState(input.usesNativeChat);
 	return (
 		<TaskEditorDialog
 			{...input}
@@ -262,6 +267,10 @@ function ControlledCreationRecoveryEditor({ input }: { input: Props }) {
 			creatingTaskName={title}
 			images={images}
 			branchRef={branchRef}
+			agentId={agentId}
+			onAgentIdChange={setAgentId}
+			usesNativeChat={usesNativeChat}
+			onUsesNativeChatChange={setUsesNativeChat}
 			onPromptChange={(value) => {
 				setPrompt(value);
 				input.onPromptChange(value);
@@ -343,6 +352,18 @@ describe("TaskEditorDialog interactions", () => {
 			);
 		});
 	}
+
+	it("远程浏览器禁用本机 Codex 对话并说明原因，终端仍可选择", async () => {
+		vi.stubGlobal("location", new URL("https://agent.tailnet.ts.net/"));
+		const onUsesNativeChatChange = vi.fn();
+		await render(makeProps({ agentId: "codex", usesNativeChat: true, onUsesNativeChatChange }));
+		const options = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+		expect(options[1]?.disabled).toBe(true);
+		expect(document.body.textContent).toContain("对话仅限运行 Codex 的本机桌面");
+		expect(options[0]?.disabled).toBe(false);
+		await act(async () => options[0]?.click());
+		expect(onUsesNativeChatChange).toHaveBeenCalledWith(false);
+	});
 
 	it.each(["fork_existing_session", "resume_existing_session"] as const)(
 		"编辑时切换 Agent 先确认模型、推理档和 %s，取消不改草稿",
@@ -3215,7 +3236,7 @@ describe("TaskEditorDialog interactions", () => {
 		expect(document.body.textContent).not.toContain("后来填写");
 	});
 
-	it("刷新后回填未受理的冻结正文、名称和附件并自动补送原请求", async () => {
+	it.each([false, true])("刷新后回填未受理的冻结正文、名称、附件与对话选择（%s）并自动补送原请求", async (native) => {
 		const { resolveDraftRead, readDraft } = prepareDeferredRelationDraftRead();
 		vi.spyOn(creationBrowserRecovery, "confirmTaskEditorCreationCardPersistence").mockRejectedValueOnce(
 			new Error("发送前断网"),
@@ -3223,6 +3244,7 @@ describe("TaskEditorDialog interactions", () => {
 		const attachment = { id: "saved-image", name: "原附件.png", data: "aW1hZ2U=", mimeType: "image/png" };
 		const props = makeProps({
 			prompt: "刷新前的冻结正文",
+			...(native ? { agentId: "codex" as const, usesNativeChat: true } : {}),
 			creatingTaskName: "冻结名称",
 			images: [attachment],
 			onCreate: vi.fn(() => "fresh"),
@@ -3253,6 +3275,10 @@ describe("TaskEditorDialog interactions", () => {
 		);
 		await act(async () => window.dispatchEvent(new Event("online")));
 		expect(getPromptTextarea().value).toBe("刷新前的冻结正文");
+		if (native) {
+			expect(document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]')[1]?.checked).toBe(true);
+			expect(pending.request.newTaskCard.initialSessionTransport).toBe("codex_app_server_subprocess");
+		}
 		expect(reloadedProps.onCreatingTaskNameChange).toHaveBeenCalledWith("冻结名称");
 		expect(reloadedProps.onImagesChange).toHaveBeenCalledWith([attachment]);
 		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledExactlyOnceWith(

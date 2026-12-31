@@ -14,6 +14,22 @@ import {
 } from "../../../src/core/agent-session-transport-selection";
 
 describe("agent session transport selection", () => {
+	it("Codex 新建可选原生对话，旧卡和 OMP 偏好不产生隐式切换", () => {
+		expect(
+			resolveAgentSessionTransportForLaunch({
+				agentId: "codex",
+				cardPinnedSessionTransport: "codex_app_server_subprocess",
+			}).effectiveSessionTransport,
+		).toBe("codex_app_server_subprocess");
+		expect(
+			resolveAgentSessionTransportForLaunch({
+				agentId: "codex",
+				globalDefaultSessionTransportForNewTasks: "acp_stdio_subprocess",
+			}).effectiveSessionTransport,
+		).toBe("pty_terminal");
+		expect(canAgentSessionTransportBeSwitched("codex")).toBe(false);
+		expect(doesAgentSupportSessionTransport("omp", "codex_app_server_subprocess")).toBe(false);
+	});
 	it("treats omp as the only switchable agent, with TUI as its default", () => {
 		expect(canAgentSessionTransportBeSwitched("omp")).toBe(true);
 		expect(getSwitchableAgentSessionTransportsForAgent("omp")).toEqual(["pty_terminal", "acp_stdio_subprocess"]);

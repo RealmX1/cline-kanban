@@ -92,9 +92,9 @@ export interface UseTaskSessionsResult {
 	upsertSession: (summary: RuntimeTaskSessionSummary) => void;
 	ensureTaskWorkspace: (task: BoardCard) => Promise<EnsureTaskWorkspaceResult>;
 	// 只做全新开局。续跑既有对话（Done 重开、重启终端、陈旧会话自动续跑）各有服务端入口，由服务端判定续跑成因。
-	startTaskSession: (task: BoardCard) => Promise<StartTaskSessionResult>;
+	startTaskSession: (task: BoardCard, intent?: "restart_native_chat") => Promise<StartTaskSessionResult>;
 	createTaskConversationSession: (input: CreateTaskConversationSessionInput) => Promise<StartTaskSessionResult>;
-	stopTaskSession: (taskId: string) => Promise<void>;
+	stopTaskSession: (taskId: string) => Promise<AgentConversationChatActionResult>;
 	// 手动「移至 Review」：把一个停在 agent 回合的终端 agent 任务翻入「等人审查」回合（不杀进程）。
 	// 即时更新会话摘要，实际列位置以服务端看板为准。
 	transitionTaskToReview: (taskId: string) => Promise<boolean>;
@@ -118,6 +118,7 @@ export interface UseTaskSessionsResult {
 		taskId: string,
 		decisionId: string,
 		optionId: string | null,
+		answers?: Record<string, string[]>,
 	) => Promise<AgentConversationChatActionResult>;
 	fetchTaskChatMessages: (taskId: string) => Promise<RuntimeTaskChatMessage[] | null>;
 	cleanupTaskWorkspace: (
@@ -217,30 +218,45 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 	);
 
 	const startTaskSession = useCallback(
-		async (task: BoardCard): Promise<StartTaskSessionResult> => {
+		async (task: BoardCard, intent?: "restart_native_chat"): Promise<StartTaskSessionResult> => {
 			if (!currentProjectId) {
 				return { ok: false, message: "No project selected." };
 			}
 			const startRequestSentAt = Date.now();
 			try {
-				const kickoffPrompt = task.prompt.trim();
+				const restart = intent === "restart_native_chat";
+				if (
+					restart &&
+					(task.initialSessionTransport !== "codex_app_server_subprocess" ||
+						resolveMainTaskConversationSessionId(task) !== task.id ||
+						task.agentId !== "codex")
+				) {
+					return { ok: false, message: "当前任务不支持恢复原生 Codex 主会话。" };
+				}
 				const trpcClient = getRuntimeTrpcClient(currentProjectId);
 				// 估算口径（实测几何优先、否则按持久化面板宽度并以窗口宽度为上界）见该函数注释；经 taskCardAction
 				// 起会话的路径共用同一份。
-				const geometry = resolveAgentTerminalGeometryForTaskSessionSpawn(task.id);
+				const geometry = restart ? undefined : resolveAgentTerminalGeometryForTaskSessionSpawn(task.id);
 				const payload = await trpcClient.runtime.startTaskSession.mutate({
 					taskId: task.id,
-					prompt: kickoffPrompt,
+					// 显式 Restart 才可解除 Stop，必须续接原线程，绝不重投初始提示词和图片。
+					...(restart
+						? {
+								prompt: "",
+								requestedAgentSessionTransport: task.initialSessionTransport,
+								priorAgentConversationResumption: {
+									resumptionCause: "user_requested_agent_session_restart" as const,
+								},
+							}
+						: { prompt: task.prompt.trim(), images: task.images }),
 					taskTitle: task.title,
-					images: task.images,
 					startInPlanMode: task.startInPlanMode,
 					taskAgentPermissionMode: task.taskAgentPermissionMode,
 					// 会话模式是「下次启动生效」的卡片声明（蓝图 §A.1）：本条就是一次启动，
 					// 从卡片原值显式回填；漏传 = 服务端静默掉回 operational 缺省。
 					taskConversationMode: task.taskConversationMode,
 					baseRef: task.baseRef,
-					cols: geometry.cols,
-					rows: geometry.rows,
+					...(geometry ? { cols: geometry.cols, rows: geometry.rows } : {}),
 					agentId: task.agentId,
 					codexReasoningEffortOverride: task.codexReasoningEffortOverride,
 					terminalAgentModelOverrideSettings: task.terminalAgentModelOverrideSettings,
@@ -281,18 +297,20 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 	);
 
 	const stopTaskSession = useCallback(
-		async (taskId: string): Promise<void> => {
+		async (taskId: string): Promise<AgentConversationChatActionResult> => {
 			if (!currentProjectId) {
-				return;
+				return { ok: false, message: "请先选择项目。" };
 			}
 			try {
 				const trpcClient = getRuntimeTrpcClient(currentProjectId);
-				await trpcClient.runtime.stopTaskSession.mutate({ taskId });
-			} catch {
-				// Ignore stop errors during cleanup.
+				const result = await trpcClient.runtime.stopTaskSession.mutate({ taskId });
+				if (result.summary) upsertSessionUnlessProjectSwitchedSinceRequest(currentProjectId, result.summary);
+				return result.ok ? { ok: true } : { ok: false, message: result.error ?? "无法停止会话。" };
+			} catch (error) {
+				return { ok: false, message: error instanceof Error ? error.message : String(error) };
 			}
 		},
-		[currentProjectId],
+		[currentProjectId, upsertSessionUnlessProjectSwitchedSinceRequest],
 	);
 
 	const sideSessionCreationRequestsRef = useRef(new Map<string, { fingerprint: string; idempotencyKey: string }>());

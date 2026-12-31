@@ -1,7 +1,8 @@
 {
 	"src/agent-session-history/task-conversation-history-cache-store.ts#PERSISTED_SESSION_CACHE_SCHEMA_VERSION": {
 		"version": 2,
-		"shapeSha256": "097351eb2739589d64166dc3ad5d85521c3a36f77da1f24333f09ebf572d6cc9"
+		"shapeSha256": "1c40a36e3a6f80db68715ed2cc8cd74c75e5f73c1dd61f1ca94ee83f2e7497ec",
+		"compatibleChangeReason": "聊天消息仅增加可选的投影位置，决策仅增加可选问题与答案。旧缓存无新字段仍有效，旧阅读器忽略新增字段。历史只读，运行时审批资格不依赖缓存。"
 	},
 	"src/agent-session-pty-host/wire-protocol/agent-session-pty-host-wire-protocol-messages.ts#AGENT_SESSION_PTY_HOST_WIRE_PROTOCOL_VERSION": {
 		"version": 1,
@@ -98,7 +99,7 @@
 		"shapeSha256": "d623e83843695cf47a90eecc7c0a74819b174c53427112fb73b48c7d3c46d262"
 	},
 	"src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events.ts#RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION": {
-		"version": 9,
+		"version": 10,
 		"shapeSha256": "57a6585ef79cec425705405cd1ab6f6d5333df830f57584a4445f2f559eb0f3a"
 	},
 	"src/mainline-test-train/mainline-test-train-health-and-reverify.ts#REVERIFY_BUDGET_SCHEMA_VERSION": {

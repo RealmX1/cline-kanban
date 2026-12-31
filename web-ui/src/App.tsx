@@ -276,6 +276,7 @@ export default function App(): ReactElement {
 		workspaceMetadata,
 		latestTaskChatMessage,
 		taskChatMessagesByTaskId,
+		taskChatGapRevisionByTaskId,
 		latestTaskReadyForReview,
 		taskReadyForReviewEvents,
 		exploratoryFindings: pushedExploratoryFindings,
@@ -451,6 +452,8 @@ export default function App(): ReactElement {
 	}, [runtimeProjectConfig?.selectedShortcutLabel, shortcuts]);
 	const {
 		upsertSession,
+		startTaskSession,
+		stopTaskSession,
 		createTaskConversationSession,
 		actOnAutomaticFailureContinuation,
 		continueConnectionRetrySessions,
@@ -2777,6 +2780,8 @@ export default function App(): ReactElement {
 									sessionSummary={detailSession}
 									taskSessions={sessions}
 									taskChatMessagesByTaskId={taskChatMessagesByTaskId}
+									taskChatGapRevisionByTaskId={taskChatGapRevisionByTaskId}
+									isRuntimeDisconnected={isRuntimeDisconnected || !hasReceivedSnapshot}
 									exploratoryFindings={exploratoryFindingsData.findings}
 									explorationThreadGraph={explorationThreadGraphData}
 									runtimeStreamSnapshotGeneration={streamSnapshotGeneration}
@@ -2820,6 +2825,11 @@ export default function App(): ReactElement {
 									}}
 									onSendAgentConversationChatMessage={sendTaskChatMessage}
 									onCancelAgentConversationChatTurn={cancelTaskChatTurn}
+									onControlNativeChatSession={(action) =>
+										action === "stop"
+											? stopTaskSession(selectedCardRenderedInFocusView.card.id)
+											: startTaskSession(selectedCardRenderedInFocusView.card, "restart_native_chat")
+									}
 									onResolveTaskAgentUserDecision={resolveTaskAgentUserDecision}
 									onLoadAgentConversationChatMessages={fetchTaskChatMessages}
 									latestAgentConversationChatMessage={latestSelectedTaskChatMessage}

@@ -123,7 +123,10 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		(editing ? controller.setEditTaskPrompt : controller.setNewTaskPrompt)?.(props.prompt);
 		(editing ? controller.setEditTaskImages : controller.setNewTaskImages)?.(props.images);
 		(editing ? controller.setEditTaskStartInPlanMode : controller.setNewTaskStartInPlanMode)?.(props.startInPlanMode);
-		if (!editing) controller.setNewTaskAgentPermissionMode(props.taskAgentPermissionMode);
+		if (!editing) {
+			controller.setNewTaskAgentPermissionMode(props.taskAgentPermissionMode);
+			controller.setNewTaskUsesNativeChat(Boolean(props.usesNativeChat));
+		}
 		(editing
 			? controller.setEditTaskCodexReasoningEffortOverride
 			: controller.setNewTaskCodexReasoningEffortOverride)?.(props.codexReasoningEffortOverride);
@@ -255,6 +258,8 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 			onTaskAgentPermissionModeChange={
 				editing ? controller.setEditTaskAgentPermissionMode : controller.setNewTaskAgentPermissionMode
 			}
+			usesNativeChat={!editing && controller.newTaskUsesNativeChat}
+			onUsesNativeChatChange={editing ? undefined : controller.setNewTaskUsesNativeChat}
 			taskConversationMode={editing ? controller.editTaskConversationMode : controller.newTaskConversationMode}
 			onTaskConversationModeChange={
 				editing ? controller.setEditTaskConversationMode : controller.setNewTaskConversationMode

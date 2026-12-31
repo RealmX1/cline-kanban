@@ -54,20 +54,29 @@ export function projectCodexNativeNotification(
 	const item = readNativeProtocolRecord(parameters.item);
 	if (typeof item.id !== "string") return [];
 	if (item.type === "userMessage" && Array.isArray(item.content)) {
-		return item.content.flatMap((block) => {
-			const content = readNativeProtocolRecord(block);
-			return content.type === "text" && typeof content.text === "string"
-				? [
-						{
-							sessionId,
-							update: {
-								sessionUpdate: "user_message_chunk" as const,
-								content: { type: "text" as const, text: content.text },
-							},
-						},
-					]
-				: [];
-		});
+		const text = item.content
+			.map((value) => {
+				const block = readNativeProtocolRecord(value);
+				if (block.type === "text" || block.type === "input_text")
+					return typeof block.text === "string" ? block.text : "";
+				return ["image", "localImage", "input_image"].includes(String(block.type)) ? "[图片]" : "";
+			})
+			.filter(Boolean)
+			.join("\n");
+		return text
+			? [{ sessionId, update: { sessionUpdate: "user_message_chunk", content: { type: "text", text } } }]
+			: [];
+	}
+	if (item.type === "reasoning" && Array.isArray(item.summary) && method === "item/completed") {
+		const text = item.summary.filter((s) => typeof s === "string").join("\n");
+		return text
+			? [
+					{
+						sessionId,
+						update: { sessionUpdate: "agent_thought_chunk", messageId: item.id, content: { type: "text", text } },
+					},
+				]
+			: [];
 	}
 	if (
 		![
@@ -95,8 +104,30 @@ export function projectCodexNativeNotification(
 				title: String(item.command ?? item.tool ?? item.type),
 				kind: item.type === "commandExecution" ? "execute" : item.type === "fileChange" ? "edit" : "other",
 				status,
-				rawInput: { command: item.command, cwd: item.cwd, arguments: item.arguments },
-				rawOutput: item,
+				rawInput: { command: item.command, cwd: item.cwd },
+				...(typeof item.aggregatedOutput === "string"
+					? {
+							content: [
+								{ type: "content" as const, content: { type: "text" as const, text: item.aggregatedOutput } },
+							],
+						}
+					: {}),
+				rawOutput: Object.fromEntries(
+					Object.entries(item).filter(([key]) =>
+						[
+							"id",
+							"type",
+							"command",
+							"cwd",
+							"status",
+							"aggregatedOutput",
+							"exitCode",
+							"durationMs",
+							"tool",
+							"server",
+						].includes(key),
+					),
+				),
 			},
 		},
 	];

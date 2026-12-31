@@ -160,7 +160,7 @@ async function sendImmediately(request: TaskMessageDeliveryRequest): Promise<Tas
 	try {
 		const response = await getRuntimeTrpcClient(key.workspaceId).runtime.sendTaskChatMessage.mutate(
 			{
-				taskId: key.conversationSessionId,
+				taskId: key.taskId,
 				targetTaskConversationSessionId: key.conversationSessionId,
 				...(request.voiceInput && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(key.workspaceId)
 					? {

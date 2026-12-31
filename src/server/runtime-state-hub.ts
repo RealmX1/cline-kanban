@@ -34,6 +34,7 @@ export type ConversationTaskSessionSourceKind = "acp";
 const CONVERSATION_TASK_SESSION_SOURCE_KINDS: readonly ConversationTaskSessionSourceKind[] = ["acp"];
 
 export interface ConversationTaskSessionSubscriptionSource extends ConversationRuntimeExitSessionSource {
+	getChatProjection?(taskId: string): RuntimeTaskChatMessage["projection"];
 	onSummary(listener: (summary: RuntimeTaskSessionSummary) => void): () => void;
 	onMessage(listener: (taskId: string, message: RuntimeTaskChatMessage) => void): () => void;
 }
@@ -1895,6 +1896,9 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 		const payload: RuntimeStateStreamTaskChatClearedMessage = {
 			type: "task_chat_cleared",
+			projection: conversationSessionSourcesBySubscriptionKey
+				.get(buildConversationSubscriptionKey(workspaceId, "acp"))
+				?.getChatProjection?.(taskId),
 			workspaceId,
 			taskId,
 		};

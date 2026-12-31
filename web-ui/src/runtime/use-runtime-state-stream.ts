@@ -197,6 +197,7 @@ export interface UseRuntimeStateStreamResult {
 	workspaceMetadata: RuntimeWorkspaceMetadata | null;
 	latestTaskChatMessage: RuntimeStateStreamTaskChatMessage | null;
 	taskChatMessagesByTaskId: Record<string, RuntimeTaskChatMessage[]>;
+	taskChatGapRevisionByTaskId: Record<string, number>;
 	latestTaskReadyForReview: RuntimeStateStreamTaskReadyForReviewMessage | null;
 	taskReadyForReviewEvents: RuntimeStateStreamTaskReadyForReviewMessage[];
 	// 流（重）连握手代数：每次快照递增（每次快照 = 一次（重）连握手完成）。推送只覆盖「在场期间」
@@ -235,6 +236,7 @@ interface RuntimeStateStreamStore {
 	workspaceMetadata: RuntimeWorkspaceMetadata | null;
 	latestTaskChatMessage: RuntimeStateStreamTaskChatMessage | null;
 	taskChatMessagesByTaskId: Record<string, RuntimeTaskChatMessage[]>;
+	taskChatGapRevisionByTaskId: Record<string, number>;
 	latestTaskReadyForReview: RuntimeStateStreamTaskReadyForReviewMessage | null;
 	taskReadyForReviewEvents: RuntimeStateStreamTaskReadyForReviewMessage[];
 	streamSnapshotGeneration: number;
@@ -259,7 +261,8 @@ type RuntimeStateStreamAction =
 			payload: RuntimeStateStreamProjectsMessage;
 			nextProjectId: string | null;
 	  }
-	| { type: "task_chat_message"; payload: RuntimeStateStreamTaskChatMessage }
+	| { type: "task_chat_message"; payload: RuntimeStateStreamTaskChatMessage; gap: boolean }
+	| { type: "task_chat_generation_changed"; taskId: string }
 	| { type: "task_chat_cleared"; payload: RuntimeStateStreamTaskChatClearedMessage }
 	| { type: "workspace_metadata_updated"; workspaceMetadata: RuntimeWorkspaceMetadata }
 	| { type: "task_ready_for_review"; payload: RuntimeStateStreamTaskReadyForReviewMessage }
@@ -289,6 +292,7 @@ function createInitialRuntimeStateStreamStore(requestedWorkspaceId: string | nul
 		workspaceMetadata: null,
 		latestTaskChatMessage: null,
 		taskChatMessagesByTaskId: {},
+		taskChatGapRevisionByTaskId: {},
 		latestTaskReadyForReview: null,
 		taskReadyForReviewEvents: [],
 		streamSnapshotGeneration: 0,
@@ -315,6 +319,7 @@ function upsertTaskChatMessage(
 	const existingMessage = currentMessages[existingIndex];
 	if (
 		existingMessage &&
+		existingMessage.projection?.sequence === nextMessage.projection?.sequence &&
 		existingMessage.content === nextMessage.content &&
 		existingMessage.role === nextMessage.role &&
 		existingMessage.createdAt === nextMessage.createdAt &&
@@ -353,6 +358,7 @@ function runtimeStateStreamReducer(
 				workspaceMetadata: null,
 				latestTaskChatMessage: null,
 				taskChatMessagesByTaskId: {},
+				taskChatGapRevisionByTaskId: {},
 				exploratoryFindings: null,
 				queuedTaskPromptDeliveryProjectionsByTaskId: null,
 				streamSnapshotGeneration: 0,
@@ -407,6 +413,7 @@ function runtimeStateStreamReducer(
 			workspaceMetadata: action.payload.workspaceMetadata,
 			latestTaskChatMessage: null,
 			taskChatMessagesByTaskId: {},
+			taskChatGapRevisionByTaskId: {},
 			latestTaskReadyForReview: state.latestTaskReadyForReview,
 			taskReadyForReviewEvents: state.taskReadyForReviewEvents,
 			// 快照是聚合日志的权威源：整体替换分桶（含重连后从后端恢复已访问态）。
@@ -444,6 +451,7 @@ function runtimeStateStreamReducer(
 			workspaceMetadata: didProjectChange ? null : state.workspaceMetadata,
 			latestTaskChatMessage: didProjectChange ? null : state.latestTaskChatMessage,
 			taskChatMessagesByTaskId: didProjectChange ? {} : state.taskChatMessagesByTaskId,
+			taskChatGapRevisionByTaskId: didProjectChange ? {} : state.taskChatGapRevisionByTaskId,
 			// 就绪通知是跨项目的（服务端投给所有客户端），切项目不清：单标签页切项目途中别的项目刚完成的任务
 			// 还要弹通知。事件本身 60 秒过期，消费侧按 candidateId 去重。
 			latestTaskReadyForReview: state.latestTaskReadyForReview,
@@ -460,11 +468,33 @@ function runtimeStateStreamReducer(
 			),
 		};
 	}
+	if (action.type === "task_chat_generation_changed") {
+		// 撤下旧缓存，不能以 [] 模拟清空帧，否则会忽略同时在途的新代快照。
+		const { [action.taskId]: _previous, ...taskChatMessagesByTaskId } = state.taskChatMessagesByTaskId;
+		return {
+			...state,
+			taskChatMessagesByTaskId,
+			latestTaskChatMessage:
+				state.latestTaskChatMessage?.taskId === action.taskId ? null : state.latestTaskChatMessage,
+			taskChatGapRevisionByTaskId: {
+				...state.taskChatGapRevisionByTaskId,
+				[action.taskId]: (state.taskChatGapRevisionByTaskId[action.taskId] ?? 0) + 1,
+			},
+		};
+	}
 	if (action.type === "task_chat_message") {
-		const currentTaskMessages = state.taskChatMessagesByTaskId[action.payload.taskId] ?? [];
+		let currentTaskMessages = state.taskChatMessagesByTaskId[action.payload.taskId] ?? [];
+		const cursor = action.payload.message.projection;
+		if (cursor && currentTaskMessages[0]?.projection?.generation !== cursor.generation) currentTaskMessages = [];
 		return {
 			...state,
 			latestTaskChatMessage: action.payload,
+			...(action.gap && {
+				taskChatGapRevisionByTaskId: {
+					...state.taskChatGapRevisionByTaskId,
+					[action.payload.taskId]: (state.taskChatGapRevisionByTaskId[action.payload.taskId] ?? 0) + 1,
+				},
+			}),
 			taskChatMessagesByTaskId: {
 				...state.taskChatMessagesByTaskId,
 				[action.payload.taskId]: upsertTaskChatMessage(currentTaskMessages, action.payload.message),
@@ -817,6 +847,26 @@ export function useRuntimeStateStream(
 				interruptedInitialSnapshotAttempts,
 			);
 			const connectedSocket = socket;
+			// 同一消息的多个分片会在 React 一次渲染内合并。断档必须在折叠前按原始帧判断。
+			// 只有会话摘要可切换代次，不能让迟到的消息或清空帧接管当前缓存。
+			const chatCursors = new Map<string, { generation: string; sequence?: number; summaryUpdatedAt?: number }>();
+			const observeChatGenerations = (sessions: RuntimeTaskSessionSummary[]) => {
+				for (const session of sessions) {
+					const generation = session.runtimeSessionIncarnationId;
+					if (session.sessionTransport !== "codex_app_server_subprocess" || !generation) continue;
+					const previous = chatCursors.get(session.taskId);
+					if (previous?.summaryUpdatedAt !== undefined && previous.summaryUpdatedAt > session.updatedAt) continue;
+					const changed = previous !== undefined && previous.generation !== generation;
+					chatCursors.set(session.taskId, {
+						generation,
+						sequence: changed ? undefined : previous?.sequence,
+						summaryUpdatedAt: session.updatedAt,
+					});
+					// 早期消息可在批量摘要之前到达。用摘要确认新代后必须回填，即使后续再无新帧，
+					// 或启动 HTTP 回执已经触发过一次过早的读取。
+					if (changed) dispatch({ type: "task_chat_generation_changed", taskId: session.taskId });
+				}
+			};
 			const isConnected = () =>
 				!cancelled && socket === connectedSocket && connectedSocket.readyState === WebSocket.OPEN;
 			// 首次推送可能早于页面 nonce 签发完成，合并到签发后的首次读取。
@@ -921,6 +971,8 @@ export function useRuntimeStateStream(
 						return;
 					}
 					if (payload.type === "snapshot") {
+						chatCursors.clear();
+						observeChatGenerations(Object.values(payload.workspaceState?.sessions ?? {}));
 						interruptedInitialSnapshotAttempts = 0;
 						observePeerAccessTransitions(payload.projects);
 						observeDailyWorkProgressStatisticsUpdated(true);
@@ -974,6 +1026,7 @@ export function useRuntimeStateStream(
 						if (payload.workspaceId !== activeWorkspaceId) {
 							return;
 						}
+						observeChatGenerations(Object.values(payload.workspaceState.sessions ?? {}));
 						if (receivedMessage.type === "state_delta_v2")
 							onTaskSessionSummariesRef.current?.(
 								Object.values(payload.workspaceState.sessions),
@@ -997,24 +1050,33 @@ export function useRuntimeStateStream(
 						});
 						return;
 					}
-					if (payload.type === "task_chat_message") {
+					if (payload.type === "task_chat_message" || payload.type === "task_chat_cleared") {
 						if (payload.workspaceId !== activeWorkspaceId) {
 							return;
 						}
-						dispatch({
-							type: "task_chat_message",
-							payload,
-						});
-						return;
-					}
-					if (payload.type === "task_chat_cleared") {
-						if (payload.workspaceId !== activeWorkspaceId) {
-							return;
+						const cursor = payload.type === "task_chat_message" ? payload.message.projection : payload.projection;
+						const previous = chatCursors.get(payload.taskId);
+						if (previous && previous.generation !== cursor?.generation) return;
+						let gap = false;
+						if (cursor) {
+							if (cursor.conversationSessionId !== payload.taskId || cursor.workspaceTaskId !== payload.taskId)
+								return;
+							if (previous?.sequence !== undefined) {
+								if (
+									cursor.sequence < previous.sequence ||
+									(cursor.sequence === previous.sequence && payload.type === "task_chat_message")
+								)
+									return;
+								gap = cursor.sequence > previous.sequence + 1;
+							}
+							chatCursors.set(payload.taskId, {
+								generation: cursor.generation,
+								sequence: cursor.sequence,
+								summaryUpdatedAt: previous?.summaryUpdatedAt,
+							});
 						}
-						dispatch({
-							type: "task_chat_cleared",
-							payload,
-						});
+						if (payload.type === "task_chat_message") dispatch({ type: "task_chat_message", payload, gap });
+						else dispatch({ type: "task_chat_cleared", payload });
 						return;
 					}
 					if (payload.type === "task_sessions_updated") {
@@ -1023,6 +1085,7 @@ export function useRuntimeStateStream(
 						}
 						// 旁路（见 StreamedTaskSessionSummariesApplier）：summaries 直送 useWorkspaceSync 注册的
 						// applier，一次 setSessions 并入；reducer 不再为该消息产新 state，App 每批只渲染一次。
+						observeChatGenerations(payload.summaries);
 						onTaskSessionSummariesRef.current?.(payload.summaries, payload.workspaceId);
 						return;
 					}
@@ -1171,6 +1234,7 @@ export function useRuntimeStateStream(
 		workspaceMetadata: state.workspaceMetadata,
 		latestTaskChatMessage: state.latestTaskChatMessage,
 		taskChatMessagesByTaskId: state.taskChatMessagesByTaskId,
+		taskChatGapRevisionByTaskId: state.taskChatGapRevisionByTaskId,
 		latestTaskReadyForReview: state.latestTaskReadyForReview,
 		taskReadyForReviewEvents: state.taskReadyForReviewEvents,
 		streamSnapshotGeneration: state.streamSnapshotGeneration,

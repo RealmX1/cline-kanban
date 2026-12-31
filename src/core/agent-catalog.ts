@@ -278,6 +278,17 @@ export function isRuntimeAgentSessionSummaryRenderedAsConversationPanel(
 	return resolveRuntimeAgentSessionTransportFromSummary(summary) !== "pty_terminal";
 }
 
+/** 共用会话服务的独立执行通道。只有 ACP 进程需要 ACP 握手。 */
+export function usesStructuredConversationService(transport: RuntimeAgentSessionTransport | null | undefined) {
+	return transport === "acp_stdio_subprocess" || transport === "codex_app_server_subprocess";
+}
+
+export function isStructuredConversationSession(
+	summary: Pick<RuntimeTaskSessionSummary, "agentId" | "sessionTransport"> | null | undefined,
+) {
+	return !!summary && usesStructuredConversationService(resolveRuntimeAgentSessionTransportFromSummary(summary));
+}
+
 export function isRuntimeAgentSessionSummaryDrivenByAcpProtocol(
 	summary: Pick<RuntimeTaskSessionSummary, "agentId" | "sessionTransport"> | null | undefined,
 ): boolean {

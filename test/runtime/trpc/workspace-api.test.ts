@@ -236,10 +236,15 @@ describe("createWorkspaceApi saveState", () => {
 		const terminalSummary = createSummary({ taskId: "terminal-task", agentId: "claude" });
 		const clineSummary = createSummary({ taskId: "cline-task", agentId: "cline" });
 		const acpSummary = createSummary({ taskId: "acp-task", agentId: "omp" });
+		const nativeSummary = createSummary({
+			taskId: "native-task",
+			agentId: "codex",
+			sessionTransport: "codex_app_server_subprocess",
+		});
 		const expectedResponse = createWorkspaceState();
 		workspaceStateMocks.saveWorkspaceState.mockResolvedValue(expectedResponse);
 		const api = createWorkspaceApiForTest({
-			listProjectRuntimeSessionSummaries: vi.fn(() => [terminalSummary, clineSummary, acpSummary]),
+			listProjectRuntimeSessionSummaries: vi.fn(() => [terminalSummary, clineSummary, acpSummary, nativeSummary]),
 		});
 		const payload = { board: createBoard(), sessions: {}, expectedRevision: 1 };
 
@@ -265,9 +270,15 @@ describe("createWorkspaceApi saveState", () => {
 					"terminal-task": terminalSummary,
 					"cline-task": clineSummary,
 					"acp-task": acpSummary,
+					"native-task": nativeSummary,
 				},
 			},
+			expect.any(Function),
 		);
+		const guard = workspaceStateMocks.saveWorkspaceState.mock.calls[0]?.[3];
+		const injected = { board: createBoard(), sessions: { forged: { ...nativeSummary, taskId: "forged" } } };
+		guard({ board: createBoard(), sessions: {} }, injected);
+		expect(injected.sessions).toEqual({});
 	});
 
 	// 浏览器删卡不走任何「删除 procedure」，就是一次整份 board PUT。「任务被删除」在这条路径上只能

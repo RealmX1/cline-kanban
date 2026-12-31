@@ -136,6 +136,7 @@ export const TASK_CARD_FIELD_NAMES_PROJECTED_AS_EXECUTION_CONFIGURATION_CHANGE =
 	"autoReviewEnabled",
 	"autoReviewMode",
 	"worktreeMode",
+	"initialSessionTransport",
 	"ompAgentSessionTransport",
 	"taskConversationMode",
 ] as const;

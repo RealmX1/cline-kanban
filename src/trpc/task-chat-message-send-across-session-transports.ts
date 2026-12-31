@@ -21,7 +21,7 @@ import {
 	NativeIndependentUserTurnSubmissionRecoverySuspended,
 } from "../codex-native-session-protocol/native-independent-user-turn-delivery-gate";
 import type { RuntimeConfigState } from "../config/runtime-config";
-import { isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
+import { isStructuredConversationSession } from "../core/agent-catalog";
 import type {
 	RuntimeTaskChatMessage,
 	RuntimeTaskChatSendRequest,
@@ -225,7 +225,7 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 			summary,
 			cancellationSupported:
 				summary != null &&
-				!isRuntimeAgentSessionSummaryDrivenByAcpProtocol(summary) &&
+				!isStructuredConversationSession(summary) &&
 				summary.sessionTransport !== "in_process_cline_sdk",
 		});
 		const { handle, entry } = registration;
@@ -281,8 +281,10 @@ async function sendTaskChatMessageThroughSelectedTransport(
 		const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 		// 同 getTaskChatMessages：按活会话盖的通道章分派，而不是「账本里有没有 entry」。
 		const acpCurrentSummary = acpTaskSessionService.getSummary(body.taskId);
-		if (isRuntimeAgentSessionSummaryDrivenByAcpProtocol(acpCurrentSummary)) {
+		if (isStructuredConversationSession(acpCurrentSummary)) {
 			if (/^\/clear\s*$/i.test(body.text.trim())) {
+				if (acpCurrentSummary?.sessionTransport === "codex_app_server_subprocess")
+					return { ok: false, summary: acpCurrentSummary, error: "原生对话不支持清除线程，请新建任务。" };
 				const clearedSummary = await acpTaskSessionService.clearTaskSession(body.taskId);
 				deps.broadcastTaskChatCleared?.(workspaceScope.workspaceId, body.taskId);
 				return { ok: true, summary: clearedSummary, message: null };

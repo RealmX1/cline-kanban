@@ -259,6 +259,8 @@ export interface UseTaskEditorResult {
 	setNewTaskCodexReasoningEffortOverride: Dispatch<SetStateAction<string | undefined>>;
 	newTaskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
 	setNewTaskAgentPermissionMode: Dispatch<SetStateAction<RuntimeTaskAgentPermissionMode>>;
+	newTaskUsesNativeChat: boolean;
+	setNewTaskUsesNativeChat: Dispatch<SetStateAction<boolean>>;
 	newTaskConversationMode: RuntimeTaskConversationMode;
 	setNewTaskConversationMode: Dispatch<SetStateAction<RuntimeTaskConversationMode>>;
 	isNewTaskStartInPlanModeDisabled: boolean;
@@ -407,6 +409,7 @@ export function useTaskEditor({
 	const [newTaskAgentPermissionMode, setNewTaskAgentPermissionMode] = useState<RuntimeTaskAgentPermissionMode>(
 		newTaskAgentPermissionModeByDefault,
 	);
+	const [nativeChatSelected, setNewTaskUsesNativeChat] = useState(false);
 	const [newTaskConversationMode, setNewTaskConversationMode] = useState<RuntimeTaskConversationMode>("operational");
 	const isNewTaskStartInPlanModeDisabled = false;
 	const [newTaskBranchRef, setNewTaskBranchRef] = useState("");
@@ -613,6 +616,14 @@ export function useTaskEditor({
 		? resolvedPeerDefaultAgentIdForCreationTarget
 		: taskCreationDefaultAgentId;
 
+	const mayUseNativeChat =
+		!isCreationTargetPeerInstance &&
+		(newTaskAgentId ?? resolvedDefaultAgentIdForCreationTarget) === "codex" &&
+		!newTaskAgentSessionInitialization;
+	const newTaskUsesNativeChat = nativeChatSelected && mayUseNativeChat;
+	useEffect(() => {
+		if (!mayUseNativeChat) setNewTaskUsesNativeChat(false);
+	}, [mayUseNativeChat]);
 	const restoredTaskCreationDraftModelSettingsAwaitingFirstEffectRef = useRef(false);
 	const previousTaskCreationTargetWorkspaceIdRef = useRef(taskCreationTargetWorkspaceId);
 	useEffect(() => {
@@ -899,7 +910,8 @@ export function useTaskEditor({
 						taskConversationMode: newTaskConversationMode,
 						branchRef: newTaskBranchRef,
 						worktreeMode: newTaskWorktreeMode,
-						agentId: newTaskAgentId,
+						agentId: newTaskUsesNativeChat ? "codex" : newTaskAgentId,
+						initialSessionTransport: newTaskUsesNativeChat ? "codex_app_server_subprocess" : undefined,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
 						taskAgentSessionInitialization: newTaskAgentSessionInitialization,
 					},
@@ -941,6 +953,7 @@ export function useTaskEditor({
 			newTaskStartInPlanMode,
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
 			newTaskBranchRef,
 			newTaskWorktreeMode,
@@ -1043,6 +1056,7 @@ export function useTaskEditor({
 		setNewTaskStartInPlanMode(newTaskStartInPlanModeByDefault);
 		setNewTaskAgentPermissionMode(newTaskAgentPermissionModeByDefault);
 		setNewTaskCodexReasoningEffortOverride(undefined);
+		setNewTaskUsesNativeChat(false);
 		setNewTaskConversationMode("operational");
 		setNewTaskBranchRef(resolvedDefaultCreateTaskBranchRef);
 		setNewTaskWorktreeMode("branch");
@@ -1679,7 +1693,8 @@ export function useTaskEditor({
 						codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 						taskConversationMode: newTaskConversationMode,
 						images: newTaskImages,
-						agentId: newTaskAgentId,
+						agentId: newTaskUsesNativeChat ? "codex" : newTaskAgentId,
+						initialSessionTransport: newTaskUsesNativeChat ? "codex_app_server_subprocess" : undefined,
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
@@ -1715,6 +1730,7 @@ export function useTaskEditor({
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentSessionInitialization,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
 			newTaskImages,
 			newBacklogTaskStartReadinessConditionsText,
@@ -1778,6 +1794,7 @@ export function useTaskEditor({
 			setNewTaskAgentPermissionMode(
 				options?.keepDialogOpen ? newTaskAgentPermissionMode : newTaskAgentPermissionModeByDefault,
 			);
+			if (!options?.keepDialogOpen) setNewTaskUsesNativeChat(false);
 			setNewTaskConversationMode(options?.keepDialogOpen ? newTaskConversationMode : "operational");
 			setNewTaskBranchRef(baseRef);
 			setNewTaskWorktreeMode(options?.keepDialogOpen ? newTaskWorktreeMode : "branch");
@@ -1793,6 +1810,7 @@ export function useTaskEditor({
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentPermissionModeByDefault,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
 			newTaskStartInPlanMode,
 			newTaskStartInPlanModeByDefault,
@@ -1910,7 +1928,8 @@ export function useTaskEditor({
 						taskAgentPermissionMode: newTaskAgentPermissionMode,
 						taskConversationMode: newTaskConversationMode,
 						images: newTaskImages,
-						agentId: newTaskAgentId,
+						agentId: newTaskUsesNativeChat ? "codex" : newTaskAgentId,
+						initialSessionTransport: newTaskUsesNativeChat ? "codex_app_server_subprocess" : undefined,
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
@@ -1982,7 +2001,8 @@ export function useTaskEditor({
 					codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 					taskConversationMode: newTaskConversationMode,
 					images: newTaskImages,
-					agentId: newTaskAgentId,
+					agentId: newTaskUsesNativeChat ? "codex" : newTaskAgentId,
+					initialSessionTransport: newTaskUsesNativeChat ? "codex_app_server_subprocess" : undefined,
 					// 用户没在建卡对话框里挑 agent 时 newTaskAgentId 是空的，这张卡会跑工作区默认 agent。
 					// 会话通道要不要固化看的正是「实际会跑哪个 agent」，所以工作区默认也得一起下沉到域层。
 					workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
@@ -2031,6 +2051,7 @@ export function useTaskEditor({
 			);
 			// 会话模式没有全局默认档（恒 operational 缺省），keepDialogOpen 时保留当前选择，
 			// 与 worktreeMode 的「连续建同类卡」语义一致。
+			if (!options?.keepDialogOpen) setNewTaskUsesNativeChat(false);
 			setNewTaskConversationMode(options?.keepDialogOpen ? newTaskConversationMode : "operational");
 			// 刚用掉的那条 ref 就是这个项目新的默认值（上面已写进记忆），所以两条路径都设回 baseRef。
 			// 不能沿用「关掉对话框就复位成 resolvedDefaultCreateTaskBranchRef」：那是闭包里捕获的旧值，
@@ -2073,6 +2094,7 @@ export function useTaskEditor({
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentPermissionModeByDefault,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
 			newTaskStartInPlanMode,
 			newTaskStartInPlanModeByDefault,
@@ -2177,7 +2199,8 @@ export function useTaskEditor({
 						codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 						taskConversationMode: newTaskConversationMode,
 						images: newTaskImages,
-						agentId: newTaskAgentId,
+						agentId: newTaskUsesNativeChat ? "codex" : newTaskAgentId,
+						initialSessionTransport: newTaskUsesNativeChat ? "codex_app_server_subprocess" : undefined,
 						// 同 handleCreateTask：agentId 留空的卡片跑的是工作区默认 agent，固化判据要看它。
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
@@ -2228,6 +2251,7 @@ export function useTaskEditor({
 			);
 			// 会话模式没有全局默认档（恒 operational 缺省），keepDialogOpen 时保留当前选择，
 			// 与 worktreeMode 的「连续建同类卡」语义一致。
+			if (!options?.keepDialogOpen) setNewTaskUsesNativeChat(false);
 			setNewTaskConversationMode(options?.keepDialogOpen ? newTaskConversationMode : "operational");
 			// 刚用掉的那条 ref 就是这个项目新的默认值（上面已写进记忆），所以两条路径都设回 baseRef。
 			// 不能沿用「关掉对话框就复位成 resolvedDefaultCreateTaskBranchRef」：那是闭包里捕获的旧值，
@@ -2260,6 +2284,7 @@ export function useTaskEditor({
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentPermissionModeByDefault,
+			newTaskUsesNativeChat,
 			newTaskConversationMode,
 			newBacklogTaskStartReadinessConditionsText,
 			newTaskStartInPlanMode,
@@ -2339,6 +2364,7 @@ export function useTaskEditor({
 		setNewTaskStartInPlanMode(newTaskStartInPlanModeByDefault);
 		setNewTaskAgentPermissionMode(newTaskAgentPermissionModeByDefault);
 		setNewTaskCodexReasoningEffortOverride(undefined);
+		setNewTaskUsesNativeChat(false);
 		setNewTaskConversationMode("operational");
 
 		setEditTaskPrompt("");
@@ -2382,6 +2408,7 @@ export function useTaskEditor({
 		setNewTaskStartInPlanMode(values.startInPlanMode);
 		setNewTaskAgentPermissionMode(values.taskAgentPermissionMode ?? newTaskAgentPermissionModeByDefault);
 		setNewTaskCodexReasoningEffortOverride(values.codexReasoningEffortOverride);
+		setNewTaskUsesNativeChat(values.initialSessionTransport === "codex_app_server_subprocess");
 		setNewTaskConversationMode(values.taskConversationMode ?? "operational");
 		setNewTaskBranchRef(values.branchRef);
 		setNewTaskWorktreeMode(values.worktreeMode ?? "branch");
@@ -2427,7 +2454,9 @@ export function useTaskEditor({
 		newTaskAgentPermissionMode,
 		setNewTaskAgentPermissionMode,
 		setNewTaskCodexReasoningEffortOverride,
+		newTaskUsesNativeChat,
 		newTaskConversationMode,
+		setNewTaskUsesNativeChat,
 		setNewTaskConversationMode,
 		isNewTaskStartInPlanModeDisabled,
 		newTaskBranchRef,

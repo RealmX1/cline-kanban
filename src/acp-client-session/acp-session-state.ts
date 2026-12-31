@@ -20,6 +20,7 @@ import {
 export type AcpTaskMessage = RuntimeTaskChatMessage;
 
 export interface AcpTaskSessionEntry {
+	projection?: AcpTaskMessage["projection"];
 	summary: RuntimeTaskSessionSummary;
 	messages: AcpTaskMessage[];
 	// ACP 的 ContentChunk 带 messageId：同一条 agent 消息的所有 chunk 共享它，变了就是新消息。

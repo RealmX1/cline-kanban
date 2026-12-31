@@ -5,15 +5,19 @@ import {
 	runtimeCrossProjectTaskSwitcherEntrySchema,
 	runtimeTaskSessionSummarySchema,
 } from "../../../src/core/api-contract";
-import { projectTaskSessionSummaryForBrowser } from "../../../src/core/browser-task-session-summary-projection";
+import {
+	projectTaskSessionSummaryForBrowser,
+	stripRuntimeOnlyTaskSessionSummaryFieldsDeeply,
+} from "../../../src/core/browser-task-session-summary-projection";
 import {
 	isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser,
 	isCrossProjectTaskSwitcherEntryInterruptedMidWork,
 	isCrossProjectTaskSwitcherEntryReclamationFailed,
 } from "../../../src/core/cross-project-recently-active-task-switcher-section-assignment";
 import { collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries } from "../../../src/core/cross-project-task-switcher-entry-projection";
+import { extractTaskSessionFactsForCrossProjectTaskViews } from "../../../src/core/in-progress-task-detail-projection";
 import { resolveTaskSessionExecutionDisposition } from "../../../src/core/session-activity";
-import { resolveTaskInterruption } from "../../../src/core/task-interruption";
+import { CODEX_CHAT_LOGIN_WARNING, resolveTaskInterruption } from "../../../src/core/task-interruption";
 
 const old = Date.parse("2026-11-05T03:00:00Z");
 const now = Date.parse("2026-12-26T12:00:00Z");
@@ -65,6 +69,28 @@ function legacy(overrides: Partial<RuntimeTaskSessionSummary> = {}): RuntimeTask
 }
 
 describe("空闲回收与中断的展示边界", () => {
+	it("Codex 对话仅透传固定登录提示，未知中断不归为终端启动失败", () => {
+		const stored = legacy({
+			sessionTransport: "codex_app_server_subprocess",
+			liveness: "failed",
+			exitCode: null,
+			warningMessage: CODEX_CHAT_LOGIN_WARNING,
+			lastAgentConversationUserHandoffObservation: null,
+			currentAgentProcessUserTurnIdleRetentionStarted: null,
+		});
+		expect(resolveTaskInterruption(stored)?.kind).toBe("unknown");
+		expect(extractTaskSessionFactsForCrossProjectTaskViews(stored).agentSessionHasNoEstablishedAcpConnection).toBe(
+			true,
+		);
+		expect(projectTaskSessionSummaryForBrowser(stored).warningMessage).toBe(CODEX_CHAT_LOGIN_WARNING);
+		expect(stripRuntimeOnlyTaskSessionSummaryFieldsDeeply({ stored }).stored.warningMessage).toBe(
+			CODEX_CHAT_LOGIN_WARNING,
+		);
+		const unsafe = { ...stored, warningMessage: `${CODEX_CHAT_LOGIN_WARNING}\nCookie: sid=private` };
+		expect(projectTaskSessionSummaryForBrowser(unsafe).warningMessage).toBe("Codex 对话 原因未知");
+		expect(JSON.stringify(stripRuntimeOnlyTaskSessionSummaryFieldsDeeply({ unsafe }))).not.toContain("private");
+	});
+
 	it("历史 ACP 失败的告警槽可能包含请求正文，只广播分类且保留取证原件", () => {
 		const warningMessage = "Error: Request failed\nCookie: sid=private\nPrompt: private";
 		const stored = legacy({

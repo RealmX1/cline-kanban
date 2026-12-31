@@ -257,6 +257,29 @@ describe("doesSubmittedPromptTextMatchInitialLaunchPrompt", () => {
 });
 
 describe("hasOriginalBacklogTaskLaunchOccurred", () => {
+	it("Codex 对话只留下 startedAt 时不算启动，进程确证后才允许恢复", async () => {
+		const prepared = createBaseSummary({
+			agentId: "codex",
+			sessionTransport: "codex_app_server_subprocess",
+			startedAt: null,
+			pid: null,
+		});
+		const op = createOperation({
+			launchingSessionSnapshot: prepared,
+			agentProcessLaunchConfirmedAtEpochMs: undefined,
+			launchedWithoutInitialPrompt: true,
+			initialPromptSha256: null,
+			handedInitialPromptSha256: null,
+		});
+		for (const pid of [null, 4321]) {
+			const summary = { ...prepared, startedAt: DEFAULT_LAUNCH_MS + 10, pid };
+			expect(await hasOriginalBacklogTaskLaunchOccurred(op, async () => false, { [op.taskId]: summary })).toBe(
+				pid !== null,
+			);
+			expect(await observeBacklogTaskInitialLaunchReceipt(op, summary)).toBe(pid !== null);
+		}
+	});
+
 	it("按四条铁证判定原 Backlog 启动是否已确认发生", async () => {
 		const neverConfirmed = vi.fn(async () => false);
 		expect(

@@ -229,7 +229,9 @@ export function canonicalizeInterruptedSessionsForHandover(
 		const runtimeSessionIncarnationId =
 			typeof session.runtimeSessionIncarnationId === "string" ? session.runtimeSessionIncarnationId : null;
 		const sessionKind =
-			session.sessionTransport === "acp_stdio_subprocess" || session.sessionTransport === "in_process_cline_sdk"
+			session.sessionTransport === "acp_stdio_subprocess" ||
+			session.sessionTransport === "codex_app_server_subprocess" ||
+			session.sessionTransport === "in_process_cline_sdk"
 				? session.sessionTransport
 				: session.ownership === "runtime_process"
 					? "runtime_process_pty"
@@ -295,7 +297,11 @@ export function resolveAuthorizedOwnerSessionFromBlockingInventory(input: {
 			}
 			continue;
 		}
-		if (session.sessionTransport !== "acp_stdio_subprocess" && session.sessionTransport !== "in_process_cline_sdk") {
+		if (
+			session.sessionTransport !== "codex_app_server_subprocess" &&
+			session.sessionTransport !== "acp_stdio_subprocess" &&
+			session.sessionTransport !== "in_process_cline_sdk"
+		) {
 			sawUnconfirmedOwner = true;
 			continue;
 		}

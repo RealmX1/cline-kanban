@@ -107,6 +107,26 @@ function makeBaseSummary(overrides: Partial<RuntimeTaskSessionSummary> = {}): Ru
 }
 
 describe("task-long-running-progress-projection", () => {
+	it("Codex 对话没有计划时不误报 PTY，实时计划也按原生通道标示", () => {
+		const summary = makeBaseSummary({ agentId: "codex", sessionTransport: "codex_app_server_subprocess" });
+		expect(resolveNativePlanSnapshotForDisplay(summary)).toMatchObject({
+			protocolLabel: "Codex 原生计划",
+			unsupportedReason: null,
+		});
+		expect(
+			resolveNativePlanSnapshotForDisplay(summary, {
+				overrideSnapshot: {
+					source: "acp_structured_plan",
+					entries: [{ content: "检查现状", status: "in_progress" }],
+					observedAt: 5000,
+					owningKanbanTaskConversationSessionId: summary.taskId,
+					owningNativeConversationSessionId: "native-1",
+					owningRuntimeSessionIncarnationId: "inc-1",
+				},
+			}).protocolLabel,
+		).toBe("Codex 原生计划");
+	});
+
 	it("adapts real local-deployment-execution operationalProgress fields and marks missing fields as unknown", () => {
 		const deploymentRecord = makeBaseCommandExecution({
 			businessDisposition: "machine_evidence_pending",

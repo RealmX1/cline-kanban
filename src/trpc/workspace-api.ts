@@ -101,6 +101,7 @@ import {
 import { deleteAllTaskTurnCheckpointRefs } from "../workspace/turn-checkpoints";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router";
 import { applyKanbanCliTaskBoardMutation } from "./kanban-cli-task-board-mutation-api";
+import { protectNativeChatSnapshot } from "./native-chat-access";
 import { persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart } from "./web-ui-new-backlog-task-card-persistence-before-agent-session-start-api";
 
 const readTaskWorkspaceGitStatusesThroughSharedQueryCache = createTaskWorkspaceGitStatusQueryCache({
@@ -735,7 +736,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				ok: true,
 			};
 		},
-		saveState: async (workspaceScope, requestInput, kanbanRequestOriginActorEvidence) => {
+		saveState: async (workspaceScope, requestInput, kanbanRequestOriginActorEvidence, localBrowser = false) => {
 			// 发起方标注只进关系账本，不随 board 落盘。
 			const { boardMutationInitiatorAnnotationsForTaskMutationEventCapture, ...input } = requestInput;
 			if (
@@ -756,7 +757,8 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 					boardMutationInitiatorAnnotationsForTaskMutationEventCapture ?? [],
 			};
 			try {
-				for (const summary of deps.listProjectRuntimeSessionSummaries(workspaceScope.workspaceId)) {
+				const live = deps.listProjectRuntimeSessionSummaries(workspaceScope.workspaceId);
+				for (const summary of live) {
 					input.sessions[summary.taskId] = summary;
 				}
 				// 浏览器删除一张卡片不走任何「删除 procedure」——它就是一次整份 board PUT，那张卡只是不在了。
@@ -781,6 +783,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 					workspaceScope.workspacePath,
 					{ ...taskMutationIntentWithResolvedActor, taskCreationRecordsByTaskId },
 					input,
+					(persisted, incoming) => protectNativeChatSnapshot(persisted, incoming, live, localBrowser),
 				);
 				if (response.ignoredLegacyColumnWrite) {
 					const { ignoredLegacyColumnWrite: _ignored, ...state } = response;
