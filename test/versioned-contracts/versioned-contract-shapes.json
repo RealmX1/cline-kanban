@@ -153,8 +153,8 @@
 	},
 	"src/terminal/terminal-session-adoption-record-for-runtime-restart.ts#TERMINAL_SESSION_ADOPTION_RECORD_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "518b3200ade089111cf6e10c6e038b4808d1ed0de5e5e25648bc738b947cac35",
-		"compatibleChangeReason": "新增可选字段 establishedProgressInThisIncarnation，旧版读取时忽略、重写时省略，新版缺省按无可信进展处理，接管会话不会自动重启。"
+		"shapeSha256": "c3d844961095370a5d09d8aa68b02cd1b5ec875737627a5f1e973ab383a31762",
+		"compatibleChangeReason": "新增进程内可选标记 isCodexRoutingRetry，接管时随 restartRequest 重置，不序列化，不改变新旧版本接管记录的读写格式。"
 	},
 	"src/user-intent-records/browser-records.ts#BROWSER_UTTERANCE_SCHEMA_VERSION": {
 		"version": 6,

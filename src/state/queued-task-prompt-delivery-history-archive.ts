@@ -140,6 +140,8 @@ export async function readQueuedTaskPromptDeliveryHistoryPage(input: {
 	workspaceId: string;
 	taskId: string;
 	limit: number;
+	// 首发核验只需本代记录，避免反序列化整张卡的消息正文。
+	targetRuntimeSessionIncarnationId?: string;
 	cursor?: { beforeSettledAt: number; beforeQueueEntryId: string } | null;
 }): Promise<QueuedTaskPromptDeliveryHistoryPage> {
 	let raw: string;
@@ -151,8 +153,9 @@ export async function readQueuedTaskPromptDeliveryHistoryPage(input: {
 		throw error;
 	}
 	const latestByQueueEntryId = new Map<string, QueuedTaskPromptDeliveryHistoryRecord>();
+	const generation = input.targetRuntimeSessionIncarnationId;
 	for (const line of raw.split("\n")) {
-		if (!line.trim()) continue;
+		if (!line.trim() || (generation && !line.includes(JSON.stringify(generation)))) continue;
 		let parsedJson: unknown;
 		try {
 			parsedJson = JSON.parse(line);
@@ -160,7 +163,11 @@ export async function readQueuedTaskPromptDeliveryHistoryPage(input: {
 			continue;
 		}
 		const parsed = queuedTaskPromptDeliveryHistoryRecordSchema.safeParse(parsedJson);
-		if (parsed.success) latestByQueueEntryId.set(parsed.data.entry.queueEntryId, parsed.data);
+		if (
+			parsed.success &&
+			(!generation || parsed.data.entry.managedDelivery?.targetRuntimeSessionIncarnationId === generation)
+		)
+			latestByQueueEntryId.set(parsed.data.entry.queueEntryId, parsed.data);
 	}
 	const cursor = input.cursor ?? null;
 	const ordered = [...latestByQueueEntryId.values()].sort(compareNewestFirst).filter((record) => {

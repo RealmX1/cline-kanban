@@ -29,6 +29,7 @@ import {
 } from "../../src/core/task-board-mutations";
 import { taskClosureRecordSchema } from "../../src/core/task-closure-contract";
 import { preserveTaskNameVersionsAgainstIncomingBoardSnapshot } from "../../src/core/task-name-version";
+import { beginManagedTaskPromptDelivery } from "../../src/state/managed-task-prompt-delivery-coordinator";
 import {
 	loadPersistedWorkspaceStateById,
 	loadWorkspaceContext,
@@ -948,6 +949,191 @@ describe("Backlog 开启复核的持久运行时链路", { timeout: 45_000 }, ()
 			},
 		});
 	});
+
+	async function failedInitialLaunch(withRevision = false) {
+		const h = await createHarness();
+		h.delayInitialPromptAcceptance();
+		if (withRevision)
+			model.respond.mockResolvedValue({
+				...ready(),
+				conclusion: "revise_remaining_work",
+				remainingWorkRevision: {
+					title: "[FIX]完成剩余边界",
+					taskDescription: "仅补齐边界",
+					currentExecutionInstructions: "只实现尚未覆盖的边界。",
+				},
+			});
+		const card = await h.add("确认后才重发", withRevision ? "复核现有实现" : undefined);
+		const request = { taskId: card.id, expectedTaskIncarnationCreatedAtEpochMs: card.createdAt };
+		const api = h.caller.taskCardAction;
+		await api.startTaskCardAgentSessionMovingItIntoInProgress(request);
+		const exit = async () => {
+			const session = h.sessions.get(card.id);
+			if (!session) throw new Error("缺少启动会话");
+			const exited = runtimeTaskSessionSummarySchema.parse({
+				...session,
+				state: "awaiting_review",
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "error",
+				pid: null,
+				reviewReason: "error",
+				exitCode: 1,
+			});
+			await h.persistCurrentSessionSummary(exited);
+			return exited;
+		};
+		const session = await exit();
+		const inspect = async () => {
+			const result = await api.readTaskCardWithBoardColumn({ ...request, includeInitialPromptRecovery: true });
+			if (result.taskCardLookupOutcome !== "task_card_found_on_workspace_board") throw new Error("任务不存在");
+			return result.initialPromptRecovery;
+		};
+		const record = () => readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		const queue = async (summary: RuntimeTaskSessionSummary) =>
+			(
+				await beginManagedTaskPromptDelivery({
+					workspaceId: h.scope.workspaceId,
+					taskId: card.id,
+					summary,
+					text: card.prompt,
+					origin: { messageType: "session_startup" },
+					deliveryStrategy: "session_startup",
+				})
+			).handle;
+		return {
+			h,
+			card,
+			session,
+			exit,
+			inspect,
+			record,
+			queue,
+			request,
+			start: api.startTaskCardAgentSessionMovingItIntoInProgress,
+		};
+	}
+
+	it("复核修订的首发重开完整保留程序追加提示，只有内存记录再次秒退时仍可恢复", async () => {
+		const { h, session, exit, inspect, request, start } = await failedInitialLaunch(true);
+		expect(h.launches[0]).toContain("启动前复核提示（程序追加）");
+		const confirmation = await inspect();
+		expect(confirmation?.appendedReadinessNotice).toContain("启动前复核提示");
+		expect(confirmation?.delivery).toBe("unknown");
+		expect((await start({ ...request, confirmInitialPromptRecovery: confirmation })).agentSessionStartOutcome).toBe(
+			"agent_session_started",
+		);
+		expect(h.launches[1]).toBe(h.launches[0]);
+		const next = await exit();
+		await h.persistCurrentSessionSummary(session);
+		h.sessions.set(session.taskId, next);
+		expect((await inspect())?.runtimeSessionIncarnationId).toBe(next.runtimeSessionIncarnationId);
+		await h.persistCurrentSessionSummary({
+			...session,
+			agentConversationPromptSubmissionAcceptance: {
+				status: "pending",
+				attemptedAtMs: Date.now(),
+				nativeSessionId: "late",
+				runtimeSessionIncarnationId: session.runtimeSessionIncarnationId ?? "",
+			},
+		});
+		h.sessions.set(session.taskId, next);
+		expect(await inspect()).toBeUndefined();
+		await h.persistCurrentSessionSummary(next);
+		await start({ ...request, discardPriorAgentConversationAndStartFresh: true });
+		expect(h.launches[2]).toBe("确认后才重发");
+		const fresh = await exit();
+		expect((await inspect())?.runtimeSessionIncarnationId).toBe(fresh.runtimeSessionIncarnationId);
+	});
+
+	it("同代首发写前取消需确认，重复确认、再次秒退和后台恢复均不重投", async () => {
+		const { h, session, exit, inspect, record, queue, request, start } = await failedInitialLaunch();
+		expect((await inspect())?.delivery).toBe("unknown");
+		await (await queue({ ...session, runtimeSessionIncarnationId: "another" })).settle({
+			status: "delivered_and_submit_confirmed",
+			reason: null,
+		});
+		await (await queue(session)).settle({ status: "delivery_failed", reason: "cancelled_before_delivery" });
+		const confirmation = await inspect();
+		expect(confirmation?.delivery).toBe("not_delivered");
+		const retry = () => start({ ...request, confirmInitialPromptRecovery: confirmation });
+		expect(h.launches).toHaveLength(1);
+		const results = await Promise.allSettled([retry(), retry()]);
+		expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+		expect(h.launches).toEqual(["确认后才重发", "确认后才重发"]);
+		const next = await exit();
+		const saved = await record();
+		expect(saved?.acceptedStartRequest.confirmInitialPromptRecovery).toBeUndefined();
+		expect(saved?.acceptedStartRequest.discardPriorAgentConversationAndStartFresh).toBeUndefined();
+		expect((await inspect())?.runtimeSessionIncarnationId).toBe(next.runtimeSessionIncarnationId);
+		await expect(retry()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+		expect(
+			(await start({ ...request, resumeBacklogTaskStartReadinessOperationId: saved?.review.operationId }))
+				.agentSessionStartOutcome,
+		).toBe("backlog_task_start_readiness_review_pending");
+		expect(h.launches).toHaveLength(2);
+	});
+
+	it.each(["身份", "接受回执", "Stop", "换代", "需求改变", "Queue 回执"])(
+		"写入未确认时提示未知，启动准备期间出现%s使确认失效",
+		async (change) => {
+			const { h, session, inspect, queue, request, start, card } = await failedInitialLaunch();
+			await (await queue(session)).settle({
+				status: "delivery_failed",
+				reason: "session_ended_before_delivery",
+				submissionMayHaveStarted: true,
+			});
+			const confirmation = await inspect();
+			expect(confirmation?.delivery).toBe("unknown");
+			h.setOnEnsureWorktree(async () => {
+				if (change === "身份")
+					h.sessions.set(card.id, {
+						...session,
+						agentNativeConversationSessionIdentity: {
+							sourceAgentId: "codex",
+							nativeSessionId: "original",
+							observedAt: Date.now(),
+							transcriptPath: null,
+						},
+					});
+				if (change === "接受回执")
+					await h.persistCurrentSessionSummary({
+						...session,
+						agentConversationPromptSubmissionAcceptance: {
+							runtimeSessionIncarnationId: session.runtimeSessionIncarnationId ?? "",
+							status: "accepted",
+							attemptedAtMs: Date.now(),
+							confirmedAtMs: Date.now(),
+						},
+					});
+				if (change === "Stop")
+					await recordTaskEditorCreationExplicitStop(h.scope.workspaceId, card.id, card.createdAt);
+				if (change === "换代") h.sessions.set(card.id, { ...session, runtimeSessionIncarnationId: "new" });
+				if (change === "需求改变")
+					await mutateWorkspaceState(h.context.repoPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+						board: {
+							...state.board,
+							columns: state.board.columns.map((column) => ({
+								...column,
+								cards: column.cards.map((candidate) =>
+									candidate.id === card.id ? { ...candidate, prompt: "新需求" } : candidate,
+								),
+							})),
+						},
+						value: null,
+					}));
+				if (change === "Queue 回执")
+					await (await queue(session)).settle({ status: "delivered_and_submit_confirmed", reason: null });
+			});
+			const result = await start({ ...request, confirmInitialPromptRecovery: confirmation });
+			expect(result.agentSessionStartOutcome).toBe("agent_session_start_failed");
+			expect(result.agentSessionStartFailureMessage).toContain("首发恢复条件已变化");
+			expect(h.launches).toHaveLength(1);
+			await expect(start({ ...request, confirmInitialPromptRecovery: confirmation })).rejects.toMatchObject({
+				code: "PRECONDITION_FAILED",
+			});
+		},
+	);
 
 	it("原启动核对完成、会话已退出后：普通 start 不重投，显式放弃旧对话（含先 Stop）才以 Initial Prompt 重开（731ea）", async () => {
 		const h = await createHarness();

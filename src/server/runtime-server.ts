@@ -2872,6 +2872,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				scope,
 				{
 					...record.acceptedStartRequest,
+					confirmInitialPromptRecovery: undefined,
+					discardPriorAgentConversationAndStartFresh: undefined,
 					overrideUnmetBacklogTaskStartConditions: record.previousWorkspaceIds.length
 						? undefined
 						: record.acceptedStartRequest.overrideUnmetBacklogTaskStartConditions,

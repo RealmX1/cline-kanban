@@ -18,6 +18,7 @@ import {
 	observeBacklogTaskInitialLaunchReceipt,
 	prepareBacklogTaskStartReadiness,
 } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
+import { resolveInitialPromptRecovery } from "../backlog-task-start-readiness/initial-prompt-recovery";
 import {
 	collectTaskConversationSessionActivityObservations,
 	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
@@ -125,7 +126,12 @@ import {
 	transferNeverStartedBacklogTaskToProject,
 } from "../state/backlog-task-project-transfer";
 import { discardTaskEditDraftsForDeletedTasks } from "../state/discard-task-edit-drafts-for-tasks-removed-from-board";
-import { discardQueuedTaskPromptDeliveriesForTasks } from "../state/queued-task-prompt-delivery-store";
+import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
+import {
+	discardQueuedTaskPromptDeliveriesForTasks,
+	getTaskEntries,
+	readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus,
+} from "../state/queued-task-prompt-delivery-store";
 import type { TaskMutationIntentWithResolvedActor } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import {
 	buildTaskMutationIntentForKanbanRuntimeSystemComponent,
@@ -612,6 +618,45 @@ export function createTaskCardActionApi(
 			),
 			persistedWorkspaceSessions: persistedWorkspaceState.sessions,
 		};
+	};
+
+	const readInitialPromptRecovery = async (
+		scope: RuntimeTrpcWorkspaceScope,
+		found: TaskCardFoundWithBoardColumn,
+		persisted: RuntimeTaskSessionSummary | undefined,
+		record: BacklogTaskStartReadinessOperation | null,
+	) => {
+		if (!record?.launchingSessionSnapshot?.runtimeSessionIncarnationId || found.boardColumnId !== "in_progress")
+			return;
+		const [queue, archive, operations] = await Promise.all([
+			readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus(scope.workspaceId),
+			readQueuedTaskPromptDeliveryHistoryPage({
+				workspaceId: scope.workspaceId,
+				taskId: found.taskCard.id,
+				targetRuntimeSessionIncarnationId: record.launchingSessionSnapshot.runtimeSessionIncarnationId,
+				limit: 100,
+			}),
+			lifecycleSessionOperations.read(scope),
+		]);
+		if (
+			queue.filePresentButUnreadable ||
+			archive.nextCursor ||
+			operations.explicitlyStoppedSessionIds.includes(found.taskCard.id)
+		)
+			return;
+		try {
+			assertBacklogTaskStartNotStoppedAtLaunchBoundary(record);
+		} catch (error) {
+			if (error instanceof TRPCError && error.code === "PRECONDITION_FAILED") return;
+			throw error;
+		}
+		return resolveInitialPromptRecovery(
+			record,
+			found.taskCard,
+			deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(scope.workspaceId, found.taskCard.id),
+			persisted,
+			[...getTaskEntries(queue.snapshot, found.taskCard.id), ...archive.records.map((record) => record.entry)],
+		);
 	};
 
 	const ensureTaskWorktreeReportingFailure = async (
@@ -1406,6 +1451,20 @@ export function createTaskCardActionApi(
 			assertTaskCardIncarnationMatchesExpected(found.taskCard, input.expectedTaskIncarnationCreatedAtEpochMs);
 			return {
 				taskCardLookupOutcome: "task_card_found_on_workspace_board",
+				...(input.includeInitialPromptRecovery
+					? {
+							initialPromptRecovery: await readInitialPromptRecovery(
+								workspaceScope,
+								found,
+								persistedWorkspaceState.sessions[input.taskId],
+								await readBacklogTaskStartReadinessOperation(
+									workspaceScope.workspaceId,
+									input.taskId,
+									found.taskCard.createdAt,
+								),
+							),
+						}
+					: {}),
 				taskCardSnapshot: buildTaskCardSnapshot(
 					workspaceScope,
 					found,
@@ -1514,6 +1573,55 @@ export function createTaskCardActionApi(
 					workspaceScope.workspacePath,
 					input.expectedTaskIncarnationCreatedAtEpochMs,
 				);
+				const confirmation = input.confirmInitialPromptRecovery;
+				const staleConfirmation = () =>
+					new TRPCError({
+						code: "PRECONDITION_FAILED",
+						message: "首发恢复条件已变化，请重新核对当前会话、投递情况和原始需求。",
+					});
+				const assertRecoveryCurrent = async (original?: BacklogTaskStartReadinessOperation) => {
+					if (!confirmation) return;
+					const latest = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
+						workspaceScope,
+						input.taskId,
+						initialFound.taskCard.createdAt,
+					);
+					const record =
+						original ??
+						(await readBacklogTaskStartReadinessOperation(
+							workspaceScope.workspaceId,
+							input.taskId,
+							initialFound.taskCard.createdAt,
+						));
+					const current = await readInitialPromptRecovery(
+						workspaceScope,
+						latest,
+						latest.persistedWorkspaceSessions[input.taskId],
+						record,
+					);
+					if (!isDeepStrictEqual(confirmation, current)) throw staleConfirmation();
+				};
+				if (confirmation) {
+					if (
+						input.discardPriorAgentConversationAndStartFresh ||
+						input.resumeBacklogTaskStartReadinessOperationId ||
+						input.overrideUnmetBacklogTaskStartConditions ||
+						beforeAgentProcessLaunch ||
+						trialStart ||
+						input.expectedTaskIncarnationCreatedAtEpochMs !== initialFound.taskCard.createdAt ||
+						!isDeepStrictEqual(
+							confirmation,
+							await readInitialPromptRecovery(
+								workspaceScope,
+								initialFound,
+								initialState.sessions[input.taskId],
+								readinessOperation,
+							),
+						)
+					)
+						throw staleConfirmation();
+				}
+				const freshStart = input.discardPriorAgentConversationAndStartFresh || confirmation;
 				const retryTrialStart = !!(
 					trialStart?.previousStart &&
 					readinessOperation &&
@@ -1589,7 +1697,7 @@ export function createTaskCardActionApi(
 					const isLaunchSessionLiveOrStarting = Boolean(
 						session && ["live", "starting", "retrying"].includes(resolveSessionFacets(session).liveness),
 					);
-					if (input.discardPriorAgentConversationAndStartFresh) {
+					if (freshStart) {
 						if (initialFound.taskCard.mainTaskConversationSessionId)
 							throw new TRPCError({
 								code: "PRECONDITION_FAILED",
@@ -1625,7 +1733,7 @@ export function createTaskCardActionApi(
 						readinessOperation.review.phase = "waiting_for_evidence";
 						readinessOperation.review.summary = isLaunchSessionLiveOrStarting
 							? "原启动可能已执行，正在核验原会话与持久启动事实，避免重复发送 Initial Prompt。"
-							: "原启动已尝试过，但会话已结束且未留下原生会话 ID 或首发回执；为避免重复发送 Initial Prompt，普通 start 已拦下。请先确认原启动未实际执行，再用 --discard-prior-conversation（或在界面终端提示条点「用原 prompt 全新开局」）重新开局。";
+							: "原启动已尝试过，但会话已结束且未留下原生会话 ID 或首发回执；为避免重复发送 Initial Prompt，普通 start 已拦下。请先确认原启动未实际执行。若终端显示「用原 prompt 全新开局」，可在预览后确认。已 Stop 的任务不会提供自动恢复，可核对后显式使用 --discard-prior-conversation。";
 						await writeBacklogTaskStartReadinessOperation(readinessOperation);
 						await publishStartOperationReview(initialFound.taskCard, readinessOperation);
 						return await respondWithoutStarting();
@@ -1639,7 +1747,7 @@ export function createTaskCardActionApi(
 					initialFound.boardColumnId === "in_progress" ||
 					initialFound.boardColumnId === "review" ||
 					initialFound.boardColumnId === "validation";
-				if (isNonBacklogStartCandidateColumn && !input.discardPriorAgentConversationAndStartFresh) {
+				if (isNonBacklogStartCandidateColumn && !freshStart) {
 					const liveMainSessionSummary = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
 						workspaceScope.workspaceId,
 						mainSessionIdAtStart,
@@ -1655,7 +1763,7 @@ export function createTaskCardActionApi(
 				// - 还活着（等审查等非 agent 回合）：session-manager 对活会话不会重启，只会把这次带 Initial Prompt 的请求记成
 				//   它的重启请求，日后崩溃自动重启时才悄悄全新开局。先停掉它再来。
 				// - 交接过主会话：启动会被改道去续接当前主会话（runtime-api 的交接重定向），放弃不了。
-				if (isNonBacklogStartCandidateColumn && input.discardPriorAgentConversationAndStartFresh) {
+				if (isNonBacklogStartCandidateColumn && freshStart) {
 					if (initialFound.taskCard.mainTaskConversationSessionId)
 						throw new TRPCError({
 							code: "PRECONDITION_FAILED",
@@ -1749,6 +1857,14 @@ export function createTaskCardActionApi(
 						workspaceScope.workspacePath,
 						input.expectedTaskIncarnationCreatedAtEpochMs,
 					);
+					if (
+						confirmation &&
+						(found.boardColumnId !== "in_progress" ||
+							found.taskCard.mainTaskConversationSessionId ||
+							fingerprintBacklogTaskStartReadinessInput(found.taskCard) !==
+								fingerprintBacklogTaskStartReadinessInput(initialFound.taskCard))
+					)
+						throw staleConfirmation();
 					let boardBeforeMovement = state.board;
 					const report = readinessOperation
 						? await assertBacklogTaskReadinessReportStillCurrent(
@@ -1961,7 +2077,11 @@ export function createTaskCardActionApi(
 					: foundAfterMovement.taskCard;
 				const launchHints = {
 					agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn,
-					currentReadinessOperationId: readinessOperation?.review.operationId,
+					currentReadinessOperationId:
+						readinessOperation?.review.operationId ??
+						(confirmation?.appendedReadinessNotice
+							? staleUnconfirmedReadinessToReplace?.review.operationId
+							: undefined),
 				};
 				const started = await startTaskSessionReportingFailure(
 					workspaceScope,
@@ -2083,6 +2203,17 @@ export function createTaskCardActionApi(
 						: staleUnconfirmedReadinessToReplace
 							? async (launchingSummary, launchContext) => {
 									if (launchContext?.beforeNativeForkPreparation) return;
+									if (confirmation) {
+										if (
+											launchingSummary.agentId !== "codex" ||
+											launchingSummary.taskId !== input.taskId ||
+											!launchingSummary.runtimeSessionIncarnationId ||
+											launchingSummary.runtimeSessionIncarnationId ===
+												confirmation.runtimeSessionIncarnationId
+										)
+											throw staleConfirmation();
+										await assertRecoveryCurrent();
+									}
 									originalStaleReadinessSnapshotBeforeReplacement = structuredClone(
 										staleUnconfirmedReadinessToReplace,
 									);
@@ -2092,11 +2223,16 @@ export function createTaskCardActionApi(
 									staleUnconfirmedReadinessToReplace.review.updatedAtEpochMs = Date.now();
 									staleUnconfirmedReadinessToReplace.startRequested = true;
 									staleUnconfirmedReadinessToReplace.acceptedAtEpochMs = Date.now();
-									staleUnconfirmedReadinessToReplace.acceptedStartRequest = input;
+									staleUnconfirmedReadinessToReplace.acceptedStartRequest = {
+										...input,
+										confirmInitialPromptRecovery: undefined,
+										discardPriorAgentConversationAndStartFresh: undefined,
+									};
 									staleUnconfirmedReadinessToReplace.laterGenerationWithoutStartObserved = undefined;
 									staleUnconfirmedReadinessToReplace.launchingSessionSnapshot = launchingSummary;
 									const rawInitialPromptText = (
-										buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? ""
+										buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard, launchHints)
+											.prompt ?? ""
 									).trim();
 									const handedStartupPromptText =
 										launchContext?.startupPromptTextAsHandedToAgent?.trim() ?? "";
@@ -2113,6 +2249,9 @@ export function createTaskCardActionApi(
 									try {
 										await writeBacklogTaskStartReadinessOperation(staleUnconfirmedReadinessToReplace);
 										await beforeAgentProcessLaunch?.();
+										// 落盘期间仍可能收到原代身份、Stop 或接受回执。以被替换的旧代为准复核。
+										if (confirmation)
+											await assertRecoveryCurrent(originalStaleReadinessSnapshotBeforeReplacement);
 										readinessOperation = staleUnconfirmedReadinessToReplace;
 									} catch (error) {
 										if (originalStaleReadinessSnapshotBeforeReplacement) {

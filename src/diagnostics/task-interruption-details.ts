@@ -42,6 +42,7 @@ const interruptionDescriptions: Record<RuntimeTaskInterruptionKind, [string | nu
 	startup_exit: ["启动", "Agent 进程在启动后很快退出。"],
 	resume_timeout: ["恢复", "恢复原生会话时，等待响应超时。"],
 	routing_timeout: ["连接", "查询账号工作区的路由信息超时。"],
+	routing_failed: ["连接", "查询账号工作区的路由信息失败。"],
 	connection_timeout: ["连接", "等待连接响应超时。"],
 	connection_lost: ["连接", "与 Agent 的连接中断。"],
 	session_missing: ["恢复", "恢复时没有找到指定的原生会话。"],

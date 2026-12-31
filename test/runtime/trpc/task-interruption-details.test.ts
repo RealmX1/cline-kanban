@@ -154,6 +154,11 @@ describe("中断详情的归属与按需取证", () => {
 		});
 		expect(JSON.stringify(result)).not.toMatch(/private prompt|not-public/);
 	});
+	it("重复 account/read 前缀的工作区路由失败单列显示", async () => {
+		const raw = "Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)";
+		await records(journal, { terminalTailText: raw });
+		expect(await caller().getTaskInterruptionDetails(request)).toMatchObject({ raw, label: "路由失败" });
+	});
 	it("从原生宿主读取恢复超时，无正文时保留真实退出时间，跳过侧会话的时间", async () => {
 		await records(host, {
 			conversationSessionId: request.taskId,

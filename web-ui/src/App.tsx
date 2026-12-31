@@ -156,7 +156,7 @@ import {
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
 import { purgeTaskConversationHistoryClientCacheForPeerInstance } from "@/runtime/task-conversation-history-client-cache";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
-import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
+import type { InitialPromptRecovery, RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import { useRuntimeProjectConfig } from "@/runtime/use-runtime-project-config";
 import type { StreamedTaskSessionSummariesApplier } from "@/runtime/use-runtime-state-stream";
 import { useTerminalConnectionReady } from "@/runtime/use-terminal-connection-ready";
@@ -1404,10 +1404,10 @@ export default function App(): ReactElement {
 	);
 
 	// 终端面板上「对话从未建立」的出路之一：以卡片原 prompt 全新开局（走 taskCardAction 并显式带
-	// discardPriorAgentConversationAndStartFresh，才能打破停在 waiting_for_evidence 的死结并避免直调 runtime 被拒）。
+	// 该代首发恢复条件。原有 Cursor / Antigravity 路径沿用显式放弃旧对话。
 	// 面板只在人确认过 prompt 预览之后才调到这里。
 	const handleStartFreshTaskSessionWithOriginalPrompt = useCallback(
-		async (taskId: string) => {
+		async (taskId: string, confirmation?: InitialPromptRecovery) => {
 			if (!projectRuntimeWorkspaceId) {
 				notifyError("No active project workspace.");
 				return;
@@ -1435,7 +1435,9 @@ export default function App(): ReactElement {
 					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(
 						selection.card.id,
 					),
-					discardPriorAgentConversationAndStartFresh: true,
+					...(confirmation
+						? { confirmInitialPromptRecovery: confirmation }
+						: { discardPriorAgentConversationAndStartFresh: true as const }),
 					skipTaskProjectAssignmentPreflight: true,
 					currentProjectBoardForOptimisticOverlay: board,
 				});

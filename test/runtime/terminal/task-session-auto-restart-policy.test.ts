@@ -21,6 +21,7 @@ function decide(overrides: {
 	previousIncarnationLifetimeMs?: number | null;
 	exitCode?: number | null;
 	forkChildIdentityMissing?: boolean;
+	codexRoutingFailure?: "retry" | "stop";
 	consecutiveFailedFastExitAutoRestartCount?: number;
 	perTaskRestartCountWithinRollingHour?: number;
 	allTasksFastExitRestartCountWithinRollingHour?: number;
@@ -28,6 +29,7 @@ function decide(overrides: {
 	return deriveTaskSessionAutoRestartDecision({
 		previousIncarnationLifetimeMs: overrides.previousIncarnationLifetimeMs ?? FAST_EXIT_LIFETIME_MS,
 		exitCode: overrides.exitCode,
+		codexRoutingFailure: overrides.codexRoutingFailure,
 		forkChildIdentityMissing: overrides.forkChildIdentityMissing,
 		consecutiveFailedFastExitAutoRestartCount: overrides.consecutiveFailedFastExitAutoRestartCount ?? 0,
 		recentAutoRestartTimestampsForThisTaskWithinRollingHour: new Array(
@@ -40,6 +42,22 @@ function decide(overrides: {
 }
 
 describe("task session auto-restart policy", () => {
+	it("超过健康时长的路由重试仍受三道限额保护", () => {
+		for (const limit of [
+			{ perTaskRestartCountWithinRollingHour: MAX_AUTO_RESTARTS_PER_TASK_PER_ROLLING_HOUR },
+			{
+				allTasksFastExitRestartCountWithinRollingHour:
+					MAX_FAST_EXIT_AUTO_RESTARTS_ACROSS_ALL_TASKS_PER_ROLLING_HOUR,
+			},
+			{
+				consecutiveFailedFastExitAutoRestartCount:
+					MAX_CONSECUTIVE_FAILED_FAST_EXIT_AUTO_RESTARTS_BEFORE_CIRCUIT_BREAK,
+			},
+		])
+			expect(
+				decide({ ...limit, codexRoutingFailure: "retry", exitCode: 1, previousIncarnationLifetimeMs: 31700 }),
+			).toMatchObject({ kind: "circuit_broken", previousIncarnationCountsAsHealthy: false });
+	});
 	it("pulls a fast crash loop apart with exponential backoff and then breaks the circuit", () => {
 		// 快环重放：每一代都秒退。首次退避 0ms 是有意的（崩溃瞬间自愈是现有 UX），
 		// 从第二次起指数拉开，累计约 15 秒即停手。

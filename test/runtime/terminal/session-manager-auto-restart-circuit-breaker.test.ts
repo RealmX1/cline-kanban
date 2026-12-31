@@ -325,6 +325,116 @@ describe("auto-restart circuit breaker", () => {
 		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(2);
 	});
 
+	it.each([
+		[31_700, 19_900],
+		[30_800, 11_300],
+		[500, 31_000],
+		[800, 60_000],
+		[200, 32_000],
+		[100, 0],
+	])("路由错误 %i ms 后按原 ID 等十秒续接一次，再失败即停（第二代 %i ms，0 为手动停止）", async (first, second) => {
+		const manager = new TerminalSessionManager();
+		manager.attach("task-1", { onState: vi.fn(), onOutput: vi.fn(), onExit: vi.fn() });
+		try {
+			manager.hydrateFromRecord({
+				"task-1": {
+					taskId: "task-1",
+					state: "idle",
+					agentId: "codex",
+					workspacePath: "/tmp/task-1",
+					pid: null,
+					startedAt: Date.now() - 60_000,
+					updatedAt: Date.now() - 60_000,
+					lastOutputAt: null,
+					reviewReason: null,
+					exitCode: null,
+					lastHookAt: null,
+					latestHookActivity: null,
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "codex",
+						nativeSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+						transcriptPath: "/isolated-codex-session/recorded-native-session.jsonl",
+						observedAt: Date.now() - 60_000,
+					},
+				},
+			});
+			await manager.startTaskSession({
+				...startTaskSessionRequest(),
+				agentId: "codex",
+				binary: "codex",
+				prompt: "",
+				priorAgentConversationResumption: { resumptionCause: "explicit_task_main_agent_session_resume" },
+			});
+			expect(ptySessionSpawnMock).toHaveBeenCalledTimes(1);
+
+			await vi.advanceTimersByTimeAsync(first);
+			spawnedSessions[0]?.triggerData(
+				"Kanban 原生控制宿主失败：account/read failed: workspace routing discovery timed out (code -32603)\r\n",
+			);
+			spawnedSessions[0]?.triggerExit(1);
+			expect(manager.getSummary("task-1")?.interruptionEvidence?.kind).toBe("routing_timeout");
+			await vi.advanceTimersByTimeAsync(9999);
+			expect(spawnedSessions).toHaveLength(1);
+			if (!second) {
+				manager.stopTaskSession("task-1");
+				await vi.advanceTimersByTimeAsync(60000);
+				expect(spawnedSessions).toHaveLength(1);
+				return;
+			}
+			await vi.advanceTimersByTimeAsync(1);
+			expect(spawnedSessions).toHaveLength(2);
+			expect(prepareAgentLaunchMock.mock.calls[1]?.[0]).toMatchObject({
+				prompt: "",
+				images: undefined,
+				startInPlanMode: undefined,
+				observedAgentNativeConversationSessionResumeAddressing: {
+					sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				},
+			});
+			await vi.advanceTimersByTimeAsync(second);
+			if (second === 32_000) {
+				spawnedSessions[1]?.triggerData("Error: connection timed out\r\n");
+				spawnedSessions[1]?.triggerExit(1);
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(spawnedSessions).toHaveLength(2);
+				expect(manager.getSummary("task-1")?.interruptionEvidence?.kind).toBe("connection_timeout");
+				expect(manager.getSummary("task-1")?.warningMessage).toContain("已停止自动重启");
+				return;
+			}
+			if (second === 60_000) {
+				spawnedSessions[1]?.triggerExit(137);
+				await vi.advanceTimersByTimeAsync(1000);
+				expect(manager.getSummary("task-1")?.warningMessage ?? "").not.toContain("路由");
+				expect(manager.getSummary("task-1")?.interruptionEvidence?.kind).not.toBe("routing_failed");
+				return;
+			}
+			const failure =
+				"Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)";
+			spawnedSessions[1]?.triggerData(`${failure}\r\n`);
+			spawnedSessions[1]?.triggerExit(1);
+			await vi.advanceTimersByTimeAsync(60000);
+			expect(spawnedSessions).toHaveLength(2);
+			expect(manager.getSummary("task-1")?.interruptionEvidence?.kind).toBe("routing_failed");
+			expect(manager.getSummary("task-1")?.warningMessage).toContain(failure);
+		} finally {
+			manager.dispose();
+		}
+	});
+	it("无原生 ID 的路由失败超过 30 秒仍不自动续接", async () => {
+		const manager = new TerminalSessionManager();
+		manager.attach("task-1", { onState: vi.fn(), onOutput: vi.fn(), onExit: vi.fn() });
+		try {
+			await manager.startTaskSession({ ...startTaskSessionRequest(), agentId: "codex", binary: "codex" });
+			await vi.advanceTimersByTimeAsync(31700);
+			spawnedSessions[0]?.triggerData("Error: account/read failed: workspace routing discovery failed\r\n");
+			spawnedSessions[0]?.triggerExit(1);
+			await vi.advanceTimersByTimeAsync(60000);
+			expect(spawnedSessions).toHaveLength(1);
+			expect(manager.getSummary("task-1")?.warningMessage).toContain("已停止自动重启");
+		} finally {
+			manager.dispose();
+		}
+	});
 	it("会话启动后立即以非零错误码退出时立即停止自动重启，保留终端报错不闪烁，仍允许人工刷新重试", async () => {
 		const manager = new TerminalSessionManager();
 		const outputs: string[] = [];
@@ -375,8 +485,7 @@ describe("auto-restart circuit breaker", () => {
 				observedAt: Date.now() + 100,
 			});
 
-			const errorLine =
-				"Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)";
+			const errorLine = "Error: account/read failed: invalid configuration";
 			spawnedSessions[0]?.triggerData(`${errorLine}\r\n`);
 			await vi.advanceTimersByTimeAsync(5_000);
 			const exitAt = Date.now();
