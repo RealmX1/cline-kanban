@@ -150,7 +150,8 @@ describe("agent-idle-context-compaction-policy", () => {
 			workspaceId: "ws",
 			conversationSessionId: summary.taskId,
 			runtimeSessionIncarnationId: "inc-1",
-			cliVersion: "0.172.0",
+			cliVersion: "0.180.0",
+			compactionRecovery: "revert_before_turn" as const,
 		};
 		expect(resolveCompactionRecovery({ ...summary, codexNativeSessionControlEndpoint: endpoint })).toBe(
 			"same_session",
@@ -158,7 +159,7 @@ describe("agent-idle-context-compaction-policy", () => {
 		expect(
 			resolveCompactionRecovery({
 				...summary,
-				codexNativeSessionControlEndpoint: { ...endpoint, cliVersion: "0.173.0" },
+				codexNativeSessionControlEndpoint: { ...endpoint, cliVersion: "0.172.0", compactionRecovery: undefined },
 			}),
 		).toBe("unknown");
 		expect(
@@ -167,6 +168,18 @@ describe("agent-idle-context-compaction-policy", () => {
 				codexNativeSessionControlEndpoint: { ...endpoint, runtimeSessionIncarnationId: "inc-2" },
 			}),
 		).toBe("unknown");
+		expect(
+			resolveCompactionRecovery({
+				...summary,
+				codexNativeSessionControlEndpoint: { ...endpoint, conversationSessionId: "another" },
+			}),
+		).toBe("unknown");
+		expect(
+			resolveCompactionRecovery({
+				...summary,
+				codexNativeSessionControlEndpoint: { ...endpoint, cliVersion: undefined },
+			}),
+		).toBe("same_session");
 		expect(mergeSummaryWithFacets(summary, { runtimeSessionIncarnationId: "inc-2" }).contextUsage).toBeUndefined();
 		expect(
 			mergeSummaryWithFacets(summary, {

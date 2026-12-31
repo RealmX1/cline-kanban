@@ -6,8 +6,9 @@ import { z } from "zod";
 import type { CodexAppServerRequestPort } from "../codex-native-session-protocol/codex-native-conversation-history";
 import { resolveSessionFacets } from "../core/session-activity";
 import { measureFirstRead, requestUsage } from "./cache";
-import { type Capability, type ParentObservation, requireMeasuredParent } from "./capability";
+import { assertFirstTurnRoom, type Capability, type ParentObservation, requireMeasuredParent } from "./capability";
 import { type CodexForkTurns, captureCodexFork, HotForkUnconfirmedError } from "./codex";
+import { HotForkRejection } from "./rejection";
 import type { TaskForkBinding } from "./task-host";
 import { readNativeToolProfile } from "./tool-profile";
 
@@ -16,6 +17,8 @@ import { readNativeToolProfile } from "./tool-profile";
 export interface HotForkHost {
 	port: CodexAppServerRequestPort;
 	turns: CodexForkTurns;
+	// 在身份和权限均核实后即登记，以覆盖写入快照或等待另一份回执时的断连。
+	registerChild?: (childId: string) => void;
 	directory: string;
 	observe: (requireBoundary?: boolean, signal?: AbortSignal) => Promise<ParentObservation>;
 	signal: AbortSignal;
@@ -48,6 +51,21 @@ async function save(file: string, data: unknown) {
 	await rename(pending, file);
 }
 
+function sameBoundary(parent: ParentObservation, active: ParentObservation) {
+	return (
+		Math.min(parent.cacheExpiresAt, active.cacheExpiresAt) > Date.now() &&
+		active.generation === parent.generation &&
+		active.turnId === parent.turnId &&
+		active.responseId === parent.responseId &&
+		active.transcriptDigest === parent.transcriptDigest &&
+		active.lastUsageAt === parent.lastUsageAt &&
+		active.lastTurnRequestCount === parent.lastTurnRequestCount &&
+		active.contextWindow === parent.contextWindow &&
+		active.autoCompactTokenLimit === parent.autoCompactTokenLimit &&
+		isDeepStrictEqual(active.lastRequest, parent.lastRequest)
+	);
+}
+
 // 仅供隔离校准器使用。业务调用走 openHotFork，不能将请求参数传作校准授权。
 export async function captureForMeasurement(
 	host: HotForkHost,
@@ -62,21 +80,48 @@ export async function captureForMeasurement(
 	await mkdir(host.directory, { recursive: true, mode: 0o700 });
 	await assertUnused(dir);
 	host.signal.throwIfAborted();
+	// 上限来自单请求实际可用窗口。只有父自动阈值会吞掉首轮余量时，才为临时线程留出已核验的空间。
+	const required = parent.lastRequest.inputTokens + parent.lastRequest.outputTokens + 8192;
+	const limits =
+		parent.contextWindow === undefined
+			? undefined
+			: {
+					parent: parent.autoCompactTokenLimit ?? null,
+					child:
+						parent.autoCompactTokenLimit !== undefined && parent.autoCompactTokenLimit < required
+							? required
+							: undefined,
+				};
+	if (limits && (!parent.contextWindow || required > parent.contextWindow))
+		throw new Error("真实上下文不足以容纳分身请求");
 	const started = performance.now();
-	const session = await captureCodexFork(host.port, parent.session, parent.turnId, readOnly, async () => {
-		host.signal.throwIfAborted();
-		await reserve(dir);
-		if (host.signal.aborted) {
-			await rmdir(dir);
+	const session = await captureCodexFork(
+		host.port,
+		parent.session,
+		parent.turnId,
+		readOnly,
+		async () => {
 			host.signal.throwIfAborted();
-		}
-	});
+			await reserve(dir);
+			if (host.signal.aborted) {
+				await rmdir(dir);
+				host.signal.throwIfAborted();
+			}
+		},
+		limits,
+	);
+	host.registerChild?.(session.thread.id);
 	const snapshot = {
 		childId: session.thread.id,
 		parentId: parent.session.thread.id,
 		hostInstance: parent.hostInstance,
 		turnId: parent.turnId,
 		generation: parent.generation,
+		responseId: parent.responseId,
+		transcriptDigest: parent.transcriptDigest,
+		historyFingerprint: parent.transcriptDigest,
+		childAutoCompactTokenLimit: limits?.child,
+		parentRequest: parent.lastRequest,
 		waitMs: performance.now() - started,
 		config: parent.config,
 		evidence,
@@ -133,11 +178,20 @@ export async function captureForMeasurement(
 				const resultDir = location({ directory: dir }, operation);
 				await assertUnused(resultDir);
 				signal.throwIfAborted();
-				if (
-					parent.config.tools.startsWith("builtin+codex_tui+codex_apps/") &&
-					(await readNativeToolProfile(host.port, snapshot.childId, true, turnSignal)) !== parent.config.tools
-				)
-					throw new Error("实际分身工具目录与父会话不一致");
+				if (first && evidence) assertFirstTurnRoom(parent, Buffer.byteLength(text));
+				if (first && parent.cacheExpiresAt <= Date.now()) throw new Error("捕获边界已过期");
+				const apps = parent.config.tools.startsWith("builtin+codex_tui+codex_apps/");
+				if (apps || parent.config.protocol) {
+					const budget = first
+						? AbortSignal.any([
+								turnSignal,
+								AbortSignal.timeout(Math.max(1, Math.min(60000, parent.cacheExpiresAt - Date.now()))),
+							])
+						: turnSignal;
+					const current = await readNativeToolProfile(host.port, snapshot.childId, apps, budget);
+					if (current.tools !== parent.config.tools || current.declaration !== parent.config.toolDeclaration)
+						throw new HotForkRejection("tool_profile_changed");
+				}
 				const active = await host.observe(first, turnSignal);
 				turnSignal.throwIfAborted();
 				if (
@@ -146,13 +200,7 @@ export async function captureForMeasurement(
 					!isDeepStrictEqual(active.config, parent.config)
 				)
 					throw new Error("原生绑定已变化");
-				if (
-					first &&
-					(Math.min(parent.cacheExpiresAt, active.cacheExpiresAt) <= Date.now() ||
-						active.generation !== parent.generation ||
-						active.turnId !== parent.turnId)
-				)
-					throw new Error("捕获边界已过期");
+				if (first && !sameBoundary(parent, active)) throw new Error("捕获边界已过期");
 				await reserve(resultDir);
 				if (turnSignal.aborted || (first && Math.min(active.cacheExpiresAt, parent.cacheExpiresAt) <= Date.now())) {
 					await rmdir(resultDir);
@@ -204,6 +252,7 @@ export async function captureForMeasurement(
 	};
 }
 export async function openHotFork(host: HotForkHost, key: string, requested: Capability[] = []) {
+	if (requested.includes("pair")) throw new Error("能力 pair 需要两个独立键，请使用 openHotForkPair");
 	const parent = structuredClone(await host.observe(true));
 	const capability = requireMeasuredParent(parent, requested);
 	const readOnly = requested.includes("readOnly");
@@ -215,6 +264,67 @@ export async function openHotFork(host: HotForkHost, key: string, requested: Cap
 		readOnly,
 		readOnly ? capability.readOnlyEvidence : capability.evidence,
 	);
+}
+
+export type HotFork = Awaited<ReturnType<typeof openHotFork>>;
+
+// 两条请求都钉住同一个已完成轮。临时线程不能列出自己的历史，故在交付前还需
+// 对同一活动父线程重读整段转录，证明两个 fork 之间没有压缩、回退或输入追加。
+export async function openHotForkPair(
+	host: HotForkHost,
+	keys: readonly [string, string],
+	requested: Capability[] = [],
+): Promise<readonly [HotFork, HotFork]> {
+	host.signal.throwIfAborted();
+	const parent = structuredClone(await host.observe(true));
+	const capability = requireMeasuredParent(parent, [...requested, "pair"]);
+	const readOnly = requested.includes("readOnly");
+	return capturePairForMeasurement(
+		host,
+		keys,
+		parent,
+		capability.calibration.upper,
+		readOnly,
+		readOnly ? capability.readOnlyEvidence : capability.evidence,
+	);
+}
+
+// 与单分身共用隔离校准入口，不从公共索引导出。受管消费者必须走能力与热源核验。
+export async function capturePairForMeasurement(
+	host: HotForkHost,
+	keys: readonly [string, string],
+	parent: ParentObservation,
+	upper: number,
+	readOnly = false,
+	evidence: string | null = null,
+): Promise<readonly [HotFork, HotFork]> {
+	if (keys.length !== 2 || !keys[0].trim() || !keys[1].trim() || keys[0] === keys[1])
+		throw new Error("同源分身需要两个独立捕获键");
+	if (!parent.responseId || !parent.transcriptDigest) throw new Error("缺少可核验的同源边界");
+	await Promise.all(keys.map((key) => assertUnused(location(host, key))));
+	const pair = await Promise.allSettled(
+		keys.map((key) => captureForMeasurement(host, key, parent, upper, readOnly, evidence)),
+	);
+	const [left, right] = pair;
+	try {
+		if (left.status === "rejected") throw left.reason;
+		if (right.status === "rejected") throw right.reason;
+		if (left.value.snapshot.childId === right.value.snapshot.childId) throw new Error("同源分身身份重复");
+		host.signal.throwIfAborted();
+		const current = await host.observe(true, host.signal);
+		host.signal.throwIfAborted();
+		if (
+			!sameBoundary(parent, current) ||
+			!isDeepStrictEqual(parent.config, current.config) ||
+			!isDeepStrictEqual(parent.session, current.session) ||
+			current.hostInstance !== parent.hostInstance
+		)
+			throw new Error("捕获边界已过期");
+		return [left.value, right.value];
+	} catch (error) {
+		await Promise.allSettled(pair.map((item) => (item.status === "fulfilled" ? item.value.close() : undefined)));
+		throw error;
+	}
 }
 
 async function optionalRecord(path: string) {

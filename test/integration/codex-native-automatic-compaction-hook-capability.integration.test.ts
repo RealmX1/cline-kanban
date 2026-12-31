@@ -39,8 +39,9 @@ describe("真实 Codex 自动压缩开始/结束能力", { timeout: 100_000 }, (
 			);
 			const enabledInRuntime = await supportsVerifiedCodexAutomaticCompactionPhaseHooks(
 				process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY ?? "codex",
-				fixture.createIsolatedChildProcessEnvironment(),
+				{ ...fixture.createIsolatedChildProcessEnvironment(), CLICOLOR_FORCE: "1", FORCE_COLOR: "1" },
 				true,
+				repository.repositoryPath,
 			);
 			const nativeHookArguments: string[] = [];
 			const originalEntrypoint = process.argv[1];
@@ -163,8 +164,7 @@ describe("真实 Codex 自动压缩开始/结束能力", { timeout: 100_000 }, (
 						"utf8",
 					),
 				);
-				// 真实探针可先于生产启用运行。新版实测成功不自动改变生产策略。
-				expect(enabledInRuntime).toBe(["codex-cli 0.164.0", "codex-cli 0.172.0"].includes(result.binary_version));
+				expect(enabledInRuntime, result.binary_version).toBe(true);
 				expect(result.pre_compact.payload.trigger).toBe("auto");
 				expect(result.post_compact.payload.turn_id).toBe(result.pre_compact.payload.turn_id);
 				const requests: { is_compaction: boolean; guidance_roles: string[] }[] = result.provider_requests;

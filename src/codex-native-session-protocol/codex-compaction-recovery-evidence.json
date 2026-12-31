@@ -1,0 +1,14 @@
+[
+	{
+		"binary": "codex-cli 0.172.0 darwin-arm64",
+		"size": 304630320,
+		"sha256": "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6",
+		"verified": ["immediate", "after_turn", "fork"]
+	},
+	{
+		"binary": "codex-cli 0.180.0 darwin-arm64",
+		"size": 302923248,
+		"sha256": "80203a1d83c9e8ec14ae4089f33adc3cd0d9df1007498cb129f14b2fe811316c",
+		"verified": ["immediate", "after_turn", "fork"]
+	}
+]

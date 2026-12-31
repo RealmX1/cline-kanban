@@ -56,6 +56,7 @@ export async function listHandbacks(input: {
 	workspacePath: string;
 	since: number;
 	until: number;
+	onBackup?: () => void;
 }) {
 	const selected: HandbackCandidate[] = [];
 	try {
@@ -78,8 +79,15 @@ export async function listHandbacks(input: {
 					result.taskId !== input.taskId ||
 					result.sessionId !== input.nativeSessionId ||
 					result.worktree !== path ||
-					result.operationId !== item.name ||
-					result.completionRoute === "independent-backup" ||
+					result.operationId !== item.name
+				)
+					continue;
+				// 备用交回仅提示需要读取完整回合。不能用它补齐投递字段，最终仍由独立回执核验。
+				if (result.completionRoute === "independent-backup") {
+					input.onBackup?.();
+					continue;
+				}
+				if (
 					!(result.landingStatus === "REMOTE_INTEGRATED"
 						? result.mode === "public-handback" && result.publicCandidate === result.taskTip
 						: result.landingStatus === "LANDED_AND_VERIFIED" &&

@@ -19,11 +19,17 @@ const historyBaseSchema = z.object({
 	end_ordinal_exclusive: z.number().int().positive().safe(),
 });
 
+// 仅分段句柄携带这些信息，供需要逐段核验会话头的消费者使用。与增量读取的逻辑 inode 分开。
+type HistorySource = CodexTranscriptReadSource & {
+	segmentStartOffsets?: ReadonlySet<number>;
+	segmentVersion?: string;
+};
+
 /** 顺序消费者读取同一 UUID 的有效历史；分页消费者继续保留各分片的本地偏移。 */
 export async function openCodexTranscriptHistoryReadSource(
 	path: string,
 	nativeSessionId: string,
-): Promise<CodexTranscriptReadSource> {
+): Promise<HistorySource> {
 	const ownedSources: CodexTranscriptReadSource[] = [];
 	const segments: { source: CodexTranscriptReadSource; endByteOffset: number }[] = [];
 	const visitedPaths = new Set<string>();
@@ -86,9 +92,23 @@ export async function openCodexTranscriptHistoryReadSource(
 		await appendSegment(root, rootMetadata.size, null);
 		if (segments.length === 1) return root;
 		const logicalByteLength = segments.reduce((total, segment) => total + segment.endByteOffset, 0);
+		const segmentStartOffsets = new Set<number>();
+		let offset = 0;
+		for (const segment of segments) {
+			segmentStartOffsets.add(offset);
+			offset += segment.endByteOffset;
+		}
+		const physicalVersions: string[] = [];
 		const segmentVersions = await Promise.all(
-			segments.map(async ({ source, endByteOffset }) => {
+			segments.map(async ({ source, endByteOffset }, index) => {
 				const metadata = await source.stat();
+				physicalVersions[index] = [
+					metadata.dev,
+					metadata.ino,
+					metadata.size,
+					metadata.mtimeMs,
+					metadata.ctimeMs,
+				].join(":");
 				return [
 					codexTranscriptJsonlPath(source.nativePath),
 					metadata.dev,
@@ -103,8 +123,21 @@ export async function openCodexTranscriptHistoryReadSource(
 		);
 		return {
 			nativePath: root.nativePath,
+			segmentStartOffsets,
+			segmentVersion: physicalVersions.join("|"),
 			physicalReadBytesReportedToCollectionCostRecorder: true,
 			streamingRangeReads: segments.some(({ source }) => source.streamingRangeReads),
+			// 混合压缩与普通分片时逐个顺序扫，避免对每个小块重启解压。
+			async scanPrefix(end, inspect) {
+				let remaining = end;
+				for (const { source, endByteOffset } of segments) {
+					if (!remaining) break;
+					const length = Math.min(remaining, endByteOffset);
+					await scanNativeTranscriptPrefix(source, length, inspect);
+					remaining -= length;
+				}
+				if (remaining) throw new Error("Codex 历史读取超过分片边界。");
+			},
 			async read(buffer, offset, length, position) {
 				let segmentStart = 0;
 				let bytesRead = 0;
