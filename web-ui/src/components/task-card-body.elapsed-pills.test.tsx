@@ -594,6 +594,36 @@ it("失联时关联预览和展开卡都忽略已无运行时承接的重试倒�
 	expect(summary.automaticAgentFailureContinuation?.phase).toBe("waiting_backoff");
 });
 
+it("展开卡标明 Claude 等待目录信任，同时保留活会话", () => {
+	const summary = createSummary({
+		agentId: "claude",
+		turnOwner: "user",
+		liveness: "live",
+		userTurnKind: "needs_input",
+		startupBlocker: "claude_workspace_trust",
+	});
+	const notice = resolveTaskCardInterruptionNotice("project", createCard(), "in_progress", summary);
+	if (!notice) throw new Error("未显示目录信任提示");
+	renderExpandedCard(summary, notice);
+	expect(container.textContent).toContain("等待目录信任确认");
+	expect(container.textContent).not.toContain("已中断");
+	act(() =>
+		root.render(
+			<TaskCardBody
+				renderRole="task_card_copy_in_related_task_preview"
+				card={createCard()}
+				columnId="in_progress"
+				sessionSummary={summary}
+				relatedPreviewHasNoLiveSummary
+				taskCardWorkspaceIdForCrossProjectGitMetadataPolling="project"
+			/>,
+		),
+	);
+	expect(container.textContent).toContain("目录信任未完成");
+	expect(container.textContent).not.toContain("等待目录信任确认");
+	expect(container.querySelector("[data-task-card-session-activity]")).toBeNull();
+});
+
 it("旧端提供回合分类而无结构化原因时展开卡只显示一个错误标签", () => {
 	const summary = createSummary({ turnOwner: "user", liveness: "failed", userTurnKind: "error" });
 	const notice = resolveTaskCardInterruptionNotice("project", createCard(), "in_progress", summary);

@@ -45,9 +45,9 @@ describe("TerminalSessionManager", () => {
 				applySessionEvent: (sessionEntry: unknown, event: { type: "hook.to_review" }) => RuntimeTaskSessionSummary;
 			}
 		).applySessionEvent;
-		const nextSummary = applySessionEvent(entry, { type: "hook.to_review" });
+		const nextSummary = applySessionEvent.call(manager, entry, { type: "hook.to_review" });
 		expect(nextSummary.state).toBe("awaiting_review");
-		expect(entry.active.workspaceTrustBuffer).toBe("");
+		expect(entry.active.workspaceTrustBuffer).toBeNull();
 	});
 
 	it("transitionToReview(manual_review)：running 终端 agent 手动翻入 awaiting_review/user/review，reason=manual_review", () => {
