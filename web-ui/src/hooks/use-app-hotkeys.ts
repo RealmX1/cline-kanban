@@ -167,17 +167,18 @@ export function useAppHotkeys({
 		[canUseCreateTaskShortcut, handleOpenCreateTask],
 	);
 
+	// mod 同时匹配 Ctrl 和 Meta，且库在回调前就会 preventDefault。Mac 上把 Ctrl+K 留给行尾删除。
 	useHotkeys(
-		"mod+k",
+		isMacPlatform ? "meta+k" : "mod+k",
 		(event) => {
-			// 事件落在其它 dialog（非 Spotlight）内时放行给该 dialog，不劫持 mod+k。
+			// 其它对话框内不切换 Spotlight。
 			if (isEventInsideDialog(event.target) && !isEventInsideTaskSpotlightSearchDialog(event.target)) {
 				return;
 			}
 			if (!canUseTaskSpotlightSearch) {
 				return;
 			}
-			// 弹层内再按 mod+k = toggle 关闭；其它位置 = 打开。
+			// 弹层内再次按快捷键关闭，其它位置打开。
 			handleToggleTaskSpotlightSearch();
 		},
 		{
