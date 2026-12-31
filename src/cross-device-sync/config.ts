@@ -7,7 +7,7 @@
 // - `publishBaseOnLanding`：`true` 时 skill 的 Tier 1 落地先条件推送 publicRemote（见 skill 侧脚本）；runtime 只读展示。
 // - `autoDeploy`：`true` 时 deploy-ready 前进后由 runtime 创建并启动「跟进部署」agent 任务；默认关闭。
 // - `autoDeployAuthorizationQuote`：开启 autoDeploy 时用户登记的授权原话，随跟进任务交给 local deploy 请求。
-// - `deployReadyPlatforms`：逗号分隔的必需平台（如 darwin-arm64-node22）；为空时仍要求 darwin-arm64-node22。
+// - `deployReadyPlatforms`：逗号分隔的必需平台，未配置时使用 DEFAULT_DEPLOY_READY_PLATFORM。
 //   含不合法的项时整项视为无效（null），deploy-ready 不推进、分批不越过——绝不因拼写错误静默放开平台门禁。
 
 import { stat } from "node:fs/promises";
@@ -21,6 +21,7 @@ export function isCrossDeviceAutoRefreshDisabledByEnvironment(): boolean {
 	const raw = process.env[CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME]?.trim().toLowerCase();
 	return raw === "1" || raw === "true";
 }
+export const DEFAULT_DEPLOY_READY_PLATFORM = "darwin-arm64-node26";
 const DEFAULT_PUBLIC_REMOTE = "origin";
 
 export interface CrossDeviceSyncConfig {
@@ -69,7 +70,7 @@ const DEFAULT_CONFIG: CrossDeviceSyncConfig = {
 	publishBaseOnLanding: false,
 	autoDeploy: false,
 	autoDeployAuthorizationQuote: null,
-	deployReadyPlatforms: ["darwin-arm64-node22"],
+	deployReadyPlatforms: [DEFAULT_DEPLOY_READY_PLATFORM],
 	requiredValidationEnvironments: [],
 	preferredValidationDevice: null,
 	autoDeployIntervalMinutes: 1440,
@@ -127,7 +128,9 @@ export async function readCrossDeviceSyncConfig(
 		publishBaseOnLanding: parseGitConfigBoolean(read("publishBaseOnLanding"), DEFAULT_CONFIG.publishBaseOnLanding),
 		autoDeploy: parseGitConfigBoolean(read("autoDeploy"), DEFAULT_CONFIG.autoDeploy),
 		autoDeployAuthorizationQuote: read("autoDeployAuthorizationQuote")?.trim() || null,
-		deployReadyPlatforms: parseDeployReadyPlatforms(read("deployReadyPlatforms")?.trim() || "darwin-arm64-node22"),
+		deployReadyPlatforms: parseDeployReadyPlatforms(
+			read("deployReadyPlatforms")?.trim() || DEFAULT_DEPLOY_READY_PLATFORM,
+		),
 		requiredValidationEnvironments: parseRequiredValidationEnvironments(read("requiredValidationEnvironments") ?? ""),
 		preferredValidationDevice: read("preferredValidationDevice")?.trim() || null,
 		autoDeployIntervalMinutes: parseAutoDeployInterval(read("autoDeployIntervalMinutes") ?? "1440"),

@@ -6,6 +6,7 @@ import { isAbsolute, resolve } from "node:path";
 import type { Command } from "commander";
 import {
 	CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION,
+	DEFAULT_DEPLOY_READY_PLATFORM,
 	parseAutoDeployInterval,
 	parseDeployReadyPlatforms,
 	parseRequiredValidationEnvironments,
@@ -502,7 +503,9 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 
 	command
 		.command("refresh")
-		.description("立即把本机 base ff-only 追到主线远端；本地领先、分叉、工作树不干净或锁被占用时只报告不改动。")
+		.description(
+			"快进本机 base，保留路径不重叠的改动。遇到路径冲突（含未跟踪或忽略文件）、锁占用、进行中的 Git 操作、待对账写入、分叉或索引状态不明时跳过。",
+		)
 		.option("--repo <path>", "目标仓库目录，默认当前目录。")
 		.option("--all-projects", "对本机全部已登记项目执行（按仓库配置的 autoRefresh 过滤）。", false)
 		.option("--base-ref <name>", "要追的本地分支，默认取仓库当前检出的分支。")
@@ -548,7 +551,10 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 			"--auto-deploy-authorization-quote <quote>",
 			"开启自动部署时登记的用户授权原话（随跟进任务交给 local deploy 请求）。",
 		)
-		.option("--deploy-ready-platforms <list>", "deploy-ready 必需的平台，逗号分隔；默认 darwin-arm64-node22。")
+		.option(
+			"--deploy-ready-platforms <list>",
+			`deploy-ready 必需的平台，逗号分隔，默认 ${DEFAULT_DEPLOY_READY_PLATFORM}。`,
+		)
 		.option("--auto-deploy-interval-minutes <minutes>", "本机普通自动部署最短间隔，默认 1440 分钟。")
 		.option("--preferred-validation-device <device>", "通过实机验收的首选验证设备 ID，空字符串取消优先。")
 		.option(
@@ -645,7 +651,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					if (options.deployReadyPlatforms !== undefined) {
 						if (parseDeployReadyPlatforms(options.deployReadyPlatforms) === null) {
 							throw new Error(
-								"--deploy-ready-platforms 须为逗号分隔的平台键（如 darwin-arm64-node22,linux-x64-node22）。",
+								"--deploy-ready-platforms 须为逗号分隔的平台键（如 darwin-arm64-node26,linux-x64-node26）。",
 							);
 						}
 						updates.push(["deployReadyPlatforms", options.deployReadyPlatforms.trim()]);
