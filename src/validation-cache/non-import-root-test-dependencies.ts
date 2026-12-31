@@ -37,6 +37,19 @@ export const EXPLICIT_NON_IMPORT_ROOT_TEST_RULES: readonly ExplicitNonImportRoot
 		],
 	},
 	{
+		id: "worktree-write-paths",
+		pathGlobs: [
+			"scripts/worktree-write-paths.mjs",
+			"scripts/check-worktree-write-paths.mjs",
+			"scripts/prepare-husky.mjs",
+			"scripts/build.mjs",
+			"scripts/dev-full.mjs",
+			"packages/desktop/scripts/stage-cli.mjs",
+		],
+		testFiles: ["test/runtime/build/worktree-write-paths.test.ts"],
+		supplementary: true,
+	},
+	{
 		id: "runtime-cli-bundle",
 		pathGlobs: ["src/cli.ts", "scripts/build.mjs"],
 		testFiles: [
