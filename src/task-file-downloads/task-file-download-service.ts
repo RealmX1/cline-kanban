@@ -19,7 +19,12 @@ import {
 } from "../peer-kanban-instance-access/peer-task-native-conversation/peer-task-claude-plans-transfer";
 import { removeTaskSessionSummariesOwnedByOtherWorkspaces } from "../state/task-session-summaries-owned-by-other-workspaces-removal";
 import { getTaskWorktreesHomePath, loadPersistedWorkspaceStateById } from "../state/workspace-state";
-import { getTaskWorkspacePathInfo, resolveTaskCwd } from "../workspace/task-worktree";
+import {
+	getTaskWorkspacePathInfo,
+	resolveTaskCwd,
+	TASK_WORKTREE_NOT_FOUND_ERROR_MESSAGE_PREFIX,
+	TASK_WORKTREE_SETUP_IN_PROGRESS_ERROR_MESSAGE_PREFIX,
+} from "../workspace/task-worktree";
 import {
 	listTaskDirectory,
 	type OpenedTaskFileDownload,
@@ -33,6 +38,15 @@ import {
 	taskPlanCandidateId,
 } from "./task-main-session-plan";
 
+function taskDirectoryError(error: unknown) {
+	if (error instanceof Error) {
+		if (error.message.startsWith(TASK_WORKTREE_NOT_FOUND_ERROR_MESSAGE_PREFIX))
+			return new TRPCError({ code: "NOT_FOUND", message: "任务工作树尚未创建或已移除。" });
+		if (error.message.startsWith(TASK_WORKTREE_SETUP_IN_PROGRESS_ERROR_MESSAGE_PREFIX))
+			return new TRPCError({ code: "CONFLICT", message: "任务工作树正在创建，请稍后刷新。" });
+	}
+	return taskFileAccessError(error);
+}
 type WorkspaceScope = { workspaceId: string; workspacePath: string };
 type ReadHistory = (
 	scope: WorkspaceScope,
@@ -279,7 +293,7 @@ export function createTaskFileDownloadService(readHistory: ReadHistory) {
 				worktreeMode: card.worktreeMode,
 				ensure: false,
 			}).catch((error: unknown) => {
-				throw taskFileAccessError(error);
+				throw taskDirectoryError(error);
 			});
 			const result = await listTaskDirectory(root, input.path);
 			if ((await readTaskContext(scope, input)).directoryBinding !== directoryBinding)
@@ -301,7 +315,7 @@ export function createTaskFileDownloadService(readHistory: ReadHistory) {
 					worktreeMode: card.worktreeMode,
 					ensure: false,
 				}).catch((error: unknown) => {
-					throw taskFileAccessError(error);
+					throw taskDirectoryError(error);
 				});
 				const file = await openTaskRegularFile(root, input.path ?? "");
 				try {

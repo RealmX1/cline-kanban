@@ -998,6 +998,10 @@ describe("CardDetailView", () => {
 		expect(container.querySelector('[data-verification-anchor="task-detail:task-1"]')).not.toBeNull();
 		expect(() => requireButtonWithExactText(container, "Diff")).toThrow();
 		expect(() => requireButtonWithExactText(container, "Files")).toThrow();
+		const files = requireButtonWithExactText(container, "任务文件");
+		await act(async () => files.click());
+		expect(files.className).toContain("text-accent");
+		expect(container.querySelector('[aria-label="任务相对路径"]')).not.toBeNull();
 
 		const sessionsButton = requireButtonWithExactText(container, "Sessions");
 		await act(async () => sessionsButton.click());

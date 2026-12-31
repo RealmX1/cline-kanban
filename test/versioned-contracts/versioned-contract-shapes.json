@@ -39,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "c92929c8ba78d1b6af516acc7d0451780f6b65474f209ed77b7ce3094d821d7c",
-		"compatibleChangeReason": "本人驾驶舱握手增加可选的 cockpitHost.supportsConversation。旧端忽略，新端在每次请求前确认已配置且能力明确为真，否则不发送对话操作。"
+		"shapeSha256": "9d163caa628754e8c4cc7ec5319ef122774949423daa9b083f09f9060594152d",
+		"compatibleChangeReason": "握手新增可选 supportsTaskWorkspaceFiles。旧端忽略该字段，新端仅向明确宣告支持且授权视同本人的设备启用文件读取，其他请求与响应不变。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

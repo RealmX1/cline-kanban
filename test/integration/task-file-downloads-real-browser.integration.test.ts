@@ -52,6 +52,10 @@ it.skipIf(process.env.KANBAN_RUN_TASK_FILE_DOWNLOAD_BROWSER_CHECK !== "1")(
 			CODEX_HOME: join(fixture.isolatedHomeDirectoryPath, "isolated-codex-home"),
 			CODEX_SQLITE_HOME: join(fixture.isolatedHomeDirectoryPath, "isolated-codex-sqlite"),
 			NODE_ENV: "development",
+			KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(
+				fixture.isolatedHomeDirectoryPath,
+				"isolated-relations",
+			),
 			KANBAN_RUNTIME_PORT: String(runtimePort),
 		});
 		const logs: Record<string, string> = {};
@@ -143,15 +147,20 @@ it.skipIf(process.env.KANBAN_RUN_TASK_FILE_DOWNLOAD_BROWSER_CHECK !== "1")(
 			});
 			const cookie = login.headers.get("set-cookie")?.split(";")[0];
 			if (!cookie) throw new Error("隔离登录未返回会话");
+			const headers: Record<string, string> = { cookie };
 			const client = (workspaceId?: string) =>
 				createTRPCProxyClient<RuntimeAppRouter>({
 					links: [
 						httpLink({
 							url: `${runtimeOrigin}/api/trpc`,
-							headers: { cookie, ...(workspaceId ? { "x-kanban-workspace-id": workspaceId } : {}) },
+							headers: { ...headers, ...(workspaceId ? { "x-kanban-workspace-id": workspaceId } : {}) },
 						}),
 					],
 				});
+			headers["x-kanban-web-ui-page-load-request-origin-nonce"] = (
+				await client().runtime.issueKanbanWebUiPageLoadRequestOriginNonce.mutate()
+			).kanbanWebUiPageLoadIssuedRequestOriginNonce;
+			await client().projects.add.mutate({ path: project.repositoryPath });
 			const workspaceId = (await client().projects.list.query()).projects.find(
 				(entry) => entry.path === project.repositoryPath,
 			)?.id;
@@ -224,6 +233,19 @@ it.skipIf(process.env.KANBAN_RUN_TASK_FILE_DOWNLOAD_BROWSER_CHECK !== "1")(
 				["large.bin", Buffer.alloc(3 * 1024 * 1024, 81)],
 			]);
 			for (const [name, contents] of files) writeFileSync(join(project.repositoryPath, name), contents);
+			writeFileSync(
+				join(project.repositoryPath, "交互.html"),
+				'<button onclick="this.textContent=42">计算</button><script>fetch("/api/should-not-load").catch(()=>{})</script>',
+			);
+			writeFileSync(join(project.repositoryPath, "demo.ts"), "const first = 1;\n");
+			writeFileSync(join(project.repositoryPath, "long.txt"), `${"a".repeat(65535)}中文结尾`);
+			writeFileSync(
+				join(project.repositoryPath, "sample.png"),
+				Buffer.from(
+					"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+					"base64",
+				),
+			);
 			mkdirSync(join(project.repositoryPath, "目录"));
 			writeFileSync(join(project.repositoryPath, "目录/子文件.txt"), "子目录文件");
 			const outsidePath = join(fixture.fixtureRootDirectoryPath, "outside-secret.txt");
@@ -257,6 +279,8 @@ it.skipIf(process.env.KANBAN_RUN_TASK_FILE_DOWNLOAD_BROWSER_CHECK !== "1")(
 			browser = await chromium.launch({ headless: true });
 			const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true });
 			page.setDefaultTimeout(20000);
+			await page.setContent('<p>PDF</p><p style="break-before:page">2</p>');
+			await page.pdf({ path: join(project.repositoryPath, "sample.pdf") });
 			const errors: string[] = [];
 			page.on("pageerror", (error) => errors.push(error.message));
 			await page
@@ -287,6 +311,61 @@ it.skipIf(process.env.KANBAN_RUN_TASK_FILE_DOWNLOAD_BROWSER_CHECK !== "1")(
 				{ workspaceId, taskId, createdAt: card.createdAt },
 			);
 			const fileBrowser = page.getByRole("region", { name: "任务文件", exact: true });
+			const back = page.getByRole("button", { name: "返回目录", exact: true });
+			await fileBrowser.getByRole("button", { name: "查看文件 tracked.txt" }).click();
+			await page.getByText("已跟踪原文件", { exact: true }).waitFor();
+			await back.click();
+			await fileBrowser.getByRole("button", { name: "查看文件 demo.ts" }).click();
+			const keyword = page.locator("pre .token.keyword");
+			expect(
+				await keyword.evaluate(
+					(node) =>
+						node.ownerDocument.defaultView.getComputedStyle(node).color !==
+						node.ownerDocument.defaultView.getComputedStyle(node.closest("pre") ?? node).color,
+				),
+			).toBe(true);
+			expect(await page.locator("pre .kb-diff-text").count()).toBe(1);
+			await back.click();
+			await page.setViewportSize({ width: 390, height: 844 });
+			await fileBrowser.getByLabel("任务相对路径").fill("目录/子文件.txt");
+			await fileBrowser.getByLabel("任务相对路径").press("Enter");
+			await page.getByText("子目录文件", { exact: true }).waitFor();
+			await back.click();
+			await fileBrowser.getByLabel("返回任务根目录").click();
+			await fileBrowser.getByRole("button", { name: "查看文件 long.txt" }).click();
+			await page.getByRole("button", { name: "取消换行" }).click();
+			expect(await page.locator("pre").evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
+			await page.getByRole("button", { name: "自动换行" }).click();
+			expect(await page.locator("pre").evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+			await page.getByRole("button", { name: "下一段" }).click();
+			await page.getByText("中文结尾", { exact: true }).waitFor();
+			await back.click();
+			await fileBrowser.getByRole("button", { name: "查看文件 sample.png" }).click();
+			await page.getByRole("img", { name: "sample.png" }).waitFor();
+			await back.click();
+			await fileBrowser.getByRole("button", { name: "查看文件 sample.pdf" }).click();
+			await page.locator("canvas[width]").waitFor();
+			await page.getByRole("button", { name: "下一页" }).click();
+			await page.getByText("2 / 2", { exact: false }).waitFor();
+			await back.click();
+			let leaked = false;
+			page.on("request", (request) => {
+				if (request.url().includes("should-not-load")) leaked = true;
+			});
+			await fileBrowser.getByRole("button", { name: "查看文件 交互.html" }).click();
+			await page.getByRole("button", { name: "交互预览" }).click();
+			const frame = page.frameLocator("iframe[title='HTML 交互预览']").frameLocator("iframe");
+			await frame.getByText("计算").click();
+			await frame.getByText("42").waitFor();
+			expect(await frame.locator("body").evaluate((node) => node.ownerDocument.compatMode)).toBe("CSS1Compat");
+			expect(
+				await page
+					.getByRole("dialog")
+					.evaluate((node) => node.getBoundingClientRect().bottom <= node.ownerDocument.defaultView.innerHeight),
+			).toBe(true);
+			expect(leaked).toBe(false);
+			await back.click();
+			await page.setViewportSize({ width: 1440, height: 1000 });
 			for (const [name, contents] of files) {
 				const received = page.waitForEvent("download");
 				await fileBrowser.getByRole("button", { name: `下载文件 ${name}`, exact: true }).click();

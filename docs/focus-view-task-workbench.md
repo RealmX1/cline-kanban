@@ -37,7 +37,7 @@
 | 任务进度 | 查看任务目标、进展和验收证据 |
 | Sessions | 当前任务的主会话、协作会话、侧问会话及新建入口 |
 | Prompts | 切换 Prompts 与 Commands |
-| 任务文件 | 查看和下载任务文件 |
+| 任务文件 | 从 Changes 旁的快捷入口或手机独立页签进入，按目录或相对路径浏览、预览和下载[任务文件](task-files-and-main-session-plan-download.md) |
 | 探索地图 | 现有探索泳道图与本会话 Findings |
 | 可视化 | 已发布产物的选择、预览与前台展开 |
 
