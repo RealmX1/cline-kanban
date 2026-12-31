@@ -132,9 +132,10 @@ describe("全项目分组查询", () => {
 
 	it("按 ID 与标题做字面匹配；Recent 含 Done，7/30 天范围与共享排序一致", () => {
 		const input = snapshot([
-			entry("name-id", { title: "测试 [CLI]", columnId: "trash" }),
+			entry("name-id", { title: "测试 [CLI]", taskSubtitle: "副标题缓存", columnId: "trash" }),
 			entry("older", { taskDescriptionLastUpdatedAt: observedAtMs - 8 * dayMs }),
 		]);
+		expect(buildAllProjectsTaskGroupQueryResult(input, { query: "副标题缓存" }).count).toBe(1);
 		expect(buildAllProjectsTaskGroupQueryResult(input, { query: "[cli]", column: "trash" }).count).toBe(1);
 		expect(buildAllProjectsTaskGroupQueryResult(input, { query: "NAME-ID" }).count).toBe(1);
 		expect(buildAllProjectsTaskGroupQueryResult(input, { group: "recent" }).count).toBe(1);

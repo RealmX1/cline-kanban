@@ -904,6 +904,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 						"backlog",
 						{
 							title: input.title,
+							taskSubtitle: input.taskSubtitle,
 							taskDescription: input.taskDescription,
 							backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
 							prompt,

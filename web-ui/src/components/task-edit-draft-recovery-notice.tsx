@@ -59,6 +59,8 @@ function areFormValuesEqual(left: TaskEditDraftComparableValues, right: TaskEdit
 			right.taskTitleOverride === undefined ||
 			left.taskTitleOverride === right.taskTitleOverride) &&
 		left.prompt === right.prompt &&
+		(left.taskSubtitle ?? "") === (right.taskSubtitle ?? "") &&
+		(left.taskDescription ?? "") === (right.taskDescription ?? "") &&
 		(left.backlogTaskStartReadinessConditionsText ?? "") === (right.backlogTaskStartReadinessConditionsText ?? "") &&
 		left.codexReasoningEffortOverride === right.codexReasoningEffortOverride &&
 		areTaskImagesEqual(left.images, right.images) &&
@@ -98,6 +100,9 @@ function SupersededDraftCopyComparison({
 				Superseded on {formatDraftTimestamp(copy.supersededAt)} by a draft saved{" "}
 				{formatDraftTimestamp(copy.supersededBySavedAt)}
 			</div>
+			{copy.draft.taskSubtitle || currentFormValues.taskSubtitle ? (
+				<p className="break-words text-xs text-text-secondary">副标题 · {copy.draft.taskSubtitle || "（空）"}</p>
+			) : null}
 			<pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-surface-2 p-2 text-xs text-text-primary">
 				{copy.draft.prompt === "" ? "(empty prompt)" : copy.draft.prompt}
 			</pre>

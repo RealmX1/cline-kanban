@@ -310,6 +310,29 @@ describe("草稿通知栏", () => {
 		]);
 	});
 
+	it("只改副标题时切换副本也保留输入", async () => {
+		draftsHeldByFakeServer = {
+			draftsByTaskId: {},
+			supersededDraftCopies: [
+				{
+					draft: createDraft({ taskId: TASK_ID, savedAt: 10, prompt: "历史副本" }),
+					supersededAt: 1,
+					supersededBySavedAt: 30,
+				},
+			],
+		};
+		startLoadingWorkspaceTaskEditDrafts(WORKSPACE_ID);
+		await flushPendingStoreWork();
+		renderNotice();
+		renderNotice({ currentFormValues: { ...CURRENT_FORM_VALUES, taskSubtitle: "刚输入的发现" } });
+		await act(async () => {
+			findButtonByLabel("Use this one").click();
+		});
+		await flushPendingStoreWork();
+		expect(draftsHeldByFakeServer.supersededDraftCopies.map((copy) => copy.draft.taskSubtitle)).toEqual([
+			"刚输入的发现",
+		]);
+	});
 	it("点「Discard」只掉被点的那一份，其余副本一个不动", async () => {
 		draftsHeldByFakeServer = {
 			draftsByTaskId: {},

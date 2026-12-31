@@ -914,6 +914,7 @@ describe("normalizeBoardData 的白名单铁律（水合后的 board 会被整�
 		createdAt: 1_600_000_000_000,
 		updatedAt: 1_650_000_000_000,
 		taskDescriptionLastUpdatedAt: 1_640_000_000_000,
+		taskSubtitle: "已查明异常原因",
 		taskDescription: "独立简介",
 		externalWorkflowRunBinding: {
 			owningWorkspaceId: "workspace-1",

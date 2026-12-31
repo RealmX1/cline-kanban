@@ -82,7 +82,8 @@ export function buildAllProjectsTaskGroupQueryResult(
 									filters.closureOutcome)) &&
 						(!normalizedQuery ||
 							entry.taskId.toLowerCase().includes(normalizedQuery) ||
-							entry.title.toLowerCase().includes(normalizedQuery)),
+							entry.title.toLowerCase().includes(normalizedQuery) ||
+							entry.taskSubtitle?.toLowerCase().includes(normalizedQuery)),
 				)
 				.map(({ workspaceId, projectName, entry }) => {
 					matchingTaskKeys.add(buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId));

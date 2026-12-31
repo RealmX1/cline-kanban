@@ -2222,6 +2222,58 @@ describe("TaskCardBody 卡体行为", () => {
 		expect(container.querySelector("textarea")).toBeInstanceOf(HTMLTextAreaElement);
 	});
 
+	it("副标题不重复简介，切换输入框不提交，Enter 仅保存更改的副标题", async () => {
+		const onSaveTitle = vi.fn();
+		const card = createCard({ taskSubtitle: "原方案", taskDescription: "原方案" });
+		await act(async () => {
+			root.render(<TaskCardBody renderRole={CARD_ROLE} card={card} columnId="review" onSaveTitle={onSaveTitle} />);
+		});
+		expect(container.querySelector("[data-task-card-subtitle]")?.textContent).toBe("原方案");
+		expect(container.textContent?.match(/原方案/g)).toHaveLength(1);
+		await act(async () => {
+			getTitleParagraph(container)?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+		});
+		const title = container.querySelector<HTMLTextAreaElement>("textarea");
+		const subtitle = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="任务副标题"]');
+		if (!title || !subtitle) throw new Error("缺少主副标题输入框");
+		await act(async () => {
+			title.focus();
+			subtitle.focus();
+			setControlledTextareaValue(subtitle, "新发现");
+		});
+		expect(onSaveTitle).not.toHaveBeenCalled();
+		await act(async () => {
+			subtitle.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+		});
+		expect(onSaveTitle).toHaveBeenCalledExactlyOnceWith("task-1", undefined, "新发现");
+	});
+	it("编辑主标题时到达的副标题更新不打断输入也不被回写", async () => {
+		const save = vi.fn();
+		const renderCard = (taskSubtitle: string) =>
+			root.render(
+				<TaskCardBody
+					renderRole={CARD_ROLE}
+					card={createCard({ taskSubtitle })}
+					columnId="review"
+					onSaveTitle={save}
+				/>,
+			);
+		await act(async () => renderCard("旧发现"));
+		await act(async () => {
+			getTitleParagraph(container)?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+		});
+		const title = container.querySelector("textarea");
+		if (!title) throw new Error("缺少标题输入框");
+		await act(async () => {
+			title.focus();
+			setControlledTextareaValue(title, "原始问题");
+		});
+		await act(async () => renderCard("新发现"));
+		expect(title.isConnected).toBe(true);
+		expect(title.value).toBe("原始问题");
+		await act(async () => title.blur());
+		expect(save).toHaveBeenCalledExactlyOnceWith("task-1", "原始问题");
+	});
 	it("saves the renamed title on Enter after double-click edit", async () => {
 		const onSaveTitle = vi.fn();
 

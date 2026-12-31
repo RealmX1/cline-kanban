@@ -1,6 +1,10 @@
 # 独立任务简介与会话进展
 
-Task Name 表达任务整体目标；`taskDescription` 简述问题或需求、范围及当前方案；Task Progress 记录实际推进过程。三者可以随已批准需求演变，Initial Prompt 继续保留原始需求与来源。
+主标题（`title`）保留最初的问题、触发场景或期望效果。可选副标题（`taskSubtitle`，最多 120 字）写已知发现、方案或结果。简介（`taskDescription`）描述背景与范围，Task Progress 记录实际进展，Initial Prompt 保留原始需求与来源。
+
+例如主标题「在 Mac 上按 Ctrl+K 删行却打开搜索」，查明后补上副标题「保留原生行尾删除，搜索改用 ⌘K」。建卡可以留空副标题，后续按发现更新。只有目标变化或原名失准时才修改主标题。旧卡不自动回填。
+
+建卡、编辑与行内改名都支持副标题。CLI 的 `task create`、`task update`、`task rename-current-task`、`task record-current-task-progress` 均支持 `--subtitle`。省略保留，空字符串清除。只更新副标题可随进展提交，需带读取版本。名称版本同时保护两行，人工调整后旧的自动命名请求失效。搜索标题时也匹配副标题。对其他设备写入副标题会先核实支持情况，无法确认时整次写入失败。
 
 对外名称采用 Task Progress（任务进展）；Task Status 继续表示看板列，避免把执行轨迹与看板阶段混在一起。
 
@@ -8,15 +12,15 @@ Task Name 表达任务整体目标；`taskDescription` 简述问题或需求、�
 
 共用创建／编辑窗口提供「任务简介」，创建请求、冻结提交、编辑草稿、后台保留及跨项目入口携带同一字段。CLI 的 `task create` / `task update` 支持 `--description`；显式空字符串清除简介，不修改 prompt。独立任务草稿已有范围描述不超过 4000 字时复用为初始简介；较长范围继续保留在原始草稿与要求中，由实施阶段核对简述。
 
-连续创建成功后，正文、名称、简介及附件一起复位，设置继续保留，避免上一张卡的简介进入下一张卡。
+连续创建成功后，正文、主副标题、简介及附件一起复位，设置继续保留，避免上一张卡的简介进入下一张卡。
 
-计划完成、获准开始实施时，Agent 必须核对 Task Name 并更新简介；后续更新进展时按已批准目标、范围或方案变化按需同步。新会话共享指导给出该要求，现有会话调用旧阶段目标入口时也会获得新入口提示。指导和 `implementationStarted` 声明不证明人类批准，更不改变权限档、Plan Mode、看板列或执行资格。
+计划完成、获准开始实施时，Agent 必须核对 Task Name 并更新简介，保留主标题时省略 --title；后续更新进展时按已批准目标、范围或方案变化按需同步。新会话共享指导给出该要求，现有会话调用旧阶段目标入口时也会获得新入口提示。指导和 `implementationStarted` 声明不证明人类批准，更不改变权限档、Plan Mode、看板列或执行资格。
 
 ```sh
 kanban task get-current-task
 kanban task record-current-task-progress \
   --implementation-started \
-  --title '[FEAT,AGENT]压缩查卡上下文' \
+  --subtitle '分批读取候选会话' \
   --description '全范围轻索引选择 0–10 个候选，仅阅读所选主会话的用户输入、问题作答与末次答复。' \
   --expected-task-updated-at <上次读取的task.updatedAt> \
   --text '开始实现分级上下文'

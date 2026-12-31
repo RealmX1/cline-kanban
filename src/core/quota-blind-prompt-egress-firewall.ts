@@ -138,6 +138,7 @@ export function isTaskLookupMaterialSafeForAgent(m: TaskIndexingMaterial): boole
 			m.title,
 			m.latestTaskProgressSummaryText,
 			m.prompt,
+			m.taskSubtitle,
 			m.taskDescription,
 			m.taskReference.workspaceId,
 			m.taskReference.taskId,

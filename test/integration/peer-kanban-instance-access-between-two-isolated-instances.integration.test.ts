@@ -1774,6 +1774,8 @@ describe(
 				owningTaskId,
 				"--title",
 				"来访实例改的标题",
+				"--subtitle",
+				"设备增量缓存方案",
 			);
 			expect(updated.json.ok, JSON.stringify(updated.json)).toBe(true);
 			const seenByOwner = await owning.cli(
@@ -1784,7 +1786,7 @@ describe(
 				"--task-id",
 				owningTaskId,
 			);
-			expect((seenByOwner.json.task as { title: string }).title).toBe("来访实例改的标题");
+			expect(seenByOwner.json.task).toMatchObject({ title: "来访实例改的标题", taskSubtitle: "设备增量缓存方案" });
 
 			// ── 建卡：不给幂等键时 CLI 按内容自己算，原样重跑只建一张；本机看板不受影响 ─────────────────
 			const createRemote = () =>
@@ -1849,11 +1851,12 @@ describe(
 				supportsTaskInterruptionDetails: true,
 				supportsTaskEvidenceSearch: true,
 				supportsTaskEvidenceFilter: true,
+				supportsTaskSubtitle: true,
 				supportsTaskDeployment: true,
 				defaultAgentId: "claude",
 				installedAgentIds: expect.arrayContaining(["claude"]),
 			});
-			const evidence = await accessor.cli("task", "search", "来访实例改的标题", "--all-projects");
+			const evidence = await accessor.cli("task", "search", "设备增量缓存方案", "--all-projects");
 			expect(evidence.json).toMatchObject({
 				ok: true,
 				scope: "all_projects",
@@ -1932,6 +1935,7 @@ describe(
 									idempotencyKey,
 									requested: {
 										title: "界面在所属实例建的卡",
+										taskSubtitle: "在另一设备保存发现",
 										prompt: "界面跨实例建卡回归",
 										startInPlanMode: false,
 									},
@@ -1953,6 +1957,7 @@ describe(
 				(task) => task.title === "界面在所属实例建的卡",
 			);
 			expect(webCreatedCards).toHaveLength(1);
+			expect(webCreatedCards[0]).toMatchObject({ taskSubtitle: "在另一设备保存发现" });
 			const [webCreatedCard] = webCreatedCards;
 			if (!webCreatedCard) throw new Error("Expected web-created peer task card.");
 			// 跨实例单卡删除（operate 档）：缺代次被拒，带正确代次删除成功并在所属实例移除。

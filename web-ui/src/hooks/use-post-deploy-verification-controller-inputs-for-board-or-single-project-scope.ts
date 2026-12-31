@@ -59,7 +59,7 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 	onMoveToReviewTask: (taskId: string) => void;
 	onRestoreFromTrashTask: (taskId: string) => void;
 	onDeleteTask: (taskId: string) => void;
-	onSaveTitle: (taskId: string, title: string) => void;
+	onSaveTitle: (taskId: string, title: string | undefined, taskSubtitle?: string) => void;
 	onEditTask: (card: BoardCard) => void;
 	onRequestPinToTaskPinboard: (taskId: string) => void;
 	onUnpinFromTaskPinboard: (taskId: string) => void;

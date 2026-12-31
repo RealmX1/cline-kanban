@@ -119,6 +119,7 @@ function annotateCandidateEvidence(material: TaskIndexingMaterial, quotes: strin
 	const intent = material.sessionIntent;
 	const sources = [
 		["标题", material.title],
+		["副标题（作者未核）", material.taskSubtitle],
 		["简介（作者未核）", material.taskDescription],
 		["进展", material.latestTaskProgressSummaryText],
 	] as const;
@@ -135,7 +136,9 @@ function annotateCandidateEvidence(material: TaskIndexingMaterial, quotes: strin
 			continue;
 		}
 		const source = sources.find(
-			([kind, value]) => (enough || (kind === "标题" && value === quote)) && value?.includes(quote),
+			([kind, value]) =>
+				(enough || ((kind === "标题" || kind === "副标题（作者未核）") && value === quote)) &&
+				value?.includes(quote),
 		);
 		if (source?.[1]) evidence.push(`${source[0]} · 偏移 ${source[1].indexOf(quote)} · ${quote}`);
 		else evidence.push(`模型转述 · ${text}`);
@@ -969,6 +972,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 						original.nativeSessionId !== material.nativeSessionId ||
 						original.title !== material.title ||
 						original.columnId !== material.columnId ||
+						original.taskSubtitle !== material.taskSubtitle ||
 						original.taskDescription !== material.taskDescription ||
 						original.latestTaskProgressSummaryText !== material.latestTaskProgressSummaryText
 					)
@@ -1000,6 +1004,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					taskReference: material.taskReference,
 					projectName: material.projectName,
 					title: material.title,
+					taskSubtitle: material.taskSubtitle,
 					taskDescription: material.taskDescription,
 					latestTaskProgressSummaryText: material.latestTaskProgressSummaryText,
 					serializedSessionIntentText,
@@ -1195,6 +1200,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 						original.sessionIntent.taskConversationSessionId !== current.sessionId) ||
 					!inScope(current, turn.scope) ||
 					original.title !== current.title ||
+					original.taskSubtitle !== current.taskSubtitle ||
 					original.taskDescription !== current.taskDescription ||
 					original.latestTaskProgressSummaryText !== current.latestTaskProgressSummaryText ||
 					original.columnId !== current.columnId

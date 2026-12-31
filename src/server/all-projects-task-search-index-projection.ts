@@ -138,6 +138,7 @@ export function projectAllProjectsTaskSearchIndex(
 					taskId: card.id,
 					taskClosureSummary: card.taskClosureSummary,
 					title: card.title ?? "",
+					...(card.taskSubtitle ? { taskSubtitle: card.taskSubtitle } : {}),
 					prompt: card.prompt,
 					columnId: column.id,
 					createdAt: card.createdAt,

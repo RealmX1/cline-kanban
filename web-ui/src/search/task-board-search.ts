@@ -146,7 +146,14 @@ export function deriveMatchSourcesFromPositions(
 	return orderMatchSources(sources);
 }
 
-/** 从单个任务的原始字段装配一篇搜索文档（当前项目 board 卡与跨项目索引条目共用，避免偏移/归一逻辑漂移）。 */
+export function taskSearchTitle({ title, taskSubtitle }: { title: string; taskSubtitle?: string }): string {
+	// 换行只用于标记搜索行的主副标题分界，历史多行名称先压平。
+	const primary = title.trim().replaceAll(/[\r\n]+/gu, " ");
+	const subtitle = taskSubtitle?.trim().replaceAll(/[\r\n]+/gu, " ");
+	return subtitle && subtitle !== primary ? [primary, subtitle].filter(Boolean).join("\n") : primary;
+}
+
+/** 当前项目与跨项目索引共用一份匹配文本，保持高亮位置与显示一致。 */
 export function buildTaskBoardSearchDocument(params: {
 	closureOutcome?: TaskClosureOutcome;
 	projectId: string;
@@ -213,7 +220,7 @@ export function buildTaskBoardSearchDocuments(
 					taskId: card.id,
 					closureOutcome: resolveTaskClosureOutcomeForBoardColumn(column.id, card.taskClosureSummary) ?? undefined,
 					columnId: column.id,
-					title: card.title,
+					title: taskSearchTitle(card),
 					prompt: card.prompt,
 					taskCreatedAtEpochMs: card.createdAt,
 					taskLastModifiedAtEpochMs: card.updatedAt,

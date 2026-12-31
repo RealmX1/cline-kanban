@@ -21,6 +21,7 @@ import type { BoardCard, TaskImage } from "@/types";
 export interface TaskEditDraft {
 	codexReasoningEffortOverride?: string;
 	taskTitleOverride?: string;
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	taskId: string;
@@ -103,6 +104,7 @@ export function areTaskEditDraftFormValuesEqual(
 ): boolean {
 	return (
 		left.taskTitleOverride === right.taskTitleOverride &&
+		(left.taskSubtitle ?? "") === (right.taskSubtitle ?? "") &&
 		(left.taskDescription ?? "") === (right.taskDescription ?? "") &&
 		(left.backlogTaskStartReadinessConditionsText ?? "") === (right.backlogTaskStartReadinessConditionsText ?? "") &&
 		left.prompt === right.prompt &&
@@ -227,6 +229,7 @@ export function restoreStartupSettings(
 export function isTaskEditDraftEqualToTask(draft: Omit<TaskEditDraft, "savedAt">, task: BoardCard): boolean {
 	return (
 		(draft.taskTitleOverride === undefined || draft.taskTitleOverride.trim() === task.title) &&
+		(draft.taskSubtitle ?? "") === (task.taskSubtitle ?? "") &&
 		(draft.taskDescription ?? "") === (task.taskDescription ?? "") &&
 		(draft.backlogTaskStartReadinessConditionsText ?? "") === (task.backlogTaskStartReadinessConditionsText ?? "") &&
 		draft.prompt === task.prompt.trim() &&

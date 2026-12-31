@@ -62,6 +62,7 @@ export const taskIndexingMaterialSchema = z.object({
 	projectName: z.string(),
 	title: z.string(),
 	prompt: z.string(),
+	taskSubtitle: z.string().optional(),
 	taskDescription: z.string().optional(),
 	latestTaskProgressSummaryText: z.string().nullable().optional(),
 	sessionIntent: taskSessionIntentMaterialSchema.optional(),
