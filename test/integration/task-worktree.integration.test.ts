@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -718,6 +718,94 @@ describe.sequential("task-worktree integration", () => {
 					.stdout.trim(),
 			).toBe("");
 			expectMirroredPathBehavior(huskyIgnoredPath);
+		});
+	});
+
+	it.each(["/web-ui/dist/", "/web-ui/dist/*"])(
+		"新建和补链跳过两处 dist，保留旧链接和共享依赖（%s）",
+		async (webIgnore) => {
+			await withIsolatedGitTaskWorktreeTestHome(async ({ createRepository }) => {
+				const repository = createRepository("isolated-build-outputs");
+				const cwd = repository.repositoryPath;
+				writeFileSync(join(cwd, ".gitignore"), `/dist/\n${webIgnore}\nnode_modules\ndist-extra\n`);
+				writeFileSync(
+					join(cwd, "package.json"),
+					JSON.stringify({ name: "kanban", bin: { kanban: "dist/cli.js" } }),
+				);
+				mkdirSync(join(cwd, "web-ui"));
+				writeFileSync(join(cwd, "web-ui/index.html"), "source");
+				repository.runGit(["add", ".gitignore", "package.json", "web-ui/index.html"]);
+				repository.runGit(["commit", "-m", "init"]);
+				for (const path of ["dist", "web-ui/dist/assets", "node_modules", "web-ui/node_modules", "dist-extra"]) {
+					mkdirSync(join(cwd, path), { recursive: true });
+					writeFileSync(join(cwd, path, "file"), "main");
+				}
+				const ensure = async () => {
+					const result = await ensureTaskWorktreeIfDoesntExist({ cwd, taskId: "build-test", baseRef: "HEAD" });
+					if (!result.ok || !result.path) throw new Error("Task worktree was not created");
+					return result.path;
+				};
+				const root = await ensure();
+				// 主仓清单改动时，仍需按已检出的任务清单决定是否补链。
+				writeFileSync(join(cwd, "package.json"), '{"name":"other"}');
+				await ensure();
+				for (const path of ["dist", "web-ui/dist"]) {
+					expect(lstatSync(join(root, path), { throwIfNoEntry: false })).toBeUndefined();
+				}
+				for (const path of ["node_modules", "web-ui/node_modules", "dist-extra"]) {
+					expectMirroredPathBehavior(join(root, path));
+				}
+				symlinkSync(join(cwd, "dist"), join(root, "dist"), "dir");
+				const web = join(root, "web-ui/dist");
+				if (webIgnore.endsWith("/")) {
+					symlinkSync(join(cwd, "web-ui/dist"), web, "dir");
+				} else {
+					mkdirSync(web);
+					writeFileSync(join(web, "local"), "private");
+				}
+				await ensure();
+				expect(lstatSync(join(root, "dist")).isSymbolicLink()).toBe(true);
+				if (webIgnore.endsWith("/")) {
+					expect(lstatSync(web).isSymbolicLink()).toBe(true);
+				} else {
+					expect(readFileSync(join(web, "local"), "utf8")).toBe("private");
+					expect(existsSync(join(web, "assets"))).toBe(false);
+				}
+				expect(readFileSync(join(cwd, "dist/file"), "utf8")).toBe("main");
+				expect(repository.runGit(["status", "--porcelain"], { workingDirectoryPath: root }).stdout.trim()).toBe("");
+			});
+		},
+	);
+
+	it("其他项目仍可映射同名 dist 与整棵忽略的 web-ui", async () => {
+		await withIsolatedGitTaskWorktreeTestHome(async ({ createRepository }) => {
+			const repo = createRepository("other-project");
+			const cwd = repo.repositoryPath;
+			writeFileSync(join(cwd, ".gitignore"), "/dist/\n/web-ui/\n");
+			writeFileSync(join(cwd, "package.json"), '{"name":"other"}');
+			repo.runGit(["add", ".gitignore", "package.json"]);
+			repo.runGit(["commit", "-m", "init"]);
+			for (const path of ["dist", "web-ui"]) {
+				mkdirSync(join(cwd, path));
+				writeFileSync(join(cwd, path, "local"), "fixture");
+			}
+			const result = await ensureTaskWorktreeIfDoesntExist({ cwd, taskId: "other", baseRef: "HEAD" });
+			if (!result.ok || !result.path) throw new Error("Task worktree was not created");
+			expectMirroredPathBehavior(join(result.path, "dist"));
+			expectMirroredPathBehavior(join(result.path, "web-ui"));
+
+			// 主检出识别为 Kanban 后，旧基线即使忽略整个 web-ui 也不能间接共享产物。
+			writeFileSync(join(cwd, "package.json"), '{"name":"kanban","bin":{"kanban":"./dist/cli.js"}}');
+			mkdirSync(join(cwd, "web-ui/dist"));
+			writeFileSync(join(cwd, "web-ui/dist/index.html"), "main");
+			const task = await ensureTaskWorktreeIfDoesntExist({ cwd, taskId: "kanban", baseRef: "HEAD" });
+			if (!task.ok || !task.path) throw new Error("Task worktree was not created");
+			for (const path of ["dist", "web-ui"]) {
+				expect(lstatSync(join(task.path, path), { throwIfNoEntry: false })).toBeUndefined();
+			}
+			expect((await ensureTaskWorktreeIfDoesntExist({ cwd, taskId: "other", baseRef: "HEAD" })).ok).toBe(true);
+			expectMirroredPathBehavior(join(result.path, "web-ui"));
+			expect(repo.runGit(["status", "--porcelain"], { workingDirectoryPath: result.path }).stdout.trim()).toBe("");
 		});
 	});
 

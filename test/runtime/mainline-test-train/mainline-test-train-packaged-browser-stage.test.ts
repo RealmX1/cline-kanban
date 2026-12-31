@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildSignedPackagedBrowserAcceptanceReceipt } from "../../../src/core/packaged-browser-acceptance-receipt-contract";
@@ -116,6 +116,9 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 
 	it("第 6 阶段失败时绝不推进平台水位，且回收工作树外临时构建目录、工作树零 dist 残留", async () => {
 		const ctx = createTrainFixtureWithPackagedBrowserConfig();
+		const stateLink = `${ctx.stateRoot}-link`;
+		mkdirSync(ctx.stateRoot);
+		symlinkSync(ctx.stateRoot, stateLink, "dir");
 		let observedBuildDir = "";
 		let observedWorktree = "";
 
@@ -190,7 +193,7 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 
 		const result = await runMainlineTestTrain({
 			repositoryPath: ctx.root,
-			stateRootDirectory: ctx.stateRoot,
+			stateRootDirectory: stateLink,
 			receiptStoreRootDirectory: ctx.receiptRoot,
 			packagedBrowserAcceptanceReceiptStoreDir: ctx.pbaReceiptRoot,
 			env: ctx.env,
@@ -205,7 +208,7 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 			expect(browserStage?.status).toBe("failed");
 			expect(browserStage?.errorSummary).toContain("React error #185");
 		}
-		expect(observedBuildDir).not.toBe("");
+		expect(observedBuildDir.startsWith(join(realpathSync(ctx.stateRoot), "/"))).toBe(true);
 		expect(existsSync(observedBuildDir)).toBe(false);
 		expect(existsSync(join(observedWorktree, "dist"))).toBe(false);
 	});

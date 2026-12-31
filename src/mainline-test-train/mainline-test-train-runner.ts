@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, realpath, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { reserveDependencies } from "../../scripts/dependency-gate.mjs";
@@ -472,8 +472,10 @@ export function supportsTrainBuild(root: string) {
 	const scripts = candidateScripts(root);
 	const web = candidateScripts(join(root, "web-ui"));
 	return (
-		scripts.prebuild ===
-			"node scripts/use-dependencies.mjs read node scripts/verify-notification-archive-native-runtime.mjs" &&
+		(scripts.prebuild ===
+			"node scripts/use-dependencies.mjs read node scripts/verify-notification-archive-native-runtime.mjs" ||
+			scripts.prebuild ===
+				"node scripts/use-dependencies.mjs read node scripts/check-worktree-write-paths.mjs build --then node scripts/verify-notification-archive-native-runtime.mjs") &&
 		scripts.build === "node scripts/use-dependencies.mjs read npm run web:build --then node scripts/build.mjs" &&
 		scripts["web:build"] === "npm --prefix web-ui run build" &&
 		scripts["web:typecheck"] === "node --import tsx scripts/run-resource-gated-command.ts web:typecheck --" &&
@@ -1809,7 +1811,8 @@ export async function runMainlineTestTrain(options: {
 			await lockResult.progress("stage");
 			await progress.mark("packaged-browser-acceptance", "running");
 			const browserStageStartedAt = Date.now();
-			const ephemeralBuildRootDirectory = join(repoStateDir, "ephemeral-builds", runId);
+			// 状态目录可能经软链迁至其他磁盘。只解析已持锁的目录，产物路径仍由构建入口检查。
+			const ephemeralBuildRootDirectory = join(await realpath(repoStateDir), "ephemeral-builds", runId);
 			const browserExecutor = options.packagedBrowserAcceptanceExecutor ?? defaultPackagedBrowserAcceptanceExecutor;
 			try {
 				const browserResult = await browserExecutor({
