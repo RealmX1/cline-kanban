@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -390,7 +390,7 @@ export function isolatedRunnerForTrain(record: MainlineTrainRunRecord, env = TRA
 	);
 	return async (input) => {
 		if (!packaged.has(input.testFile)) return defaultIsolatedTestRunner(input, env);
-		const root = await mkdtemp(join(tmpdir(), "kanban-packaged-probe-"));
+		const root = await mkdtemp(join(await realpath(tmpdir()), "kanban-packaged-probe-"));
 		try {
 			const build = await runProcessCollectingOutput("npm", ["run", "build"], input.worktreePath, {
 				...TRAIN_CHILD_ENV,
@@ -434,7 +434,7 @@ async function defaultStageBisectProbeRunner(
 ): Promise<ProbeOutcome> {
 	if (input.stage === "packaged-browser-acceptance") {
 		// 构建与浏览器验收不经测试闸门，不能把观测标识注入打包产物或收据环境。
-		const tempRoot = await mkdtemp(join(tmpdir(), "kanban-train-bisect-pba-"));
+		const tempRoot = await mkdtemp(join(await realpath(tmpdir()), "kanban-train-bisect-pba-"));
 		const webUiDistDir = join(tempRoot, "web-ui-dist");
 		const distDir = join(tempRoot, "dist");
 		const tempReceiptStore = join(tempRoot, "receipt-store");

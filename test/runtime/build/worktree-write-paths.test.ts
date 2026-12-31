@@ -99,6 +99,7 @@ describe("构建产物写入路径", () => {
 		expect(result.stderr).toContain(join(root, path));
 		expect(result.stderr).toContain(shared);
 		expect(result.stderr).toContain("KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY");
+		expect(result.stderr).not.toContain("at assertBuildDirectory");
 	});
 
 	it("解析还没有创建的输出的父目录，显式覆盖只检查实际目标", () => {
@@ -124,6 +125,18 @@ describe("构建产物写入路径", () => {
 		link("self", ".");
 		for (const path of ["missing", "loop", "self", "."]) {
 			expect(() => assertBuildDirectory(root, path)).toThrow("独立产物目录");
+		}
+	});
+
+	it.each(["", "   "])("根产物变量为空白时仍检查默认 dist（%j）", (value) => {
+		const { root, link, shared } = fixture();
+		const env = { KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: value };
+		expect(spawnSync(process.execPath, [check, "build"], { cwd: root, env }).status).toBe(0);
+		link("dist");
+		for (const args of [[check, "build"], [resolve("scripts/build.mjs")]]) {
+			const result = spawnSync(process.execPath, args, { cwd: root, env, encoding: "utf8" });
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain(shared);
 		}
 	});
 });

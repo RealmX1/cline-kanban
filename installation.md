@@ -30,7 +30,7 @@ Plan 开关用于新会话起步。按 ID 续接后可在终端用 `Shift+Tab` �
 
 ### 工作树的软链与构建隔离
 
-构建或安装前先查软链的 realpath。验证构建前，隔离根目录的 `dist` 和 `web-ui/dist`，设置 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 指向独立输出目录。安装前逐层检查 `node_modules`、包级目录（含 `@scope`）、`.bin` 及其入口，先移除指向工作树外的软链。即使顶层目录独立，`npm install` 仍可能沿内层软链改写主仓依赖，`npm ci` 可能清空主仓依赖。
+构建或安装前先查软链的 realpath。验证构建前，隔离根目录的 `dist` 和 `web-ui/dist`，分别设置 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 和 `KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY` 指向独立输出目录。安装前逐层检查 `node_modules`、包级目录（含 `@scope`）、`.bin` 及其入口，先移除指向工作树外的软链。即使顶层目录独立，`npm install` 仍可能沿内层软链改写主仓依赖，`npm ci` 可能清空主仓依赖。
 
 ### 安装依赖
 
@@ -57,7 +57,7 @@ npm --prefix web-ui install
 npm --prefix packages/desktop install
 ```
 
-若发现跨依赖目录的软链或无法解析的链接，先确认归属，只移开本工作树里的链接或含链接的依赖目录，再独立安装。不要清空链接目标。Git 关联工作树的根安装会跳过 Husky 初始化。桌面项目的 `postinstall` 检查只保护后续原生依赖重建和补丁写入，无法保护此前的 npm 安装。
+若发现跨依赖目录的软链或无法解析的链接，先确认归属，只移开本工作树里的链接或含链接的依赖目录，再独立安装。不要清空链接目标。Git 关联工作树的根安装会跳过 Husky 初始化，避免改写共享 Git 配置。手动创建的工作树如果缺少 `.husky/_`，提交时可能没有自动检查，请先运行 `npm run check:task`。桌面项目的 `postinstall` 检查只保护后续原生依赖重建和补丁写入，无法保护此前的 npm 安装。
 
 CI 走的是 `npm ci` 对三处分别安装，见 `.github/workflows/test.yml`。**在 `packages/` 下新增 workspace 时必须同步给该 workflow 补 install/test 步骤**，否则新 workspace 会悄悄掉出 CI 覆盖。
 

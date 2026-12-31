@@ -6,6 +6,11 @@ const buildAdvice =
 const installAdvice =
 	"请先在本工作树中移开共享链接或整个依赖目录，再独立安装。不要清空链接目标。";
 
+export function distributionOutputDirectory() {
+	const output = process.env.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY;
+	return output?.trim() ? output : "dist";
+}
+
 function within(root, path) {
 	const delta = relative(root, path);
 	return !isAbsolute(delta) && delta !== ".." && !delta.startsWith(`..${sep}`);

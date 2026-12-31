@@ -8,13 +8,13 @@ import {
 	promoteStagedKanbanBuildOutputIntoDistributionDirectory,
 	removeAbandonedKanbanBuildStagingDirectories,
 } from "./promote-staged-kanban-build-output-into-distribution-directory.mjs";
-import { assertBuildDirectory } from "./worktree-write-paths.mjs";
+import { assertBuildDirectory, distributionOutputDirectory } from "./worktree-write-paths.mjs";
 
 /**
  * 产物目录默认是 `dist`。可用 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 改到别处，
  * 例如在 dist 软链到在线 runtime 产物的 task worktree 里验证构建。
  */
-const distributionDirectoryPath = resolve(process.env.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY ?? "dist");
+const distributionDirectoryPath = resolve(distributionOutputDirectory());
 const builtWebUiDirectoryPath = resolve(process.env.KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY?.trim() || "web-ui/dist");
 
 /**

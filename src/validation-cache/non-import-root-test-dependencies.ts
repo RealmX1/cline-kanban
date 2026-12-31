@@ -39,6 +39,9 @@ export const EXPLICIT_NON_IMPORT_ROOT_TEST_RULES: readonly ExplicitNonImportRoot
 	{
 		id: "worktree-write-paths",
 		pathGlobs: [
+			"package.json",
+			"scripts/dependency-gate.mjs",
+			"scripts/use-dependencies.mjs",
 			"scripts/worktree-write-paths.mjs",
 			"scripts/check-worktree-write-paths.mjs",
 			"scripts/prepare-husky.mjs",
