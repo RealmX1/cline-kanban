@@ -96,7 +96,137 @@ describe("已提交累计指标", () => {
 				<TaskRetainedCommittedLineChangeIndicator workspaceId="project-a" taskId="task-zero" baseRef="main" />,
 			),
 		);
-		expect(trigger().textContent).toBe("—");
+		expect(trigger().textContent).toBe("?");
+		expect(trigger().getAttribute("aria-label")).toBe("已提交累计暂无法确认");
+	});
+
+	it("当前统计失败时先说明历史数据的时效，刷新恢复后同步更新卡片和浮层", async () => {
+		const taskId = "task-recovery";
+		act(() =>
+			root.render(
+				createCommittedLineChangeIndicatorForTest(taskId, {
+					status: "unavailable",
+					commitCount: null,
+					additions: null,
+					deletions: null,
+					historyVersion: "unavailable:commit_statistics_unavailable",
+					unavailableReason: "commit_statistics_unavailable",
+				}),
+			),
+		);
+		await act(async () => trigger().dispatchEvent(new Event("pointerover", { bubbles: true })));
+		const details = document.querySelector('[role="dialog"]');
+		expect(trigger().textContent).toBe("?");
+		expect(details?.textContent).toContain("暂时无法统计所有提交的增删行数。");
+		expect(details?.textContent).toMatch(/以下为最后保存的记录，可能未包含最新提交。.*1 次提交 · \+123 −45/);
+		expect(details?.textContent).not.toContain("卡片总计正在刷新");
+
+		const updated = { ...history.summary, historyVersion: "updated", additions: 124 };
+		fetchHistory.mockResolvedValue({ summary: updated, commits: [{ ...history.commits[0], additions: 124 }] });
+		await act(async () => root.render(createCommittedLineChangeIndicatorForTest(taskId, updated)));
+		expect(trigger().textContent).toBe("+124 −45");
+		expect(details?.textContent).toContain("1 次提交 · +124 −45");
+		expect(details?.textContent).not.toContain("最后保存");
+		expect(details?.textContent).not.toContain("暂时无法统计");
+	});
+
+	it.each([
+		["git_probe_unavailable", "暂时无法读取任务的 Git 状态"],
+		["legacy_history_unavailable", "缺少历史提交归属记录，无法确认任务累计。"],
+		["task_commit_ownership_history_incomplete", "提交归属记录不完整"],
+		["unknown_reason", "当前累计暂无法确认"],
+	])("当前摘要和明细均不可用时解释 %s，不暗示有历史数据", async (reason, message) => {
+		const summary = {
+			status: "unavailable" as const,
+			commitCount: null,
+			additions: null,
+			deletions: null,
+			historyVersion: `unavailable:${reason}`,
+			unavailableReason: reason,
+		};
+		fetchHistory.mockResolvedValue({ summary, commits: [] });
+		act(() => root.render(createCommittedLineChangeIndicatorForTest(reason, summary)));
+		await act(async () => trigger().click());
+		const details = document.querySelector('[role="dialog"]');
+		expect(trigger().textContent).toBe("?");
+		expect(details?.textContent).toContain(message);
+		expect(details?.textContent).toContain("暂无可显示的提交明细");
+		expect(details?.textContent).not.toContain("最后保存");
+		expect(details?.textContent).not.toContain("次提交");
+	});
+
+	it("摘要缺少行数时即使明细版本相同，也不能把历史值当作当前累计", async () => {
+		act(() =>
+			root.render(
+				createCommittedLineChangeIndicatorForTest("task-partial", { ...history.summary, additions: null }),
+			),
+		);
+		await act(async () => trigger().click());
+		expect(trigger().textContent).toBe("?");
+		expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+			"当前累计暂无法确认。以下为最后保存的记录",
+		);
+	});
+
+	it("没有摘要时使用已有的 Git 探测错误，空的旧记录不代表当前没有提交", async () => {
+		fetchHistory.mockResolvedValue({
+			summary: { ...history.summary, commitCount: 0, additions: 0, deletions: 0 },
+			commits: [],
+		});
+		act(() =>
+			root.render(
+				<TaskRetainedCommittedLineChangeIndicator
+					workspaceId="project-a"
+					taskId="task-no-summary"
+					baseRef="main"
+					trackingStatus="git_probe_unavailable"
+				/>,
+			),
+		);
+		await act(async () => trigger().click());
+		const text = document.querySelector('[role="dialog"]')?.textContent;
+		expect(text).toContain("暂时无法读取任务的 Git 状态。以下为最后保存的记录");
+		expect(text).toContain("0 次提交 · +0 −0");
+		expect(text).toContain("这份记录中没有已提交改动");
+		expect(text).not.toContain("尚无已提交改动");
+	});
+
+	it("只有通用历史错误时补充提交归属原因，明细数字不完整时不展示残缺总计", async () => {
+		fetchHistory.mockResolvedValue({ ...history, summary: { ...history.summary, additions: null } });
+		act(() =>
+			root.render(
+				<TaskRetainedCommittedLineChangeIndicator
+					workspaceId="project-a"
+					taskId="task-history-incomplete"
+					baseRef="main"
+					trackingStatus="task_commit_ownership_history_incomplete"
+					summary={{
+						status: "unavailable",
+						commitCount: null,
+						additions: null,
+						deletions: null,
+						historyVersion: "unavailable:task_commit_history_unavailable",
+						unavailableReason: "task_commit_history_unavailable",
+					}}
+				/>,
+			),
+		);
+		await act(async () => trigger().click());
+		const text = document.querySelector('[role="dialog"]')?.textContent;
+		expect(text).toContain("提交归属记录不完整");
+		expect(text).toContain("暂无可显示的提交明细");
+		expect(text).not.toContain("次提交");
+		expect(text).not.toContain("最后保存");
+	});
+
+	it("完整摘要与明细版本不同时仍优先提示刷新", async () => {
+		const previous = { ...history.summary, historyVersion: "previous", additions: 120 };
+		act(() => root.render(createCommittedLineChangeIndicatorForTest("task-refresh", previous)));
+		await act(async () => trigger().click());
+		const details = document.querySelector('[role="dialog"]');
+		expect(trigger().textContent).toBe("+120 −45");
+		expect(details?.textContent).toMatch(/卡片总计正在刷新。.*1 次提交 · \+123 −45/);
+		expect(details?.textContent).not.toContain("最后保存");
 	});
 
 	it("摘要使用 K 缩写，无障碍标签与展开明细保留准确行数", async () => {
@@ -123,8 +253,8 @@ describe("已提交累计指标", () => {
 				}),
 			),
 		);
-		expect(trigger().textContent).toBe("—");
-		expect(trigger().getAttribute("aria-label")).toBe("已提交 —");
+		expect(trigger().textContent).toBe("?");
+		expect(trigger().getAttribute("aria-label")).toBe("已提交累计暂无法确认");
 	});
 
 	it("支持触屏点击，加载失败可重试", async () => {
