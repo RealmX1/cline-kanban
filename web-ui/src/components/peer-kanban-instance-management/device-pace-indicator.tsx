@@ -6,6 +6,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { useDocumentVisibility } from "@/hooks/use-document-visibility";
 import type { PeerKanbanInstanceManagementPanelController } from "@/hooks/use-peer-kanban-instance-management-panel";
 import { useInterval, useMedia } from "@/utils/react-use";
+import { resolveDeviceUsageAccounts } from "./antigravity-usage-details";
 import { codexUsagePresentation } from "./codex-device-usage";
 import { useDeviceUsage } from "./device-account-usage";
 import { PaceBar, windowReading } from "./usage-window";
@@ -89,10 +90,11 @@ export function DevicePaceIndicator({
 	const { devices, now, sharedAccounts, ready } = useDeviceUsage(!controller.isOpen, peers, null, false, controller);
 	const [width, setWidth] = useState(0);
 	const pages = [...devices].flatMap(([id, device]) => {
-		const rows = device.accounts.map((account, index) => {
+		const rows = resolveDeviceUsageAccounts(id, devices, now).map(({ account, sourceName }, index) => {
 			const codex =
 				account.providerId === "codex" ? codexUsagePresentation(account, sharedAccounts(id, account)) : null;
 			const sample = codex?.sample ?? account;
+			const borrowedFrom = codex?.sourceName ?? sourceName;
 			const paused =
 				account.monitor?.status === "auth_required" ||
 				account.monitor?.status === "disabled" ||
@@ -113,7 +115,7 @@ export function DevicePaceIndicator({
 					name,
 					describe("周", week, paused),
 					describe(label, short, paused),
-					codex?.sourceName && "读数来自" + codex.sourceName,
+					borrowedFrom && "读数来自" + borrowedFrom,
 				]
 					.filter(Boolean)
 					.join(" · "),

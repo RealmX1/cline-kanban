@@ -89,10 +89,10 @@ export function readLocalDeviceUsage(
 type Peer = DeviceUsageOverview["peers"][number];
 type PeerClient = ReturnType<typeof createPeerKanbanInstanceIngressTrpcClient>["deviceUsagePeer"];
 // 查询不经项目转发，也不使用合并过的配额预测。单个实例出错不阻断其他设备。
-async function queryPeers<T>(
+async function queryPeersWithAuthorizationGuard<T>(
 	read: (client: PeerClient, valid: () => boolean) => Promise<T>,
 	signal?: AbortSignal,
-): Promise<Array<{ peer: Omit<Peer, "accounts">; data: T | null }>> {
+): Promise<Array<{ peer: Omit<Peer, "accounts">; data: T | null; isAuthorizationCurrent: () => boolean }>> {
 	const records = await listPairedPeerKanbanInstanceRecordsWithAccessToken().catch(() => []);
 	const store = getPeerKanbanInstanceLastReadWorkspaceBoardStore();
 	return Promise.all(
@@ -100,13 +100,15 @@ async function queryPeers<T>(
 			const instanceId = record.persistentKanbanInstanceId;
 			const generation = store.currentPurgeGenerationOfPeer(instanceId);
 			const configuration = getPeerKanbanInstanceConfigurationGeneration(instanceId);
-			const valid = () =>
-				!signal?.aborted &&
+			// 授权/配置代际核验与请求超时 signal 严格分离：慢对端触发总超时取消时，不能抹除快对端已返回的合法证据。
+			const isAuthorizationCurrent = () =>
 				generation === store.currentPurgeGenerationOfPeer(instanceId) &&
 				configuration === getPeerKanbanInstanceConfigurationGeneration(instanceId);
+			const valid = () => !signal?.aborted && isAuthorizationCurrent();
 			const result = (status: Peer["status"], data: T | null = null) => ({
 				peer: { instanceId, displayName: record.displayName, grantId: record.grantId, status },
 				data,
+				isAuthorizationCurrent,
 			});
 			try {
 				if (!valid()) return result("access_denied");
@@ -138,14 +140,46 @@ async function queryPeers<T>(
 	);
 }
 
+function finalizeAuthorizedPeers<T>(
+	entries: Array<{ peer: Omit<Peer, "accounts">; data: T | null; isAuthorizationCurrent: () => boolean }>,
+): Array<{ peer: Omit<Peer, "accounts">; data: T | null }> {
+	return entries.map(({ peer, data, isAuthorizationCurrent }) =>
+		peer.status === "available" && !isAuthorizationCurrent()
+			? { peer: { ...peer, status: "access_denied" as const }, data: null }
+			: { peer, data },
+	);
+}
+
+async function queryPeers<T>(
+	read: (client: PeerClient, valid: () => boolean) => Promise<T>,
+	signal?: AbortSignal,
+): Promise<Array<{ peer: Omit<Peer, "accounts">; data: T | null }>> {
+	return finalizeAuthorizedPeers(await queryPeersWithAuthorizationGuard(read, signal));
+}
+
 export async function getDeviceUsageOverview(
 	readLocal: () => Promise<DeviceAccountUsage[]>,
 	sampleOnDemand = true,
+	reconcileLocalAfterPeers?: (initialLocal: DeviceAccountUsage[]) => Promise<DeviceAccountUsage[]>,
 ): Promise<DeviceUsageOverview> {
-	const [local, rows] = await Promise.all([
-		readLocal(),
-		queryPeers(async (client) => localDeviceUsageSchema.parse(await client.readLocal.query({ sampleOnDemand }))),
-	]);
+	const query = () =>
+		queryPeersWithAuthorizationGuard(async (client) =>
+			localDeviceUsageSchema.parse(await client.readLocal.query({ sampleOnDemand })),
+		);
+	if (!sampleOnDemand) {
+		// 被动读取为轻量本地读，等对端网络完成后再采本机快照，并在最终返回前复核全部对端授权代际。
+		const guardedPeers = await query();
+		const local = await readLocal();
+		const rows = finalizeAuthorizedPeers(guardedPeers);
+		return {
+			local,
+			peers: rows.map(({ peer, data }) => ({ ...peer, accounts: data ?? [] })),
+		};
+	}
+	const [initialLocal, guardedPeers] = await Promise.all([readLocal(), query()]);
+	const local = reconcileLocalAfterPeers ? await reconcileLocalAfterPeers(initialLocal) : initialLocal;
+	// 整批本机采样与复核均结束后再统一终检各对端授权代际，消除等待慢本机期间撤权的窗口。
+	const rows = finalizeAuthorizedPeers(guardedPeers);
 	return {
 		local,
 		peers: rows.map(({ peer, data }) => ({ ...peer, accounts: data ?? [] })),

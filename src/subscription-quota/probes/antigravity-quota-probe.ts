@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
@@ -136,6 +137,10 @@ export function resetAntigravityUsageUnsupportedLatchForTests(): void {
 	antigravityUsageUnsupportedLatched = false;
 }
 
+export function isAntigravityUsageUnsupportedLatched(): boolean {
+	return antigravityUsageUnsupportedLatched;
+}
+
 /**
  * F12：统一计算本机 Antigravity 账号指纹（探针与多设备选主共用同一真源），
  * 优先使用 agy 自己的登录记录。没有可确认的身份时，主机兜底指纹只用于选主，不能标记共用。
@@ -145,6 +150,7 @@ export function resolveAntigravityAccountIdentity(): {
 	hasLocalAccountFile: boolean;
 	canShareIdentity: boolean;
 	maskedEmail: string | null;
+	credentialRevision: string | null;
 } {
 	const nativeAccount = join(homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
 	const legacyAccount = join(homedir(), ".gemini", "antigravity-cli", "auth.json");
@@ -157,6 +163,7 @@ export function resolveAntigravityAccountIdentity(): {
 				join(homedir(), ".gemini", "oauth_creds.json"),
 			];
 	let foundReadableCredentialFile = false;
+	let fallbackCredentialRevision: string | null = null;
 	for (const candidatePath of candidatePaths) {
 		if (!existsSync(candidatePath)) {
 			continue;
@@ -164,9 +171,16 @@ export function resolveAntigravityAccountIdentity(): {
 		try {
 			// 兼容预测服务原来的选主指纹，设备共享不得采用设置文件和其他 Gemini 客户端的身份。
 			const canShareIdentity = candidatePath === nativeAccount || candidatePath === legacyAccount;
-			const raw = JSON.parse(readFileSync(candidatePath, "utf8")) as Record<string, unknown>;
+			const rawText = readFileSync(candidatePath, "utf8");
+			const credentialRevision = createHash("sha256")
+				.update(candidatePath)
+				.update("\0")
+				.update(rawText)
+				.digest("hex");
+			const raw = JSON.parse(rawText) as Record<string, unknown>;
 			if (typeof raw === "object" && raw !== null && Object.keys(raw).length > 0) {
 				foundReadableCredentialFile = true;
+				fallbackCredentialRevision ??= credentialRevision;
 			}
 			// R14：统一归一化邮箱字段（email / accountEmail / account_email / userEmail）和账号 ID 字段，
 			// 杜绝同一账号因字段名不同在跨设备间产生不同指纹。
@@ -188,6 +202,7 @@ export function resolveAntigravityAccountIdentity(): {
 					hasLocalAccountFile: true,
 					canShareIdentity,
 					maskedEmail: canShareIdentity ? email.replace(/^(.).*@/u, "$1***@").slice(0, 254) : null,
+					credentialRevision,
 				};
 			}
 			for (const idField of ["accountId", "account_id"]) {
@@ -200,6 +215,7 @@ export function resolveAntigravityAccountIdentity(): {
 						hasLocalAccountFile: true,
 						canShareIdentity,
 						maskedEmail: null,
+						credentialRevision,
 					};
 				}
 			}
@@ -217,6 +233,7 @@ export function resolveAntigravityAccountIdentity(): {
 		hasLocalAccountFile: foundReadableCredentialFile,
 		canShareIdentity: false,
 		maskedEmail: null,
+		credentialRevision: fallbackCredentialRevision,
 	};
 }
 
@@ -458,7 +475,7 @@ export function parseAntigravityUsageStdout(input: {
 		try {
 			const payload = JSON.parse(trimmed) as unknown;
 			const parsed = parseAntigravityUsageJson({ ...input, payload });
-			if (parsed?.pools.length) return parsed;
+			if (parsed?.pools.some((pool) => pool.topWindow !== null || pool.secondaryWindow !== null)) return parsed;
 			if (parsed || asRecord(payload)?.error || asRecord(payload)?.status) empty = parsed;
 		} catch {
 			// continue scanning
@@ -488,10 +505,26 @@ export async function probeAntigravityQuotaReadOnly(
 ): Promise<SubscriptionQuotaRawAccountObservation> {
 	const now = options.now ?? Date.now;
 	const nowEpochMs = now();
-	const accountFingerprint = computeAntigravityAccountFingerprint();
+	const initialIdentity = resolveAntigravityAccountIdentity();
+	const accountFingerprint = initialIdentity.accountFingerprint;
+	const emitFailureObservation = (
+		observation: SubscriptionQuotaRawAccountObservation,
+	): SubscriptionQuotaRawAccountObservation => {
+		if (options.onDeviceObservation && !options.signal?.aborted) {
+			// 若探针执行期间本机凭据已重登或变更，不把旧凭据的失败观察绑定到新凭据上。
+			const afterIdentity = resolveAntigravityAccountIdentity();
+			if (
+				afterIdentity.accountFingerprint === initialIdentity.accountFingerprint &&
+				afterIdentity.credentialRevision === initialIdentity.credentialRevision
+			) {
+				options.onDeviceObservation(observation);
+			}
+		}
+		return observation;
+	};
 
 	if (antigravityUsageUnsupportedLatched) {
-		return {
+		return emitFailureObservation({
 			providerId: "antigravity",
 			accountFingerprint,
 			planTierLabel: null,
@@ -513,7 +546,7 @@ export async function probeAntigravityQuotaReadOnly(
 					retryAtEpochMs: null,
 				},
 			],
-		};
+		});
 	}
 
 	const binary = options.agyBinary ?? "agy";
@@ -523,7 +556,7 @@ export async function probeAntigravityQuotaReadOnly(
 		const { stdout, stderr } = await runner(binary, ["usage", "--json"], AGY_USAGE_TIMEOUT_MS, options.signal);
 		if (doesAntigravityStdoutIndicateBillableModelTurn(stdout)) {
 			antigravityUsageUnsupportedLatched = true;
-			return {
+			return emitFailureObservation({
 				providerId: "antigravity",
 				accountFingerprint,
 				planTierLabel: null,
@@ -545,8 +578,18 @@ export async function probeAntigravityQuotaReadOnly(
 						retryAtEpochMs: null,
 					},
 				],
-			};
+			});
 		}
+		const display =
+			options.onDeviceObservation && !options.signal?.aborted
+				? parseAntigravityUsageStdout({
+						stdout,
+						forDeviceDisplay: true,
+						sampledAtEpochMs: nowEpochMs,
+						samplingInstanceId: options.samplingInstanceId,
+						accountFingerprint,
+					})
+				: null;
 		const parsed = parseAntigravityUsageStdout({
 			stdout,
 			forDeviceDisplay: options.forDeviceDisplay,
@@ -555,7 +598,7 @@ export async function probeAntigravityQuotaReadOnly(
 			accountFingerprint,
 		});
 		if (!parsed) {
-			return {
+			const failureObservation: SubscriptionQuotaRawAccountObservation = {
 				providerId: "antigravity",
 				accountFingerprint,
 				planTierLabel: null,
@@ -578,22 +621,19 @@ export async function probeAntigravityQuotaReadOnly(
 					},
 				],
 			};
+			// 合法空模型组、全禁用桶或无数值桶在预测视图返回 null，但在设备展示视图属于已登录，不能误发失败回调。
+			if (display) {
+				options.onDeviceObservation?.(display);
+				return failureObservation;
+			}
+			return emitFailureObservation(failureObservation);
 		}
-		if (options.onDeviceObservation && !options.signal?.aborted) {
-			const display = parseAntigravityUsageStdout({
-				stdout,
-				forDeviceDisplay: true,
-				sampledAtEpochMs: nowEpochMs,
-				samplingInstanceId: options.samplingInstanceId,
-				accountFingerprint,
-			});
-			if (display) options.onDeviceObservation(display);
-		}
+		if (display) options.onDeviceObservation?.(display);
 		return parsed;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const failureKind = usageFailureKind(message) ?? "usage_unavailable";
-		return {
+		return emitFailureObservation({
 			providerId: "antigravity",
 			accountFingerprint,
 			planTierLabel: null,
@@ -615,6 +655,6 @@ export async function probeAntigravityQuotaReadOnly(
 					retryAtEpochMs: null,
 				},
 			],
-		};
+		});
 	}
 }

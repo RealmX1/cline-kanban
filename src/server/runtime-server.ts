@@ -1644,9 +1644,28 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			),
 			...(await readAntigravityUsage(input?.sampleOnDemand === true)),
 		].slice(0, MAX_LOCAL_DEVICE_USAGE_ROWS);
-	const readUsageOverview = createDeviceUsagePaceReader((sampleOnDemand) =>
-		getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand }), sampleOnDemand),
-	);
+	const readUsageOverview = createDeviceUsagePaceReader((sampleOnDemand) => {
+		if (!sampleOnDemand) {
+			return getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: false }), false);
+		}
+		const beforeAntigravityStamp = readAntigravityUsage.identityStamp();
+		return getDeviceUsageOverview(
+			() => readDeviceUsage({ sampleOnDemand: true }),
+			true,
+			async (initialLocal) => {
+				const latestNonAntigravity = readLocalDeviceUsage(
+					claudeAccountUsageMonitorService,
+					subscriptionQuotaForecastService.codexDeviceUsage.read,
+				);
+				const initialAntigravity = initialLocal.filter((row) => row.providerId === "antigravity");
+				const latestAntigravity = await readAntigravityUsage.reconcileAfterWait(
+					beforeAntigravityStamp,
+					initialAntigravity,
+				);
+				return [...latestNonAntigravity, ...latestAntigravity].slice(0, MAX_LOCAL_DEVICE_USAGE_ROWS);
+			},
+		);
+	});
 
 	// Claude Code / Codex 的模型 token 用量：每 5 分钟增量读 transcript / rollout，写累计快照进 journal。
 	// Codex rollout 里的 rate_limits 通过内存回调直通独立的订阅配额控制面，不再写入通用诊断日志。
