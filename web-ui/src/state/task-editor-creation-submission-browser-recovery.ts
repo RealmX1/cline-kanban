@@ -9,7 +9,9 @@ import {
 } from "@/runtime/task-editor-creation-submission-query";
 
 // 单张卡可能经归属分析改投其他项目。剩余批量继续使用原项目和用户选择，null 表示按目标目录自动探测。
+// 沿用已发版的存储键，旧草稿未记录 Agent 时固定为 Codex。
 export const codexBatchSettingsSchema = z.object({
+	agentId: z.enum(["claude", "antigravity"]).optional(),
 	workspaceId: z.string(),
 	baseRef: z.string(),
 	nativeChatPreference: z.boolean().nullable(),

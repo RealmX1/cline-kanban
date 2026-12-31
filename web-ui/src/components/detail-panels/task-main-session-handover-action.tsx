@@ -1,6 +1,6 @@
 import {
 	getRuntimeAgentCatalogEntry,
-	isCodexNativeChatSession,
+	isLocalNativeChatSession,
 	isRuntimeAgentLaunchSupported,
 } from "@runtime-agent-catalog";
 import {
@@ -305,9 +305,11 @@ export function TaskMainSessionHandoverAction({
 	]);
 	const mainAgentId =
 		mainSessionSummary.agentId ?? taskCard.mostRecentlyLaunchedAgentSessionAgentId ?? taskCard.agentId;
+	// 曾绑定本机订阅的主会话即使已切回 PTY，仍受原生会话的交接限制。
 	const nativeChat =
-		(mainSessionSummary.taskId === taskCard.id && !!taskCard.initialSessionTransport) ||
-		isCodexNativeChatSession(mainSessionSummary);
+		(mainSessionSummary.taskId === taskCard.id &&
+			!!(taskCard.initialSessionTransport || taskCard.resumeSessionTransport || taskCard.sessionTransportSwitch)) ||
+		isLocalNativeChatSession(mainSessionSummary);
 	const isSupportedHandoverSource =
 		!nativeChat && mainAgentId != null && mainAgentId !== "cline" && isRuntimeAgentLaunchSupported(mainAgentId);
 	const selectedTargetCapabilities = preview?.targetAgentCapabilities?.find(
@@ -724,9 +726,7 @@ export function TaskMainSessionHandoverAction({
 	const floatingFormHost = useNonModalFloatingFormWindowHost();
 	useHostedNonModalFloatingFormActionLifecycle({ open: open, begin: openPreview, hostedFormClose });
 	if (nativeChat && !record)
-		return (
-			<p className="text-xs text-text-secondary">Codex 原生对话暂不支持交接主会话。可用全新上下文创建协作会话。</p>
-		);
+		return <p className="text-xs text-text-secondary">原生对话暂不支持交接主会话。可用全新上下文创建协作会话。</p>;
 	if (!isSupportedHandoverSource && !record) return null;
 	const openFormWindow = () => {
 		if (!floatingFormHost || hostedFormClose) {

@@ -126,22 +126,32 @@ export function projectCodexNativeNotification(
 							content: [{ type: "content" as const, content: { type: "text" as const, text: output } }],
 						}
 					: {}),
-				rawOutput: Object.fromEntries(
-					Object.entries(item).filter(([key]) =>
-						[
-							"id",
-							"type",
-							"command",
-							"cwd",
-							"status",
-							"aggregatedOutput",
-							"exitCode",
-							"durationMs",
-							"tool",
-							"server",
-						].includes(key),
+				rawOutput: {
+					...(files && Array.isArray(item.changes)
+						? {
+								changes: item.changes.map((c) => {
+									const { path, kind, diff } = readNativeProtocolRecord(c);
+									return { path, kind, diff };
+								}),
+							}
+						: {}),
+					...Object.fromEntries(
+						Object.entries(item).filter(([key]) =>
+							[
+								"id",
+								"type",
+								"command",
+								"cwd",
+								"status",
+								"aggregatedOutput",
+								"exitCode",
+								"durationMs",
+								"tool",
+								"server",
+							].includes(key),
+						),
 					),
-				),
+				},
 			},
 		},
 	];

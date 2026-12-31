@@ -11,6 +11,18 @@ import { classifyTaskInterruptionError } from "./task-interruption-message";
 
 export const CODEX_CHAT_LOGIN_WARNING = "请在运行设备重新登录 Codex 并检查订阅路由。";
 
+export function nativeChatLoginWarning(agentId: RuntimeTaskSessionSummary["agentId"]) {
+	switch (agentId) {
+		case "codex":
+			return CODEX_CHAT_LOGIN_WARNING;
+		case "claude":
+			return "请在运行设备重新登录 Claude Code 并检查订阅路由。";
+		case "antigravity":
+			return "请在运行设备重新登录 Antigravity 并检查个人 Google 订阅和路由。";
+		default:
+			return undefined;
+	}
+}
 export const taskInterruptionLabels: Record<RuntimeTaskInterruptionKind, string> = {
 	rate_limit: "触限",
 	model_capacity: "模型容量不足",

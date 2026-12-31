@@ -1,4 +1,7 @@
-import { resolveAgentSessionTransportPinnedAtTaskCreation } from "./agent-session-transport-selection";
+import {
+	isNativeChatTransport,
+	resolveAgentSessionTransportPinnedAtTaskCreation,
+} from "./agent-session-transport-selection";
 import type {
 	IndependentTaskCreationProvenance,
 	RuntimeAgentId,
@@ -309,7 +312,8 @@ export function addTaskToColumn(
 		images: cloneTaskImages(input.images),
 		taskCommentEntries: cloneTaskCommentEntries(input.taskCommentEntries),
 		...(input.agentId ? { agentId: input.agentId } : {}),
-		...(input.initialSessionTransport && (input.agentId ?? input.workspaceDefaultAgentIdForNewTasks) === "codex"
+		...(input.initialSessionTransport &&
+		isNativeChatTransport(input.agentId ?? input.workspaceDefaultAgentIdForNewTasks, input.initialSessionTransport)
 			? { initialSessionTransport: input.initialSessionTransport }
 			: {}),
 		...(ompAgentSessionTransport !== undefined ? { ompAgentSessionTransport } : {}),
@@ -596,7 +600,9 @@ export function initialSessionTransportAfterEdit(
 	parentSessionId: string | undefined,
 ): RuntimeBoardCard["initialSessionTransport"] {
 	if (columnId !== "backlog" || card.mostRecentlyLaunchedAgentSessionAgentId) return card.initialSessionTransport;
-	return agentId === "codex" && !sessionInitialization && !parentSessionId ? card.initialSessionTransport : undefined;
+	return isNativeChatTransport(agentId, card.initialSessionTransport) && !sessionInitialization && !parentSessionId
+		? card.initialSessionTransport
+		: undefined;
 }
 
 export function updateTask(

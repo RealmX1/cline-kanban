@@ -3,8 +3,11 @@ import type { IncomingMessage, Server } from "node:http";
 import type { Socket } from "node:net";
 import type { RawData, WebSocket } from "ws";
 import { WebSocketServer } from "ws";
-import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
+import { currentNativeChatSwitch } from "../agent-conversation/native-chat-switch-guard";
+import { assertRuntimeAgentIsNotRetired, isLocalNativeChatSession } from "../core/agent-catalog";
 import {
+	type RuntimeBoardCard,
+	type RuntimeBoardData,
 	type RuntimeTerminalWsServerMessage,
 	TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT,
 	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
@@ -18,15 +21,38 @@ import {
 	WEBSOCKET_CLOSE_REASON_KANBAN_RUNTIME_HANDOVER_RESTART,
 } from "../core/kanban-runtime-handover-restart-websocket-close";
 import { getKanbanRuntimeOrigin } from "../core/runtime-endpoint";
+import {
+	isWorkspaceHomeUserShellTerminalSessionTaskId,
+	parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId,
+} from "../core/user-shell-terminal-session-task-id";
 import { markNetworkUpgrade, recordNetworkMessage } from "../diagnostics/network-usage";
 import { logTuiFreezeInfo, logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
 import { handleSocketUpgrade } from "../server/middleware";
 import { RUNTIME_WEBSOCKET_COMPRESSION_OPTIONS } from "../server/runtime-websocket-compression-options";
-import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
+import {
+	loadPersistedWorkspaceStateById,
+	loadWorkspaceBoardById,
+	subscribeToCommittedBoardChanges,
+} from "../state/workspace-state";
+import { isLocalChatProtectedCard, isLocalChatRequest, targetsNativeChat } from "../trpc/native-chat-access";
 import type { TerminalSessionService } from "./terminal-session-service";
 import type { TerminalRestoreSnapshotTiming } from "./terminal-state-mirror";
 
+interface TerminalAccess {
+	remote: boolean;
+	workspaceId: string;
+	taskId: string;
+	revoked: boolean;
+	ws?: WebSocket;
+}
+function terminalAccessBlocked(card: RuntimeBoardCard, remote: boolean) {
+	if (remote) return isLocalChatProtectedCard(card);
+	const phase = card.sessionTransportSwitch?.phase;
+	const committed = card.resumeSessionTransport ?? card.initialSessionTransport;
+	return phase === "switching" || phase === "failed" || (!!committed && committed !== "pty_terminal");
+}
 interface TerminalWebSocketConnectionContext {
+	terminalAccess?: TerminalAccess;
 	taskId: string;
 	workspaceId: string;
 	clientId: string;
@@ -239,6 +265,38 @@ export function createTerminalWebSocketBridge({
 	validateUpgradeSession,
 }: CreateTerminalWebSocketBridgeRequest): TerminalWebSocketBridge {
 	const activeSockets = new Set<Socket>();
+	// 已连接的浏览器也可能早于切换申请。提交时同步撤销写权限，退出锁后关连接，按键和控制帧不读盘。
+	const connections = new Set<TerminalAccess>();
+	const unsubscribe = subscribeToCommittedBoardChanges((workspaceId, previous, board, sessions) => {
+		if (!connections.size) return;
+		const protectedCards = new Map<string, RuntimeBoardCard>();
+		if (previous !== board)
+			for (const column of board.columns)
+				for (const card of column.cards) if (isLocalChatProtectedCard(card)) protectedCards.set(card.id, card);
+		for (const access of connections) {
+			if (access.workspaceId !== workspaceId || access.revoked) continue;
+			const card = protectedCards.get(access.taskId);
+			if (
+				!(card && terminalAccessBlocked(card, access.remote)) &&
+				!(access.remote && isLocalNativeChatSession(sessions[access.taskId]))
+			)
+				continue;
+			access.revoked = true;
+			queueMicrotask(() => access.ws?.close(1008, "Terminal access revoked."));
+		}
+	});
+	// IO 与控制通道成对连接，复用同一份在途读取。确认资格前禁止接管控制器或触发自动恢复。
+	const loadingBoards = new Map<string, Promise<RuntimeBoardData>>();
+	const localBoard = (workspaceId: string) => {
+		let pending = loadingBoards.get(workspaceId);
+		if (!pending) {
+			pending = loadWorkspaceBoardById(workspaceId, { requireCompleteRead: true }).finally(() =>
+				loadingBoards.delete(workspaceId),
+			);
+			loadingBoards.set(workspaceId, pending);
+		}
+		return pending;
+	};
 	const terminalStreamStates = new Map<string, TerminalStreamState>();
 	server.on("connection", (socket: Socket) => {
 		socket.setNoDelay(true);
@@ -734,8 +792,9 @@ export function createTerminalWebSocketBridge({
 		socket: Socket,
 		head: Buffer,
 		url: URL,
-		clientIdPrefix = "",
+		peer?: { clientIdPrefix: string },
 	): void => {
+		const clientIdPrefix = peer?.clientIdPrefix ?? "";
 		const isIoRequest = isTerminalIoWebSocketPath(url.pathname);
 		const isControlRequest = isTerminalControlWebSocketPath(url.pathname);
 		const taskId = url.searchParams.get("taskId")?.trim();
@@ -754,15 +813,43 @@ export function createTerminalWebSocketBridge({
 			);
 			return;
 		}
-		const completeUpgradeWithManager = (terminalManager: TerminalSessionService | null) => {
+		const completeUpgradeWithManager = async (terminalManager: TerminalSessionService | null) => {
 			if (socket.destroyed) return;
 			if (!terminalManager) {
 				socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
 				return;
 			}
+			let terminalAccess: TerminalAccess | undefined;
+			// 对端经本机回环转发时仍是远端。先验证具体目标，再接入终端，避免触发会话恢复和控制权变更。
+			const remote = !!peer || !isLocalChatRequest(request);
+			const shellOwner = parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId(taskId);
+			if (remote || (!shellOwner && !isWorkspaceHomeUserShellTerminalSessionTaskId(taskId))) {
+				const owner = shellOwner ?? taskId;
+				const access: TerminalAccess = { workspaceId, taskId: owner, remote, revoked: false };
+				terminalAccess = access;
+				connections.add(access);
+				socket.once("close", () => connections.delete(access));
+				const blocked = remote
+					? await targetsNativeChat(workspaceId, { sessionIds: [taskId, owner] }, (id) =>
+							terminalManager.getSummary(id),
+						).catch(() => true)
+					: await localBoard(workspaceId)
+							.then((board) =>
+								board.columns.some((column) =>
+									column.cards.some((card) => card.id === taskId && terminalAccessBlocked(card, false)),
+								),
+							)
+							.catch(() => true);
+				if (socket.destroyed) return;
+				if (blocked || access.revoked || currentNativeChatSwitch(workspaceId, taskId)?.phase === "switching") {
+					socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+					return;
+				}
+			}
 			const targetServer = isIoRequest ? ioServer : controlServer;
 			const clientId = `${clientIdPrefix}${getTerminalClientId(url)}`;
 			targetServer.handleUpgrade(request, socket, head, (ws: WebSocket) => {
+				if (terminalAccess) terminalAccess.ws = ws;
 				if (clientIdPrefix.startsWith("peer-")) peerByTerminalSocket.set(ws, clientIdPrefix.slice(5, -1));
 				markNetworkUpgrade(
 					socket,
@@ -771,6 +858,7 @@ export function createTerminalWebSocketBridge({
 					clientIdPrefix.startsWith("peer-") ? clientIdPrefix.slice(5, -1) : "",
 				);
 				targetServer.emit("connection", ws, {
+					terminalAccess,
 					taskId,
 					workspaceId,
 					clientId,
@@ -779,14 +867,11 @@ export function createTerminalWebSocketBridge({
 				});
 			});
 		};
-		const maybePromise = resolveTerminalManager(workspaceId);
-		if (maybePromise instanceof Promise) {
-			void maybePromise.then(completeUpgradeWithManager).catch(() => {
+		void Promise.resolve(resolveTerminalManager(workspaceId))
+			.then(completeUpgradeWithManager)
+			.catch(() => {
 				if (!socket.destroyed) socket.destroy();
 			});
-			return;
-		}
-		completeUpgradeWithManager(maybePromise);
 	};
 
 	server.on("upgrade", (request, socket, head) => {
@@ -844,7 +929,14 @@ export function createTerminalWebSocketBridge({
 
 		ws.on("message", async (rawMessage: RawData) => {
 			recordNetworkMessage("terminal.input", rawMessage, true, peerByTerminalSocket.get(ws));
-			if (viewerState.ioSocket !== ws || viewerState.ioInputRevoked) return;
+			if (
+				viewerState.ioSocket !== ws ||
+				viewerState.ioInputRevoked ||
+				ws.readyState !== ws.OPEN ||
+				(context as TerminalWebSocketConnectionContext).terminalAccess?.revoked ||
+				currentNativeChatSwitch(workspaceId, taskId)?.phase === "switching"
+			)
+				return;
 			try {
 				// 进程已回收时，保留画面仍可能产生鼠标或焦点报告。没有输入接收者不代表传输故障；
 				// 丢弃这些字节并保留 viewer，续跑后的新进程仍可复用同一条连接。
@@ -1037,7 +1129,13 @@ export function createTerminalWebSocketBridge({
 
 		ws.on("message", (rawMessage: RawData) => {
 			recordNetworkMessage("terminal.input", rawMessage, true, peerByTerminalSocket.get(ws));
-			if (viewerState.controlSocket !== ws || ws.readyState !== ws.OPEN) return;
+			if (
+				viewerState.controlSocket !== ws ||
+				ws.readyState !== ws.OPEN ||
+				(context as TerminalWebSocketConnectionContext).terminalAccess?.revoked ||
+				currentNativeChatSwitch(workspaceId, taskId)?.phase === "switching"
+			)
+				return;
 			const message = parseWebSocketPayload(rawMessage);
 			if (!message) {
 				sendControlMessage(ws, {
@@ -1095,6 +1193,8 @@ export function createTerminalWebSocketBridge({
 			}
 
 			if (message.type === "stop") {
+				// 浏览器随后提交 runtime.stopTaskSession。预约时让显式 Stop 先撤销预约，避免这里的提前退出被当成交棒。
+				if (currentNativeChatSwitch(workspaceId, taskId)) return;
 				terminalManager.stopTaskSession(taskId);
 				return;
 			}
@@ -1210,7 +1310,7 @@ export function createTerminalWebSocketBridge({
 					socket,
 					head,
 					new URL(request.url ?? "/", "http://peer-kanban-instance-ingress"),
-					options.clientIdPrefix,
+					options,
 				);
 			} catch {
 				socket.destroy();
@@ -1229,6 +1329,7 @@ export function createTerminalWebSocketBridge({
 			}
 		},
 		close: async () => {
+			unsubscribe();
 			for (const client of ioServer.clients) {
 				try {
 					client.terminate();

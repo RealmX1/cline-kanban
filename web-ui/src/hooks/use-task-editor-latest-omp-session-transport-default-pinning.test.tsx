@@ -200,7 +200,14 @@ describe("useTaskEditor 建卡固化的 omp 通道默认值", () => {
 		});
 		expect(prepared[1]?.initialSessionTransport).toBeUndefined();
 	});
-	it.each(["单条", "批量"])("%s直接建卡也要消费窗口确认的 Codex 通道", async (kind) => {
+	it.each([
+		["单条", "codex", "codex_app_server_subprocess"],
+		["批量", "codex", "codex_app_server_subprocess"],
+		["单条", "claude", "claude_agent_sdk_subprocess"],
+		["批量", "claude", "claude_agent_sdk_subprocess"],
+		["单条", "antigravity", "acp_stdio_subprocess"],
+		["批量", "antigravity", "acp_stdio_subprocess"],
+	] as const)("%s直接建卡按实际 Agent %s 固化手选的会话通道", async (kind, agentId, initialSessionTransport) => {
 		let handles: TaskEditorCreateHandles | null = null;
 		await act(async () => {
 			root.render(
@@ -213,7 +220,7 @@ describe("useTaskEditor 建卡固化的 omp 通道默认值", () => {
 			);
 		});
 		await act(async () => {
-			requireHandles(handles).setNewTaskAgentId("codex");
+			requireHandles(handles).setNewTaskAgentId(agentId);
 			requireHandles(handles).setNewTaskPrompt("本机新任务");
 		});
 		await act(async () => {
@@ -224,7 +231,7 @@ describe("useTaskEditor 建卡固化的 omp 通道默认值", () => {
 		const cards = readBacklogCards(requireHandles(handles).board);
 		expect(cards).toHaveLength(kind === "单条" ? 1 : 2);
 		for (const card of cards) {
-			expect(card).toMatchObject({ agentId: "codex", initialSessionTransport: "codex_app_server_subprocess" });
+			expect(card).toMatchObject({ agentId, initialSessionTransport });
 		}
 	});
 	it("单条建卡固化的是切换后的全局默认", async () => {

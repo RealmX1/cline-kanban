@@ -166,9 +166,11 @@ async function readAnswerDeliveryEvidence(
 	const acceptance = summary?.agentConversationPromptSubmissionAcceptance;
 	if (
 		(decision.sessionTransport === "acp_stdio_subprocess" ||
-			decision.sessionTransport === "codex_app_server_subprocess") &&
+			decision.sessionTransport === "codex_app_server_subprocess" ||
+			decision.sessionTransport === "claude_agent_sdk_subprocess") &&
 		(summary?.sessionTransport === "acp_stdio_subprocess" ||
-			summary?.sessionTransport === "codex_app_server_subprocess") &&
+			summary?.sessionTransport === "codex_app_server_subprocess" ||
+			summary?.sessionTransport === "claude_agent_sdk_subprocess") &&
 		summary.agentId === decision.agentId &&
 		attempt.targetNativeSessionId &&
 		attempt.targetRuntimeSessionIncarnationId &&
