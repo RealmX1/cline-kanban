@@ -41,6 +41,7 @@ async function isolated(
 		superseded = false,
 		snapshot = null,
 		customQuestion,
+		timing,
 		chat,
 		trial,
 	}: {
@@ -49,6 +50,7 @@ async function isolated(
 		superseded?: boolean;
 		snapshot?: object | null;
 		customQuestion?: typeof longQuestion;
+		timing?: { askedAt: number; pendingReturn: { at: number; reason: string } };
 		chat?: { withdrawn: boolean; answer: string; editing?: boolean };
 		trial?: object;
 	} = {},
@@ -56,7 +58,16 @@ async function isolated(
 	let receipt: Record<string, unknown> | undefined;
 	const calls: string[] = [];
 	const questionRow = customQuestion
-		? { ...item, headline: customQuestion.questionMarkdown, conversationSessionId: "print", taskCreatedAt: 10 }
+		? {
+				...item,
+				source: "ask",
+				askedAt: Date.now() - 7200000,
+				questionPurpose: "preference",
+				...(timing && { ...timing, questionPurpose: "authorization" }),
+				headline: customQuestion.questionMarkdown,
+				conversationSessionId: "print",
+				taskCreatedAt: 10,
+			}
 		: item;
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/api/**", async (route) => {
@@ -532,6 +543,8 @@ test("从项目内的矛盾锚点核对历史版本并回到当前判断", async
 	await page.getByRole("button", { name: "查看当前版本" }).click();
 	await expect(page.getByRole("heading", { name: current.headline })).toBeVisible();
 	await expect(page).not.toHaveURL(/part=removed/);
+	await page.setViewportSize({ width: 1366, height: 768 });
+	await page.getByRole("button", { name: "收起事项详情" }).click();
 	await page.goto("/studio?view=cockpit&conflict=copies&part=proof");
 	await expect(page.getByRole("heading", { name: current.headline })).toBeVisible();
 	await expect(page.locator("#part-proof")).toBeFocused();
@@ -1069,7 +1082,7 @@ test("原会话能调宽收起，浮窗可键盘控制且始终让出提交区",
 	await isolated(page, { customQuestion: sampleQuestion, trial: { mode: "off", deliveries: [], reports: [] } });
 	await page.goto(item.href);
 	const reader = page.getByRole("complementary", { name: "原会话" });
-	const handle = reader.getByRole("button", { name: "调整原会话宽度" });
+	const handle = page.getByRole("separator", { name: "调整事项详情和原会话宽度" });
 	const initial = await reader.boundingBox();
 	await handle.press("ArrowLeft");
 	expect((await reader.boundingBox())!.width).toBeGreaterThan(initial!.width);
@@ -1244,6 +1257,13 @@ test("编号与加粗保留，工具提问能向前翻页定位，阅读器底�
 	]);
 	await page.getByRole("button", { name: "返回最新", exact: true }).click();
 	await expect(page.getByRole("button", { name: "返回最新", exact: true })).toHaveCount(0);
+	const scroll = page.locator("[data-transcript-document-scroll-container]");
+	const position = await scroll.evaluate((el) => el.scrollTop);
+	expect(position).toBeGreaterThan(0);
+	await page.getByRole("button", { name: "收起原会话" }).click();
+	await page.getByRole("button", { name: "展开原会话" }).click();
+	await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBe(position);
+	expect(reads).toHaveLength(2);
 });
 
 test("试用操作立即可见，外部启动和停止同步到收起的小窗", async ({ page }) => {
@@ -1560,4 +1580,210 @@ test("手机软键盘挤压视口时，形象和操作栏仍可见，正在填�
 		await new Promise(requestAnimationFrame);
 	});
 	expect(await content.evaluate((el) => el.scrollTop)).toBe(0);
+});
+
+test("待决定同时标明排序、原提问和最近归队依据", async ({ page }) => {
+	const now = Date.parse("2026-01-10T08:00:00Z");
+	await page.clock.setFixedTime(now);
+	const timing = { askedAt: now - 7200000, pendingReturn: { at: now - 12 * 60000, reason: "resume" } };
+	await isolated(page, { customQuestion: sampleQuestion, timing });
+	await page.goto(item.href);
+	const inbox = page.getByRole("navigation", { name: "收件箱" });
+	await expect(inbox.getByText(/最早在前/)).toBeVisible();
+	await expect(inbox.getByText("提问 2 小时前")).toBeVisible();
+	await expect(inbox.getByText("手动恢复 12 分钟前")).toBeVisible();
+	await expect(inbox.getByText(/需授权/)).toBeVisible();
+	await expect(inbox.getByText(/#book/)).toHaveAttribute("title", /需授权.*#book.*任务提问.*studio/);
+	await page.clock.setFixedTime(now + 60000);
+	await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+	await expect(inbox.getByText("手动恢复 13 分钟前")).toBeVisible();
+	const detail = page.locator("article").first();
+	for (const at of [timing.askedAt, timing.pendingReturn.at]) {
+		const time = detail.locator(`time[datetime="${new Date(at).toISOString()}"]`).first();
+		await expect(time).toBeVisible();
+		await expect(time).toHaveText(/2026/);
+	}
+	await detail.getByText("来源与时间").click();
+	await expect(detail.getByText(/会话编号.*print/)).toBeVisible();
+	await expect(detail.locator("details").getByText(/最近归队.*手动恢复/)).toBeVisible();
+});
+
+test("三栏分别收展调宽，保持草稿、相邻栏比例和最少一栏", async ({ page }) => {
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await isolated(page, { customQuestion: sampleQuestion });
+	await page.goto(item.href);
+	const inbox = page.getByRole("navigation", { name: "收件箱" });
+	const reader = page.getByRole("complementary", { name: "原会话" });
+	const detail = page.locator("article").first();
+	const toggle = async (name: string) => {
+		await page.getByRole("button", { name: "布局", exact: true }).click();
+		await page.locator("[data-radix-popper-content-wrapper]").getByRole("button", { name, exact: true }).click();
+		await page.keyboard.press("Escape");
+	};
+	const divider = page.getByRole("separator", { name: "调整收件箱和事项详情宽度" });
+	await expect(divider).toBeVisible();
+	await expect(page.locator('[data-spotlight-message="true"]')).toBeVisible();
+	const before = (await inbox.boundingBox())!.width;
+	const transcript = (await reader.boundingBox())!.width;
+	const handle = (await divider.boundingBox())!;
+	await page.mouse.move(handle.x, handle.y + 80);
+	await page.mouse.down();
+	await page.mouse.move(handle.x + 80, handle.y + 80, { steps: 3 });
+	await page.mouse.up();
+	await expect.poll(async () => (await inbox.boundingBox())!.width).toBeCloseTo(before + 80, 0);
+	expect((await reader.boundingBox())!.width).toBeCloseTo(transcript);
+	const option = page.getByRole("radio", { name: "暖白纸" });
+	await option.check();
+	await page.getByRole("button", { name: "收起事项详情" }).click();
+	await expect(detail).toBeHidden();
+	await page.getByRole("separator", { name: "调整收件箱和原会话宽度" }).press("ArrowRight");
+	await page.getByRole("button", { name: "收起收件箱" }).click();
+	await expect(page.getByRole("button", { name: "收起原会话" })).toBeDisabled();
+	await expect(reader).toBeVisible();
+	await page.setViewportSize({ width: 1024, height: 768 });
+	await expect(detail).toBeVisible();
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await expect(detail).toBeHidden();
+	await toggle("展开事项详情");
+	await expect(option).toBeChecked();
+	await page.getByRole("button", { name: "收起原会话" }).click();
+	await expect(detail).toBeVisible();
+	await expect(inbox).toBeHidden();
+	await toggle("展开收件箱");
+	await page.getByRole("button", { name: "收起事项详情" }).click();
+	await expect(inbox).toBeVisible();
+	await expect(detail).toBeHidden();
+	await page.reload();
+	await expect(page.getByRole("button", { name: "收起收件箱" })).toBeDisabled();
+	await page.getByRole("button", { name: "全局 Agent 对话" }).click();
+	await expect.poll(async () => (await page.locator("#cockpit-chat").boundingBox())?.height ?? 0).toBeGreaterThan(340);
+	await page.keyboard.press("Escape");
+	await inbox.getByRole("button", { name: /首批展览/ }).click();
+	await expect(detail).toBeVisible();
+	await page.reload();
+	await expect(detail).toBeVisible();
+	await page.getByRole("button", { name: "展开原会话" }).click();
+	await expect.poll(async () => (await inbox.boundingBox())!.width).toBeCloseTo(before + 80, 0);
+	await toggle("恢复默认布局");
+	await expect.poll(async () => (await inbox.boundingBox())!.width).toBeCloseTo(before);
+});
+
+test("沿用旧原会话偏好，窄屏双栏触控调宽后可以恢复", async ({ page }) => {
+	await page.setViewportSize({ width: 1366, height: 800 });
+	await page.addInitScript(() => {
+		if (!localStorage.getItem("cockpit.layout")) {
+			localStorage.setItem("cockpit.transcript.width", "40");
+			localStorage.setItem("cockpit.transcript.collapsed", "true");
+		}
+	});
+	const calls = await isolated(page, { customQuestion: sampleQuestion });
+	await page.goto(item.href);
+	await expect(page.locator("article h1")).toBeVisible();
+	expect(calls).not.toContain("runtime.getTaskConversationHistoryPage");
+	await page.getByRole("button", { name: "展开原会话" }).click();
+	const reader = page.getByRole("complementary", { name: "原会话" });
+	await expect(reader).toBeVisible();
+	expect((await reader.boundingBox())!.width).toBeCloseTo(1364 * 0.4, 0);
+	await page.setViewportSize({ width: 769, height: 768 });
+	const nav = page.getByRole("navigation", { name: "收件箱" });
+	const bar = page.getByRole("separator", { name: "调整收件箱和事项详情宽度" });
+	await expect(reader).toBeHidden();
+	const start = Number(await bar.getAttribute("aria-valuenow"));
+	const touch = async (type: string, x: number) =>
+		bar.evaluate(
+			(target, { type, x }) => {
+				const point = new Touch({ identifier: 1, target, clientX: x, clientY: 150 });
+				target.dispatchEvent(
+					new TouchEvent(type, {
+						changedTouches: [point],
+						touches: type === "touchend" ? [] : [point],
+						bubbles: true,
+						cancelable: true,
+					}),
+				);
+			},
+			{ type, x },
+		);
+	await touch("touchstart", start);
+	await touch("touchmove", start + 80);
+	await touch("touchend", start + 80);
+	await expect.poll(async () => (await nav.boundingBox())!.width).toBeCloseTo(start + 80, 0);
+	await page.reload();
+	await expect(nav).toBeVisible();
+	expect((await nav.boundingBox())!.width).toBeCloseTo(start + 80, 0);
+	await page.setViewportSize({ width: 1366, height: 800 });
+	await expect(reader).toBeVisible();
+	await expect.poll(async () => (await reader.boundingBox())!.width).toBeCloseTo(1364 * 0.4, 0);
+});
+
+test("收起后保留滚动，手动选择恢复详情，折叠的原会话不再读取", async ({ page }) => {
+	await page.setViewportSize({ width: 1280, height: 480 });
+	const calls = await isolated(page, { customQuestion: sampleQuestion });
+	await page.goto(item.href);
+	await expect(page.locator('[data-spotlight-message="true"]')).toBeVisible();
+	const inbox = page.getByRole("navigation", { name: "收件箱" });
+	const detail = page.locator("article").first().locator(":scope > div").first();
+	await inbox.evaluate((el) => {
+		el.scrollTop = 70;
+	});
+	await detail.evaluate((el) => {
+		el.scrollTop = 80;
+	});
+	const menu = page.getByRole("button", { name: "布局", exact: true });
+	await menu.click();
+	const controls = page.locator("[data-radix-popper-content-wrapper]");
+	for (const name of ["收件箱", "事项详情"]) {
+		await controls.getByRole("button", { name: `收起${name}` }).click();
+		await controls.getByRole("button", { name: `展开${name}` }).click();
+	}
+	await page.keyboard.press("Escape");
+	expect(await inbox.evaluate((el) => el.scrollTop)).toBe(70);
+	expect(await detail.evaluate((el) => el.scrollTop)).toBe(80);
+	await page.getByRole("button", { name: "收起事项详情" }).click();
+	await inbox.getByRole("button", { name: /首批展览/ }).click();
+	await expect(detail).toBeVisible();
+	await expect(page.locator('[data-spotlight-message="true"]')).toBeVisible();
+	await page.getByRole("button", { name: "收起原会话" }).click();
+	const count = () => calls.filter((c) => c === "runtime.getTaskConversationHistoryPage").length;
+	const before = count();
+	await inbox.getByRole("button", { name: /首批展览/ }).click();
+	await expect(detail).toBeVisible();
+	expect(count()).toBe(before);
+});
+
+test("分隔条的空点击不会保存临时受限的宽度", async ({ page }) => {
+	await page.setViewportSize({ width: 1440, height: 810 });
+	await isolated(page, { customQuestion: sampleQuestion });
+	await page.goto(item.href);
+	const divider = page.getByRole("separator", { name: "调整收件箱和事项详情宽度" });
+	await divider.press("ArrowLeft");
+	const saved = () => page.evaluate(() => localStorage.getItem("cockpit.layout"));
+	const before = await saved();
+	await page.setViewportSize({ width: 1100, height: 720 });
+	await expect(divider).toHaveAttribute("aria-valuenow", "200");
+	await divider.click();
+	expect(await saved()).toEqual(before);
+});
+
+test("弹窗延续收起状态，手机历史导航不改写桌面布局", async ({ page }) => {
+	await page.setViewportSize({ width: 1360, height: 860 });
+	await isolated(page, { customQuestion: sampleQuestion });
+	await page.addInitScript(() => {
+		window.name = "kanban-cockpit-test";
+		window.opener = window;
+		localStorage.setItem("cockpit.layout", JSON.stringify({ visible: ["inbox"], ratios: {} }));
+	});
+	await page.goto(item.href);
+	await expect(page.getByRole("button", { name: "收起收件箱" })).toBeDisabled();
+	await expect(page.getByRole("heading", { name: /首批展览/ })).toBeHidden();
+	await page.setViewportSize({ width: 390, height: 844 });
+	await expect(page.getByRole("heading", { name: /首批展览/ })).toBeVisible();
+	await page.evaluate(() => {
+		history.pushState(null, "", `${location.href}&part=proof`);
+		window.dispatchEvent(new PopStateEvent("popstate"));
+	});
+	await expect(page.locator("#part-proof")).toBeFocused();
+	await page.setViewportSize({ width: 1360, height: 860 });
+	await expect(page.getByRole("button", { name: "收起收件箱" })).toBeDisabled();
+	await expect(page.getByRole("heading", { name: /首批展览/ })).toBeHidden();
 });
