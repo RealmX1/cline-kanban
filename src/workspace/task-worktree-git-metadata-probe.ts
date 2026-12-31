@@ -340,27 +340,30 @@ export async function loadTaskWorkspaceMetadata(
 		) {
 			return current;
 		}
-		const workspaceGitStatus = await refreshTaskCommitIntegrationProvenance({
-			workspaceId,
-			taskId: task.taskId,
-			repoPath: workspacePath,
-			worktreePath: pathInfo.path,
-			baseRef: resolvedBase.effectiveBaseRef,
-			declaredBaseRef: pathInfo.baseRef,
-			baseRefComparisonTargetKind: resolvedBase.baseRefComparisonTargetKind,
-			isEffectiveBaseRefRepositoryDefaultBranch: resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch,
-			...(task.worktreeMode ? { worktreeMode: task.worktreeMode } : {}),
-			worktreeExists: false,
-			headCommit: null,
-			baseRefTipCommit: resolvedBase.effectiveBaseRefTipCommit,
-			commitsAheadOfBaseRef: null,
-			commitsBehindBaseRef: null,
-			isDetached: false,
-			onTaskRetainedCommittedLineChangeSummary: (summary) => {
-				retainedLineChangeSummary = summary;
-			},
-			onEstablishedTaskCommitIntegrationProvenanceVersion,
-		});
+		// 已清理的工作树仍可能从仓库历史重算提交归属，同样在缓存未命中后限流。
+		const workspaceGitStatus = await workspaceMetadataGitSpawnConcurrencyLimiter(() =>
+			refreshTaskCommitIntegrationProvenance({
+				workspaceId,
+				taskId: task.taskId,
+				repoPath: workspacePath,
+				worktreePath: pathInfo.path,
+				baseRef: resolvedBase.effectiveBaseRef,
+				declaredBaseRef: pathInfo.baseRef,
+				baseRefComparisonTargetKind: resolvedBase.baseRefComparisonTargetKind,
+				isEffectiveBaseRefRepositoryDefaultBranch: resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch,
+				...(task.worktreeMode ? { worktreeMode: task.worktreeMode } : {}),
+				worktreeExists: false,
+				headCommit: null,
+				baseRefTipCommit: resolvedBase.effectiveBaseRefTipCommit,
+				commitsAheadOfBaseRef: null,
+				commitsBehindBaseRef: null,
+				isDetached: false,
+				onTaskRetainedCommittedLineChangeSummary: (summary) => {
+					retainedLineChangeSummary = summary;
+				},
+				onEstablishedTaskCommitIntegrationProvenanceVersion,
+			}),
+		);
 		return attachBoundTaskCommitIntegrationProvenanceVersion(
 			{
 				data: {
