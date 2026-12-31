@@ -18,6 +18,7 @@ const observationSchema = mainlineTestTrainWarningSchema.extend({
 	producer: z.literal("planner").optional(),
 	reason: mainlineTestTrainWarningSchema.shape.reason.optional(),
 	pending: z.boolean(),
+	nativeProbeFailures: z.number().int().positive().optional(),
 	observedAtMs: z.number().int().nonnegative(),
 });
 type Scope = { gitCommonDirectory: string; stateRootDirectory?: string; env?: NodeJS.ProcessEnv };
@@ -73,7 +74,15 @@ export async function writeMainlineTestTrainWarning(
 	if (previousAt !== undefined) {
 		if (previousAt > observedAtMs) return;
 		const previous = await readObservation(directory, key, previousAt).catch(() => null);
-		if (previous && previous.reason === current.reason && previous.targetCommit === current.targetCommit) {
+		if (
+			previous &&
+			previous.reason === current.reason &&
+			previous.targetCommit === current.targetCommit &&
+			Boolean(previous.nativeProbeFailures) === Boolean(current.nativeProbeFailures) &&
+			(!current.nativeProbeFailures || observedAtMs - previous.observedAtMs < missedInspectionsMs)
+		) {
+			if (current.nativeProbeFailures && previous.nativeProbeFailures)
+				current.nativeProbeFailures = previous.nativeProbeFailures + 1;
 			current.sinceMs = previous.sinceMs;
 		}
 	}
@@ -97,6 +106,42 @@ async function readLatestObservation(directory: string, key: string, observedAt:
 	}
 }
 
+// 预检失败时 SQLite 尚不可用。次数和时间只从对应平台最新的本机原件读取，不从对端告警推断。
+export async function readNativeProbeFailure(
+	scope: Scope & { baseRef: string; platformKey: string },
+	now = Date.now(),
+) {
+	const directory = join(resolveMainlineTestTrainRepoStateDirectory(scope), "warnings");
+	const key = slotKey(scope);
+	const at = (await latestFiles(directory)).get(key);
+	if (at === undefined) return null;
+	const record = await readLatestObservation(directory, key, at);
+	return record.reason === "environment_blocked" &&
+		record.nativeProbeFailures &&
+		now - record.observedAtMs < missedInspectionsMs
+		? { attempts: record.nativeProbeFailures, since: record.sinceMs, at: record.observedAtMs }
+		: null;
+}
+
+// 恢复时只清除本平台已核实的原生探针警告，不覆盖期间出现的其他失败。旧平台停止巡检后告警自然过期。
+export async function recordNativeProbe(scope: Scope & { baseRef: string; platformKey: string }, compatible: boolean) {
+	if (!compatible) {
+		await writeMainlineTestTrainWarning({
+			...scope,
+			reason: "environment_blocked",
+			pending: true,
+			nativeProbeFailures: 1,
+		});
+		return;
+	}
+	const previous = await readNativeProbeFailure(scope);
+	if (previous)
+		await rm(
+			join(resolveMainlineTestTrainRepoStateDirectory(scope), "warnings", `${slotKey(scope)}-${previous.at}.json`),
+			{ force: true },
+		);
+}
+
 export async function readMainlineTestTrainWarnings(
 	scope: Scope,
 	nowMs = Date.now(),
@@ -114,6 +159,7 @@ export async function readMainlineTestTrainWarnings(
 				(item) => slotKey({ ...item, producer: item.reason === "fallback" ? "planner" : undefined }) === key,
 			);
 		} else {
+			if (slot.nativeProbeFailures && nowMs - slot.observedAtMs >= missedInspectionsMs) continue;
 			const deadline = Math.max(slot.observedAtMs, slot.nextRetryAtMs ?? 0) + missedInspectionsMs;
 			if (slot.reason) warning = mainlineTestTrainWarningSchema.parse(slot);
 			else if (slot.pending && nowMs >= deadline) {
