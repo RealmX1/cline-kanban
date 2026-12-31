@@ -43,7 +43,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	scrollContainerRef,
 	offlineOnly = false,
 	manualSpeechOnly = false,
-	reserveCorner = false,
+	reserveCorner = 0,
 	offlineBannerTitle,
 	onBackToOfflineBoard,
 	onRetryOnlineConnection,
@@ -62,7 +62,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	scrollContainerRef?: MutableRefObject<HTMLElement | null>;
 	offlineOnly?: boolean;
 	manualSpeechOnly?: boolean;
-	reserveCorner?: boolean;
+	reserveCorner?: number;
 	offlineBannerTitle?: string;
 	onBackToOfflineBoard?: () => void;
 	onRetryOnlineConnection?: () => void;
@@ -426,10 +426,8 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 					if (scrollContainerRef) scrollContainerRef.current = element;
 				}}
 				data-transcript-document-scroll-container=""
-				className={cn(
-					"min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]",
-					reserveCorner && !isMobile && "pb-20",
-				)}
+				className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
+				style={reserveCorner ? { paddingBottom: reserveCorner, scrollPaddingBottom: reserveCorner } : undefined}
 				onScroll={(event) => {
 					if (!isVisible) return;
 					const container = event.currentTarget;

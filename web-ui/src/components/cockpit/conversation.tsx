@@ -284,8 +284,8 @@ export function ConversationDock({
 		<AgentWindow
 			key={peer?.id ?? "local"}
 			wide={view.wide}
-			footerHeight={view.footerHeight}
-			avoidFooter={view.avoidFooter}
+			area={view.area}
+			onClearanceChange={view.onClearanceChange}
 			host={view.host}
 			hostProblem={view.hostProblem}
 			open={view.open}

@@ -1127,6 +1127,9 @@ for (const width of [1440, 390]) {
 		await expect(page.getByRole("heading", { name: "扉页用什么纸？" })).toBeVisible();
 		const draft = page.getByRole("textbox", { name: "第 1 问回答" });
 		await draft.fill("试用暖白纸");
+		const launcher = page.getByRole("button", { name: "全局 Agent 对话" });
+		await launcher.press("ArrowLeft");
+		const placement = await launcher.boundingBox();
 		const node = await draft.elementHandle();
 		const address = page.url();
 		await expect(page.locator("html")).toHaveAttribute("data-waits", "1");
@@ -1152,6 +1155,7 @@ for (const width of [1440, 390]) {
 		await page.goForward();
 		await expect(page).toHaveURL(address);
 		await expect(draft).toHaveValue("试用暖白纸");
+		await expect.poll(() => launcher.boundingBox()).toEqual(placement);
 		await page.goBack();
 		await entry.click();
 		await expect(page).toHaveURL(address);

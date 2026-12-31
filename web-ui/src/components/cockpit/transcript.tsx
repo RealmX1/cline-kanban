@@ -51,7 +51,7 @@ export function findQuestionMessage(
 	return best?.id;
 }
 
-function Reader({ item }: { item: DetailItem }) {
+function Reader({ item, clearance }: { item: DetailItem; clearance: number }) {
 	const active = usePageActive();
 	const scope = {
 		workspaceId: item.owner ? `${item.owner}~${item.workspaceId}` : item.workspaceId,
@@ -128,7 +128,7 @@ function Reader({ item }: { item: DetailItem }) {
 				isVisible={active}
 				embeddedMode
 				manualSpeechOnly
-				reserveCorner
+				reserveCorner={clearance}
 				scrollContainerRef={ref}
 				spotlightMessageId={position ? position.message : match}
 				scrollToLatestRequestNonce={position && !position.message ? 1 : 0}
@@ -160,11 +160,13 @@ export function useTranscriptPane(wide: boolean) {
 }
 
 export function TranscriptPane({
+	clearance,
 	item,
 	wide,
 	close,
 	problem,
 }: {
+	clearance: number;
 	item: DetailItem | null;
 	wide: boolean;
 	close: () => void;
@@ -176,6 +178,7 @@ export function TranscriptPane({
 		<p className="p-4 text-sm text-status-orange">{problem}</p>
 	) : item?.workspaceId && item.taskId && item.conversationSessionId ? (
 		<Reader
+			clearance={wide ? clearance : 0}
 			key={JSON.stringify([
 				item.owner,
 				item.workspaceId,

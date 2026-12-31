@@ -551,6 +551,9 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	const field = page.getByRole("textbox", { name: "第 2 问回答" });
 	await field.fill("手工样张");
 	const trigger = page.getByRole("button", { name: "全局 Agent 对话" });
+	const label = trigger.getByText("全局 Agent", { exact: true });
+	await expect(label).toBeInViewport({ ratio: 1 });
+	expect(await label.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 	await trigger.click();
 	const panel = page.getByRole("dialog", { name: "全局 Agent 对话" });
 	await expect(panel).toBeVisible();
@@ -1331,4 +1334,230 @@ test("聊天答复撤下后只显示原话，用户可以重新打开", async ({
 	await option.focus();
 	await expect.poll(() => chat.editing).toBe(true);
 	expect(calls.filter((c) => c === "cockpit.handleItem")).toHaveLength(1);
+});
+for (const [width, height] of [
+	[1440, 900],
+	[390, 844],
+] as const) {
+	test(`形象拖动、键盘移动、就近展开和边界避让 ${width}`, async ({ page }) => {
+		await page.setViewportSize({ width, height });
+		await isolated(page, { trial: { mode: "off", deliveries: [], reports: [] } });
+		await page.goto(item.href);
+		const launcher = page.getByRole("button", { name: "全局 Agent 对话" });
+		const chat = page.locator("#cockpit-chat");
+		await expect(page.getByRole("heading", { name: item.headline })).toBeVisible();
+		await expect(launcher.getByText("未启动")).toBeInViewport({ ratio: 1 });
+		const icon = (await launcher.locator("svg").boundingBox())!;
+		expect(icon.width).toBeGreaterThanOrEqual(width === 390 ? 58 : 86);
+		expect(icon.height).toBeCloseTo(icon.width, 0);
+		const initial = (await launcher.boundingBox())!;
+		expect(initial.y).toBeGreaterThan(height * 0.6);
+		expect(initial.y + initial.height).toBeLessThan(height * 0.9);
+		expect(initial.x + initial.width).toBeLessThan(width - (width === 390 ? 24 : 56));
+		const screenshot = async (state: string) => {
+			if (!process.env.COCKPIT_SCREENSHOTS) return;
+			await page.evaluate(() => document.fonts.ready);
+			await page.screenshot({ path: `${process.env.COCKPIT_SCREENSHOTS}/${width}-${state}.png` });
+		};
+		await screenshot("default");
+		const drag = async (x: number, y: number) => {
+			const box = (await launcher.boundingBox())!;
+			await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+			await page.mouse.down();
+			await page.mouse.move(x, y, { steps: 6 });
+			await page.mouse.up();
+			await expect(chat).toBeHidden();
+		};
+		await drag(width === 390 ? 98 : 616, height * 0.57);
+		const moved = (await launcher.boundingBox())!;
+		expect(moved.x).toBeLessThan(initial.x - 100);
+		await page.mouse.move(1, 1);
+		await screenshot("moved");
+		for (const key of ["ArrowLeft", "Home"]) {
+			const allowed = await launcher.evaluate(
+				(element, key) =>
+					element.dispatchEvent(
+						new KeyboardEvent("keydown", { key, metaKey: true, cancelable: true, bubbles: true }),
+					),
+				key,
+			);
+			expect(allowed).toBe(true);
+		}
+		expect(await launcher.boundingBox()).toEqual(moved);
+		await launcher.press("ArrowRight");
+		await launcher.press("ArrowUp");
+		const adjusted = (await launcher.boundingBox())!;
+		expect(adjusted.x).toBeCloseTo(moved.x + 16);
+		expect(adjusted.y).toBeCloseTo(moved.y - 16);
+		await page.reload();
+		await expect(launcher.getByText("未启动")).toBeVisible();
+		await expect.poll(() => launcher.boundingBox()).toEqual(adjusted);
+		await launcher.press("Enter");
+		await expect(chat).toBeVisible();
+		const opened = (await chat.boundingBox())!;
+		if (width === 390) {
+			expect(opened).toEqual({ x: 0, y: 0, width, height });
+		} else {
+			expect(opened.x).toBeCloseTo(adjusted.x);
+			expect(opened.y).toBeLessThanOrEqual(adjusted.y);
+			expect(opened.y + opened.height).toBeGreaterThanOrEqual(adjusted.y + adjusted.height);
+		}
+		await page.keyboard.press("Escape");
+		await expect(launcher).toBeFocused();
+		await launcher.press("Home");
+		await expect.poll(() => launcher.boundingBox()).toEqual(initial);
+		await drag(1, 1);
+		const top = (await launcher.boundingBox())!;
+		expect(top.y).toBeGreaterThanOrEqual(48);
+		const list = page.getByRole("navigation", { name: "收件箱" });
+		if (width === 1440) {
+			const nav = (await list.boundingBox())!;
+			expect(top.x).toBeGreaterThan(nav.x + nav.width);
+		} else {
+			await page.getByRole("button", { name: "清单", exact: true }).click();
+			await expect(list).toBeVisible();
+			const nav = (await list.boundingBox())!;
+			await expect.poll(async () => (await launcher.boundingBox())!.y).toBeGreaterThanOrEqual(nav.y + nav.height);
+			await page.getByRole("button", { name: "单件", exact: true }).click();
+			await expect.poll(() => launcher.boundingBox()).toEqual(top);
+		}
+		await drag(width - 2, height - 2);
+		await page.setViewportSize({ width: 320, height: 568 });
+		await expect(launcher).toBeInViewport({ ratio: 1 });
+		await page.evaluate(() => {
+			const viewport = window.visualViewport!;
+			Object.defineProperties(viewport, { height: { value: 290 }, offsetTop: { value: 36 } });
+			viewport.dispatchEvent(new Event("resize"));
+		});
+		await expect
+			.poll(async () => {
+				const box = (await launcher.boundingBox())!;
+				return box.y + box.height;
+			})
+			.toBeLessThanOrEqual(326);
+		await page.getByRole("button", { name: "清单", exact: true }).click();
+		await expect(list).toBeVisible();
+		await expect
+			.poll(async () => {
+				const avatar = await launcher.boundingBox();
+				const nav = (await list.boundingBox())!;
+				return avatar && avatar.y >= nav.y + nav.height && avatar.y + avatar.height <= 326;
+			})
+			.toBe(true);
+	});
+}
+
+test("形象拖到下边界仍让出变高的答题操作栏", async ({ page }) => {
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await isolated(page, { customQuestion: sampleQuestion, trial: { mode: "off", deliveries: [], reports: [] } });
+	await page.goto(item.href);
+	const launcher = page.getByRole("button", { name: "全局 Agent 对话" });
+	const footer = page.getByTestId("decision-actions");
+	await expect(footer).toBeVisible();
+	const first = (await launcher.boundingBox())!;
+	await page.mouse.move(first.x + 20, first.y + 20);
+	await page.mouse.down();
+	await page.mouse.move(630, 899);
+	await page.mouse.up();
+	const check = async () => {
+		await expect
+			.poll(async () => {
+				const button = (await launcher.boundingBox())!;
+				return button.y + button.height;
+			})
+			.toBeLessThan((await footer.boundingBox())!.y);
+	};
+	await check();
+	await footer.evaluate((el) => {
+		el.style.minHeight = "180px";
+	});
+	await check();
+	await page.getByRole("button", { name: "提交回答" }).scrollIntoViewIfNeeded();
+	await launcher.click();
+	const chat = (await page.locator("#cockpit-chat").boundingBox())!;
+	expect(chat.y + chat.height).toBeLessThan((await footer.boundingBox())!.y);
+});
+
+test("保留阅读高度、对话尺寸，取消拖动或重置时恢复形象位置", async ({ page }) => {
+	await page.setViewportSize({ width: 1280, height: 720 });
+	await isolated(page, { customQuestion: sampleQuestion, trial: { mode: "off", deliveries: [], reports: [] } });
+	await page.addInitScript(() =>
+		localStorage.setItem("chief.window.bounds", JSON.stringify({ left: 8, top: 8, width: 422, height: 408 })),
+	);
+	await page.goto(item.href);
+	const launcher = page.getByRole("button", { name: "全局 Agent 对话" });
+	await expect(page.locator('[data-spotlight-message="true"]')).toBeInViewport();
+	const reader = (await page.locator("[data-transcript-document-scroll-container]").boundingBox())!;
+	expect(reader.y + reader.height).toBeGreaterThan(710);
+	await page.getByRole("button", { name: "收起原会话" }).click();
+	const body = page.locator("article > div").first();
+	const footer = page.getByTestId("decision-actions");
+	const visible = await body.boundingBox();
+	expect(visible!.y + visible!.height).toBeCloseTo((await footer.boundingBox())!.y, 0);
+	const before = (await launcher.boundingBox())!;
+	const touch = await page.context().newCDPSession(page);
+	await touch.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+	await touch.send("Input.dispatchTouchEvent", {
+		type: "touchStart",
+		touchPoints: [{ x: before.x + 40, y: before.y + 40 }],
+	});
+	await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 525, y: 260 }] });
+	await expect.poll(async () => (await launcher.boundingBox())!.x).toBeLessThan(600);
+	expect(await body.boundingBox()).toEqual(visible);
+	await touch.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+	await touch.detach();
+	await expect.poll(() => launcher.boundingBox()).toEqual(before);
+	await launcher.press("Enter");
+	const chat = page.locator("#cockpit-chat");
+	const bounds = (await chat.boundingBox())!;
+	expect(bounds.width).toBe(422);
+	expect(bounds.height).toBe(408);
+	expect(bounds.x + bounds.width).toBeCloseTo(before.x + before.width, 0);
+	await page.keyboard.press("Escape");
+	await launcher.press("ArrowLeft");
+	await launcher.press("Enter");
+	await page.getByRole("button", { name: "更换全局 Agent 形象" }).click();
+	await page.getByRole("menuitem", { name: "恢复形象默认位置" }).click();
+	await chat.getByRole("button", { name: "收起", exact: true }).click();
+	await expect.poll(() => launcher.boundingBox()).toEqual(before);
+	await page.setViewportSize({ width: 1024, height: 720 });
+	await expect.poll(async () => (await launcher.locator("svg").boundingBox())!.width).toBeGreaterThanOrEqual(86);
+});
+
+test("手机软键盘挤压视口时，形象和操作栏仍可见，正在填写的答复不被覆盖", async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await isolated(page, { customQuestion: sampleQuestion, trial: { mode: "off", deliveries: [], reports: [] } });
+	await page.goto(item.href);
+	const launcher = page.getByRole("button", { name: "全局 Agent 对话" });
+	await page.getByRole("button", { name: "自己写答案（可不选）" }).click();
+	const input = page.getByRole("textbox", { name: "第 1 问回答" });
+	await input.fill("保留纸样");
+	await page.evaluate(() => {
+		const viewport = window.visualViewport!;
+		Object.defineProperties(viewport, { height: { value: 405 }, offsetTop: { value: 92 } });
+		viewport.dispatchEvent(new Event("resize"));
+	});
+	const actions = page.getByTestId("decision-actions");
+	await expect
+		.poll(async () => {
+			const avatar = await launcher.boundingBox();
+			const answer = (await input.boundingBox())!;
+			const footer = (await actions.boundingBox())!;
+			return (
+				avatar &&
+				answer.y >= 92 + 48 &&
+				answer.y + answer.height <= avatar.y &&
+				avatar.y + avatar.height <= footer.y &&
+				footer.y + footer.height <= 497
+			);
+		})
+		.toBe(true);
+	await expect(input).toHaveValue("保留纸样");
+	const content = page.locator("article > div").first();
+	await content.evaluate(async (el) => {
+		el.scrollTop = 0;
+		window.visualViewport!.dispatchEvent(new Event("scroll"));
+		await new Promise(requestAnimationFrame);
+	});
+	expect(await content.evaluate((el) => el.scrollTop)).toBe(0);
 });
