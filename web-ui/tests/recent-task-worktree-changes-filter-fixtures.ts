@@ -8,18 +8,19 @@ export function createRecentTaskWorktreeMetadataTestFixture(
 	taskId: string,
 	overrides: Partial<RuntimeTaskWorkspaceMetadata> = {},
 ): RuntimeTaskWorkspaceMetadata {
+	const { commitsAheadOfBaseRef = 0, commitsBehindBaseRef = 0 } = overrides;
 	return {
 		taskId,
 		path: `/isolated/worktrees/${taskId}`,
 		exists: true,
 		baseRef: "main",
 		baseCommit: "base-commit",
-		commitsAheadOfBaseRef: 0,
-		commitsBehindBaseRef: 0,
+		commitsAheadOfBaseRef,
+		commitsBehindBaseRef,
 		workspaceGitStatus: {
 			baseRef: "main",
-			commitsAheadOfBaseRef: overrides.commitsAheadOfBaseRef ?? 0,
-			commitsBehindBaseRef: overrides.commitsBehindBaseRef ?? 0,
+			commitsAheadOfBaseRef,
+			commitsBehindBaseRef,
 			taskCommitsIntegratedIntoBaseRef: 0,
 			taskCommitIntegrationTrackingStatus: "complete",
 			observationSource: overrides.exists === false ? "persisted_final_snapshot" : "live_worktree",

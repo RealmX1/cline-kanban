@@ -239,6 +239,98 @@ describe("Recent 工作树改动筛选的统一任务视图模型", () => {
 		},
 	);
 
+	it("旧焦点缓存到达及轮询再次更新时，精简行与近期筛选始终采用同一份较新的分支关系", () => {
+		const metadata = (ahead: number, observedAt: number) => {
+			const task = createRecentTaskWorktreeMetadataTestFixture("task-a", { commitsAheadOfBaseRef: ahead });
+			task.workspaceGitStatus = { ...task.workspaceGitStatus, observedAt, declaredBaseRef: "main" };
+			return task;
+		};
+		const polled = metadata(3, 2000);
+		polled.workspaceGitStatus = {
+			...polled.workspaceGitStatus,
+			baseRef: "trunk",
+			baseRefComparisonTargetKind: "promoted_to_repository_default_branch",
+			isEffectiveBaseRefRepositoryDefaultBranch: true,
+			taskCommitsIntegratedIntoBaseRef: 5,
+			taskCommitIntegrationTrackingStatus: "complete",
+		};
+		observe("task-a", polled);
+		render();
+		act(() => model.setShowsOnlyRecentTasksWithWorktreeChanges(true));
+		expect(recentTaskIds()).toEqual(["project-a:task-a"]);
+		const cached = metadata(0, 1000);
+		cached.workspaceGitStatus.taskCommitIntegrationTrackingStatus = "legacy_history_unavailable";
+		pushCurrentProjectMetadata(cached);
+		expect(recentTaskIds()).toEqual(["project-a:task-a"]);
+		expect(rowSnapshotByWorkspaceId["project-a"]).toMatchObject({
+			commitsAheadOfBaseRef: 3,
+			effectiveBaseRef: "trunk",
+			baseRefComparisonTargetKind: "promoted_to_repository_default_branch",
+			isEffectiveBaseRefRepositoryDefaultBranch: true,
+			taskCommitsIntegratedIntoBaseRef: 5,
+			taskCommitIntegrationTrackingStatus: "complete",
+			workspaceGitStatusObservedAt: 2000,
+		});
+		act(() => markCrossProjectTaskWorktreeGitMetadataPollFailed([{ workspaceId: "project-a", taskId: "task-a" }]));
+		expect(recentTaskIds()).toEqual(["project-a:task-a"]);
+		expect(model.recentTaskWorktreeChangesFilterUnavailableCount).toBe(1);
+		pushCurrentProjectMetadata(metadata(0, 3000));
+		expect(recentTaskIds()).toEqual([]);
+		expect(model.recentTaskWorktreeChangesFilterUnavailableCount).toBe(0);
+		expect(rowSnapshotByWorkspaceId["project-a"]?.commitsAheadOfBaseRef).toBe(0);
+		observe("task-a", metadata(2, 4000));
+		expect(recentTaskIds()).toEqual(["project-a:task-a"]);
+		expect(rowSnapshotByWorkspaceId["project-a"]?.commitsAheadOfBaseRef).toBe(2);
+	});
+
+	it("并发探针晚到时，分歧计数与时间戳取自同一份已合并的 Git 观测", () => {
+		const latest = createRecentTaskWorktreeMetadataTestFixture("task-a", {
+			commitsAheadOfBaseRef: 3,
+			commitsBehindBaseRef: 7,
+		});
+		latest.workspaceGitStatus.declaredBaseRef = "main";
+		observe("task-a", latest);
+		render();
+		act(() => model.setShowsOnlyRecentTasksWithWorktreeChanges(true));
+		pushCurrentProjectMetadata({ ...latest, commitsAheadOfBaseRef: 0, commitsBehindBaseRef: 2 });
+		expect(rowSnapshotByWorkspaceId["project-a"]).toMatchObject({
+			commitsAheadOfBaseRef: 3,
+			commitsBehindBaseRef: 7,
+		});
+		expect(recentTaskIds()).toEqual(["project-a:task-a"]);
+	});
+
+	it.each([
+		["相同时间", { observedAt: 2000 }, {}, {}],
+		["推流时间缺失", { observedAt: null }, {}, {}],
+		["轮询时间缺失", {}, { observedAt: null }, {}],
+		["不同声明基准", { declaredBaseRef: "release" }, {}, {}],
+		["推流已归档", { observationSource: "persisted_final_snapshot" }, {}, {}],
+		["轮询已归档", {}, { observationSource: "persisted_final_snapshot" }, {}],
+		["轮询不可用", {}, { observationSource: "unavailable" }, {}],
+		["工作树路径变化", {}, {}, { path: "/isolated/other-worktree" }],
+		["工作树已删除", {}, {}, { exists: false }],
+	] as const)("%s 时保留推流分支关系", (_case, streamStatus, pollStatus, worktree) => {
+		const polled = createRecentTaskWorktreeMetadataTestFixture("task-a", { commitsAheadOfBaseRef: 3 });
+		polled.workspaceGitStatus = {
+			...polled.workspaceGitStatus,
+			observedAt: 2000,
+			declaredBaseRef: "main",
+			...pollStatus,
+		};
+		observe("task-a", polled);
+		const current = createRecentTaskWorktreeMetadataTestFixture("task-a");
+		current.workspaceGitStatus = {
+			...current.workspaceGitStatus,
+			observedAt: 1000,
+			declaredBaseRef: "main",
+			...streamStatus,
+		};
+		pushCurrentProjectMetadata({ ...current, ...worktree });
+		render();
+		expect(rowSnapshotByWorkspaceId["project-a"]?.commitsAheadOfBaseRef).toBe(0);
+	});
+
 	it.each(["推流", "轮询"])("base 关系未知时仍接受独立的 dirty 正向证据：%s", (source) => {
 		const dirtyWithUnknownBaseRelationship = {
 			changedFiles: 1,

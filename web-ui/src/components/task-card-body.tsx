@@ -103,6 +103,7 @@ import { resolveSessionActivityDotBreathingOpacityAtSharedFineClockTimestamp } f
 import { useSharedCoarseClockTimestampMs } from "@/hooks/use-shared-coarse-clock";
 import { useSharedFineClockTimestampMs } from "@/hooks/use-shared-fine-clock";
 import { resolveTaskStickerOverlayExplicitActivationSource, useTaskCardStickers } from "@/hooks/use-task-card-stickers";
+import { selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry } from "@/hooks/use-task-worktree-git-metadata-for-cross-project-task-switcher-entry";
 import { summarizeQueuedTaskPromptDeliveryCountIndicator } from "@/runtime/queued-task-prompt-delivery-status-wording";
 import type {
 	PermanentlyDeletedTaskCardEntry,
@@ -371,16 +372,21 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const polledReviewWorkspaceSnapshot = useCrossProjectTaskWorktreeGitMetadataSnapshotValue(
 		taskWorkspaceId ?? "",
 		card.id,
-		!usesIdentityBoundRelatedTaskPreviewGitMetadata &&
-			taskWorkspaceId != null &&
-			(isTaskCardOwnedByOtherProject || currentProjectReviewWorkspaceSnapshot == null),
+		!usesIdentityBoundRelatedTaskPreviewGitMetadata && taskWorkspaceId != null,
 	);
+	const currentProjectWorkspaceInfo = useTaskWorkspaceInfoValue(isTaskCardOwnedByOtherProject ? null : card.id);
 	const reviewWorkspaceSnapshot = usesIdentityBoundRelatedTaskPreviewGitMetadata
 		? relatedTaskPreviewWorktreeGitMetadataSnapshot
 		: isTaskCardOwnedByOtherProject
 			? polledReviewWorkspaceSnapshot
-			: (currentProjectReviewWorkspaceSnapshot ?? polledReviewWorkspaceSnapshot);
-	const taskWorkspaceInfo = useTaskWorkspaceInfoValue(isTaskCardOwnedByOtherProject ? null : card.id, card.baseRef);
+			: (selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry({
+					currentProjectSnapshot: currentProjectReviewWorkspaceSnapshot ?? null,
+					currentProjectWorktreeExists: currentProjectWorkspaceInfo?.exists ?? null,
+					polledSnapshot: polledReviewWorkspaceSnapshot,
+				}).snapshot ?? currentProjectReviewWorkspaceSnapshot);
+	// 展示时不能漏掉已删除的工作树，启动历史证据仍只接受与卡片基准匹配的信息。
+	const taskWorkspaceInfo =
+		card.baseRef && currentProjectWorkspaceInfo?.baseRef !== card.baseRef ? null : currentProjectWorkspaceInfo;
 	const polledTaskWorktreeExists = useCrossProjectTaskWorktreeExistsValue(
 		taskWorkspaceId ?? "",
 		card.id,
