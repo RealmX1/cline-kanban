@@ -751,6 +751,42 @@ describe("useCrossProjectTaskOpenInProject", () => {
 		expect(latest?.pendingCrossProjectTaskOpen).toBeNull();
 	});
 
+	it("从远端 Focus 切回本机同号卡，等本机看板到达再选中，后续重渲染不重建终端", async () => {
+		const peerId = "aaaaaaaaaaaa~project-a";
+		const peerBoard = makeBoard({ review: ["shared"] });
+		render({ currentProjectId: peerId, selectedTaskId: "shared", board: peerBoard });
+		readTaskCardMock.mockResolvedValue({
+			taskCardLookupOutcome: "task_card_found_on_workspace_board",
+			taskCardSnapshot: {
+				taskCard: makeCard("shared"),
+				boardColumnIdContainingTaskCard: "in_progress",
+				taskSessionSummaryLiveInRuntimeProcessMemory: { agentId: "claude", sessionTransport: "pty_terminal" },
+				taskSessionSummaryPersistedInWorkspaceSessionsFile: null,
+			},
+		});
+		await act(async () => latest?.handleOpenTaskInProject("project-a", "shared"));
+		render({
+			currentProjectId: "project-a",
+			projectIdOwningHydratedBoard: peerId,
+			board: peerBoard,
+			selectedTaskId: "shared",
+			isCurrentProjectBoardSettled: true,
+		});
+		expect(setSelectedTaskId).not.toHaveBeenCalled();
+		expect(latest?.pendingCrossProjectTaskOpen).toMatchObject({ repoId: "project-a", originatedFromFocusView: true });
+		const localBoard = makeBoard({ in_progress: ["shared"] });
+		render({ board: localBoard, selectedTaskId: null, isDetailViewOpen: false });
+		expect(setSelectedTaskId).toHaveBeenCalledWith("shared");
+		render({ board: localBoard, selectedTaskId: "shared" });
+		expect(latest?.pendingCrossProjectTaskOpen).toBeNull();
+		expect(setSelectedTaskId).toHaveBeenCalledTimes(1);
+		expect(ensureTerminalMock).toHaveBeenCalledTimes(1);
+		expect(ensureTerminalMock).toHaveBeenCalledWith(
+			expect.objectContaining({ workspaceId: "project-a", taskId: "shared" }),
+		);
+		expect(showAppToastMock).not.toHaveBeenCalled();
+	});
+
 	it("从看板跨项目打开 backlog：等 board 完全落定后才打开编辑对话框", async () => {
 		render({ isDetailViewOpen: false });
 		await act(async () => latest?.handleOpenTaskInProject("project-b", "b-backlog"));

@@ -55,6 +55,8 @@
 
 `loadWorkspaceContext` 所经的 Git 根、分支、默认分支等探测使用异步 `runGit`。工作区身份探测与后台元数据探针共用四个名额，后台先经三并发门控，空闲时前台可用全部四个名额。同路径、同参数的身份探测仅合并在途请求。后台工作树状态采样还要求变化标记一致，卡片归属和溯源仍按任务各自处理。
 
+工作树清理后，重新核对提交归属仍可能读取仓库历史，也使用后台名额。部署历史的可达提交和补丁 ID 只在缓存未命中时排队，先通过部署检查自身的两并发限制，再申请后台名额。主动查询部署证据也复用这条路径，后台积压时可能延迟。下述后台等待时间不含等待部署检查名额的时间。
+
 Node diagnostics_channel 的 `cline-kanban.workspace-context-git-probe-concurrency-wait` 记录前台排队时间，`cline-kanban.workspace-metadata-git-probe-concurrency-wait` 记录后台经过两层队列的总等待时间。两个通道仅在有订阅者时采集 `waitDurationMs`，不包含 prompt、命令正文或身份载荷。基线同步路径没有这条异步队列，零计数不能被解释为基线无阻塞。
 
 运行时的 `runtime-state-broadcast-cost-window-sample` 每分钟在 `processGitQueueWait` 记录进程内前台（context）和后台（metadata）的样本数、总时长和最长等待。一次在途合并只产生一个排队样本。性能夹具另计 P95。

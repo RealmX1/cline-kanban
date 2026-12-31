@@ -1,10 +1,18 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { setImmediate } from "node:timers/promises";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPostDeployVerificationStatePath } from "../../../src/deployment/post-deploy-verification-state";
-import { readTaskCommitCoverageInCurrentDeploymentForWorkspace } from "../../../src/deployment/task-commit-coverage-in-current-deployment";
+import {
+	readTaskCommitCoverageInCurrentDeploymentForWorkspace,
+	unmatchedDeploymentCommits,
+} from "../../../src/deployment/task-commit-coverage-in-current-deployment";
 import { getWorkspaceDirectoryPath } from "../../../src/state/workspace-state";
-import { computeStablePatchId } from "../../../src/workspace/git-utils";
+import {
+	workspaceContextGitSpawnConcurrencyLimiter,
+	workspaceMetadataGitSpawnConcurrencyLimiter,
+} from "../../../src/workspace/git-concurrency";
+import * as gitUtils from "../../../src/workspace/git-utils";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
@@ -52,7 +60,7 @@ describe.sequential("任务在当前部署版本中的提交覆盖", () => {
 		const observed = await Promise.all(
 			observedShas.map(async (commitSha) => ({
 				commitSha,
-				stablePatchId: await computeStablePatchId(repository.repositoryPath, commitSha),
+				stablePatchId: await gitUtils.computeStablePatchId(repository.repositoryPath, commitSha),
 			})),
 		);
 		const directory = getWorkspaceDirectoryPath(workspaceId);
@@ -129,6 +137,80 @@ describe.sequential("任务在当前部署版本中的提交覆盖", () => {
 		});
 		return coverage.get(taskId);
 	}
+
+	it("部署历史未命中缓存时等待后台名额，仍允许前台探测", async ({ onTestFinished }) => {
+		const deployed = commit("first.txt", "任务提交");
+		const candidates = new Map([
+			[taskId, { knownTaskCommits: [{ commitSha: deployed, stablePatchId: null }], provenanceFloorCommits: [] }],
+		]);
+		let release!: () => void;
+		const waiting = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		onTestFinished(release);
+		const runGit = vi.spyOn(gitUtils, "runGit");
+		onTestFinished(() => runGit.mockRestore());
+		const background = Array.from({ length: workspaceMetadataGitSpawnConcurrencyLimiter.concurrency }, () =>
+			workspaceMetadataGitSpawnConcurrencyLimiter(() => waiting),
+		);
+		const pending = unmatchedDeploymentCommits(repository.repositoryPath, deployed, candidates);
+		await setImmediate();
+		const probe = vi.fn(async () => undefined);
+		const foreground = workspaceContextGitSpawnConcurrencyLimiter(probe);
+		try {
+			await setImmediate();
+			expect(probe).toHaveBeenCalledOnce();
+			expect(runGit).not.toHaveBeenCalled();
+		} finally {
+			release();
+			await Promise.all([...background, foreground, pending]);
+		}
+		expect(runGit).toHaveBeenCalled();
+		expect((await pending).get(taskId)).toEqual([]);
+	});
+
+	it("三组补丁比对只占两个后台名额，等待部署名额的检查不阻塞其他探针", async ({ onTestFinished }) => {
+		const floors = ["a", "b", "c"].map((name) => commit(name, name));
+		const deployed = floors[2];
+		const later = commit("later", "尚未部署");
+		const stablePatchId = await gitUtils.computeStablePatchId(repository.repositoryPath, later);
+		expect(stablePatchId).not.toBeNull();
+		const candidates = new Map(
+			floors.map((floor) => [
+				floor,
+				{ knownTaskCommits: [{ commitSha: later, stablePatchId }], provenanceFloorCommits: [floor] },
+			]),
+		);
+		// 预热可达提交缓存，让三组不同锚点的补丁比对同时入队。
+		await unmatchedDeploymentCommits(repository.repositoryPath, deployed, new Map());
+		let release!: () => void;
+		const waiting = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		onTestFinished(release);
+		const original = gitUtils.runGit;
+		const runGit = vi.spyOn(gitUtils, "runGit").mockImplementation(async (...args) => {
+			await waiting;
+			return original(...args);
+		});
+		onTestFinished(() => runGit.mockRestore());
+		const pending = unmatchedDeploymentCommits(repository.repositoryPath, deployed, candidates);
+		await setImmediate();
+		const probe = vi.fn(() => waiting);
+		const probes = [
+			workspaceMetadataGitSpawnConcurrencyLimiter(probe),
+			workspaceMetadataGitSpawnConcurrencyLimiter(probe),
+		];
+		try {
+			await setImmediate();
+			expect(runGit).toHaveBeenCalledTimes(2);
+			expect(probe).toHaveBeenCalledOnce();
+		} finally {
+			release();
+			await Promise.all([...probes, pending]);
+		}
+		expect([...(await pending).values()]).toEqual([[later], [later], [later]]);
+	});
 
 	it("无 worktree 仍按当前部署算部分、全部、新增提交与回滚，不累加历史", async () => {
 		const base = commit("base.txt", "初始提交");

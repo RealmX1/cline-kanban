@@ -60,7 +60,7 @@ function makePeerProjectSummary(
 		crossProjectTaskSwitcherEntries: [],
 		availability,
 		owningPeerKanbanInstance: {
-			persistentKanbanInstanceId: "kimqcvgglqm5",
+			persistentKanbanInstanceId: qualifiedWorkspaceId.split("~")[0],
 			displayName: "M4 MM",
 			grantId: "grant-1",
 			reachabilityStatus: availability.status === "available" ? "reachable" : "unreachable",
@@ -186,6 +186,48 @@ describe("runtime-state-hub 远端项目首帧一致性与连接复用", () => {
 		};
 		return { hub, connectClient };
 	}
+
+	it("对端离线且目录刷新挂起时本机首帧可用，对端恢复只更新目录", async () => {
+		const peerId = "aaaaaaaaaaaa~project-a";
+		let peer = makePeerProjectSummary(peerId, {
+			status: "unavailable",
+			reason: "owning_peer_kanban_instance_unreachable",
+		});
+		let finishRefresh!: (changed: boolean) => void;
+		const refresh = new Promise<boolean>((resolve) => {
+			finishRefresh = resolve;
+		});
+		const catalog: { changed: (() => void) | null } = { changed: null };
+		const peerSource: PeerKanbanInstanceRuntimeStateSource = {
+			refreshProjectCatalogs: vi.fn(() => refresh),
+			setProjectCatalogsChangedListener: (listener) => {
+				catalog.changed = listener;
+			},
+			listPeerProjectSummaries: () => [peer],
+			readWorkspaceState: vi.fn(async () => makeWorkspaceState(peerId, 9)),
+		};
+		const { connectClient } = setupHubWithInMemoryUpgrade({ peerSource });
+		const client = connectClient("cline-kanban");
+		const snapshot = () => reconstructClientSnapshotFromVersionedMessages(client.messages);
+		try {
+			await vi.waitFor(() => {
+				expect(peerSource.refreshProjectCatalogs).toHaveBeenCalled();
+				expect(snapshot()).toMatchObject({ currentProjectId: "cline-kanban", workspaceState: { revision: 1 } });
+			});
+			expect(snapshot()?.projects.find((project) => project.id === peerId)?.availability.status).toBe("unavailable");
+		} finally {
+			finishRefresh(true);
+		}
+		const localState = snapshot()?.workspaceState;
+		peer = makePeerProjectSummary(peerId);
+		catalog.changed?.();
+		await vi.waitFor(() => {
+			expect(snapshot()?.projects.find((project) => project.id === peerId)?.availability.status).toBe("available");
+		});
+		expect(snapshot()?.currentProjectId).toBe("cline-kanban");
+		expect(snapshot()?.workspaceState).toEqual(localState);
+		expect(peerSource.readWorkspaceState).not.toHaveBeenCalled();
+	});
 
 	it("目录标 available 但首帧读取失败（滞回/握手存活超时/peer_reported_error）时首帧与后续 projects_updated/recovery 均维持 unavailable 一致性", async () => {
 		const peerProjectId = "kimqcvgglqm5~lease-your-mac";
