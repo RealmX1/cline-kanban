@@ -3,6 +3,7 @@
 //
 // 这层只管「连接生命周期与协议调用」，不认识 Kanban 的看板状态；SessionUpdate 到 facet /
 // 聊天消息的翻译在 acp-session-update-adapter.ts。
+
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { once } from "node:events";
 import { realpath } from "node:fs/promises";
@@ -18,6 +19,7 @@ import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent
 import { scrubQuotaControlPlaneEnvironmentVariables } from "../core/quota-blind-environment-scrubbing";
 import { isBinaryAvailableOnPath } from "../terminal/command-discovery";
 import { type AcpAgentLaunchDefinition, requireAcpAgentLaunchDefinition } from "./acp-agent-launch-catalog";
+import type { AcpUserDecisionResolution, NativeDecision } from "./acp-pending-user-decision-broker";
 import {
 	ACP_AGENT_METHODS,
 	ACP_PROTOCOL_VERSION,
@@ -53,6 +55,9 @@ function readAgentSessionUpdatedAtMs(session: { updatedAt?: unknown }): number {
 }
 
 export interface AcpTaskConnectionStartInput {
+	taskCreatedAt?: number;
+	reasoningEffort?: string;
+	assertWriteAllowed?: () => void;
 	systemPromptArguments?: readonly string[];
 	modelId?: string;
 	taskId: string;
@@ -92,6 +97,12 @@ export interface AcpConnectionClosedDetail {
 }
 
 export interface AcpConnectionRuntimeHandlers {
+	onNativeDecision?: (taskId: string, request: NativeDecision) => Promise<AcpUserDecisionResolution>;
+	onNativeMode?: (taskId: string, mode: "plan" | "default") => void;
+	onNativeReceipt?: (taskId: string, eventId: string, sessionId: string) => void;
+	onNativeReceiptAbandoned?: (taskId: string, eventId: string, sessionId: string) => void;
+	onNativeRequestExpired?: (taskId: string, id: string) => void;
+
 	// 已按 sessionId 反查到 taskId 的 session/update。
 	onSessionUpdate(taskId: string, notification: AcpSessionNotification): void;
 	onPermissionRequest(taskId: string, request: AcpRequestPermissionRequest): Promise<AcpRequestPermissionResponse>;
@@ -105,8 +116,20 @@ export interface AcpTaskConnection {
 	readonly agentId: RuntimeAgentId;
 	readonly sessionId: AcpSessionId;
 	readonly pid: number | null;
+	readonly transcriptPath?: string | null;
+	notifyReadyForInput?(): void;
+	assertCanSubmit?(): Promise<void>;
 	readonly initializeResponse: AcpInitializeResponse;
-	prompt(promptBlocks: AcpContentBlock[]): Promise<AcpPromptResponse>;
+	prompt(
+		promptBlocks: AcpContentBlock[],
+		evidence?: {
+			queued?: boolean;
+			humanQueuedAt?: number;
+			eventId: string;
+			accepted: () => void;
+			assertCurrent: () => void;
+		},
+	): Promise<AcpPromptResponse>;
 	cancel(): Promise<void>;
 	setSessionMode(sessionModeId: string): Promise<void>;
 	close(): void;

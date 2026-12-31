@@ -42,10 +42,12 @@ export interface AgentConversationTimelineProps extends DeferredBodyInteractionP
 	onExpandedItemIdsChange?: (next: ReadonlySet<string>) => void;
 	reasoningLabel?: string;
 	taskId?: string | null;
+	userDecisionDisabledReason?: string;
 	onResolveUserDecision?: (
 		taskId: string,
 		decisionId: string,
 		optionId: string | null,
+		answers?: Record<string, string[]>,
 	) => Promise<{ ok: boolean; message?: string }>;
 	resolveConversationAnchor?: ResolveConversationAnchor | null;
 	onConversationAnchorClick?: (anchorId: string) => void;
@@ -110,6 +112,7 @@ export function AgentConversationTimeline({
 	onExpandedItemIdsChange,
 	reasoningLabel = "Reasoning",
 	taskId,
+	userDecisionDisabledReason,
 	onResolveUserDecision,
 	resolveConversationAnchor,
 	onConversationAnchorClick,
@@ -425,6 +428,7 @@ export function AgentConversationTimeline({
 							<AgentConversationChatMessageItem
 								message={node.message}
 								taskId={taskId}
+								userDecisionDisabledReason={userDecisionDisabledReason}
 								onResolveUserDecision={onResolveUserDecision}
 								resolveConversationAnchor={resolveConversationAnchor}
 								onConversationAnchorClick={onConversationAnchorClick}

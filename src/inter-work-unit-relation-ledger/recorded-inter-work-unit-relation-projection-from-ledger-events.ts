@@ -59,7 +59,8 @@ import { readDeclaredActingWorkUnitOnOtherKanbanInstanceOfLedgerEvent } from "./
 // 投影规则改了就升版本号，持有方据此从头重放——账本只追加，所以重放的结果与「当初就按新规则投影」完全一致。
 // 7（10d58）：跨实例建卡的来源关系（所属实例按来访实例自述、发起方按反向确认事件）与认领导入的创始来源。
 // 9（ad16b M9）：跨实例认领之后的接续（迁出方的 released 事件投影成 provenance_claimed_across_kanban_instances_from）。
-export const RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION = 9;
+// 10（0f251）：将建卡选择的初始会话通道计入执行配置变更。
+export const RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION = 10;
 
 const MOST_RECENT_PROJECTED_FROM_EVENT_IDS_RETAINED_PER_RECORDED_RELATION = 10;
 

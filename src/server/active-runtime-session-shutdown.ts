@@ -63,7 +63,12 @@ export function listConversationSessionsInterruptedByRuntimeExit(
 ) {
 	return source.listSummaries().flatMap((summary) => {
 		const sessionKind = summary.sessionTransport;
-		if (sessionKind !== "acp_stdio_subprocess" && sessionKind !== "in_process_cline_sdk") return [];
+		if (
+			sessionKind !== "codex_app_server_subprocess" &&
+			sessionKind !== "acp_stdio_subprocess" &&
+			sessionKind !== "in_process_cline_sdk"
+		)
+			return [];
 		const runtimeExitImpact = readConversationSessionRuntimeExitImpact(source, summary);
 		if (!runtimeExitImpact) return [];
 		return [

@@ -14,7 +14,26 @@ import {
 } from "../../../src/core/agent-session-transport-selection";
 
 describe("agent session transport selection", () => {
-	it("treats omp as the only switchable agent, with TUI as its default", () => {
+	it("Codex 新建可选原生对话，旧卡和 OMP 偏好不产生隐式切换", () => {
+		expect(
+			resolveAgentSessionTransportForLaunch({
+				agentId: "codex",
+				cardPinnedSessionTransport: "codex_app_server_subprocess",
+			}).effectiveSessionTransport,
+		).toBe("codex_app_server_subprocess");
+		expect(
+			resolveAgentSessionTransportForLaunch({
+				agentId: "codex",
+				globalDefaultSessionTransportForNewTasks: "acp_stdio_subprocess",
+			}).effectiveSessionTransport,
+		).toBe("pty_terminal");
+		expect(canAgentSessionTransportBeSwitched("codex")).toBe(false);
+		expect(doesAgentSupportSessionTransport("omp", "codex_app_server_subprocess")).toBe(false);
+	});
+	it("keeps the OMP catalog fallback for old sessions separate from the new card default", () => {
+		expect(resolveAgentSessionTransportPinnedAtTaskCreation({ agentIdTheNewTaskWillRunWith: "omp" })).toBe(
+			"acp_stdio_subprocess",
+		);
 		expect(canAgentSessionTransportBeSwitched("omp")).toBe(true);
 		expect(getSwitchableAgentSessionTransportsForAgent("omp")).toEqual(["pty_terminal", "acp_stdio_subprocess"]);
 		expect(getRuntimeAgentSessionTransport("omp")).toBe("pty_terminal");
@@ -67,8 +86,6 @@ describe("agent session transport selection", () => {
 		expect(resolveAgentSessionTransportForLaunch({ agentId: "omp" }).effectiveSessionTransport).toBe("pty_terminal");
 	});
 
-	// 本轮有意为之的默认切换：本改动之前建的 omp 卡片没有固化字段，于是回落到全局默认（= TUI），
-	// 把它们从 ACP 翻到 TUI。这条钉住那个行为，别在重构时把回落改成 catalog 默认再悄悄改回去。
 	it("falls back to the global default for legacy cards that have no pinned transport", () => {
 		const resolved = resolveAgentSessionTransportForLaunch({
 			agentId: "omp",

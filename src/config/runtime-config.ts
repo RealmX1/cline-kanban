@@ -5,6 +5,7 @@ import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentLaunchSupported } from "../core/agent-catalog";
+import { DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS } from "../core/agent-session-transport-selection";
 import {
 	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES,
@@ -161,11 +162,6 @@ const AUTO_SELECT_AGENT_PRIORITY: readonly RuntimeAgentId[] = [
 ];
 const DEFAULT_AGENT_AUTONOMOUS_MODE_ENABLED = true;
 const DEFAULT_NEW_TASK_START_IN_PLAN_MODE_BY_DEFAULT = true;
-// omp 新任务默认走 TUI（PTY）而不是 ACP：ACP 通道尚有一批未收口的缺口（历史纯内存、无 stall 兜底、
-// mcpServers 恒空、provider 错误伪装成正常回答），TUI 与 Claude Code / Codex / Kimi 同构、可直接用。
-// 这只是**新任务默认值**——建卡时固化到卡上，改它不追溯已有卡片（见 runtimeBoardCardSchema 的
-// ompAgentSessionTransport）。活会话当刻在用哪条通道读 summary.sessionTransport，与本值无关。
-const DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS: RuntimeAgentSessionTransport = "pty_terminal";
 const DEFAULT_READY_FOR_REVIEW_NOTIFICATIONS_ENABLED = true;
 const DEFAULT_NOTIFICATION_SOUND_ENABLED = true;
 const DEFAULT_AUTO_CONTINUE_ON_CONNECTION_DROP_ENABLED = true;

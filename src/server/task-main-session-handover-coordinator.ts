@@ -16,8 +16,13 @@ import {
 import { readBacklogTaskStartReadinessOperation } from "../backlog-task-start-readiness/backlog-task-start-readiness-operation-store";
 import { resolveRecordedCodexConversationHome } from "../codex-conversation-storage/codex-conversation-storage-home";
 import type { RuntimeConfigState } from "../config/runtime-config";
-import { getRuntimeAgentCatalogEntry, resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
+import {
+	getRuntimeAgentCatalogEntry,
+	isCodexNativeChatSession,
+	resolveRuntimeAgentSessionTransportFromSummary,
+} from "../core/agent-catalog";
 import { splitAgentPromptImageAttachmentReferences } from "../core/agent-prompt-image-attachment-reference";
+import { DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS } from "../core/agent-session-transport-selection";
 import {
 	type RuntimeBoardCard,
 	type RuntimeBoardData,
@@ -226,7 +231,8 @@ function buildDurableNewHandoverTargetSummary(input: {
 					nativeFork && source
 						? resolveRuntimeAgentSessionTransportFromSummary(source)
 						: targetAgentId === "omp"
-							? (scopedRuntimeConfig.ompAgentSessionTransportForNewTasks ?? "pty_terminal")
+							? (scopedRuntimeConfig.ompAgentSessionTransportForNewTasks ??
+								DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS)
 							: "pty_terminal",
 			},
 		},
@@ -608,6 +614,13 @@ function resolveHandoverSourceSummary(
 ): RuntimeTaskSessionSummary {
 	const sessionId = resolveMainTaskConversationSessionId(card);
 	const existing = sessions[sessionId];
+	// 原生对话宿主与原任务 ID 绑定，尚不能降为可恢复的前主会话。须在停止或更换绑定前拒绝。
+	if ((sessionId === card.id && card.initialSessionTransport) || isCodexNativeChatSession(existing)) {
+		throw new TRPCError({
+			code: "PRECONDITION_FAILED",
+			message: "Codex 原生对话暂不支持交接主会话。可用全新上下文创建协作会话。",
+		});
+	}
 	if (existing && isTaskMainSessionHandoverAgentSupported(existing.agentId)) {
 		if (!doesConversationSessionBelongToTask(existing, card.id))
 			throw new TRPCError({ code: "BAD_REQUEST", message: "来源会话不属于当前任务。" });

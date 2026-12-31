@@ -471,7 +471,7 @@ export const runtimeAgentSessionTransportSchema = z.enum([
 	"in_process_cline_sdk",
 	// spawn 一个子进程，用 ACP（JSON-RPC over stdio）通话，状态由 SessionUpdate 驱动。
 	"acp_stdio_subprocess",
-	// 显式隔离原型；不改变 Agent catalog 的生产默认通道。
+	// 新建 Codex 主会话可选，保留 catalog 的终端默认值。
 	"codex_app_server_subprocess",
 ]);
 export type RuntimeAgentSessionTransport = z.infer<typeof runtimeAgentSessionTransportSchema>;
@@ -636,10 +636,8 @@ export const runtimeBoardCardSchema = z
 		// omp 这张卡「下次启动该用哪条通道」。与 startInPlanMode / taskAgentPermissionMode 同为
 		// **建卡时固化**的快照：建卡那一刻把全局默认写死在卡上，之后改全局默认不追溯已有卡片。
 		// 只在 spawn 那一刻被消费；活会话实际用的通道读 summary.sessionTransport，不读这里。
-		// 老卡片没有这个字段 ⇒ 回退到当时的全局默认（即 TUI），这会把现存 omp 卡片从 ACP 翻到 TUI，
-		// 是本次有意为之的默认切换（ACP 会话纯内存不落盘，无数据损失）。
-		// 注意：本字段落在**卡**上，隐含「一张 omp 卡只有一条 agent 会话」。omp 一旦获得 By the way
-		// 支持（一个 task 会有多条会话），必须改成按会话 id 的映射。
+		// 本机新建的 Codex 对话单独固化，缺值时沿用原终端路径。
+		initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
 		ompAgentSessionTransport: runtimeAgentSessionTransportSchema.optional(),
 		// 这张卡的会话模式声明（探索/操作，蓝图 §A.1）：用户建卡/编辑卡片时声明；缺省 =
 		// operational，legacy 卡片零迁移。与 ompAgentSessionTransport 同为**建卡时固化**的快照——
@@ -3416,6 +3414,12 @@ export type RuntimeStateStreamTaskReadyForReviewMessage = z.infer<
 	typeof runtimeStateStreamTaskReadyForReviewMessageSchema
 >;
 
+const chatProjectionSchema = z.object({
+	workspaceTaskId: z.string(),
+	conversationSessionId: z.string(),
+	generation: z.string(),
+	sequence: z.number().int().nonnegative(),
+});
 export const runtimeStateStreamTaskChatMessageSchema = z.object({
 	type: z.literal("task_chat_message"),
 	workspaceId: z.string(),
@@ -3426,6 +3430,7 @@ export type RuntimeStateStreamTaskChatMessage = z.infer<typeof runtimeStateStrea
 
 export const runtimeStateStreamTaskChatClearedMessageSchema = z.object({
 	type: z.literal("task_chat_cleared"),
+	projection: chatProjectionSchema.optional(),
 	workspaceId: z.string(),
 	taskId: z.string(),
 });
@@ -5118,6 +5123,7 @@ export const authorizedUnretainableHandoverSessionSchema = z.object({
 		"runtime_process_pty",
 		"ownership_unknown_pty",
 		"acp_stdio_subprocess",
+		"codex_app_server_subprocess",
 		"in_process_cline_sdk",
 	]),
 });
@@ -6104,7 +6110,17 @@ export type RuntimeTaskAgentUserDecisionKind = z.infer<typeof runtimeTaskAgentUs
 export const runtimeTaskAgentUserDecisionOutcomeSchema = z.enum(["selected", "cancelled", "declined"]);
 export type RuntimeTaskAgentUserDecisionOutcome = z.infer<typeof runtimeTaskAgentUserDecisionOutcomeSchema>;
 
+const nativeQuestionSchema = z.object({
+	id: z.string().min(1),
+	question: z.string().min(1),
+	options: z.array(z.object({ label: z.string(), description: z.string().optional() })),
+	multiple: z.boolean(),
+	freeText: z.boolean(),
+});
+const nativeAnswersSchema = z.record(z.string().min(1), z.array(z.string().trim().min(1).max(16000)).min(1).max(50));
 export const runtimeTaskAgentUserDecisionSchema = z.object({
+	questions: z.array(nativeQuestionSchema).optional(),
+	resolvedAnswers: nativeAnswersSchema.optional(),
 	decisionId: z.string(),
 	kind: runtimeTaskAgentUserDecisionKindSchema,
 	options: z.array(runtimeTaskAgentUserDecisionOptionSchema),
@@ -6117,6 +6133,7 @@ export type RuntimeTaskAgentUserDecision = z.infer<typeof runtimeTaskAgentUserDe
 export const runtimeTaskAgentUserDecisionResolveRequestSchema = z.object({
 	taskId: z.string(),
 	decisionId: z.string(),
+	answers: nativeAnswersSchema.optional(),
 	outcome: runtimeTaskAgentUserDecisionOutcomeSchema,
 	optionId: z.string().optional(),
 });
@@ -6272,6 +6289,7 @@ export type RuntimeTaskChatMessageIntentEvidenceSignal = z.infer<
 >;
 
 export const runtimeTaskChatMessageSchema = z.object({
+	projection: chatProjectionSchema.optional(),
 	id: z.string(),
 	role: z.enum(["user", "assistant", "system", "tool", "reasoning", "status"]),
 	content: z.string(),
@@ -6325,23 +6343,24 @@ export const runtimeTaskChatMessagesRequestSchema = z.object({
 });
 export type RuntimeTaskChatMessagesRequest = z.infer<typeof runtimeTaskChatMessagesRequestSchema>;
 
+export const runtimeStructuredConversationExecutionCapabilitiesSchema = z.object({
+	runningTurnInput: z.enum(["interrupt_then_send_only", "after_agent_turn"]),
+	exactRewind: z.enum(["owned_native_app_server_required", "unavailable"]),
+	runtimeRestartRecovery: z.literal("resume_history_after_confirmed_exit"),
+	freeTextQuestionForms: z.boolean(),
+});
+export type RuntimeStructuredConversationExecutionCapabilities = z.infer<
+	typeof runtimeStructuredConversationExecutionCapabilitiesSchema
+>;
 export const runtimeTaskChatMessagesResponseSchema = z.object({
+	projection: chatProjectionSchema.optional(),
+	capabilities: runtimeStructuredConversationExecutionCapabilitiesSchema.optional(),
 	ok: z.boolean(),
 	messages: z.array(runtimeTaskChatMessageSchema),
 	error: z.string().optional(),
 });
 export type RuntimeTaskChatMessagesResponse = z.infer<typeof runtimeTaskChatMessagesResponseSchema>;
 
-// 显式隔离比较入口复用生产会话投影；它不属于生产任务控制 procedure。
-export const runtimeStructuredConversationExecutionCapabilitiesSchema = z.object({
-	runningTurnInput: z.literal("interrupt_then_send_only"),
-	exactRewind: z.literal("owned_native_app_server_required"),
-	runtimeRestartRecovery: z.literal("resume_history_after_confirmed_exit"),
-	freeTextQuestionForms: z.literal(false),
-});
-export type RuntimeStructuredConversationExecutionCapabilities = z.infer<
-	typeof runtimeStructuredConversationExecutionCapabilitiesSchema
->;
 export const runtimeCodexProtocolComparisonSnapshotSchema = z.object({
 	modelId: z.string(),
 	workingDirectory: z.string(),
@@ -7364,6 +7383,7 @@ export type RuntimePromptLibraryMutateRequest = z.infer<typeof runtimePromptLibr
 // **不进 board.json**：草稿带内联 base64 图片，而 board.json 是每次看板改动都整体读写 + 广播的最热
 // 路径，把易膨胀数据塞进去等于把膨胀直接打在那条链上。
 export const runtimeTaskEditDraftSchema = z.object({
+	initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
 	codexReasoningEffortOverride: z.string().trim().min(1).optional(),
 	taskTitleOverride: z.string().optional(),
 	taskDescription: z.string().max(4000).optional(),

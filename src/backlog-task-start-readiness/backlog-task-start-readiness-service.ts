@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { alignEpochMsFloorToAntigravitySecondPrecision } from "../agent-session-history/antigravity-native-transcript";
-import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
+import { isStructuredConversationSession } from "../core/agent-catalog";
 import type {
 	RuntimeAgentConversationPromptSubmissionAcceptance,
 	RuntimeBoardCard,
@@ -789,8 +789,7 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 	if (record.launchedWithoutInitialPrompt === true) {
 		if ((record.agentProcessLaunchConfirmedAtEpochMs ?? -Infinity) >= launchTimestamp) return true;
 		if (!sameGenerationSession || sameGenerationSession.startedAt == null) return false;
-		const transport = resolveRuntimeAgentSessionTransportFromSummary(sameGenerationSession);
-		if (transport !== "acp_stdio_subprocess") return true;
+		if (!isStructuredConversationSession(sameGenerationSession)) return true;
 		const nativeIdentity = sameGenerationSession.agentNativeConversationSessionIdentity;
 		return (
 			sameGenerationSession.pid !== null ||

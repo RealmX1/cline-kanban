@@ -3,7 +3,7 @@ import { AgentConversationThinkingIndicator } from "@/components/detail-panels/a
 
 import { getRuntimeAgentCatalogEntry, resolveRuntimeAgentSessionTransportFromSummary } from "@runtime-agent-catalog";
 import { canAgentSessionTransportBeSwitched } from "@runtime-agent-session-transport-selection";
-import { BookmarkPlus } from "lucide-react";
+import { BookmarkPlus, Play, RotateCw, Square } from "lucide-react";
 import React, {
 	type ReactElement,
 	useCallback,
@@ -18,6 +18,7 @@ import React, {
 // 距顶多少像素以内算「滚到顶了」，触发回填。留一点余量：滚动惯性与子像素误差常让 scrollTop 停在 0 之上。
 const OLDER_MESSAGE_BACKFILL_SCROLL_TOP_THRESHOLD_PX = 48;
 
+import { notifyError } from "@/components/app-toaster";
 import type { ResolveConversationAnchor } from "@/components/conversation-anchor/conversation-anchor-chip";
 import {
 	buildTurnBoundaryDerivationMemoKey,
@@ -30,6 +31,7 @@ import { TaskTerminalActionsMenu } from "@/components/detail-panels/task-termina
 import { buildSaveFindingBodyPrefill, resolveSaveFindingTurnAnchor } from "@/components/findings/findings-model";
 import { SaveFindingDialog } from "@/components/findings/save-finding-dialog";
 import { TaskMessageDraftStatus } from "@/components/task-message-draft/task-message-draft-status";
+import { Button } from "@/components/ui/button";
 import { useAgentConversationChatPanelController } from "@/hooks/use-agent-conversation-chat-panel-controller";
 import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conversation-chat-runtime-actions";
 import type { AgentConversationChatMessage } from "@/hooks/use-agent-conversation-chat-session";
@@ -70,10 +72,18 @@ export interface AgentConversationChatPanelProps {
 		options?: { mode?: RuntimeTaskSessionMode; images?: TaskImage[] },
 	) => Promise<AgentConversationChatActionResult>;
 	onCancelTurn?: (taskId: string) => Promise<{ ok: boolean; message?: string }>;
+	refreshKey?: number | string;
+	isRuntimeDisconnected?: boolean;
+	sessionControl?: {
+		action: "stop" | "restart" | "start";
+		originalPromptToResend?: string;
+		run: () => Promise<AgentConversationChatActionResult>;
+	};
 	onResolveUserDecision?: (
 		taskId: string,
 		decisionId: string,
 		optionId: string | null,
+		answers?: Record<string, string[]>,
 	) => Promise<{ ok: boolean; message?: string }>;
 	onLoadMessages?: (taskId: string) => Promise<AgentConversationChatMessage[] | null>;
 	incomingMessages?: AgentConversationChatMessage[] | null;
@@ -125,6 +135,9 @@ export const AgentConversationChatPanel = React.forwardRef<
 		workspaceId = null,
 		onSendMessage,
 		onCancelTurn,
+		refreshKey,
+		isRuntimeDisconnected = false,
+		sessionControl,
 		onResolveUserDecision,
 		onLoadMessages,
 		incomingMessages,
@@ -147,7 +160,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		isPanelVisible = true,
 		readOnlyNotice = null,
 		readOnlyNoticeAction = null,
-		sendBlockedReason = null,
+		sendBlockedReason: externalSendBlockedReason = null,
 	},
 	ref,
 ): ReactElement {
@@ -161,6 +174,8 @@ export const AgentConversationChatPanel = React.forwardRef<
 		messages,
 		error,
 		isSending,
+		isSnapshotVerified,
+		retrySnapshot,
 		canSend,
 		canCancel,
 		showReviewActions,
@@ -170,6 +185,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		handleSendDraft,
 		handleCancelTurn,
 	} = useAgentConversationChatPanelController({
+		refreshKey,
 		taskId,
 		messageDraftTarget,
 		summary,
@@ -243,6 +259,44 @@ export const AgentConversationChatPanel = React.forwardRef<
 		return persistedMode ?? summary?.mode ?? defaultMode;
 	});
 	const [draftImages, setDraftImages] = useState<TaskImage[]>([]);
+	const [isControlling, setIsControlling] = useState(false);
+	const [promptPreview, setPromptPreview] = useState<string | null>(null);
+	const originalPrompt = sessionControl?.originalPromptToResend;
+	useEffect(() => setPromptPreview(null), [originalPrompt, summary?.runtimeSessionIncarnationId]);
+	const disconnectedKey = useRef<number | string | undefined>(undefined);
+	useEffect(() => {
+		if (isRuntimeDisconnected) disconnectedKey.current = refreshKey;
+	}, [isRuntimeDisconnected, refreshKey]);
+	// WebSocket 的 open 早于首帧。继续保留待答和草稿，直到新快照核实同一请求。
+	const offline = isRuntimeDisconnected || (refreshKey !== undefined && disconnectedKey.current === refreshKey);
+	const decisionDisabledReason = offline
+		? "连接恢复后重新核验"
+		: isControlling
+			? "正在更新会话状态"
+			: retrySnapshot
+				? "核验失败，暂不能发送或答复。"
+				: !isSnapshotVerified
+					? "正在重新核验待答请求"
+					: (externalSendBlockedReason ?? undefined);
+	const sendBlockedReason =
+		decisionDisabledReason ??
+		(summary?.sessionTransport === "codex_app_server_subprocess" &&
+		showAgentProgressIndicator &&
+		draftImages.length > 0
+			? "带图片的消息暂不支持排队，请等待本回合结束后发送。"
+			: null);
+	const controlSession = async () => {
+		if (!sessionControl || isReadOnly || offline || isControlling) return;
+		setIsControlling(true);
+		try {
+			const result = await sessionControl.run();
+			if (!result.ok) notifyError(result.message ?? "会话操作失败。");
+		} catch (error) {
+			notifyError(error instanceof Error ? error.message : String(error));
+		} finally {
+			setIsControlling(false);
+		}
+	};
 	const composerPlaceholderText =
 		composerPlaceholder ?? `向 ${getRuntimeAgentCatalogEntry(agentId)?.label ?? "Agent"} 发送消息`;
 	const panelError = composerError ?? error;
@@ -338,10 +392,10 @@ export const AgentConversationChatPanel = React.forwardRef<
 
 	const handleSendComposerText = useCallback(
 		async (text: string): Promise<void> => {
-			if (isReadOnly) return;
+			if (isReadOnly || sendBlockedReason) return;
 			await handleSendText(text, mode);
 		},
-		[handleSendText, isReadOnly, mode],
+		[handleSendText, isReadOnly, mode, sendBlockedReason],
 	);
 
 	useImperativeHandle(
@@ -358,12 +412,12 @@ export const AgentConversationChatPanel = React.forwardRef<
 	);
 
 	const handleComposerSend = useCallback(async () => {
-		if (isReadOnly) return;
+		if (isReadOnly || sendBlockedReason) return;
 		const sent = await handleSendDraft(mode, draftImages);
 		if (sent) {
 			setDraftImages([]);
 		}
-	}, [draftImages, handleSendDraft, isReadOnly, mode]);
+	}, [draftImages, handleSendDraft, isReadOnly, mode, sendBlockedReason]);
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -379,8 +433,71 @@ export const AgentConversationChatPanel = React.forwardRef<
 					) : null}
 				</div>
 			) : null}
-			{/* 会话级工具条。目前只承载「换通话通道」一个动作，故仅当该会话真能切换时才占一行高度
-				    切换到 PTY 后显示 xterm 面板，该面板也提供相同的切换入口。 */}
+			{!isReadOnly && originalPrompt ? (
+				<div className="border-b border-border p-3 text-xs text-text-secondary">
+					<p>未确认 Codex 对话是否已建立。请先核对本机登录与原生历史，确认原任务未执行后再重发。</p>
+					{promptPreview === originalPrompt ? (
+						<>
+							<p className="mt-2 text-status-orange">
+								若找到原线程的输入记录，仅恢复对话。否则会重新发送下面的原题，里面的操作可能再次执行。
+							</p>
+							<pre className="my-2 max-h-48 overflow-auto whitespace-pre-wrap">{promptPreview}</pre>
+							<div className="flex gap-2">
+								<Button size="sm" onClick={() => setPromptPreview(null)}>
+									取消
+								</Button>
+								<Button
+									size="sm"
+									variant="primary"
+									disabled={offline || isControlling}
+									onClick={() => {
+										setPromptPreview(null);
+										void controlSession();
+									}}
+								>
+									全新开局
+								</Button>
+							</div>
+						</>
+					) : (
+						<Button
+							size="sm"
+							className="mt-2"
+							disabled={offline || isControlling}
+							onClick={() => setPromptPreview(originalPrompt)}
+						>
+							用原 prompt 全新开局
+						</Button>
+					)}
+				</div>
+			) : (
+				!isReadOnly &&
+				sessionControl && (
+					<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs text-text-secondary">
+						<span>Codex · {summary?.mode === "plan" ? "计划" : "对话"}</span>
+						<Button
+							size="sm"
+							disabled={offline || isControlling}
+							onClick={() => void controlSession()}
+							icon={
+								sessionControl.action === "stop" ? (
+									<Square size={12} />
+								) : sessionControl.action === "restart" ? (
+									<RotateCw size={13} />
+								) : (
+									<Play size={13} />
+								)
+							}
+						>
+							{sessionControl.action === "stop"
+								? "停止任务（含侧会话）"
+								: sessionControl.action === "restart"
+									? "重新启动主会话"
+									: "启动任务"}
+						</Button>
+					</div>
+				)
+			)}
 			{!isReadOnly &&
 			summary &&
 			canAgentSessionTransportBeSwitched(agentId ?? null) &&
@@ -426,6 +543,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 						reasoningLabel="Reasoning"
 						taskId={taskId}
 						onResolveUserDecision={isReadOnly ? undefined : onResolveUserDecision}
+						userDecisionDisabledReason={decisionDisabledReason}
 						resolveConversationAnchor={resolveConversationAnchor}
 						onConversationAnchorClick={onConversationAnchorClick}
 						turnNumberByMessageId={turnNumberByMessageId}
@@ -470,6 +588,11 @@ export const AgentConversationChatPanel = React.forwardRef<
 			{panelError ? (
 				<div className="border-t border-status-red/30 bg-status-red/10 px-2 py-2 text-xs text-status-red">
 					{panelError}
+					{retrySnapshot && (
+						<Button className="ml-2" size="sm" disabled={offline || isControlling} onClick={retrySnapshot}>
+							重新核验
+						</Button>
+					)}
 				</div>
 			) : null}
 			{isReadOnly && messageDraftTarget ? null : isReadOnly ? ( // 有任务卡时，宿主在下方给出仍可写草稿的输入栏。
@@ -515,7 +638,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 								? handleSendDraftAfterAgentTurn
 								: undefined
 						}
-						canCancel={canCancel}
+						canCancel={canCancel && !offline && !isControlling}
 						onSend={handleComposerSend}
 						onCancel={handleCancelTurn}
 						isSending={isSending}

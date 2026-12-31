@@ -40,6 +40,7 @@ import { isAbsolute } from "node:path";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
+
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
 import { type ChairReceipt, type ChairRequest, receipt as chairReceipt, chairRequest } from "../chair/protocol";
@@ -67,7 +68,9 @@ import {
 	systemPromptSettingsSchema,
 } from "../core/agent-system-prompt-contract";
 import type {
+	CockpitAction,
 	CockpitConflict,
+	CockpitDraft,
 	CockpitEvidence,
 	CockpitMaterial,
 	CockpitRegistration,
@@ -1210,6 +1213,12 @@ import { backupStatus, formatStatus } from "../user-intent-backup/service";
 import { resolveUserIntentRecordsRootDirectory } from "../user-intent-records/records-storage";
 import { runGit } from "../workspace/git-utils";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
+import {
+	checkNativeChatWrite,
+	cockpitRetryReceiptTarget,
+	denyNativeChatWrite,
+	type NativeChatTargetLookup,
+} from "./native-chat-access";
 
 export interface RuntimeTrpcWorkspaceScope {
 	workspaceId: string;
@@ -1239,6 +1248,9 @@ export interface RuntimeTrpcContext {
 		ClaudeAccountUsageMonitorService,
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
+	isLoopbackRequest?: boolean;
+	getCodexNativeChatAvailability?: (cwd: string) => Promise<string | null>;
+	targetsNativeChat?: NativeChatTargetLookup;
 	isManagedTask?: (workspace: string, taskId: string) => Promise<boolean>;
 	trial?: TrialApi;
 	checkTrialMessage?: (workspace: string, id: string, text: string) => Promise<void>;
@@ -1731,6 +1743,7 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeWorkspaceStateSaveRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+			localBrowser?: boolean,
 		) => Promise<RuntimeWorkspaceStateResponse>;
 		addBacklogTask: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -2290,7 +2303,11 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 				message: "其他实例只能访问任务的 agent 会话，不能访问所属设备上用户自己的终端或侧边栏会话。",
 			});
 		}
-		const result = await next({ getRawInput });
+		// 驾驶舱转发和本机路由都在解析入参、验证浏览器身份后调用同一组受保护的写方法。
+		const result =
+			path === "cockpit.serve" && ctx.cockpit
+				? await next({ ctx: { cockpit: guardCockpitChatWrites(ctx, ctx.cockpit) } })
+				: await next({ getRawInput });
 		const failedCreation =
 			path === "projects.serveCreation" &&
 			result.ok &&
@@ -2485,8 +2502,33 @@ const managedSessionWrites = new Set([
 	"taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt",
 	"taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession",
 ]);
+function localChatBrowser(ctx: RuntimeTrpcContext): boolean {
+	return (
+		ctx.isLoopbackRequest === true &&
+		!ctx.browserViewingPeerKanbanInstanceProjectId &&
+		canStartInitialPromptHandover(ctx)
+	);
+}
+
+// 普通本机模式下 CLI 不签发内部令牌。仅接受本机、无浏览器凭据的 CLI 协作请求。
+// 生产 runtime 在启用口令时还会在 tRPC 前校验内部令牌。
+function localChatCli(ctx: RuntimeTrpcContext): boolean {
+	const origin = ctx.kanbanRequestOriginActorEvidence;
+	return (
+		ctx.isLoopbackRequest === true &&
+		!ctx.peerKanbanInstanceAccessorPrincipal &&
+		!ctx.chair &&
+		!ctx.browserViewingPeerKanbanInstanceProjectId &&
+		!origin.peerKanbanInstanceRequestOrigin &&
+		!ctx.hasBrowserRequestOriginHeaders &&
+		!ctx.hasVerifiedBrowserUiSessionCookie &&
+		origin.webUiPageLoadRequestOriginNonceVerificationStatus !== "verified" &&
+		origin.decodedCliActorClaimsRequestHeader.cliActorClaimsRequestHeaderStatus === "present"
+	);
+}
+
 const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(
-	async ({ ctx, next, path, getRawInput }) => {
+	async ({ ctx, next, path, getRawInput, type }) => {
 		if (!ctx.requestedWorkspaceId && ctx.browserViewingPeerKanbanInstanceProjectId) {
 			throw new TRPCError({
 				code: "BAD_REQUEST",
@@ -2504,6 +2546,24 @@ const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNo
 				code: "NOT_FOUND",
 				message: `Unknown workspace ID: ${ctx.requestedWorkspaceId}`,
 			});
+		}
+		if (type === "mutation" && !localChatBrowser(ctx)) {
+			await checkNativeChatWrite(
+				path,
+				await getRawInput(),
+				ctx.workspaceScope.workspaceId,
+				ctx.targetsNativeChat,
+				localChatCli(ctx),
+				async () => {
+					const { resolvedKanbanActor: actor } = await resolveKanbanActorFromRequestOriginEvidence(
+						ctx.kanbanRequestOriginActorEvidence,
+						createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles(),
+					);
+					return actor.kanbanActorKind === "kanban_board_card_work_unit"
+						? actor.actingKanbanBoardCardWorkUnit.taskId
+						: null;
+				},
+			);
 		}
 		if (
 			managedSessionWrites.has(path) &&
@@ -2634,6 +2694,7 @@ function buildTaskEditorCreationRouter() {
 					ctx.workspaceScope,
 					input,
 					ctx.kanbanRequestOriginActorEvidence,
+					localChatBrowser(ctx),
 				);
 			}),
 	});
@@ -2820,7 +2881,39 @@ const voiceRouter = t.router({
 	}),
 });
 
-const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+// 驾驶舱跨项目，按服务端事项的实际会话判断。写入请求号、撤题和答复都必须先过这道检查。
+async function checkCockpitChatWrite(ctx: RuntimeTrpcContext, input: CockpitAction | CockpitDraft) {
+	if (localChatBrowser(ctx) || !ctx.targetsNativeChat) return;
+	const item = await ctx.cockpit?.getItem({ itemId: input.itemId });
+	const id = item?.conversationSessionId ?? item?.taskId;
+	if (!item || ((item.source === "native" || item.source === "ask") && (!id || !item.workspaceId))) {
+		if ("requestId" in input) return cockpitRetryReceiptTarget(input);
+		throw new TRPCError({ code: "CONFLICT", message: "事项已变化或操作不可用，请重新核对。" });
+	}
+	if (item.source !== "native" && item.source !== "ask") return;
+	if (!id || !item.workspaceId || (await ctx.targetsNativeChat(item.workspaceId, { sessionIds: [id] })))
+		denyNativeChatWrite();
+}
+
+function guardCockpitChatWrites(ctx: RuntimeTrpcContext, service: CockpitService): CockpitService {
+	if (localChatBrowser(ctx) || !ctx.targetsNativeChat) return service;
+	return {
+		...service,
+		async handleItem(input, ...args) {
+			const retry = await checkCockpitChatWrite(ctx, input);
+			if (!retry) return service.handleItem(input, ...args);
+			const receipt = await service.getHandlingResult(retry);
+			if (!receipt) throw new TRPCError({ code: "CONFLICT" });
+			return receipt;
+		},
+		async saveDraft(input) {
+			await checkCockpitChatWrite(ctx, input);
+			return service.saveDraft(input);
+		},
+	};
+}
+
+const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next, path }) => {
 	if (
 		!isVerifiedHumanBrowserSession(ctx) ||
 		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin ||
@@ -2829,7 +2922,11 @@ const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }
 	)
 		throw new TRPCError({ code: "FORBIDDEN", message: "请在本实例看板页面打开驾驶舱。" });
 	if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "驾驶舱暂不可用。" });
-	return next({ ctx: { cockpit: ctx.cockpit } });
+	const cockpit =
+		path === "cockpit.handleItem" || path === "cockpit.saveDraft"
+			? guardCockpitChatWrites(ctx, ctx.cockpit)
+			: ctx.cockpit;
+	return next({ ctx: { cockpit } });
 });
 async function assertOrdinaryOperation(
 	ctx: RuntimeTrpcContext,
@@ -3012,7 +3109,7 @@ const cockpitRouter = t.router({
 	handleItem: cockpitProcedure
 		.input(cockpitHandleSchema)
 		.output(cockpitReceiptSchema)
-		.mutation(({ ctx, input }) => {
+		.mutation(async ({ ctx, input }) => {
 			if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
 			return ctx.cockpit.handleItem(input, ctx.cockpitSessionId);
 		}),
@@ -4273,6 +4370,11 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.resolveTaskAgentUserDecision(ctx.workspaceScope, input);
 		}),
+	getCodexNativeChatAvailability: workspaceProcedure.output(z.string().nullable()).query(async ({ ctx }) => {
+		if (!localChatBrowser(ctx)) return "请在运行设备的本机桌面浏览器使用对话。";
+		if (!ctx.getCodexNativeChatAvailability) return "当前运行时尚不支持 Codex 对话。";
+		return ctx.getCodexNativeChatAvailability(ctx.workspaceScope.workspacePath);
+	}),
 	getTerminalAgentModelSelectionOptions: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(runtimeTerminalAgentModelSelectionOptionsRequestSchema)
 		.output(runtimeTerminalAgentModelSelectionOptionsResponseSchema)
@@ -4724,6 +4826,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 				ctx.workspaceScope,
 				input,
 				ctx.kanbanRequestOriginActorEvidence,
+				localChatBrowser(ctx),
 			);
 			return ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified"
 				? projectWorkspaceStateForBrowser(state)

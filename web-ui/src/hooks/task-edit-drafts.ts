@@ -27,6 +27,7 @@ export interface TaskEditDraft {
 	prompt: string;
 	images: TaskImage[];
 	startInPlanMode: boolean;
+	initialSessionTransport?: "codex_app_server_subprocess";
 	taskConversationMode?: RuntimeTaskConversationMode;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
 	taskAgentPermissionModeExplicitlySelected?: boolean;
@@ -107,6 +108,7 @@ export function areTaskEditDraftFormValuesEqual(
 		left.prompt === right.prompt &&
 		areTaskImagesEqual(left.images, right.images) &&
 		left.startInPlanMode === right.startInPlanMode &&
+		left.initialSessionTransport === right.initialSessionTransport &&
 		(left.taskConversationMode ?? "operational") === (right.taskConversationMode ?? "operational") &&
 		left.taskAgentPermissionMode === right.taskAgentPermissionMode &&
 		Boolean(left.taskAgentPermissionModeExplicitlySelected) ===

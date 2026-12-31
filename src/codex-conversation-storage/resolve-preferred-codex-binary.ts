@@ -315,6 +315,19 @@ async function resolveExecutableFromPath(
 }
 
 // 固定到实际启动的二进制。恢复旧会话时，历史 session_meta 不能证明当前版本。
+/** 锁定受管原生对话启动时实际验证的可执行文件，防止在项目目录再次查 PATH。 */
+export async function resolveNativeChatBinary(environment: NodeJS.ProcessEnv, cwd: string) {
+	const binary = await resolvePreferredCodexBinary({ environment, cwd });
+	const executable = binary.includes("/")
+		? await verifyExecutableFile(binary, process.platform, false)
+		: await resolveExecutableFromPath(binary, environment, cwd, process.platform);
+	if (!executable) throw new Error("找不到本机 Codex CLI。");
+	const version = await resolveCodexBinaryVersion(executable, environment, cwd, process.platform);
+	if (!version || version.prerelease.length || (version.major === 0 && version.minor < 172))
+		throw new Error("对话需要已验证的 Codex CLI 0.172 或更高正式版本。");
+	return executable.realpath;
+}
+
 export async function readCodexLaunchVersion(
 	binary: string,
 	environment: NodeJS.ProcessEnv,

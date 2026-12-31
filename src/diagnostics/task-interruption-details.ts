@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
+import { usesStructuredConversationService } from "../core/agent-catalog";
 import type {
 	RuntimeTaskInterruption,
 	RuntimeTaskInterruptionDetails,
@@ -114,6 +115,13 @@ async function evidenceFiles(channel: Channel, query: EvidenceQuery) {
 	return [...files, ...previous.map((name) => join(root, name))].slice(0, 12);
 }
 
+// 诊断文件含旧记录和任意未知字段。仅对已知的结构化通道接受没有退出码的进程信号。
+function structuredConversationName(transport: unknown): string | null {
+	if (transport === "codex_app_server_subprocess") return "Codex 对话";
+	if (transport === "acp_stdio_subprocess") return "ACP";
+	return null;
+}
+
 function matchesRecord(row: DiagnosticEventJournalRecord, channel: Channel, query: EvidenceQuery) {
 	const { request } = query;
 	if (
@@ -135,7 +143,8 @@ function matchesRecord(row: DiagnosticEventJournalRecord, channel: Channel, quer
 	return (
 		query.actualExit &&
 		row.exitCode === query.exitCode &&
-		(row.exitCode !== null || (row.sessionTransport === "acp_stdio_subprocess" && typeof row.signal === "string"))
+		(row.exitCode !== null ||
+			(structuredConversationName(row.sessionTransport) !== null && typeof row.signal === "string"))
 	);
 }
 
@@ -174,7 +183,7 @@ async function readRecords(channel: Channel, query: EvidenceQuery) {
 						!records.failure &&
 						!("failureMessage" in row) &&
 						row.priorInterruptionObservedAtMs === null &&
-						(row.sessionTransport === "acp_stdio_subprocess" || row.observedAtMs === query.failureTime)
+						(structuredConversationName(row.sessionTransport) !== null || row.observedAtMs === query.failureTime)
 					)
 						return { exit: row, failure: undefined };
 					// 同一轮可先失败再退出。保留原始失败消息，同时从退出事件单独取信号。
@@ -287,7 +296,9 @@ export async function readTaskInterruptionDetails(
 			!!request.runtimeSessionIncarnationId && (facets.liveness === "exited" || facets.liveness === "interrupted");
 		const nonzero = exitCode !== null && exitCode !== 0;
 		const signalExit =
-			exitCode === null && facets.liveness === "exited" && summary.sessionTransport === "acp_stdio_subprocess";
+			exitCode === null &&
+			facets.liveness === "exited" &&
+			usesStructuredConversationService(summary.sessionTransport);
 		const actualExit = hasProcess && (nonzero || signalExit);
 		if (observedAtMs === null && hasProcess && nonzero) {
 			observedAtMs = await readExitTime(workspaceIds, request, exitCode, since).catch(() => null);
@@ -318,7 +329,8 @@ export async function readTaskInterruptionDetails(
 				if (typeof record.signal === "number" && record.signal > 0) signal = String(record.signal);
 				if (typeof record.signal === "string" && /^SIG[A-Z0-9]+$/u.test(record.signal)) signal = record.signal;
 				raw = errorLine(record);
-				source = record.sessionTransport === "acp_stdio_subprocess" ? "ACP 标准错误" : "终端退出记录";
+				const name = structuredConversationName(record.sessionTransport);
+				source = name ? `${name} 标准错误` : "终端退出记录";
 			}
 			if (typeof failure?.failureMessage === "string") {
 				raw = sanitizeTaskInterruptionMessage(failure.failureMessage);
@@ -327,7 +339,12 @@ export async function readTaskInterruptionDetails(
 			if ((failure || record) && !raw) missing = "本次记录没有可安全展示的错误原文。";
 		}
 		if (kind === "process_exit" && actualExit && isLegacyStartupExit(summary, observedAtMs)) kind = "startup_exit";
-		if (!raw && actualExit && summary.agentId === "codex") {
+		if (
+			!raw &&
+			actualExit &&
+			summary.agentId === "codex" &&
+			!usesStructuredConversationService(summary.sessionTransport)
+		) {
 			const { exit: host } = await readRecords("codex-app-server-abnormal-exit-stderr-tail", query);
 			if (host) {
 				const failure = host.hostFailureMessage || host.appServerSpawnErrorMessage;
@@ -348,14 +365,14 @@ export async function readTaskInterruptionDetails(
 			!raw &&
 			!evidence &&
 			facets.liveness === "failed" &&
-			summary.sessionTransport === "acp_stdio_subprocess" &&
+			usesStructuredConversationService(summary.sessionTransport) &&
 			summary.warningMessage
 		) {
-			// 旧 ACP 单槽缺少独立错误时间与代次，仅允许已经识别为错误行的文本。
+			// 旧告警槽缺少独立错误时间与代次，仅允许已经识别为错误行的文本。
 			const line = extractTaskInterruptionErrorLine(summary.warningMessage);
 			if (line) {
 				raw = sanitizeTaskInterruptionMessage(line);
-				source = "ACP 会话告警";
+				source = `${structuredConversationName(summary.sessionTransport)} 会话告警`;
 			}
 		}
 		if (raw && (kind === "process_exit" || kind === "startup_exit" || kind === "unknown")) {

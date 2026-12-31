@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTaskEditor } from "@/hooks/use-task-editor";
 import type { RuntimeAgentId, RuntimeAgentSessionTransport } from "@/runtime/types";
-import type { BoardCard, BoardData } from "@/types";
+import type { BoardCard, BoardData, TaskEditorSubmitOptions } from "@/types";
 
 /**
  * 钉住「omp 新任务默认通道」的**新鲜度**。该全局默认的语义是严格的「新任务默认值」：
@@ -54,8 +54,9 @@ function createEmptyBoard(): BoardData {
 
 interface TaskEditorCreateHandles {
 	board: BoardData;
-	handleCreateTask: () => string | null;
-	handleCreateTasks: (prompts: string[]) => string[];
+	handleCreateTask: (options?: TaskEditorSubmitOptions) => string | null;
+	handleCreateTasks: (prompts: string[], options?: TaskEditorSubmitOptions) => string[];
+	setNewTaskUsesNativeChat: (value: boolean) => void;
 	setNewTaskPrompt: (value: string) => void;
 	setNewTaskAgentId: (value: RuntimeAgentId | undefined) => void;
 }
@@ -94,6 +95,7 @@ function TaskEditorCreateHarness({
 			handleCreateTask: editor.handleCreateTask,
 			handleCreateTasks: editor.handleCreateTasks,
 			setNewTaskPrompt: editor.setNewTaskPrompt,
+			setNewTaskUsesNativeChat: editor.setNewTaskUsesNativeChat,
 			setNewTaskAgentId: editor.setNewTaskAgentId,
 		});
 	});
@@ -148,6 +150,83 @@ describe("useTaskEditor 建卡固化的 omp 通道默认值", () => {
 		localStorage.clear();
 	});
 
+	it("两个独立窗口的同文 Codex 提交按各自探测和选择固化通道", async () => {
+		let left: TaskEditorCreateHandles | null = null;
+		let right: TaskEditorCreateHandles | null = null;
+		await act(async () => {
+			root.render(
+				<>
+					<TaskEditorCreateHarness
+						ompAgentSessionTransportForNewTasks="acp_stdio_subprocess"
+						onRenderHandles={(value) => {
+							left = value;
+						}}
+					/>
+					<TaskEditorCreateHarness
+						ompAgentSessionTransportForNewTasks="acp_stdio_subprocess"
+						onRenderHandles={(value) => {
+							right = value;
+						}}
+					/>
+				</>,
+			);
+		});
+		await act(async () => {
+			for (const controller of [requireHandles(left), requireHandles(right)]) {
+				controller.setNewTaskAgentId("codex");
+				controller.setNewTaskPrompt("同文");
+			}
+		});
+		await act(async () => {
+			requireHandles(right).setNewTaskUsesNativeChat(false);
+		});
+		const prepared: BoardCard[] = [];
+		await act(async () => {
+			for (const [controller, usesNativeChat] of [
+				[requireHandles(left), true],
+				[requireHandles(right), false],
+			] as const) {
+				controller.handleCreateTask({
+					delegateNewTaskCardPersistenceToRuntimeCreationSubmission: true,
+					usesNativeChat,
+					onNewTaskCardPreparedForRuntimeCreationSubmission: (card) => prepared.push(card),
+				});
+			}
+		});
+		expect(prepared).toHaveLength(2);
+		expect(prepared[0]).toMatchObject({
+			agentId: "codex",
+			initialSessionTransport: "codex_app_server_subprocess",
+		});
+		expect(prepared[1]?.initialSessionTransport).toBeUndefined();
+	});
+	it.each(["单条", "批量"])("%s直接建卡也要消费窗口确认的 Codex 通道", async (kind) => {
+		let handles: TaskEditorCreateHandles | null = null;
+		await act(async () => {
+			root.render(
+				<TaskEditorCreateHarness
+					ompAgentSessionTransportForNewTasks="pty_terminal"
+					onRenderHandles={(value) => {
+						handles = value;
+					}}
+				/>,
+			);
+		});
+		await act(async () => {
+			requireHandles(handles).setNewTaskAgentId("codex");
+			requireHandles(handles).setNewTaskPrompt("本机新任务");
+		});
+		await act(async () => {
+			const editor = requireHandles(handles);
+			if (kind === "单条") editor.handleCreateTask({ usesNativeChat: true });
+			else editor.handleCreateTasks(["第一张", "第二张"], { usesNativeChat: true });
+		});
+		const cards = readBacklogCards(requireHandles(handles).board);
+		expect(cards).toHaveLength(kind === "单条" ? 1 : 2);
+		for (const card of cards) {
+			expect(card).toMatchObject({ agentId: "codex", initialSessionTransport: "codex_app_server_subprocess" });
+		}
+	});
 	it("单条建卡固化的是切换后的全局默认", async () => {
 		let handles: TaskEditorCreateHandles | null = null;
 		const publishHandles = (next: TaskEditorCreateHandles): void => {

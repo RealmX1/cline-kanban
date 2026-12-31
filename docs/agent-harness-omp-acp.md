@@ -1,6 +1,6 @@
 # oh-my-pi（omp）与 ACP 接入层指南
 
-oh-my-pi（`omp`）默认使用 PTY，也可通过 **ACP（Agent Client Protocol，JSON-RPC over stdio）** 与 Kanban 通信。本文介绍 ACP 接入、协议兼容问题与冒烟脚本。
+oh-my-pi（`omp`）新任务默认通过 **ACP（Agent Client Protocol，JSON-RPC over stdio）** 与 Kanban 通信。可在设置中改回终端，已保存的终端偏好继续生效。本文介绍 ACP 接入、协议兼容问题与冒烟脚本。
 
 > 补充形态事实：omp 另有一条 PTY TUI 通道（`src/terminal/agent-session-adapters.ts` 的 `ompAdapter`，模板是 cursorAdapter——omp 根命令吃**位置 prompt** 并自动提交，不需要 `deferredStartupPromptText`）。两条通道共用 omp 的同一份磁盘会话存储（omp 的 SessionManager 按 cwd 建库），可随时互相切换；走哪条由 `src/core/agent-session-transport-selection.ts` 决定。本文只覆盖 ACP 通道。
 

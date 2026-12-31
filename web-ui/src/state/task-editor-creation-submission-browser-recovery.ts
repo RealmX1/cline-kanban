@@ -8,6 +8,13 @@ import {
 	submitTaskEditorCreation,
 } from "@/runtime/task-editor-creation-submission-query";
 
+// 单张卡可能经归属分析改投其他项目。剩余批量继续使用原项目和用户选择，null 表示按目标目录自动探测。
+export const codexBatchSettingsSchema = z.object({
+	workspaceId: z.string(),
+	baseRef: z.string(),
+	nativeChatPreference: z.boolean().nullable(),
+});
+
 const pendingSubmissionSchema = z.object({
 	workspaceId: z.string(),
 	request: taskEditorCreationSubmissionRequestSchema,
@@ -16,6 +23,7 @@ const pendingSubmissionSchema = z.object({
 	openTaskAfterPersistence: z.boolean(),
 	keepEditorOpenAfterPersistence: z.boolean().default(false),
 	batchPromptsAfterCurrentCard: z.array(z.string()).nullable().default(null),
+	codexBatchSettings: codexBatchSettingsSchema.optional(),
 	keepEditorOpenAfterBatchCompletion: z.boolean().default(false),
 });
 export type PendingTaskEditorCreationSubmission = z.infer<typeof pendingSubmissionSchema>;

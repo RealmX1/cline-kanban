@@ -48,8 +48,15 @@ export function describeWebTaskCreationSettings(
 			modelId,
 			modelSelectionSource: modelId || defaultModelId === null ? "unknown" : undefined,
 			defaultModelId,
-			requestedAgentSessionTransport: agentId === "omp" ? card.ompAgentSessionTransport : undefined,
-			sessionTransportSelectionSource: agentId === "omp" && card.ompAgentSessionTransport ? "unknown" : undefined,
+			requestedAgentSessionTransport:
+				agentId === "omp"
+					? card.ompAgentSessionTransport
+					: agentId === "codex"
+						? card.initialSessionTransport
+						: undefined,
+			// 两种通道都可能来自自动选择，卡片没有记录用户是否手动点选。
+			sessionTransportSelectionSource:
+				card.ompAgentSessionTransport || card.initialSessionTransport ? "unknown" : undefined,
 			defaultSessionTransport: agentId === "omp" ? config.ompAgentSessionTransportForNewTasks : undefined,
 		}),
 		baseRef: { value: card.baseRef, source: "unknown" },

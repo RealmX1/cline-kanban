@@ -82,6 +82,20 @@ function writeFakeCommand(binDir: string, command: string): void {
 }
 
 describe.sequential("runtime-config auto agent selection", () => {
+	it("OMP 新任务默认使用 ACP，保存过的终端偏好优先", async () => {
+		const home = createTempDir("kanban-omp-default-");
+		try {
+			await withTemporaryEnv({ home: home.path }, async () => {
+				const initial = await loadGlobalRuntimeConfig();
+				expect(initial.ompAgentSessionTransportForNewTasks).toBe("acp_stdio_subprocess");
+				await updateGlobalRuntimeConfig(initial, { ompAgentSessionTransportForNewTasks: "pty_terminal" });
+				expect((await loadGlobalRuntimeConfig()).ompAgentSessionTransportForNewTasks).toBe("pty_terminal");
+			});
+		} finally {
+			home.cleanup();
+		}
+	});
+
 	it.each([
 		["cline", "kimi", "kimi"],
 		["cline", "omp", "omp"],

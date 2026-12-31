@@ -135,6 +135,12 @@ import {
 	writePeerTaskReleaseMaterialBuffer,
 } from "./peer-task-release-material-store";
 
+const localChatBlocker = {
+	code: "git_working_state_not_transferable",
+	detailCode: "local_native_chat_binding",
+	message: "Codex 原生对话的线程和登录绑定仅保存在本机，当前不能跨设备认领。",
+} satisfies PeerTaskReleaseBlocker;
+
 // 已冻结的原件不能改写，活动看板又已忽略旧开关。旧接收端可能已下载材料，恢复与最终确认都要核对原件。
 async function frozenCardRejection(record: PeerTaskReleaseRecord): Promise<string | null> {
 	if (record.phase !== "frozen") return null;
@@ -146,7 +152,10 @@ async function frozenCardRejection(record: PeerTaskReleaseRecord): Promise<strin
 		if (!info || info.byteLength !== blob.byteLength) return unreadable;
 		const bytes = await readFile(info.filePath);
 		if (createHash("sha256").update(bytes).digest("hex") !== blob.sha256) return unreadable;
-		const snapshot: { card: Pick<RuntimeBoardCard, "autoReviewEnabled"> } = JSON.parse(bytes.toString("utf8"));
+		const snapshot: { card: Pick<RuntimeBoardCard, "autoReviewEnabled" | "initialSessionTransport"> } = JSON.parse(
+			bytes.toString("utf8"),
+		);
+		if (snapshot.card.initialSessionTransport === "codex_app_server_subprocess") return localChatBlocker.message;
 		return snapshot.card.autoReviewEnabled === true
 			? "冻结的卡片仍开启了已退役的自动评审，无法继续迁出。请重新认领。"
 			: null;
@@ -249,6 +258,19 @@ function collectTaskConversationSessionIds(
 	for (const summary of summaries)
 		if (summary.taskConversationSessionMetadata?.workspaceTaskId === card.id) ids.add(summary.taskId);
 	return ids;
+}
+
+// 迁出材料不包含本机绑定。未启动的卡、已停机的会话和旧主会话都要保护。
+function hasLocalChatBinding(card: RuntimeBoardCard, summaries: RuntimeTaskSessionSummary[]): boolean {
+	if (card.initialSessionTransport === "codex_app_server_subprocess") return true;
+	const ids = collectTaskConversationSessionIds(card, summaries);
+	return summaries.some(
+		(summary) =>
+			ids.has(summary.taskId) &&
+			(summary.sessionTransport === "codex_app_server_subprocess" ||
+				summary.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ===
+					"codex_app_server_subprocess"),
+	);
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.());
@@ -422,6 +444,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		if (!found || (expectedIncarnation !== null && found.card.createdAt !== expectedIncarnation))
 			return [{ code: "task_not_found_or_incarnation_changed", message: "任务不存在或已换代。" }];
 		const { card, columnId } = found;
+		if (hasLocalChatBinding(card, sessionSummaries)) return [localChatBlocker];
 		const blockers: PeerTaskReleaseBlocker[] = [];
 		const isDoneReadOnlyArchive = columnId === "trash" && options.doneReadOnlyArchiveTransferAllowed === true;
 		if (columnId === "trash" && !isDoneReadOnlyArchive)
@@ -807,8 +830,12 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				await abortOpenRelease(scope, releaseKey, "freeze_failed", "任务已不在看板上或已换代。");
 				return;
 			}
+			const live = deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId);
+			if (hasLocalChatBinding(found.card, [...Object.values(persisted.sessions), ...live])) {
+				await abortOpenRelease(scope, releaseKey, "blocked_at_freeze", localChatBlocker.message);
+				return;
+			}
 			if (record.busyStrategy === "wait_until_ready") {
-				const live = deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId);
 				const sessionIds = collectTaskConversationSessionIds(found.card, live);
 				const busy = live.filter(
 					(summary) =>
@@ -2478,6 +2505,17 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				const liveSessionSummaries = deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId);
 				const persistedSessionSummaries = Object.values(persisted.sessions);
 				const allSessionSummaries = [...persistedSessionSummaries, ...liveSessionSummaries];
+				if (hasLocalChatBinding(found.card, allSessionSummaries)) {
+					return {
+						document: null,
+						result: {
+							outcome: "diverged",
+							divergenceReason: localChatBlocker.detailCode,
+							message: localChatBlocker.message,
+							status: null,
+						},
+					};
+				}
 				const sessionIds = collectTaskConversationSessionIds(found.card, allSessionSummaries);
 				const shellAndConversationSessionIds = new Set(sessionIds);
 				shellAndConversationSessionIds.add(buildTaskCardDetailUserShellTerminalSessionTaskId(found.card.id));

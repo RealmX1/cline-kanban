@@ -40,6 +40,21 @@ describe("协作会话的角色与启动配置", () => {
 
 // summary 的其他字段不参与 fork 寻址；用最小结构凸显身份与 agent 的约束。
 describe("By the way 主对话身份边界", () => {
+	it("原生对话不能复刻成无法续接的侧会话", () => {
+		const selection = resolveByTheWayMainSessionForkSelection({
+			workspaceTaskId: "task-1",
+			launchAgentId: "codex",
+			mainSessionWorkingDirectoryPath: "/repo",
+			mainSessionSummary: {
+				agentId: "codex",
+				sessionTransport: "codex_app_server_subprocess",
+				agentNativeConversationSessionIdentity: { sourceAgentId: "codex", nativeSessionId: "native-id" },
+			} as RuntimeTaskSessionSummary,
+			existingTaskConversationSessionSummaries: [],
+		});
+		expect(selection.forkRejectionReason).toContain("全新上下文");
+	});
+
 	it("已有侧问时仍允许按精确原生身份再次复刻", () => {
 		const selection = resolveByTheWayMainSessionForkSelection({
 			workspaceTaskId: "task-1",

@@ -29,6 +29,7 @@ function expectedStartPanelWidth(persistedWidthPx: number): number {
 }
 
 const startTaskSessionMutateMock = vi.hoisted(() => vi.fn());
+const stopTaskSessionMutateMock = vi.hoisted(() => vi.fn());
 const createTaskConversationSessionMutateMock = vi.hoisted(() => vi.fn());
 const sendTaskSessionInputMutateMock = vi.hoisted(() => vi.fn());
 const trackTaskResumedFromTrashMock = vi.hoisted(() => vi.fn());
@@ -37,6 +38,7 @@ const loadDetailTerminalPanelWidthMock = vi.hoisted(() => vi.fn(() => 0));
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({
 		runtime: {
+			stopTaskSession: { mutate: stopTaskSessionMutateMock },
 			sendTaskSessionInput: { mutate: sendTaskSessionInputMutateMock },
 			createTaskConversationSession: { mutate: createTaskConversationSessionMutateMock },
 			startTaskSession: {
@@ -59,6 +61,7 @@ vi.mock("@/telemetry/events", () => ({
 interface HookSnapshot {
 	sendTaskSessionInput: ReturnType<typeof useTaskSessions>["sendTaskSessionInput"];
 	startTaskSession: ReturnType<typeof useTaskSessions>["startTaskSession"];
+	stopTaskSession: ReturnType<typeof useTaskSessions>["stopTaskSession"];
 	createTaskConversationSession: ReturnType<typeof useTaskSessions>["createTaskConversationSession"];
 }
 
@@ -84,9 +87,16 @@ function HookHarness({ onSnapshot }: { onSnapshot: (snapshot: HookSnapshot) => v
 		onSnapshot({
 			sendTaskSessionInput: sessions.sendTaskSessionInput,
 			startTaskSession: sessions.startTaskSession,
+			stopTaskSession: sessions.stopTaskSession,
 			createTaskConversationSession: sessions.createTaskConversationSession,
 		});
-	}, [onSnapshot, sessions.createTaskConversationSession, sessions.startTaskSession, sessions.sendTaskSessionInput]);
+	}, [
+		onSnapshot,
+		sessions.createTaskConversationSession,
+		sessions.startTaskSession,
+		sessions.stopTaskSession,
+		sessions.sendTaskSessionInput,
+	]);
 
 	return null;
 }
@@ -99,6 +109,7 @@ describe("useTaskSessions", () => {
 	beforeEach(() => {
 		sendTaskSessionInputMutateMock.mockReset();
 		startTaskSessionMutateMock.mockReset();
+		stopTaskSessionMutateMock.mockReset();
 		createTaskConversationSessionMutateMock.mockReset();
 		createTaskConversationSessionMutateMock.mockImplementation(async (input: { idempotencyKey: string }) => {
 			const taskId = `task-conversation-session-${input.idempotencyKey}`;
@@ -197,6 +208,47 @@ describe("useTaskSessions", () => {
 			}
 		},
 	);
+
+	it("原生对话 Stop 失败可见，Restart 显式续接且不重投卡片提示词、附图或终端参数", async () => {
+		let snapshot!: HookSnapshot;
+		await act(async () =>
+			root.render(
+				<HookHarness
+					onSnapshot={(value) => {
+						snapshot = value;
+					}}
+				/>,
+			),
+		);
+		stopTaskSessionMutateMock.mockResolvedValueOnce({ ok: false, error: "停止失败" });
+		expect(await snapshot.stopTaskSession("task-1")).toEqual({ ok: false, message: "停止失败" });
+		expect(stopTaskSessionMutateMock).toHaveBeenCalledWith({ taskId: "task-1" });
+		expect((await snapshot.startTaskSession(createTask(), "restart_native_chat")).ok).toBe(false);
+		expect(startTaskSessionMutateMock).not.toHaveBeenCalled();
+		startTaskSessionMutateMock.mockResolvedValueOnce({ ok: true, summary: { taskId: "task-1" } });
+		const result = await snapshot.startTaskSession(
+			{
+				...createTask(),
+				agentId: "codex",
+				initialSessionTransport: "codex_app_server_subprocess",
+				images: [],
+				startInPlanMode: true,
+			},
+			"restart_native_chat",
+		);
+		expect(result.ok).toBe(true);
+		const args = startTaskSessionMutateMock.mock.calls[0]?.[0];
+		expect(args).toMatchObject({
+			taskId: "task-1",
+			prompt: "",
+			startInPlanMode: true,
+			requestedAgentSessionTransport: "codex_app_server_subprocess",
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+		});
+		expect(args).not.toHaveProperty("images");
+		expect(args).not.toHaveProperty("cols");
+		expect(args).not.toHaveProperty("rows");
+	});
 
 	it("快捷命令的终端输入失败不向运行时回落发送", async () => {
 		let snapshot!: HookSnapshot;

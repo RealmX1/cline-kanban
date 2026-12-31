@@ -333,6 +333,25 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 		expect(cards[0]).not.toHaveProperty("autoReviewEnabled");
 		expect(cards[0]).not.toHaveProperty("autoReviewMode");
 	});
+	it("Codex 对话仅接受全新 Codex 主会话，拒绝把其他 Agent 或历史绑定混进冻结请求", async () => {
+		const test = await scenario();
+		const request = test.request("cht01", false);
+		const card = request.newTaskCard;
+		card.agentId = "codex";
+		card.initialSessionTransport = "codex_app_server_subprocess";
+		expect(taskEditorCreationSubmissionRequestSchema.parse(request).newTaskCard.initialSessionTransport).toBe(
+			"codex_app_server_subprocess",
+		);
+		card.agentId = "claude";
+		expect(taskEditorCreationSubmissionRequestSchema.safeParse(request).success).toBe(false);
+		card.agentId = "codex";
+		card.taskAgentSessionInitialization = {
+			sourceAgentId: "codex",
+			sourceSessionId: randomUUID(),
+			sourceSessionReuseMode: "resume_existing_session",
+		};
+		expect(taskEditorCreationSubmissionRequestSchema.safeParse(request).success).toBe(false);
+	});
 	it("创建提交契约与持久卡片保留独立 Codex effort ", async () => {
 		const test = await scenario();
 		const request = test.request("eff01", false);

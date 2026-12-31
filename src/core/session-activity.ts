@@ -1,3 +1,4 @@
+import { isCodexNativeChatSession } from "./agent-catalog";
 import {
 	mergeLastEffectiveAgentConversationActivityObservation,
 	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
@@ -90,6 +91,9 @@ export function resolveTaskConversationSessionMainContextForkSelection(input: {
 		return { forkRejectionReason: null };
 	}
 	const mainSummary = input.mainSessionSummary;
+	if (isCodexNativeChatSession(mainSummary)) {
+		return { forkRejectionReason: "Codex 原生对话暂不支持复刻为侧会话，请使用全新上下文。" };
+	}
 	if (mainSummary?.agentId && mainSummary.agentId !== input.launchAgentId) {
 		return {
 			forkRejectionReason: isTaskCollaborator
@@ -791,12 +795,17 @@ export function nonPtySessionWouldEndWhenRuntimeExits(
 	const { liveness } = resolveSessionFacets(summary);
 	if (liveness === "starting" || liveness === "retrying") return true;
 	const hasLiveConnection = connectionOwnership?.hasLiveConnection;
-	if (summary.sessionTransport === "acp_stdio_subprocess" && typeof hasLiveConnection === "boolean") {
+	if (
+		(summary.sessionTransport === "acp_stdio_subprocess" ||
+			summary.sessionTransport === "codex_app_server_subprocess") &&
+		typeof hasLiveConnection === "boolean"
+	) {
 		return hasLiveConnection;
 	}
 	if (liveness === "live") return true;
 	return (
-		summary.sessionTransport === "acp_stdio_subprocess" &&
+		(summary.sessionTransport === "acp_stdio_subprocess" ||
+			summary.sessionTransport === "codex_app_server_subprocess") &&
 		liveness === "interrupted" &&
 		typeof summary.pid === "number" &&
 		Number.isInteger(summary.pid) &&

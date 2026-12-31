@@ -9,6 +9,8 @@ import type { RuntimeTaskChatMessage, RuntimeTaskImage, RuntimeTaskSessionMode }
 export type AgentConversationChatMessage = RuntimeTaskChatMessage;
 
 interface UseAgentConversationChatSessionInput {
+	generation?: string | null;
+	refreshKey?: number | string;
 	taskId: string;
 	onSendMessage?: (
 		taskId: string,
@@ -30,6 +32,8 @@ interface UseAgentConversationChatSessionResult {
 	// 正在发送，或消息列表还在加载。
 	isSending: boolean;
 	isSendInFlight: boolean;
+	isSnapshotVerified: boolean;
+	retrySnapshot?: () => void;
 	showAcceptedMessage: (acceptedMessage: AgentConversationChatMessage | null) => void;
 	isCanceling: boolean;
 	error: string | null;
@@ -46,6 +50,7 @@ interface UseAgentConversationChatSessionResult {
 
 function areMessagesEqual(left: AgentConversationChatMessage, right: AgentConversationChatMessage): boolean {
 	return (
+		left.projection?.sequence === right.projection?.sequence &&
 		left.content === right.content &&
 		left.role === right.role &&
 		left.createdAt === right.createdAt &&
@@ -63,6 +68,13 @@ function upsertMessage(
 	}
 	const existingMessage = currentMessages[existingIndex];
 	// 流式 chunk 常会带着同一引用重发同一条消息：引用相等时直接短路，跳过 areMessagesEqual 的字段比对与 JSON.stringify(meta)。
+	if (
+		existingMessage?.projection &&
+		nextMessage.projection &&
+		existingMessage.projection.generation === nextMessage.projection.generation &&
+		existingMessage.projection.sequence > nextMessage.projection.sequence
+	)
+		return currentMessages;
 	if (existingMessage === nextMessage || !existingMessage || areMessagesEqual(existingMessage, nextMessage)) {
 		return currentMessages;
 	}
@@ -79,6 +91,8 @@ function mergeMessages(
 }
 
 export function useAgentConversationChatSession({
+	generation,
+	refreshKey,
 	taskId,
 	onSendMessage,
 	onCancelTurn,
@@ -93,13 +107,30 @@ export function useAgentConversationChatSession({
 	const [error, setError] = useState<string | null>(null);
 
 	// 请求返回时用户可能已切到另一张卡：结果只写给发起时的那一张。
-	const shownTaskIdRef = useRef(taskId);
-	shownTaskIdRef.current = taskId;
+	const [snapshotAttempt, setSnapshotAttempt] = useState(0);
+	const snapshotKey = JSON.stringify([taskId, generation, refreshKey, snapshotAttempt]);
+	const requiresVerification = Boolean(generation || refreshKey !== undefined);
+	const [verifiedSnapshotKey, setVerifiedSnapshotKey] = useState<string | null>(null);
+	const [snapshotFailure, setSnapshotFailure] = useState<{ key: string; message: string } | null>(null);
+	const latestMessages = useRef(messages);
+	latestMessages.current = messages;
+	const clearCount = useRef(0);
+	const currentMessage = useCallback(
+		(m: AgentConversationChatMessage) =>
+			!generation ||
+			(m.projection?.generation === generation &&
+				m.projection.conversationSessionId === taskId &&
+				m.projection.workspaceTaskId === taskId),
+		[generation, taskId],
+	);
+	const shownSnapshotRef = useRef(snapshotKey);
+	shownSnapshotRef.current = snapshotKey;
 
 	useEffect(() => {
 		setMessages([]);
+		setVerifiedSnapshotKey(null);
 		setError(null);
-	}, [taskId]);
+	}, [taskId, generation]);
 
 	useEffect(() => {
 		if (!onLoadMessages) {
@@ -107,21 +138,42 @@ export function useAgentConversationChatSession({
 			return;
 		}
 		setError(null);
+		setVerifiedSnapshotKey(null);
+		setSnapshotFailure(null);
 		let cancelled = false;
+		const before = clearCount.current;
+		const beforeMessages = new Set(latestMessages.current);
 		setIsLoading(true);
 		void onLoadMessages(taskId)
 			.then((loadedMessages) => {
 				if (cancelled) {
 					return;
 				}
-				setMessages((currentMessages) => mergeMessages(loadedMessages ?? [], currentMessages));
+				if (!loadedMessages && requiresVerification) {
+					setSnapshotFailure({ key: snapshotKey, message: "未能核验对话，请检查连接后重试。" });
+					return;
+				}
+				if (before !== clearCount.current) {
+					if (loadedMessages && requiresVerification) setVerifiedSnapshotKey(snapshotKey);
+					return;
+				}
+				const snapshot = loadedMessages?.filter(currentMessage) ?? [];
+				// 已失效的待答不能从断线前的缓存复活。保留请求发出后才收到的同代增量。
+				setMessages((currentMessages) =>
+					mergeMessages(
+						snapshot,
+						currentMessages.filter((m) => currentMessage(m) && (!generation || !beforeMessages.has(m))),
+					),
+				);
+				setVerifiedSnapshotKey(snapshotKey);
 			})
 			.catch((loadError) => {
 				if (cancelled) {
 					return;
 				}
 				const message = loadError instanceof Error ? loadError.message : String(loadError);
-				setError(message);
+				if (requiresVerification) setSnapshotFailure({ key: snapshotKey, message: message || "无法核验对话。" });
+				else setError(message);
 			})
 			.finally(() => {
 				if (!cancelled) {
@@ -131,25 +183,27 @@ export function useAgentConversationChatSession({
 		return () => {
 			cancelled = true;
 		};
-	}, [onLoadMessages, taskId]);
+	}, [onLoadMessages, taskId, currentMessage, snapshotKey, generation, requiresVerification]);
 
 	useEffect(() => {
 		if (incomingMessages === null) {
 			return;
 		}
 		if (incomingMessages.length === 0) {
+			clearCount.current++;
 			setMessages([]);
 			return;
 		}
-		setMessages((currentMessages) => mergeMessages(currentMessages, incomingMessages));
-	}, [incomingMessages]);
+		const updates = incomingMessages.filter(currentMessage);
+		if (updates.length) setMessages((currentMessages) => mergeMessages(currentMessages, updates));
+	}, [incomingMessages, currentMessage]);
 
 	useEffect(() => {
-		if (!incomingMessage) {
+		if (!incomingMessage || !currentMessage(incomingMessage)) {
 			return;
 		}
 		setMessages((currentMessages) => upsertMessage(currentMessages, incomingMessage));
-	}, [incomingMessage]);
+	}, [incomingMessage, currentMessage]);
 
 	const cancelTurn = useCallback(async (): Promise<boolean> => {
 		if (!onCancelTurn || isCanceling) {
@@ -201,12 +255,16 @@ export function useAgentConversationChatSession({
 					return false;
 				}
 				const sentMessage = result.chatMessage ?? null;
-				if (shownTaskIdRef.current !== taskId) return true;
-				if (sentMessage) {
+				if (shownSnapshotRef.current !== snapshotKey) return true;
+				if (sentMessage && currentMessage(sentMessage)) {
 					setMessages((currentMessages) => upsertMessage(currentMessages, sentMessage));
 				} else if (onLoadMessages) {
-					const loadedMessages = await onLoadMessages(taskId);
-					if (shownTaskIdRef.current === taskId) setMessages(loadedMessages ?? []);
+					// 请求已被受理，刷新失败不能把本次发送误报为失败。
+					const loadedMessages = await onLoadMessages(taskId).catch(() => null);
+					if (shownSnapshotRef.current === snapshotKey && loadedMessages)
+						setMessages((previous) =>
+							generation ? mergeMessages(loadedMessages.filter(currentMessage), previous) : loadedMessages,
+						);
 				}
 				return true;
 			} catch (sendError) {
@@ -217,34 +275,41 @@ export function useAgentConversationChatSession({
 				setIsSending(false);
 			}
 		},
-		[onLoadMessages, onSendMessage, taskId],
+		[onLoadMessages, onSendMessage, taskId, currentMessage, generation, snapshotKey],
 	);
 
 	// 经共享发送模块发出的消息由这里补进列表：有回显就直接显示，没有就重新读一次。
 	const showAcceptedMessage = useCallback(
 		(acceptedMessage: AgentConversationChatMessage | null) => {
-			if (shownTaskIdRef.current !== taskId) return;
-			if (acceptedMessage) {
+			if (shownSnapshotRef.current !== snapshotKey) return;
+			if (acceptedMessage && currentMessage(acceptedMessage)) {
 				setMessages((currentMessages) => upsertMessage(currentMessages, acceptedMessage));
 				return;
 			}
 			void onLoadMessages?.(taskId)
 				.then((loadedMessages) => {
-					if (loadedMessages && shownTaskIdRef.current === taskId)
-						setMessages((currentMessages) => mergeMessages(loadedMessages, currentMessages));
+					if (loadedMessages && shownSnapshotRef.current === snapshotKey)
+						setMessages((currentMessages) =>
+							mergeMessages(loadedMessages.filter(currentMessage), currentMessages),
+						);
 				})
 				.catch(() => undefined);
 		},
-		[onLoadMessages, taskId],
+		[onLoadMessages, taskId, currentMessage, snapshotKey],
 	);
 
+	const isSnapshotVerified = !requiresVerification || !onLoadMessages || verifiedSnapshotKey === snapshotKey;
+	const verificationError =
+		!isSnapshotVerified && snapshotFailure?.key === snapshotKey ? snapshotFailure.message : null;
 	return {
 		messages,
+		isSnapshotVerified,
+		retrySnapshot: verificationError && !isLoading ? () => setSnapshotAttempt((n) => n + 1) : undefined,
 		isSending: isSending || isLoading,
 		isSendInFlight: isSending,
 		showAcceptedMessage,
 		isCanceling,
-		error,
+		error: verificationError ?? error,
 		sendMessage,
 		cancelTurn,
 	};

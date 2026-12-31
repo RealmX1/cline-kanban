@@ -41,6 +41,7 @@ interface UseAgentConversationChatRuntimeActionsResult {
 		taskId: string,
 		decisionId: string,
 		optionId: string | null,
+		answers?: Record<string, string[]>,
 	) => Promise<AgentConversationChatActionResult>;
 }
 
@@ -129,12 +130,11 @@ export function useAgentConversationChatRuntimeActions({
 			if (!currentProjectId) {
 				return null;
 			}
-			try {
-				const payload = await getRuntimeTrpcClient(currentProjectId).runtime.getTaskChatMessages.query({ taskId });
-				return payload.ok ? payload.messages : null;
-			} catch {
-				return null;
-			}
+			const payload = await getRuntimeTrpcClient(currentProjectId)
+				.runtime.getTaskChatMessages.query({ taskId })
+				.catch(() => null);
+			if (payload && !payload.ok && payload.error) throw new Error(payload.error);
+			return payload?.ok ? payload.messages : null;
 		},
 		[currentProjectId],
 	);
@@ -166,6 +166,7 @@ export function useAgentConversationChatRuntimeActions({
 			taskId: string,
 			decisionId: string,
 			optionId: string | null,
+			answers?: Record<string, string[]>,
 		): Promise<AgentConversationChatActionResult> => {
 			if (!currentProjectId) {
 				return { ok: false, message: "No project selected." };
@@ -174,7 +175,8 @@ export function useAgentConversationChatRuntimeActions({
 				const payload = await getRuntimeTrpcClient(currentProjectId).runtime.resolveTaskAgentUserDecision.mutate({
 					taskId,
 					decisionId,
-					outcome: optionId ? "selected" : "cancelled",
+					outcome: optionId || answers ? "selected" : "cancelled",
+					...(answers ? { answers } : {}),
 					...(optionId ? { optionId } : {}),
 				});
 				if (!payload.ok) {

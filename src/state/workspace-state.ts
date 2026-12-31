@@ -1574,6 +1574,10 @@ export async function saveWorkspaceState(
 	cwd: string,
 	taskMutationIntentWithResolvedActor: TaskMutationIntentWithResolvedActor,
 	payload: RuntimeWorkspaceStateSaveRequest,
+	protectIncomingSnapshot?: (
+		persisted: Pick<RuntimeWorkspaceStateSaveRequest, "board" | "sessions">,
+		incoming: RuntimeWorkspaceStateSaveRequest,
+	) => void,
 ): Promise<RuntimeWorkspaceStateResponse & { ignoredLegacyColumnWrite?: true }> {
 	const parsedPayload = parseWorkspaceStateSavePayload(payload);
 	const context = await loadWorkspaceContext(cwd);
@@ -1592,6 +1596,7 @@ export async function saveWorkspaceState(
 		) {
 			throw new WorkspaceStateConflictError(expectedRevision, currentMeta.revision);
 		}
+		protectIncomingSnapshot?.({ board: persistedBoard, sessions: persistedSessions }, parsedPayload);
 		const requestedBoard = parsedPayload.board;
 		parsedPayload.board = preserveTaskNameVersionsAgainstIncomingBoardSnapshot(persistedBoard, parsedPayload.board);
 		// 简介与外部 Run 引用经显式字段操作写入；整板快照只保留当前代次的服务端事实。

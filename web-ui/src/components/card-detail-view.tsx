@@ -4,6 +4,7 @@ import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummary,
 	resolveSessionFacets,
@@ -152,6 +153,7 @@ import {
 	type AgentInputShortcutInsertionFocusHandle,
 	shouldHandOffKeyboardFocusToAgentEntryNow,
 } from "@/utils/keyboard-focus-handoff-to-agent-entry";
+import { isLocalhostAccess } from "@/utils/localhost-detection";
 import { matchesMobileViewportNow } from "@/utils/mobile-viewport-breakpoint";
 import { isSafePeerGrantIdFormat } from "@/utils/peer-kanban-instance-access-presentation";
 import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
@@ -803,6 +805,7 @@ export function CardDetailView({
 	onSendReviewComments,
 	onSendAgentConversationChatMessage,
 	onCancelAgentConversationChatTurn,
+	onControlNativeChatSession,
 	onResolveTaskAgentUserDecision,
 	onLoadAgentConversationChatMessages,
 	latestAgentConversationChatMessage,
@@ -836,6 +839,8 @@ export function CardDetailView({
 	onDiffExpandedChange,
 	onCreateTaskConversationSession,
 	taskChatMessagesByTaskId,
+	taskChatGapRevisionByTaskId,
+	isRuntimeDisconnected = false,
 	exploratoryFindings,
 	explorationThreadGraph,
 	runtimeStreamSnapshotGeneration = 0,
@@ -898,10 +903,12 @@ export function CardDetailView({
 		options?: { mode?: RuntimeTaskSessionMode },
 	) => Promise<AgentConversationChatActionResult>;
 	onCancelAgentConversationChatTurn?: (taskId: string) => Promise<{ ok: boolean; message?: string }>;
+	onControlNativeChatSession?: (action: "stop" | "restart") => Promise<AgentConversationChatActionResult>;
 	onResolveTaskAgentUserDecision?: (
 		taskId: string,
 		decisionId: string,
 		optionId: string | null,
+		answers?: Record<string, string[]>,
 	) => Promise<{ ok: boolean; message?: string }>;
 	onLoadAgentConversationChatMessages?: (taskId: string) => Promise<AgentConversationChatMessage[] | null>;
 	latestAgentConversationChatMessage?: AgentConversationChatMessage | null;
@@ -938,6 +945,8 @@ export function CardDetailView({
 		mainSessionOriginUserMessagePreview: string | null;
 	}) => Promise<{ ok: boolean; message?: string; taskConversationSessionId?: string }>;
 	taskChatMessagesByTaskId?: Record<string, RuntimeTaskChatMessage[]>;
+	taskChatGapRevisionByTaskId?: Record<string, number>;
+	isRuntimeDisconnected?: boolean;
 	// Exploratory findings 的 workspace 级集合（M2，App 侧 use-exploratory-findings 归并结果）：
 	// 「本会话 findings」切片与聊天消息「存为 finding」查重共用同一份；undefined =
 	// 无 findings 上下文（两者都不渲染 affordance），null = 尚未加载。
@@ -1257,10 +1266,11 @@ export function CardDetailView({
 			selectedTaskConversationSessionId,
 		],
 	);
-	const activeTaskConversationSessionSummary =
-		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card)
-			? (resolveMainTaskConversationSessionSummary(selection.card, taskSessions) ?? sessionSummary ?? null)
-			: (taskSessions[selectedTaskConversationSessionId] ?? null);
+	const isMainTaskConversationSessionSelected =
+		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card);
+	const activeTaskConversationSessionSummary = isMainTaskConversationSessionSelected
+		? (resolveMainTaskConversationSessionSummary(selection.card, taskSessions) ?? sessionSummary ?? null)
+		: (taskSessions[selectedTaskConversationSessionId] ?? null);
 	const pendingUserDecisionSessionFacets = activeTaskConversationSessionSummary
 		? resolveSessionFacets(activeTaskConversationSessionSummary)
 		: null;
@@ -1376,16 +1386,30 @@ export function CardDetailView({
 	const nextLaunchAgentSessionTransport: RuntimeAgentSessionTransport | null = effectiveTaskConversationSessionAgentId
 		? resolveAgentSessionTransportForLaunch({
 				agentId: effectiveTaskConversationSessionAgentId,
-				cardPinnedSessionTransport: selection.card.ompAgentSessionTransport ?? null,
+				cardPinnedSessionTransport:
+					effectiveTaskConversationSessionAgentId === "codex"
+						? isMainTaskConversationSessionSelected && selectedTaskConversationSessionId === selection.card.id
+							? selection.card.initialSessionTransport
+							: null
+						: effectiveTaskConversationSessionAgentId === "omp" &&
+								selectedTaskConversationSessionId === selection.card.id
+							? (selection.card.ompAgentSessionTransport ??
+								(selection.card.mostRecentlyLaunchedAgentSessionAgentId === "omp" ? "pty_terminal" : null))
+							: null,
 				globalDefaultSessionTransportForNewTasks: runtimeConfig?.ompAgentSessionTransportForNewTasks ?? null,
 			}).effectiveSessionTransport
 		: null;
 	// 分流依据是「会话传输形态」而不是「是不是 Cline」：Cline SDK 与 ACP（omp）都由 Kanban
 	// 直接持有结构化消息，渲染成会话面板；只有 PTY 终端 agent 才渲染 xterm。
 	// 有活会话时读会话自己盖的通道章（omp 可在 TUI ⇄ ACP 之间切换，agentId 判不出来）。
-	const showAgentConversationChatPanel = activeTaskConversationSessionSummary
-		? isRuntimeAgentSessionSummaryRenderedAsConversationPanel(activeTaskConversationSessionSummary)
-		: nextLaunchAgentSessionTransport !== null && nextLaunchAgentSessionTransport !== "pty_terminal";
+	const isNativeChat =
+		(activeTaskConversationSessionSummary?.sessionTransport ?? nextLaunchAgentSessionTransport) ===
+		"codex_app_server_subprocess";
+	const showAgentConversationChatPanel =
+		isNativeChat ||
+		(activeTaskConversationSessionSummary
+			? isRuntimeAgentSessionSummaryRenderedAsConversationPanel(activeTaskConversationSessionSummary)
+			: nextLaunchAgentSessionTransport !== null && nextLaunchAgentSessionTransport !== "pty_terminal");
 	// ── 会话 turn 投影（姊妹蓝图 §2.2）──────────────────────────────────
 	// 只对「渲染为 conversation 面板」的会话拉取（Cline SDK 与 ACP；PTY 终端会话不拉）。消费者：
 	// 聊天面板「存为 finding」的锚三元 commit 解析；B.2 的 exploration thread graph 面板复用同一份。
@@ -1820,8 +1844,6 @@ export function CardDetailView({
 				}}
 			/>
 		) : null;
-	const isMainTaskConversationSessionSelected =
-		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card);
 	const selectedConversationSessionMeta = activeTaskConversationSessionSummary?.taskConversationSessionMetadata;
 	const taskContextOverviewMetadata = useMemo<TaskSessionContextOverviewMetadata>(
 		() => ({
@@ -2003,24 +2025,48 @@ export function CardDetailView({
 	const isSelectedConversationSessionLive =
 		activeTaskConversationSessionSummary !== null &&
 		resolveSessionFacets(activeTaskConversationSessionSummary).liveness === "live";
+	const nativeChatReadOnly =
+		isNativeChat &&
+		(!isMainTaskConversationSessionSelected ||
+			selectedTaskConversationSessionId !== selection.card.id ||
+			owningPeerKanbanInstance !== null ||
+			!isLocalhostAccess() ||
+			isMobile ||
+			isMovementWithheldForSelectedCard);
+	const nativeChatNeedsFirstStart =
+		isNativeChat &&
+		!isSelectedConversationSessionLive &&
+		isTaskCardMainSessionNeverSuccessfullyLaunched(selection.card, activeTaskConversationSessionSummary);
+	const nativeChatAction = isSelectedConversationSessionLive ? "stop" : "restart";
+	const nativeChatStartUnconfirmed =
+		nativeChatNeedsFirstStart &&
+		!selection.card.mainTaskConversationSessionId &&
+		!selection.card.taskShelvingState?.isShelved &&
+		!isTaskExecutionWriteDisabled &&
+		Boolean(selection.card.prompt.trim()) &&
+		(selection.card.backlogTaskStartReadinessReview?.phase === "waiting_for_evidence" ||
+			selection.card.backlogTaskStartReadinessReview?.phase === "start_failed" ||
+			Boolean(activeTaskConversationSessionSummary?.warningMessage));
 	const messageSendBlockedReason = isMovedOutTaskReadOnly
 		? "任务已迁到另一台设备，请在那边发送"
 		: isDoneTaskReadOnly
 			? "任务已结案，重新打开后才能发送"
 			: isPeerInstanceReadOnlyGrant
 				? "这台设备只给了只读权限，不能发送"
-				: isTaskMessageComposerColumn || isSelectedConversationSessionLive
-					? null
-					: "任务还没开始，启动后才能发送";
+				: nativeChatReadOnly
+					? "请在本机桌面打开 Codex 主会话后发送"
+					: isTaskMessageComposerColumn || isSelectedConversationSessionLive
+						? null
+						: "任务还没开始，启动后才能发送";
 	// ACP 直接使用聊天面板的输入框。可写 TUI 的草稿覆盖实时终端，其他面板保持行内找回入口。
 	const messageComposer =
 		messageDraftTarget &&
 		effectiveTaskConversationSessionAgentId !== "cline" &&
-		(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled)
+		(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled || nativeChatReadOnly)
 			? {
 					target: messageDraftTarget,
 					sendBlockedReason: messageSendBlockedReason,
-					isShownOnlyWithUnsentContent: isDoneTaskReadOnly || !isTaskMessageComposerColumn,
+					isShownOnlyWithUnsentContent: isDoneTaskReadOnly || nativeChatReadOnly || !isTaskMessageComposerColumn,
 					isAgentTurnRunning:
 						owningPeerKanbanInstance === null &&
 						activeTaskConversationSessionSummary !== null &&
@@ -2066,6 +2112,39 @@ export function CardDetailView({
 		<AgentConversationChatPanel
 			isPanelVisible={boardActive && isAgentPanelVisible}
 			ref={agentConversationChatPanelRef}
+			key={isNativeChat ? sessionIdentityKeySuffix : undefined}
+			refreshKey={
+				isNativeChat
+					? `${runtimeStreamSnapshotGeneration}:${taskChatGapRevisionByTaskId?.[selectedTaskConversationSessionId] ?? 0}`
+					: undefined
+			}
+			isRuntimeDisconnected={isRuntimeDisconnected}
+			sessionControl={
+				!isNativeChat || nativeChatReadOnly
+					? undefined
+					: nativeChatNeedsFirstStart &&
+							onStartTask &&
+							(selection.column.id === "backlog" || selection.column.id === "in_progress")
+						? nativeChatStartUnconfirmed && onStartFreshTaskSessionWithOriginalPrompt
+							? {
+									action: "start",
+									originalPromptToResend: selection.card.prompt,
+									run: async () => {
+										await onStartFreshTaskSessionWithOriginalPrompt(selection.card.id);
+										return { ok: true };
+									},
+								}
+							: {
+									action: "start",
+									run: async () => {
+										onStartTask(selection.card.id);
+										return { ok: true };
+									},
+								}
+						: !nativeChatNeedsFirstStart && isTaskMessageComposerColumn && onControlNativeChatSession
+							? { action: nativeChatAction, run: () => onControlNativeChatSession(nativeChatAction) }
+							: undefined
+			}
 			taskId={selectedTaskConversationSessionId}
 			messageDraftTarget={messageDraftTarget}
 			agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
@@ -2088,7 +2167,11 @@ export function CardDetailView({
 					? undefined
 					: onResolveTaskAgentUserDecision
 			}
-			onLoadMessages={onLoadAgentConversationChatMessages}
+			onLoadMessages={
+				nativeChatNeedsFirstStart && !activeTaskConversationSessionSummary
+					? undefined
+					: onLoadAgentConversationChatMessages
+			}
 			incomingMessages={activeTaskConversationSessionMessages}
 			incomingMessage={isMainTaskConversationSessionSelected ? latestAgentConversationChatMessage : null}
 			onCommit={
@@ -2113,9 +2196,18 @@ export function CardDetailView({
 			// 不传 exploratoryFindings 时消息项不出该 affordance。聊天内锚 chip 已休眠：不传 resolver。
 			exploratoryFindings={exploratoryFindings}
 			turnProjection={conversationSessionTurnProjection.projection}
-			sendBlockedReason={messageSendBlockedReason}
-			isReadOnly={isPeerInstanceWriteDisabled}
-			readOnlyNotice={isPeerInstanceWriteDisabled ? peerPermissionModeNoticeText : null}
+			sendBlockedReason={
+				messageSendBlockedReason ??
+				(isNativeChat && !isSelectedConversationSessionLive ? "请先启动对话，草稿会保留。" : null)
+			}
+			isReadOnly={isPeerInstanceWriteDisabled || nativeChatReadOnly}
+			readOnlyNotice={
+				nativeChatReadOnly
+					? "仅可在本机桌面操作可执行任务的 Codex 主会话。"
+					: isPeerInstanceWriteDisabled
+						? peerPermissionModeNoticeText
+						: null
+			}
 			readOnlyNoticeAction={
 				isPeerInstanceWriteDisabled && owningPeerKanbanInstance && onOpenPeerKanbanInstanceManagement ? (
 					<Button

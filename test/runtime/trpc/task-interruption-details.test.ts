@@ -490,6 +490,33 @@ describe("中断详情的归属与按需取证", () => {
 			source: "ACP 标准错误",
 		});
 	});
+	it("Codex 对话无退出码时仍能按本代信号提取标准错误", async () => {
+		live.mockReturnValue(
+			summary({
+				agentId: "codex",
+				sessionTransport: "codex_app_server_subprocess",
+				exitCode: null,
+				interruptionEvidence: {
+					runtimeSessionIncarnationId: request.runtimeSessionIncarnationId,
+					turnSequence: 3,
+					observedAtMs: at,
+					kind: "process_exit",
+				},
+			}),
+		);
+		await records(journal, {
+			sessionTransport: "codex_app_server_subprocess",
+			exitCode: null,
+			signal: "SIGTERM",
+			stderrTailText: "Error: connection lost",
+		});
+		expect(await caller().getTaskInterruptionDetails(request)).toMatchObject({
+			signal: "SIGTERM",
+			raw: "Error: connection lost",
+			source: "Codex 对话 标准错误",
+		});
+	});
+
 	it("拒绝把结构化请求和未知凭据头写入失败记录，也不返回旧日志里的这些字段", async () => {
 		const client = caller();
 		const evidence = {

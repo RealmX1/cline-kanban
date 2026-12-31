@@ -42,6 +42,7 @@ export interface UseProjectNavigationResult {
 	workspaceMetadata: ReturnType<typeof useRuntimeStateStream>["workspaceMetadata"];
 	latestTaskChatMessage: ReturnType<typeof useRuntimeStateStream>["latestTaskChatMessage"];
 	taskChatMessagesByTaskId: ReturnType<typeof useRuntimeStateStream>["taskChatMessagesByTaskId"];
+	taskChatGapRevisionByTaskId: ReturnType<typeof useRuntimeStateStream>["taskChatGapRevisionByTaskId"];
 	latestTaskReadyForReview: ReturnType<typeof useRuntimeStateStream>["latestTaskReadyForReview"];
 	taskReadyForReviewEvents: ReturnType<typeof useRuntimeStateStream>["taskReadyForReviewEvents"];
 	exploratoryFindings: ReturnType<typeof useRuntimeStateStream>["exploratoryFindings"];
@@ -105,6 +106,7 @@ export function useProjectNavigation({
 		workspaceMetadata,
 		latestTaskChatMessage,
 		taskChatMessagesByTaskId,
+		taskChatGapRevisionByTaskId,
 		latestTaskReadyForReview,
 		taskReadyForReviewEvents,
 		exploratoryFindings,
@@ -447,6 +449,7 @@ export function useProjectNavigation({
 		workspaceMetadata,
 		latestTaskChatMessage,
 		taskChatMessagesByTaskId,
+		taskChatGapRevisionByTaskId,
 		latestTaskReadyForReview,
 		taskReadyForReviewEvents,
 		exploratoryFindings,
