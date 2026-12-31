@@ -321,6 +321,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		owningPeerProtocolVersion: local.peerProtocolVersion,
 		owningKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
 		supportsTaskVisualizationRead: true,
+		supportsTaskWorkspaceFiles: true,
 		supportsTaskInterruptionDetails: true,
 		supportsTaskEvidenceSearch: true,
 		supportsTaskEvidenceFilter: true,

@@ -40,8 +40,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "ccfe863b8dac0d24fb7d625adc59ebeb54ca0ba05b506c72b06a7059cc8dec80",
-		"compatibleChangeReason": "握手仅新增可选 supportsTaskDeployment。旧端忽略新字段，新端只在对端显式声明支持时发送只读请求，缺失则返回未知，原有协议和权限不变。"
+		"shapeSha256": "8b1fdb70e4fa270efeef2d53b67b74d6cc8e9489ec00b48dd12a63d90214f13b",
+		"compatibleChangeReason": "握手新增可选 supportsTaskWorkspaceFiles 和 supportsTaskDeployment。旧端可忽略，新端分别核对能力。文件读取仍要求视同本人授权，部署证据只需读取权限，缺少部署查询能力时返回未知。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

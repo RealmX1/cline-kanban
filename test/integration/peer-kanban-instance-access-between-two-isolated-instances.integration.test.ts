@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, cp, mkdir, readFile, rename, rmdir, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, mkdir, readFile, rename, rmdir, symlink, truncate, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
@@ -1244,6 +1244,91 @@ describe(
 			}
 		});
 
+		it("任务文件由所属实例列目录和分段下载，降档后拒绝", async () => {
+			const [owner, visitor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
+			const { owningInstanceId, grantId } = await pairForScenario(owner, visitor, {
+				accessorDisplayName: "任务文件",
+				permissionLevel: "act_as_user",
+			});
+			const workspaceId = `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
+			const client = (instance: IsolatedInstance, id: string) =>
+				createTRPCProxyClient<RuntimeAppRouter>({
+					links: [
+						httpBatchLink({
+							url: `http://127.0.0.1:${instance.runtimePort}/api/trpc`,
+							headers: async () => ({
+								"x-kanban-workspace-id": id,
+								[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]:
+									await issueWebUiPageLoadNonce(instance.runtimePort),
+							}),
+						}),
+					],
+				});
+			const local = client(owner, SHARED_PROJECT_DIRECTORY_NAME);
+			const remote = client(visitor, workspaceId);
+			const { taskId } = await local.workspace.addBacklogTask.mutate({ title: "文件测试", prompt: "文件测试" });
+			const state = await local.workspace.getState.query();
+			const card = state.board.columns.flatMap((c) => c.cards).find((c) => c.id === taskId);
+			assert(card);
+			card.worktreeMode = "inplace";
+			await local.workspace.saveState.mutate({
+				board: state.board,
+				sessions: state.sessions,
+				expectedRevision: state.revision,
+			});
+			const name = "未跟踪.txt";
+			await writeFile(join(owner.repositoryPath, name), "owner");
+			await writeFile(join(visitor.repositoryPath, name), "visitor");
+			const list = () =>
+				remote.runtime.listTaskDirectory.query({
+					taskId,
+					expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+					path: "",
+				});
+			expect((await list()).entries.some((e) => e.name === name)).toBe(true);
+			const params = new URLSearchParams({
+				workspaceId,
+				taskId,
+				expectedTaskIncarnationCreatedAtEpochMs: String(card.createdAt),
+				source: "task_file",
+				path: name,
+			});
+			const get = (init?: RequestInit) =>
+				fetch(`http://127.0.0.1:${visitor.runtimePort}/api/task-file-download?${params.toString()}`, init);
+			expect((await get({ method: "HEAD" })).headers.get("content-length")).toBe("5");
+			expect(await (await get()).text()).toBe("owner");
+			const part = await get({ headers: { range: "bytes=1-3" } });
+			expect(part.status).toBe(206);
+			expect(await part.text()).toBe("wne");
+			expect((await get({ headers: { range: "bytes=10-" } })).status).toBe(416);
+			params.set("source", "main_session_plan");
+			expect((await get()).status).toBe(400);
+			params.set("source", "task_file");
+			expect((await get({ headers: { "If-Match": '"stale"' } })).status).toBe(409);
+			await truncate(join(owner.repositoryPath, name), 64 * 1024 * 1024);
+			const active = await get();
+			expect(active.status).toBe(200);
+			const reader = active.body?.getReader();
+			assert(reader);
+			expect((await reader.read()).done).toBe(false);
+			for (const permissionLevel of ["operate", "read"] as const) {
+				await local.peerInstanceAccess.setGrantPermissionLevel.mutate({
+					grantId,
+					permissionLevel,
+					requireVerifiedWebUiPageLoadNonce: true,
+				});
+				if (permissionLevel === "operate") {
+					const drain = async () => {
+						while (!(await reader.read()).done) {
+							/* 消耗降权前已在途的数据。 */
+						}
+					};
+					await expect(drain()).rejects.toThrow();
+				}
+				expect((await get()).status).toBe(403);
+				await expect(list()).rejects.toThrow();
+			}
+		});
 		it("跨实例原生可视化：双向只读、历史、关联资源、断连恢复和撤权", async () => {
 			const packaged = process.env.KANBAN_TASK_VISUALIZATION_PACKAGED_CLI_PATH;
 			const [left, right] = await Promise.all([startIsolatedInstance(packaged), startIsolatedInstance(packaged)]);
@@ -1760,6 +1845,7 @@ describe(
 				releasesTasksToPeerInstances: false,
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
+				supportsTaskWorkspaceFiles: true,
 				supportsTaskInterruptionDetails: true,
 				supportsTaskEvidenceSearch: true,
 				supportsTaskEvidenceFilter: true,

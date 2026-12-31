@@ -514,12 +514,14 @@ type MobileTab =
 	| "queue"
 	| "diff"
 	| "files"
+	| "task_files"
 	| "visualizations";
 
 const MOBILE_DEFAULT_TABS: { id: MobileTab; label: string; icon: React.ReactElement }[] = [
 	{ id: "chat", label: "Chat", icon: <MessageSquare size={14} /> },
 	{ id: "progress", label: "进度", icon: <Activity size={14} /> },
 	{ id: "sessions", label: "Sessions", icon: <List size={14} /> },
+	{ id: "task_files", label: "任务文件", icon: <Files size={14} /> },
 	{ id: "visualizations", label: "可视化", icon: <Monitor size={14} /> },
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
 	{ id: "commands", label: "Commands", icon: <SquareTerminal size={14} /> },
@@ -830,6 +832,7 @@ export function CardDetailView({
 	isBottomTerminalExpanded,
 	onBottomTerminalToggleExpand,
 	isDocumentVisible = true,
+	taskFilesRequest,
 	isTaskChangesSidebarOpen = false,
 	isFocusViewTaskListSidebarHidden = false,
 	onToggleFocusViewTaskListSidebar,
@@ -933,6 +936,7 @@ export function CardDetailView({
 	isBottomTerminalExpanded?: boolean;
 	onBottomTerminalToggleExpand?: () => void;
 	isDocumentVisible?: boolean;
+	taskFilesRequest?: { identity: string };
 	isTaskChangesSidebarOpen?: boolean;
 	onCreateTaskConversationSession?: (input: {
 		agentId: RuntimeAgentId;
@@ -993,6 +997,15 @@ export function CardDetailView({
 		owningPeerKanbanInstance != null &&
 		(owningPeerKanbanInstance.grantedPermissionLevel !== "act_as_user" || isPeerInstanceProtocolVersionIncompatible);
 	const isPeerInstanceWriteDisabled = isPeerInstanceReadOnlyGrant || isPeerInstanceTemporarilyDisconnected;
+	const taskFilesUnavailable = looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId ?? "")
+		? !owningPeerKanbanInstance || isPeerInstanceTemporarilyDisconnected
+			? "所属设备暂时断开连接，请重新连接后重试。"
+			: isPeerInstanceProtocolVersionIncompatible || !owningPeerKanbanInstance.supportsTaskWorkspaceFiles
+				? "请升级任务所属设备的看板以使用任务文件。"
+				: owningPeerKanbanInstance.grantedPermissionLevel !== "act_as_user"
+					? "查看任务文件需要所属设备授予「视同本人」权限。"
+					: null
+		: null;
 	const isTaskExecutionWriteDisabled = isDoneTaskReadOnly || isPeerInstanceWriteDisabled;
 	const peerTranscriptReaderScrollContainerRef = useRef<HTMLElement | null>(null);
 	const desktopArrangement = useFocusViewDesktopPanelArrangement();
@@ -1727,6 +1740,29 @@ export function CardDetailView({
 			taskIdsOnBoard={promptLibraryIdentifiersStillOwnedByBoardTasks}
 		/>
 	);
+	const handledFileRequest = useRef(taskFilesRequest);
+	useEffect(() => {
+		if (!taskFilesRequest || handledFileRequest.current === taskFilesRequest) return;
+		handledFileRequest.current = taskFilesRequest;
+		if (taskFilesRequest.identity !== focusedTaskIdentityForSessionCreation) return;
+		if (gitHistoryPanel) onCloseGitHistory?.();
+		onFocusViewWorkbenchSidebarHiddenChange?.(false);
+		taskVisualizations.dismissAutomaticPreview();
+		setVisualizationOverridesWorkspaceChanges(false);
+		setWorkbenchModuleSelectionRequest({
+			slot: 1,
+			module: "task_files",
+			requestKey: ++workbenchModuleSelectionRequestSequence.current,
+			persistSelection: false,
+		});
+	}, [
+		taskFilesRequest,
+		focusedTaskIdentityForSessionCreation,
+		gitHistoryPanel,
+		onCloseGitHistory,
+		onFocusViewWorkbenchSidebarHiddenChange,
+		taskVisualizations,
+	]);
 	const isWorkbenchContainerVisible =
 		!taskLookupWorkbenchContent &&
 		(isMobile ||
@@ -2512,17 +2548,19 @@ export function CardDetailView({
 		if (isDetailUtilityTab(tab)) setDetailUtilityTab(tab);
 	};
 	const mobileVisibleWorkbenchModules: TaskWorkbenchModule[] =
-		visibleMobileTab === "progress"
-			? ["task_progress"]
-			: visibleMobileTab === "visualizations"
-				? ["task_visualizations"]
-				: visibleMobileTab === "sessions"
-					? ["task_sessions", "file_exchange", "exploration_map", "cross_task_relations"]
-					: visibleMobileTab === "queue"
-						? ["prompt_queue"]
-						: isDetailUtilityTab(visibleMobileTab)
-							? ["prompt_tools"]
-							: [];
+		visibleMobileTab === "task_files"
+			? ["task_files"]
+			: visibleMobileTab === "progress"
+				? ["task_progress"]
+				: visibleMobileTab === "visualizations"
+					? ["task_visualizations"]
+					: visibleMobileTab === "sessions"
+						? ["task_sessions", "file_exchange", "exploration_map", "cross_task_relations"]
+						: visibleMobileTab === "queue"
+							? ["prompt_queue"]
+							: isDetailUtilityTab(visibleMobileTab)
+								? ["prompt_tools"]
+								: [];
 
 	// 断点只改变布局与可见性；Agent、工作台模块和 iframe 始终留在同一棵内容树。
 	const isTaskListSidebarEffectivelyHidden =
@@ -3016,7 +3054,11 @@ export function CardDetailView({
 																				workspaceFiles={runtimeFiles}
 																				selectedPath={selectedPath}
 																				onSelectPath={handleExplicitSelectPath}
-																				onDownloadFile={(path) => void handleDownloadTaskFile(path)}
+																				onDownloadFile={
+																					taskFilesUnavailable
+																						? undefined
+																						: (path) => void handleDownloadTaskFile(path)
+																				}
 																				panelFlex="1 1 0"
 																			/>
 																		</div>
@@ -3132,8 +3174,10 @@ export function CardDetailView({
 													),
 													task_sessions: taskConversationSessionsPanel,
 													prompt_tools: detailUtilityPanel,
-													task_files: (headerNavigationContent, headerEndActions) => (
+													task_files: (headerNavigationContent, headerEndActions, visible) => (
 														<TaskFilesPanel
+															isVisible={visible && boardActive && isWorkbenchContainerVisible}
+															unavailable={taskFilesUnavailable}
 															key={JSON.stringify([
 																currentProjectId,
 																selection.card.id,

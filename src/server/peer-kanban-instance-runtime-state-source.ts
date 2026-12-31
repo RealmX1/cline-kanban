@@ -185,6 +185,7 @@ function toProjectSummaries(
 		acceptsPeerFileTransfers: catalog.owningInstanceAdvertisedAccess?.acceptsPeerFileTransfers ?? null,
 		peerProtocolVersionCompatible: catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
 		supportsTaskVisualizationRead: catalog.owningInstanceAdvertisedAccess?.supportsTaskVisualizationRead,
+		supportsTaskWorkspaceFiles: catalog.owningInstanceAdvertisedAccess?.supportsTaskWorkspaceFiles,
 		supportsTaskInterruptionDetails: catalog.owningInstanceAdvertisedAccess?.supportsTaskInterruptionDetails,
 		supportsTaskEvidenceSearch: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceSearch,
 		supportsTaskEvidenceFilter: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceFilter,

@@ -102,6 +102,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.getTaskIncidentHistory": read(),
 	"runtime.getTaskInterruptionDetails": read(),
 	"runtime.getTaskMainSessionPlan": read(),
+	"runtime.listTaskDirectory": actAsUser(),
 	"runtime.prepareTaskMainSessionHandover": read(),
 	"runtime.getTaskMainSessionHandoverStatus": read(),
 	"runtime.getTaskRvfHistory": read(),

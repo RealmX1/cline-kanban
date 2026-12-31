@@ -233,6 +233,7 @@ export default function App(): ReactElement {
 	// Exploratory findings 浏览器开关（蓝图 §G.2）：isGitHistoryOpen 同款形态——
 	// 开启时置换 home 主视图，非 overlay；与 git history / All projects 首页互斥。
 	const [isFindingsOpen, setIsFindingsOpen] = useState(false);
+	const [taskFilesRequest, setTaskFilesRequest] = useState<{ identity: string }>();
 	const [isTaskChangesSidebarOpen, setIsTaskChangesSidebarOpen] = useState(false);
 	const [pendingEditedTaskCardAgentSessionStart, setPendingEditedTaskCardAgentSessionStart] = useState<{
 		taskId: string;
@@ -2488,6 +2489,25 @@ export default function App(): ReactElement {
 									: undefined
 							}
 							isFindingsOpen={isFindingsOpen}
+							onOpenTaskFiles={
+								selectedCardRenderedInFocusView &&
+								detailSession &&
+								!taskLookupWorkbench.isOpen &&
+								!viewingSystemModel.topicMap?.open &&
+								!expandedForegroundView?.target
+									? () => {
+											setIsTaskChangesSidebarOpen(false);
+											setIsFocusViewDiffExpanded(false);
+											setTaskFilesRequest({
+												identity: JSON.stringify([
+													currentProjectId,
+													selectedCardRenderedInFocusView.card.id,
+													selectedCardRenderedInFocusView.card.createdAt,
+												]),
+											});
+										}
+									: undefined
+							}
 							onToggleTaskChangesSidebar={
 								selectedCardRenderedInFocusView && !taskLookupWorkbench.isOpen
 									? () => setIsTaskChangesSidebarOpen((open) => !open)
@@ -2763,6 +2783,7 @@ export default function App(): ReactElement {
 						) : selectedCardRenderedInFocusView && detailSession ? (
 							<div className="absolute inset-0 flex min-h-0 min-w-0">
 								<CardDetailView
+									taskFilesRequest={taskFilesRequest}
 									isFocusViewTaskListSidebarHidden={sidebarVisibility.isFocusViewTaskListSidebarHidden}
 									onToggleFocusViewTaskListSidebar={handleToggleCurrentPageLeftSidebar}
 									isFocusViewWorkbenchSidebarHidden={sidebarVisibility.isFocusViewWorkbenchSidebarHidden}

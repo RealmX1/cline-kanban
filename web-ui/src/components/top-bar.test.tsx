@@ -370,6 +370,7 @@ describe("TopBar script shortcut onboarding", () => {
 	});
 
 	it("toggles the focused task Changes sidebar from the top navigation", async () => {
+		const onOpenTaskFiles = vi.fn();
 		const onToggleTaskChangesSidebar = vi.fn();
 		await act(async () => {
 			root.render(
@@ -382,12 +383,15 @@ describe("TopBar script shortcut onboarding", () => {
 						canOpenWorkspace={false}
 						isOpeningWorkspace={false}
 						isTaskChangesSidebarOpen={false}
+						onOpenTaskFiles={onOpenTaskFiles}
 						onToggleTaskChangesSidebar={onToggleTaskChangesSidebar}
 					/>
 				</TooltipProvider>,
 			);
 		});
 
+		await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="打开任务文件"]')?.click());
+		expect(onOpenTaskFiles).toHaveBeenCalledTimes(1);
 		const changesButton = container.querySelector('button[aria-label="Show task changes"]');
 		expect(changesButton).toBeInstanceOf(HTMLButtonElement);
 		await act(async () => (changesButton as HTMLButtonElement).click());

@@ -63,6 +63,8 @@ import {
 	readPeerKanbanInstanceAccessLocalSettings,
 } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { extractBearerToken } from "../security/passcode-manager";
+import { parseSingleByteRangeHeader } from "../task-file-downloads/single-byte-range";
+import { handleTaskFileDownloadHttpRequest } from "../task-file-downloads/task-file-download-http-handler";
 import {
 	PEER_VISUALIZATION_HEADER,
 	PEER_VISUALIZATION_INGRESS,
@@ -198,36 +200,6 @@ export function isUserShellTerminalSessionTaskId(sessionTaskId: string): boolean
 const BINARY_MATERIAL_STREAM_CLAIM_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const BINARY_MATERIAL_STREAM_SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 
-function parseSingleByteRangeHeader(
-	rangeHeader: string | string[] | undefined,
-	totalByteLength: number,
-): { status: 200; start: number; end: number } | { status: 206; start: number; end: number } | { status: 416 } {
-	const raw = Array.isArray(rangeHeader) ? rangeHeader[0] : rangeHeader;
-	if (!raw || raw.trim() === "") {
-		return { status: 200, start: 0, end: Math.max(0, totalByteLength - 1) };
-	}
-	if (totalByteLength === 0) {
-		return { status: 416 };
-	}
-	const match = /^bytes=(\d+)-(\d*)$/u.exec(raw.trim());
-	if (!match) {
-		return { status: 416 };
-	}
-	const start = Number.parseInt(match[1] ?? "", 10);
-	const endRaw = match[2] ?? "";
-	const end = endRaw === "" ? totalByteLength - 1 : Math.min(Number.parseInt(endRaw, 10), totalByteLength - 1);
-	if (
-		!Number.isSafeInteger(start) ||
-		!Number.isSafeInteger(end) ||
-		start < 0 ||
-		start >= totalByteLength ||
-		end < start
-	) {
-		return { status: 416 };
-	}
-	return { status: 206, start, end };
-}
-
 const LIVE_CONNECTION_GRANT_RECHECK_INTERVAL_MS = 2_000;
 const LISTEN_RETRY_INITIAL_DELAY_MS = 5_000;
 const LISTEN_RETRY_MAXIMUM_DELAY_MS = 60_000;
@@ -329,7 +301,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 	>();
 	type LiveTransfer = {
 		abort: () => void;
-		minimumPermission: "operate" | "read";
+		minimumPermission: "operate" | "read" | "act_as_user";
 		kind: "material" | "visualization" | "inbound" | "download" | "delegation";
 	};
 	const liveMaterialStreamsByGrantId = new Map<string, Set<LiveTransfer>>();
@@ -1467,6 +1439,76 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		}
 	};
 
+	const serveTaskFile = async (request: IncomingMessage, response: ServerResponse, url: URL) => {
+		const fail = (status: number) => writeJson(response, status, { error: "任务文件不可用。" });
+		try {
+			const auth = await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (!auth.authenticated) return fail(auth.httpStatus);
+			const { principal } = auth;
+			const id = request.headers["x-kanban-workspace-id"];
+			// 记录任务归属与结果，避免文件名和正文进入来访记录。
+			response.once("close", () => {
+				const succeeded = response.writableFinished && response.statusCode < 400;
+				recordPeerKanbanInstanceIngressAccess({
+					grantId: principal.grantId,
+					accessorPersistentKanbanInstanceId: principal.accessorPersistentKanbanInstanceId,
+					accessorDisplayName: principal.accessorDisplayName,
+					grantedPermissionLevel: principal.permissionLevel,
+					event: "procedure_call",
+					procedurePath: "runtime.taskFileDownload",
+					workspaceId: typeof id === "string" ? id : null,
+					taskId: url.searchParams.get("taskId"),
+					claimIds: [],
+					forwardedActorAsDeclaredByAccessor: null,
+					outcome: succeeded ? "succeeded" : "failed",
+					failureCode: succeeded
+						? null
+						: response.writableFinished
+							? String(response.statusCode)
+							: "TRANSFER_INTERRUPTED",
+					terminalChannel: null,
+					terminalInboundByteCount: null,
+				});
+			});
+			if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, [])) return fail(426);
+			if (!principal.accessorPersistentKanbanInstanceId || principal.permissionLevel !== "act_as_user")
+				return fail(403);
+			if (typeof id !== "string" || !id || id.includes("~")) return fail(400);
+			const ctx = await deps.createTrpcContextForPeerKanbanInstanceAccessor(request, principal);
+			const scope = ctx.workspaceScope;
+			if (!scope || scope.workspaceId !== id) return fail(404);
+			if (response.destroyed) return;
+			response.once(
+				"close",
+				trackLiveMaterialStream(principal.grantId, {
+					kind: "download",
+					minimumPermission: "act_as_user",
+					abort: () => response.destroy(),
+				}),
+			);
+			await handleTaskFileDownloadHttpRequest(
+				request,
+				response,
+				async (input) => {
+					if (input.source !== "task_file" || input.candidateId !== undefined)
+						throw new TRPCError({ code: "BAD_REQUEST", message: "无效文件来源" });
+					return ctx.runtimeApi.openTaskFileDownload(scope, input);
+				},
+				async () => {
+					const current = await authenticatePeerKanbanInstanceIngressRequest(request);
+					return (
+						current.authenticated &&
+						current.principal.grantId === principal.grantId &&
+						current.principal.permissionLevel === "act_as_user" &&
+						current.principal.accessorPersistentKanbanInstanceId === principal.accessorPersistentKanbanInstanceId
+					);
+				},
+			);
+		} catch {
+			if (response.headersSent) response.destroy();
+			else fail(500);
+		}
+	};
 	const requestListener = (request: IncomingMessage, response: ServerResponse) => {
 		let parsedUrl: URL;
 		try {
@@ -1476,6 +1518,10 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			return;
 		}
 		const { pathname } = parsedUrl;
+		if (pathname === "/api/peer-task-file-download") {
+			void serveTaskFile(request, response, parsedUrl);
+			return;
+		}
 		if (pathname.startsWith(PEER_VISUALIZATION_INGRESS)) {
 			void readVisualizationResource(request, response, pathname);
 			return;
@@ -1640,6 +1686,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				acceptsPeerFileTransfers: localSettings.acceptsPeerFileTransfers,
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
+				supportsTaskWorkspaceFiles: true,
 				supportsTaskInterruptionDetails: true,
 				supportsTaskEvidenceSearch: true,
 				supportsTaskEvidenceFilter: true,

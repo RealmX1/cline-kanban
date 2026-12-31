@@ -122,7 +122,7 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 			// 从手机全屏关系图返回桌面时，已经可见的关系栏留在原格位。
 			if (
 				!persistRequestedSelection &&
-				requestedModule === "cross_task_relations" &&
+				(requestedModule === "cross_task_relations" || requestedModule === "task_files") &&
 				current.includes(requestedModule)
 			)
 				return current;

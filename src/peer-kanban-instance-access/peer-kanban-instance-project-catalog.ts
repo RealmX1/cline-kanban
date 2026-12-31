@@ -223,6 +223,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 				? {
 						grantedPermissionLevel: handshakeResponse.grantedPermissionLevel,
 						supportsTaskVisualizationRead: handshakeResponse.supportsTaskVisualizationRead,
+						supportsTaskWorkspaceFiles: handshakeResponse.supportsTaskWorkspaceFiles,
 						supportsTaskInterruptionDetails: handshakeResponse.supportsTaskInterruptionDetails,
 						supportsTaskEvidenceSearch: handshakeResponse.supportsTaskEvidenceSearch,
 						supportsTaskEvidenceFilter: handshakeResponse.supportsTaskEvidenceFilter,

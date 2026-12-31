@@ -11,6 +11,8 @@ vi.mock("../../src/state/workspace-state", () => ({
 	getTaskWorktreesHomePath: () => "/task-worktrees",
 }));
 vi.mock("../../src/workspace/task-worktree", () => ({
+	TASK_WORKTREE_NOT_FOUND_ERROR_MESSAGE_PREFIX: "Task worktree not found for task ",
+	TASK_WORKTREE_SETUP_IN_PROGRESS_ERROR_MESSAGE_PREFIX: "Task worktree is still being set up for task ",
 	resolveTaskCwd: resolveCwd,
 	getTaskWorkspacePathInfo: async () => ({ path: await resolveCwd() }),
 }));
@@ -77,6 +79,16 @@ async function fixture() {
 	const input = { taskId: card.id, expectedTaskIncarnationCreatedAtEpochMs: 10 };
 	return { directory, scope, card, summary, readHistory, service, input };
 }
+it("工作树缺失与正在初始化分别提示", async () => {
+	const f = await fixture();
+	resolveCwd
+		.mockRejectedValueOnce(new Error("Task worktree not found for task test"))
+		.mockRejectedValueOnce(new Error("Task worktree is still being set up for task test"));
+	await expect(f.service.listDirectory(f.scope, { ...f.input, path: "" })).rejects.toThrow("尚未创建");
+	await expect(f.service.openDownload(f.scope, { ...f.input, source: "task_file", path: "a" })).rejects.toThrow(
+		"正在创建",
+	);
+});
 it("拒绝过期 incarnation 和跨项目同号身份，且读取不创建工作树", async () => {
 	const f = await fixture();
 	await expect(

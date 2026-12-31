@@ -189,19 +189,10 @@ function extractErrorMessageFromJsonBody(rawText: string, fallback: string): str
 	return fallback;
 }
 
-export async function preflightPeerFileExchangeCapability(
+async function preflightStreamEndpoint(
 	endpoint: PeerFileExchangeOutboundEndpoint,
-	options: {
-		requireInboundPush: boolean;
-		payloadBytes?: number;
-		requestTimeoutMs?: number;
-		signal?: AbortSignal;
-	},
-): Promise<{
-	handshake: PeerKanbanInstanceIngressHandshakeResponse;
-	capabilities: PeerKanbanInstanceFileExchangeCapabilities;
-	resolvedEndpoint: PeerFileExchangeOutboundEndpoint;
-}> {
+	options: { requestTimeoutMs?: number; signal?: AbortSignal },
+) {
 	const candidates = listCandidateEndpoints(endpoint);
 	let handshake: PeerKanbanInstanceIngressHandshakeResponse | null = null;
 	let resolvedEndpoint: PeerFileExchangeOutboundEndpoint = endpoint;
@@ -252,6 +243,39 @@ export async function preflightPeerFileExchangeCapability(
 			426,
 		);
 	}
+	return { handshake, resolvedEndpoint };
+}
+
+export async function openPeerTaskFileStream(input: {
+	endpoint: PeerFileExchangeOutboundEndpoint;
+	workspaceId: string;
+	query: URLSearchParams;
+	method: "GET" | "HEAD";
+	headers: Record<string, string>;
+	signal: AbortSignal;
+}) {
+	const { response } = await requestPeerFileExchangeStream({
+		...input,
+		path: `/api/peer-task-file-download?${input.query.toString()}`,
+		taskFile: true,
+	});
+	return response;
+}
+
+export async function preflightPeerFileExchangeCapability(
+	endpoint: PeerFileExchangeOutboundEndpoint,
+	options: {
+		requireInboundPush: boolean;
+		payloadBytes?: number;
+		requestTimeoutMs?: number;
+		signal?: AbortSignal;
+	},
+): Promise<{
+	handshake: PeerKanbanInstanceIngressHandshakeResponse;
+	capabilities: PeerKanbanInstanceFileExchangeCapabilities;
+	resolvedEndpoint: PeerFileExchangeOutboundEndpoint;
+}> {
+	const { handshake, resolvedEndpoint } = await preflightStreamEndpoint(endpoint, options);
 	const capabilities = handshake.fileExchangeCapabilities;
 	if (!capabilities) {
 		throw new PeerFileExchangeTransportError(
@@ -288,6 +312,7 @@ export async function preflightPeerFileExchangeCapability(
 
 // 每次切换端点都先核对实例身份与能力。只允许在尚未建连时切换 POST，避免重放已送出的请求。
 async function requestPeerFileExchangeStream(input: {
+	taskFile?: boolean;
 	endpoint: PeerFileExchangeOutboundEndpoint;
 	workspaceId: string;
 	path: string;
@@ -305,14 +330,24 @@ async function requestPeerFileExchangeStream(input: {
 		const hasFallback = index < ordered.length - 1;
 		if (!input.skipCapabilityPreflight || candidate !== input.endpoint) {
 			try {
-				await preflightPeerFileExchangeCapability(
-					{ ...candidate, fallbackEndpoints: undefined },
-					{
-						requireInboundPush: input.method === "POST",
-						payloadBytes: input.payload?.bytes,
-						signal: input.signal,
-					},
-				);
+				if (input.taskFile) {
+					const { handshake } = await preflightStreamEndpoint(
+						{ ...candidate, fallbackEndpoints: undefined },
+						{ signal: input.signal },
+					);
+					if (!handshake.supportsTaskWorkspaceFiles)
+						throw new PeerFileExchangeTransportError("PEER_UPGRADE_REQUIRED", "请升级任务所属设备。", 501);
+					if (handshake.grantedPermissionLevel !== "act_as_user")
+						throw new PeerFileExchangeTransportError("PEER_PERMISSION_DENIED", "需要视同本人权限。", 403);
+				} else
+					await preflightPeerFileExchangeCapability(
+						{ ...candidate, fallbackEndpoints: undefined },
+						{
+							requireInboundPush: input.method === "POST",
+							payloadBytes: input.payload?.bytes,
+							signal: input.signal,
+						},
+					);
 			} catch (error) {
 				if (hasFallback && error instanceof PeerFileExchangeTransportError && error.code === "STREAM_INTERRUPTED")
 					continue;
