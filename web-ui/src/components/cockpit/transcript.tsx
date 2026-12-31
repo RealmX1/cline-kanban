@@ -6,7 +6,6 @@ import { Dialog, DialogHeader } from "@/components/ui/dialog";
 import { usePageActive } from "@/hooks/use-page-activity";
 import { useTaskConversationHistory } from "@/hooks/use-task-conversation-history";
 import type { RuntimeTaskChatMessage } from "@/runtime/types";
-import { useBooleanLocalStorageValue, useJsonLocalStorageValue } from "@/utils/react-use";
 import type { DetailItem } from "./inbox";
 
 function normalize(value: string) {
@@ -51,8 +50,8 @@ export function findQuestionMessage(
 	return best?.id;
 }
 
-function Reader({ item, clearance }: { item: DetailItem; clearance: number }) {
-	const active = usePageActive();
+function Reader({ item, clearance, expanded }: { item: DetailItem; clearance: number; expanded: boolean }) {
+	const active = usePageActive() && expanded;
 	const scope = {
 		workspaceId: item.owner ? `${item.owner}~${item.workspaceId}` : item.workspaceId,
 		workspaceTaskId: item.taskId!,
@@ -137,65 +136,76 @@ function Reader({ item, clearance }: { item: DetailItem; clearance: number }) {
 	);
 }
 
-export function useTranscriptPane(wide: boolean) {
-	const [collapsed, setCollapsed] = useBooleanLocalStorageValue("cockpit.transcript.collapsed", false);
-	const [overlay, setOverlay] = useState(false);
-	const expanded = wide ? !collapsed : overlay;
-	const toggle = () => (wide ? setCollapsed(!collapsed) : setOverlay(!overlay));
-	return {
-		expanded,
-		toggle,
-		button: (
-			<Button
-				aria-label={expanded ? "收起原会话" : "展开原会话"}
-				title={expanded ? "收起原会话" : "展开原会话"}
-				aria-expanded={expanded}
-				variant="ghost"
-				className="min-h-11 min-w-11"
-				icon={expanded ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
-				onClick={toggle}
-			/>
-		),
-	};
+export function TranscriptToggle({
+	expanded,
+	toggle,
+	disabled,
+}: {
+	expanded: boolean;
+	toggle: () => void;
+	disabled: boolean;
+}) {
+	return (
+		<Button
+			aria-label={expanded ? "收起原会话" : "展开原会话"}
+			title={expanded ? "收起原会话" : "展开原会话"}
+			aria-expanded={expanded}
+			variant="ghost"
+			className="min-h-11 min-w-11"
+			icon={expanded ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
+			onClick={toggle}
+			disabled={disabled}
+		/>
+	);
 }
-
 export function TranscriptPane({
+	expanded,
 	clearance,
 	item,
 	wide,
+	width,
+	only,
 	close,
 	problem,
 }: {
 	clearance: number;
 	item: DetailItem | null;
 	wide: boolean;
+	expanded: boolean;
+	width: number;
+	only: boolean;
 	close: () => void;
 	problem?: string;
 }) {
-	const [size, setSize] = useJsonLocalStorageValue("cockpit.transcript.width", 32);
-	const width = Number.isFinite(size) ? Math.min(45, Math.max(24, size)) : 32;
-	const content = problem ? (
-		<p className="p-4 text-sm text-status-orange">{problem}</p>
-	) : item?.workspaceId && item.taskId && item.conversationSessionId ? (
-		<Reader
-			clearance={wide ? clearance : 0}
-			key={JSON.stringify([
-				item.owner,
-				item.workspaceId,
-				item.taskId,
-				item.taskCreatedAt,
-				item.conversationSessionId,
-				item.itemId,
-				item.occurrenceId,
-				item.revision,
-			])}
-			item={item}
-		/>
-	) : (
-		<p className="p-4 text-sm text-text-secondary">
-			{item ? "这件事项没有关联的原会话。" : "选择事项后查看提问所在的会话。"}
-		</p>
-	);
+	// 同一事项收起时保留阅读位置。收起后切换到新事项，等展开时再读取。
+	const readerKey = JSON.stringify([
+		item?.owner,
+		item?.workspaceId,
+		item?.taskId,
+		item?.taskCreatedAt,
+		item?.conversationSessionId,
+		item?.itemId,
+		item?.occurrenceId,
+		item?.revision,
+	]);
+	const [visited, setVisited] = useState<string>();
+	useEffect(() => {
+		setVisited((previous) => {
+			if (problem) return undefined;
+			if (expanded) return readerKey;
+			return previous === readerKey ? previous : undefined;
+		});
+	}, [expanded, readerKey, problem]);
+	const content =
+		!expanded && visited !== readerKey ? null : problem ? (
+			<p className="p-4 text-sm text-status-orange">{problem}</p>
+		) : item?.workspaceId && item.taskId && item.conversationSessionId ? (
+			<Reader expanded={expanded} clearance={wide ? clearance : 0} key={readerKey} item={item} />
+		) : (
+			<p className="p-4 text-sm text-text-secondary">
+				{item ? "这件事项没有关联的原会话。" : "选择事项后查看提问所在的会话。"}
+			</p>
+		);
 	if (!wide)
 		return (
 			<Dialog
@@ -213,35 +223,22 @@ export function TranscriptPane({
 	return (
 		<aside
 			aria-label="原会话"
-			style={{ width: `${width}%` }}
+			style={{ width, display: expanded ? undefined : "none" }}
 			className="relative flex min-h-0 min-w-0 shrink-0 flex-col bg-surface-0"
 		>
-			<button
-				type="button"
-				aria-label="调整原会话宽度"
-				title="拖动或使用左右方向键调整宽度"
-				className="absolute -left-1 top-0 z-10 h-full w-2 touch-none cursor-col-resize hover:bg-accent/50 focus-visible:bg-accent/50"
-				onPointerDown={(event) => {
-					if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
-				}}
-				onPointerMove={(event) => {
-					if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-					const box = event.currentTarget.closest("main")?.getBoundingClientRect();
-					if (box?.width) setSize(Math.min(45, Math.max(24, ((box.right - event.clientX) * 100) / box.width)));
-				}}
-				onKeyDown={(event) => {
-					if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-					event.preventDefault();
-					setSize(width + (event.key === "ArrowLeft" ? 2 : -2));
-				}}
-			/>
 			<div className="flex h-10 shrink-0 items-center gap-2 border-b border-border pl-3 text-sm font-semibold">
 				<BookOpen size={16} className="text-status-blue" />
 				原会话
 				<span className="min-w-0 flex-1 truncate text-xs font-normal text-text-secondary">
 					{item?.conversationSessionId && `${item.conversationSessionId} · `}只读
 				</span>
-				<Button variant="ghost" aria-label="收起会话记录" onClick={close} icon={<PanelRightClose size={16} />} />
+				<Button
+					disabled={only}
+					variant="ghost"
+					aria-label="收起会话记录"
+					onClick={close}
+					icon={<PanelRightClose size={16} />}
+				/>
 			</div>
 			{content}
 		</aside>

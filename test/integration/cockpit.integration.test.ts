@@ -105,11 +105,18 @@ describe.sequential("驾驶舱严格读取", () => {
 		expect(a.deliveryOutcome).toBe("unknown");
 		expect(monitoringItem({ ...p, lastObservedAt: 999 }, "home", 1000).revision).toBe(a.revision);
 		const b = monitoringItem(
-			{ ...p, occurrenceCount: 2, lastOccurrenceKey: "two", facts: { variant: "proven_not_written" } },
+			{
+				...p,
+				detectedAt: 217,
+				occurrenceCount: 2,
+				lastOccurrenceKey: "two",
+				facts: { variant: "proven_not_written" },
+			},
 			"home",
 			222,
 		);
 		expect(b.itemId).toBe(a.itemId);
+		expect(b).toMatchObject({ firstDetectedAt: 101, detectedAt: 217, observedAt: 222 });
 		expect(b.occurrenceId).not.toBe(a.occurrenceId);
 		expect(b.deliveryOutcome).toBe("not_delivered");
 		expect(monitoringItem({ ...p, reopenedGeneration: "another" }, "home", 300).itemId).not.toBe(a.itemId);
@@ -549,6 +556,8 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 				);
 				expect(due.section).toBe("pending");
 				expect(due.revisitAt).toBeNull();
+				expect(due.pendingReturn).toEqual({ at: hold.revisitAt, reason: "due" });
+				expect(held?.pendingReturn).toBeUndefined();
 				expect(due.handlingVersion).not.toBe(item.handlingVersion);
 				const abandoned = randomUUID();
 				const abandonedRecord = randomUUID();
@@ -591,6 +600,11 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 					requestId: randomUUID(),
 					expectedHandlingVersion: held.handlingVersion,
 				});
+				const returned = (await client.listItems({ section: "pending" })).rows.find(
+					(r) => r.itemId === item.itemId,
+				);
+				expect(returned?.pendingReturn).toEqual({ at: resumed.recordedAt, reason: "resume" });
+				expect(returned?.askedAt).toBe(item.askedAt);
 				const answer: CockpitAction = {
 					...target,
 					expectedHandlingVersion: resumed.handlingVersion,
@@ -709,13 +723,26 @@ describe.sequential("本人操作的所属实例", () => {
 				expect(await readPersistentKanbanInstanceIdentityIfAlreadyCreated()).toBeNull();
 				for (const kind of ["hold", "reschedule", "resume"] as const) {
 					const submission = { ...target, requestId: randomUUID() };
+					const revisitAt = Date.now() + (kind === "reschedule" ? 7200000 : 3600000);
 					const receipt = await client.handleItem(
-						kind === "resume"
-							? { ...submission, kind }
-							: { ...submission, kind, revisitAt: Date.now() + 3600000, timeZone: "UTC" },
+						kind === "resume" ? { ...submission, kind } : { ...submission, kind, revisitAt, timeZone: "UTC" },
 					);
 					expect(receipt.missingInstanceId).toBeUndefined();
 					expect(readCockpitEvidenceByRecordId(receipt.recordId)?.actor.instanceId).toBeNull();
+					if (kind === "reschedule") {
+						const history = readHandlingRecords();
+						expect(applyHandling({ ...item }, history, revisitAt - 1).section).toBe("held");
+						expect(applyHandling({ ...item }, history, revisitAt).pendingReturn).toEqual({
+							at: revisitAt,
+							reason: "due",
+						});
+						expect(
+							applyHandling({ ...item, occurrenceId: "next" }, history, revisitAt).pendingReturn,
+						).toBeUndefined();
+						expect(
+							applyHandling({ ...item, revision: "other" }, history, revisitAt).pendingReturn,
+						).toBeUndefined();
+					}
 					target.expectedHandlingVersion = receipt.handlingVersion;
 				}
 				expect(await readPersistentKanbanInstanceIdentityIfAlreadyCreated()).toBeNull();
@@ -1076,6 +1103,7 @@ describe.sequential("驾驶舱提问与反馈", () => {
 				).toBe(true);
 				await expect(withdraw(original.utteranceId, "draft")).rejects.toThrow("草稿");
 				expect((await client.getItem(edit))?.draft?.orderedQuestionAnswers).toEqual(answers);
+				expect(item.questionPurpose).toBe(purpose);
 				if (purpose === "authorization") expect(item.capabilities).not.toContain("noOpinion");
 				const result = await withdraw(original.messageId);
 				expect(result).toMatchObject({
@@ -1132,6 +1160,7 @@ describe.sequential("驾驶舱提问与反馈", () => {
 				expect((await client.handleItem(reopen)).recordId).toBe(receipt.recordId);
 				const restored = await client.getItem(target);
 				expect(restored?.section).toBe("pending");
+				expect(restored?.pendingReturn).toEqual({ at: receipt.recordedAt, reason: "reopen" });
 				expect(restored?.evidence.some((e) => e.partId === "reopened")).toBe(true);
 				expect((await taskQuestion(scope, actor, { result: file.requestId })).outcome).toBe("pending");
 				await expect(withdraw(original.utteranceId)).rejects.toThrow("重新打开");
