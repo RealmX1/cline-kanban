@@ -32,7 +32,7 @@ const AGENT_SESSION_RECLAMATION_DEADLINE_FILENAME = "agent-session-reclamation-d
 // 每 workspace 上限。终态记录（reclaimed / superseded）留作审计轨迹，超限丢最旧。
 const MAX_RECORDS_PER_WORKSPACE = 200;
 
-export const AGENT_SESSION_RECLAMATION_DEADLINE_SCHEMA_VERSION = 1;
+export const AGENT_SESSION_RECLAMATION_DEADLINE_SCHEMA_VERSION = 2;
 
 // 计时锚点的来源。两条轨道刻意分开命名，因为它们的到期语义与用户可见措辞都不同：
 //   - agent_response_generation_stopped：agent 结束了这一轮（含「等人回答」），走统一宽限期；

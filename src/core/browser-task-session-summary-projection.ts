@@ -4,23 +4,20 @@ import {
 	runtimeTaskSessionSummarySchema,
 } from "./api-contract";
 import { resolveSessionFacets } from "./session-activity";
-import { CODEX_CHAT_LOGIN_WARNING, resolveTaskInterruption } from "./task-interruption";
+import { nativeChatLoginWarning, resolveTaskInterruption } from "./task-interruption";
 
 // 旧版 ACP 把异常正文写进 warningMessage。历史快照也只能带分类进入浏览器和对端。
 function projectAcpFailureWarning(summary: RuntimeTaskSessionSummary): string | undefined {
 	if (
 		(summary.sessionTransport === "acp_stdio_subprocess" ||
-			summary.sessionTransport === "codex_app_server_subprocess") &&
+			summary.sessionTransport === "codex_app_server_subprocess" ||
+			summary.sessionTransport === "claude_agent_sdk_subprocess") &&
 		summary.warningMessage &&
 		resolveSessionFacets(summary).liveness === "failed"
 	) {
 		// 只放行固定的重新登录提示，禁止把原生错误、配置或账号信息带到浏览器。
-		if (
-			summary.sessionTransport === "codex_app_server_subprocess" &&
-			summary.warningMessage === CODEX_CHAT_LOGIN_WARNING
-		)
-			return CODEX_CHAT_LOGIN_WARNING;
-		return `${summary.sessionTransport === "codex_app_server_subprocess" ? "Codex 对话" : "ACP"} ${resolveTaskInterruption(summary)?.label ?? "失败"}`;
+		if (summary.warningMessage === nativeChatLoginWarning(summary.agentId)) return summary.warningMessage;
+		return `${summary.sessionTransport === "claude_agent_sdk_subprocess" ? "Claude Code 对话" : summary.sessionTransport === "codex_app_server_subprocess" ? "Codex 对话" : summary.agentId === "antigravity" ? "Antigravity 对话" : "ACP"} ${resolveTaskInterruption(summary)?.label ?? "失败"}`;
 	}
 	return undefined;
 }
@@ -145,7 +142,8 @@ function stripTaskSessionSummaryFieldsDeeply<T>(value: T, fieldNames: ReadonlySe
 	);
 	if (
 		(projected.sessionTransport === "acp_stdio_subprocess" ||
-			projected.sessionTransport === "codex_app_server_subprocess") &&
+			projected.sessionTransport === "codex_app_server_subprocess" ||
+			projected.sessionTransport === "claude_agent_sdk_subprocess") &&
 		projected.warningMessage
 	) {
 		// 卡片动作嵌套活态与盘上两份摘要。只对带告警的 ACP 对象解码，缺少判定字段时不透传原文。

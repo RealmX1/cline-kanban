@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { isLocalNativeChatSession } from "../../core/agent-catalog";
 import type { RuntimeBoardCard, RuntimeBoardColumnId, RuntimeTaskSessionSummary } from "../../core/api-contract";
 import type {
 	PeerInstanceTaskIncarnationReference,
@@ -152,10 +153,18 @@ async function frozenCardRejection(record: PeerTaskReleaseRecord): Promise<strin
 		if (!info || info.byteLength !== blob.byteLength) return unreadable;
 		const bytes = await readFile(info.filePath);
 		if (createHash("sha256").update(bytes).digest("hex") !== blob.sha256) return unreadable;
-		const snapshot: { card: Pick<RuntimeBoardCard, "autoReviewEnabled" | "initialSessionTransport"> } = JSON.parse(
-			bytes.toString("utf8"),
-		);
-		if (snapshot.card.initialSessionTransport === "codex_app_server_subprocess") return localChatBlocker.message;
+		const snapshot: {
+			card: Pick<
+				RuntimeBoardCard,
+				"autoReviewEnabled" | "initialSessionTransport" | "resumeSessionTransport" | "sessionTransportSwitch"
+			>;
+		} = JSON.parse(bytes.toString("utf8"));
+		if (
+			snapshot.card.initialSessionTransport ||
+			snapshot.card.resumeSessionTransport ||
+			snapshot.card.sessionTransportSwitch
+		)
+			return localChatBlocker.message;
 		return snapshot.card.autoReviewEnabled === true
 			? "冻结的卡片仍开启了已退役的自动评审，无法继续迁出。请重新认领。"
 			: null;
@@ -262,15 +271,9 @@ function collectTaskConversationSessionIds(
 
 // 迁出材料不包含本机绑定。未启动的卡、已停机的会话和旧主会话都要保护。
 function hasLocalChatBinding(card: RuntimeBoardCard, summaries: RuntimeTaskSessionSummary[]): boolean {
-	if (card.initialSessionTransport === "codex_app_server_subprocess") return true;
+	if (card.initialSessionTransport || card.resumeSessionTransport || card.sessionTransportSwitch) return true;
 	const ids = collectTaskConversationSessionIds(card, summaries);
-	return summaries.some(
-		(summary) =>
-			ids.has(summary.taskId) &&
-			(summary.sessionTransport === "codex_app_server_subprocess" ||
-				summary.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ===
-					"codex_app_server_subprocess"),
-	);
+	return summaries.some((summary) => ids.has(summary.taskId) && isLocalNativeChatSession(summary));
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.());

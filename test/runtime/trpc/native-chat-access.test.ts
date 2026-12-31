@@ -93,7 +93,30 @@ function caller(
 }
 
 const forbidden = { code: "FORBIDDEN" };
-describe("本机 Codex 对话访问范围", () => {
+describe("本机订阅对话访问范围", () => {
+	it.each(["codex_app_server_subprocess", "claude_agent_sdk_subprocess", "acp_stdio_subprocess"] as const)(
+		"无存量绑定时也不接受来自远端的 %s 新建请求",
+		async (initialSessionTransport) => {
+			await expect(
+				checkNativeChatWrite(
+					"runtime.createTask",
+					{ newTaskCard: { initialSessionTransport } },
+					"local",
+					lookup,
+					false,
+				),
+			).rejects.toMatchObject(forbidden);
+		},
+	);
+	it("远端不能从普通终端卡直接接管本机订阅对话", async () => {
+		await expect(
+			caller("remote").runtime.switchAgentSessionTransport({
+				taskId: "other",
+				action: "switch",
+				targetSessionTransport: "codex_app_server_subprocess",
+			}),
+		).rejects.toMatchObject(forbidden);
+	});
 	it("本机代理改写 Host 仍须核验浏览器来源，转发标记与非回环连接拒绝", () => {
 		const socket = { remoteAddress: "::ffff:127.0.0.1" };
 		const headers = { host: "127.0.0.1:3484", origin: "http://localhost:4173" };
@@ -365,6 +388,20 @@ describe("本机 Codex 对话访问范围", () => {
 		expect(incoming).toEqual(source);
 		for (const change of [{ updatedAt: 2 }, { createdAt: 0 }])
 			expect(() => protectNativeChatSnapshot(source, request(change), [], false)).toThrow("本机浏览器");
+	});
+	it("远端旧板中的原终端卡缺少本地后来写入的切换字段时，同代回填", () => {
+		const terminal = { ...card, initialSessionTransport: undefined };
+		const switched = { ...terminal, resumeSessionTransport: card.initialSessionTransport, updatedAt: 2 };
+		const source: RuntimeWorkspaceStateSaveRequest = {
+			board: { columns: [{ id: "review", title: "Review", cards: [switched] }] },
+			sessions: {},
+		};
+		const incoming: RuntimeWorkspaceStateSaveRequest = {
+			board: { columns: [{ id: "review", title: "Review", cards: [terminal] }] },
+			sessions: {},
+		};
+		protectNativeChatSnapshot(source, incoming, [], false);
+		expect(incoming).toEqual(source);
 	});
 	it("远端提交普通卡时，过期的同代对话卡恢复为本机原件及其所在列", () => {
 		const current = { ...card, updatedAt: 3, title: "本机新名称" };

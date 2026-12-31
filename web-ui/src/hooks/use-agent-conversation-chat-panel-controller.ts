@@ -2,6 +2,7 @@
 // Keep panel-specific UI state here so the panel component can stay mostly
 // declarative and shared across detail and sidebar surfaces.
 
+import { isNativeChatTransport } from "@runtime-agent-session-transport-selection";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveSessionFacets } from "@runtime-session-activity";
 import { useCallback, useEffect, useState } from "react";
@@ -86,6 +87,7 @@ export function useAgentConversationChatPanelController({
 }: UseAgentConversationChatPanelControllerInput): UseAgentConversationChatPanelControllerResult {
 	const messageDraft = useTaskMessageDraft(messageDraftTarget);
 	const isDraftShared = messageDraftTarget !== null;
+	const localChat = isNativeChatTransport(summary?.agentId, summary?.sessionTransport);
 	const localDraft =
 		messageDraftTarget && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(messageDraftTarget.workspaceId);
 	// 文字始终跟着它所属的会话：宿主换 taskId 时不会把上一张卡的内容带过来。
@@ -113,10 +115,7 @@ export function useAgentConversationChatPanelController({
 		cancelTurn,
 	} = useAgentConversationChatSession({
 		refreshKey,
-		generation:
-			summary?.sessionTransport === "codex_app_server_subprocess"
-				? (summary.runtimeSessionIncarnationId ?? "cold")
-				: undefined,
+		generation: localChat ? (summary?.runtimeSessionIncarnationId ?? "cold") : undefined,
 		taskId,
 		onSendMessage,
 		onCancelTurn,
@@ -164,11 +163,7 @@ export function useAgentConversationChatPanelController({
 		async (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]): Promise<boolean> => {
 			// 带图片的消息不进共享草稿（草稿不存附件），沿用面板自己的直接发送。
 			if (isDraftShared && !images?.length)
-				return messageDraft.send(
-					isAgentTurn && summary?.sessionTransport === "codex_app_server_subprocess"
-						? "after_agent_turn"
-						: "immediate",
-				);
+				return messageDraft.send(isAgentTurn && localChat ? "after_agent_turn" : "immediate");
 			const sent =
 				localDraft && messageDraft.voiceInput && images?.length
 					? await sendMessage(draft, {
@@ -186,17 +181,7 @@ export function useAgentConversationChatPanelController({
 			}
 			return sent;
 		},
-		[
-			draft,
-			isAgentTurn,
-			summary?.sessionTransport,
-			handleSendText,
-			isDraftShared,
-			localDraft,
-			messageDraft,
-			setDraft,
-			sendMessage,
-		],
+		[draft, isAgentTurn, localChat, handleSendText, isDraftShared, localDraft, messageDraft, setDraft, sendMessage],
 	);
 
 	const handleCancelTurn = useCallback(() => {

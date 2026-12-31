@@ -1,4 +1,5 @@
 import { isRuntimeAgentLaunchSupported } from "@runtime-agent-catalog";
+import { getNativeChatTransport } from "@runtime-agent-session-transport-selection";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "@runtime-task-agent-permission-mode";
 import { doesTaskCardAllowEmptyPrompt } from "@runtime-task-state";
@@ -616,10 +617,10 @@ export function useTaskEditor({
 		? resolvedPeerDefaultAgentIdForCreationTarget
 		: taskCreationDefaultAgentId;
 
+	const selectedAgentIdForCreation = newTaskAgentId ?? resolvedDefaultAgentIdForCreationTarget ?? undefined;
+	const selectedChatTransport = getNativeChatTransport(selectedAgentIdForCreation ?? null) ?? undefined;
 	const mayUseNativeChat =
-		!isCreationTargetPeerInstance &&
-		(newTaskAgentId ?? resolvedDefaultAgentIdForCreationTarget) === "codex" &&
-		!newTaskAgentSessionInitialization;
+		!isCreationTargetPeerInstance && !!selectedChatTransport && !newTaskAgentSessionInitialization;
 	const newTaskUsesNativeChat = mayUseNativeChat ? nativeChatSelected : undefined;
 	const restoredTaskCreationDraftModelSettingsAwaitingFirstEffectRef = useRef(false);
 	const previousTaskCreationTargetWorkspaceIdRef = useRef(taskCreationTargetWorkspaceId);
@@ -909,8 +910,8 @@ export function useTaskEditor({
 						taskConversationMode: newTaskConversationMode,
 						branchRef: newTaskBranchRef,
 						worktreeMode: newTaskWorktreeMode,
-						agentId: newTaskUsesNativeChat ? "codex" : newTaskAgentId,
-						initialSessionTransport: newTaskUsesNativeChat ? "codex_app_server_subprocess" : undefined,
+						agentId: newTaskUsesNativeChat ? selectedAgentIdForCreation : newTaskAgentId,
+						initialSessionTransport: newTaskUsesNativeChat ? selectedChatTransport : undefined,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
 						taskAgentSessionInitialization: newTaskAgentSessionInitialization,
 					},
@@ -957,6 +958,8 @@ export function useTaskEditor({
 			newTaskBranchRef,
 			newTaskWorktreeMode,
 			newTaskAgentId,
+			selectedAgentIdForCreation,
+			selectedChatTransport,
 			newTaskTerminalAgentModelOverrideSettings,
 			newTaskAgentSessionInitialization,
 		],
@@ -1693,8 +1696,8 @@ export function useTaskEditor({
 						codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 						taskConversationMode: newTaskConversationMode,
 						images: newTaskImages,
-						agentId: useNativeChat ? "codex" : newTaskAgentId,
-						initialSessionTransport: useNativeChat ? "codex_app_server_subprocess" : undefined,
+						agentId: useNativeChat ? selectedAgentIdForCreation : newTaskAgentId,
+						initialSessionTransport: useNativeChat ? selectedChatTransport : undefined,
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
@@ -1727,6 +1730,8 @@ export function useTaskEditor({
 		},
 		[
 			newTaskAgentId,
+			selectedAgentIdForCreation,
+			selectedChatTransport,
 			newTaskCodexReasoningEffortOverride,
 			newTaskAgentPermissionMode,
 			newTaskAgentSessionInitialization,
@@ -1934,8 +1939,8 @@ export function useTaskEditor({
 						taskAgentPermissionMode: newTaskAgentPermissionMode,
 						taskConversationMode: newTaskConversationMode,
 						images: newTaskImages,
-						agentId: useNativeChat ? "codex" : newTaskAgentId,
-						initialSessionTransport: useNativeChat ? "codex_app_server_subprocess" : undefined,
+						agentId: useNativeChat ? selectedAgentIdForCreation : newTaskAgentId,
+						initialSessionTransport: useNativeChat ? selectedChatTransport : undefined,
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
 						terminalAgentModelOverrideSettings: newTaskTerminalAgentModelOverrideSettings,
@@ -2008,8 +2013,8 @@ export function useTaskEditor({
 					codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 					taskConversationMode: newTaskConversationMode,
 					images: newTaskImages,
-					agentId: useNativeChat ? "codex" : newTaskAgentId,
-					initialSessionTransport: useNativeChat ? "codex_app_server_subprocess" : undefined,
+					agentId: useNativeChat ? selectedAgentIdForCreation : newTaskAgentId,
+					initialSessionTransport: useNativeChat ? selectedChatTransport : undefined,
 					// 用户没在建卡对话框里挑 agent 时 newTaskAgentId 是空的，这张卡会跑工作区默认 agent。
 					// 会话通道要不要固化看的正是「实际会跑哪个 agent」，所以工作区默认也得一起下沉到域层。
 					workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
@@ -2087,6 +2092,8 @@ export function useTaskEditor({
 			isInlineTaskCreateOpen,
 			liveTaskCreationTargetAvailability,
 			newTaskAgentId,
+			selectedAgentIdForCreation,
+			selectedChatTransport,
 			newTaskBranchRef,
 			newTaskTerminalAgentModelOverrideSettings,
 			newTaskAgentSessionInitialization,
@@ -2209,8 +2216,8 @@ export function useTaskEditor({
 						codexReasoningEffortOverride: newTaskCodexReasoningEffortOverride,
 						taskConversationMode: newTaskConversationMode,
 						images: newTaskImages,
-						agentId: useNativeChat ? "codex" : newTaskAgentId,
-						initialSessionTransport: useNativeChat ? "codex_app_server_subprocess" : undefined,
+						agentId: useNativeChat ? selectedAgentIdForCreation : newTaskAgentId,
+						initialSessionTransport: useNativeChat ? selectedChatTransport : undefined,
 						// 同 handleCreateTask：agentId 留空的卡片跑的是工作区默认 agent，固化判据要看它。
 						workspaceDefaultAgentIdForNewTasks: taskCreationDefaultAgentId ?? undefined,
 						ompAgentSessionTransportForNewTasks,
@@ -2286,6 +2293,8 @@ export function useTaskEditor({
 			isNewTaskStartInPlanModeDefaultLoaded,
 			isInlineTaskCreateOpen,
 			newTaskAgentId,
+			selectedAgentIdForCreation,
+			selectedChatTransport,
 			newTaskBranchRef,
 			newTaskTerminalAgentModelOverrideSettings,
 			newTaskImages,

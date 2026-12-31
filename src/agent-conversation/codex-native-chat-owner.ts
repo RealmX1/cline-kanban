@@ -124,6 +124,28 @@ export async function readBoundCodexThreadForRecovery(workspaceId: string, taskI
 	return prior.thread;
 }
 
+export async function checkBoundCodexSwitchSource(
+	workspaceId: string,
+	taskId: string,
+	taskCreatedAt: number,
+	source: { nativeSessionId: string; account: string; cwd: string },
+	fromGui: boolean,
+) {
+	const prior = await readBinding(join(bindingDirectory(workspaceId, taskId, taskCreatedAt), "binding.json"));
+	if (!prior && !fromGui) return;
+	if (
+		!prior ||
+		prior.thread !== source.nativeSessionId ||
+		prior.cwd !== source.cwd ||
+		prior.account !== source.account ||
+		(prior.input && (!prior.input.turn || prior.input.turn !== prior.lastConfirmedTurnId)) ||
+		prior.awaitingHumanExecution ||
+		Object.values(prior.decisions ?? {}).some((d) => d !== "resolved")
+	)
+		throw new Error("原会话身份、投递或审批尚未核实，无法切换。");
+	return { lastTurnId: prior.lastConfirmedTurnId, mode: prior.mode, model: prior.model, effort: prior.effort ?? null };
+}
+
 function pidMayBeAlive(pid: number | null) {
 	if (!pid) return false;
 	try {
@@ -175,14 +197,29 @@ export async function acquireCodexChatOwner(
 	});
 	try {
 		const prior = await readBinding(path);
+		const incoming = input.transportSwitchSource;
+		if (
+			incoming &&
+			(input.priorAgentConversationResumption?.resumptionCause !== "agent_session_transport_channel_switch" ||
+				!incoming.account ||
+				!incoming.lastTurnId ||
+				incoming.nativeSessionId !== input.observedAgentNativeSessionId ||
+				!input.observedAgentNativeSessionId ||
+				!(await realpath(incoming.transcriptPath)).startsWith((await realpath(home)) + sep) ||
+				(prior &&
+					((prior.input && (!prior.input.turn || prior.input.turn !== prior.lastConfirmedTurnId)) ||
+						prior.account !== incoming.account)))
+		)
+			throw new Error("终端会话的原生归属或投递证据不一致。");
 		if (prior && (pidMayBeAlive(prior.ownerPid) || pidMayBeAlive(prior.childPid)))
 			throw new Error("上一个原生宿主尚未确认退出。");
 		if (
 			input.observedAgentNativeSessionId &&
-			(!prior ||
-				prior.thread !== input.observedAgentNativeSessionId ||
-				prior.cwd !== cwd ||
-				(prior.permission !== input.permissionMode && input.permissionMode !== "ask_for_every_tool_use"))
+			(!prior
+				? !incoming
+				: prior.thread !== input.observedAgentNativeSessionId ||
+					prior.cwd !== cwd ||
+					(prior.permission !== input.permissionMode && input.permissionMode !== "ask_for_every_tool_use"))
 		)
 			throw new Error("原生线程、目录或权限与保存的绑定不符。");
 		if (
@@ -193,24 +230,31 @@ export async function acquireCodexChatOwner(
 			throw new Error("此任务已有原生线程，请恢复原会话。");
 		const state: NativeBinding = {
 			...(prior?.thread && input.observedAgentNativeSessionId ? prior : {}),
+			...(incoming ? { account: incoming.account, thread: incoming.nativeSessionId } : {}),
 			generation: input.runtimeSessionIncarnationId ?? randomUUID(),
 			ownerPid: process.pid,
 			childPid: null,
 			cwd,
 			permission: input.permissionMode,
 			mode:
-				prior?.thread && input.observedAgentNativeSessionId
+				incoming?.mode ??
+				(prior?.thread && input.observedAgentNativeSessionId
 					? prior.mode
 					: input.startInPlanMode
 						? "plan"
-						: "default",
+						: "default"),
 			model:
-				prior?.thread && input.observedAgentNativeSessionId
+				incoming?.model ??
+				(prior?.thread && input.observedAgentNativeSessionId
 					? prior.model
 					: input.modelId === "default"
 						? undefined
-						: input.modelId,
-			effort: prior?.thread && input.observedAgentNativeSessionId ? prior.effort : (input.reasoningEffort ?? null),
+						: input.modelId),
+			effort: incoming
+				? incoming.effort
+				: prior?.thread && input.observedAgentNativeSessionId
+					? prior.effort
+					: (input.reasoningEffort ?? null),
 		};
 		let writes = Promise.resolve();
 		function save() {
@@ -272,6 +316,9 @@ export async function acquireCodexChatOwner(
 					opened.approvalsReviewer !== "user" ||
 					opened.approvalPolicy !== (bypass ? "never" : "on-request") ||
 					opened.sandbox?.type !== (bypass ? "dangerFullAccess" : "readOnly") ||
+					(incoming &&
+						(!opened.thread.path ||
+							(await realpath(opened.thread.path)) !== (await realpath(incoming.transcriptPath)))) ||
 					(state.thread && opened.thread.id !== state.thread)
 				)
 					throw new Error("原生线程、模型、审批接收方或沙箱未按请求生效。");
