@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import packageJson from "../../package.json" with { type: "json" };
-import type { LocalDeploymentStatusSnapshot } from "../core/api-contract";
+import type { LocalDeploymentComparisonRequest, LocalDeploymentStatusSnapshot } from "../core/api-contract";
 import { createNonInteractiveGitEnv, readRefOid, resolveRepositoryGitIdentity } from "../cross-device-sync/git-refs";
 import { digest, PUBLIC_REF_PREFIX, publicMainRef } from "../cross-device-sync/public-first";
 import { effectiveTrainWatermark } from "../mainline-test-train/effective-train-watermark";
@@ -14,7 +14,7 @@ import {
 } from "../state/runtime-loaded-entrypoint-identity";
 import { validationPlatformKey } from "../validation-cache/shared-validation-receipt-store";
 import { parseGitHubRepositorySlugFromRemoteUrl } from "../workspace/git-private-backup-mirror";
-import { runGit } from "../workspace/git-utils";
+import { filterLocalExistingGitCommitOids, runGit } from "../workspace/git-utils";
 import { readDeployMarker } from "./deploy-marker";
 import { LOCAL_DEPLOYMENT_RELEASES_SUBDIRECTORY, readLoadedReleaseCommit } from "./local-deployment-release";
 import {
@@ -164,25 +164,92 @@ async function inspect(scope: Scope): Promise<LocalDeploymentStatusSnapshot> {
 		source ? observeOrigin(repo, source.key).catch(() => null) : null,
 	]);
 	const green = await readGreen(repo, originMain, source?.ref).catch(() => null);
-	const [distance, greenDistance] = await Promise.all([
-		deployment && green ? deploymentDistance(repo, deployment.commit, green.commit).catch(() => null) : null,
-		originMain && green ? deploymentDistance(repo, green.commit, originMain.commit).catch(() => null) : null,
-	]);
-	return { packageVersion: packageJson.version, platformKey, deployment, green, distance, originMain, greenDistance };
+	const existing = await filterLocalExistingGitCommitOids(
+		repo,
+		[deployment?.commit, green?.commit, originMain?.commit].filter((sha): sha is string => !!sha),
+	);
+	const commitTimes: Record<string, string> = {};
+	if (existing.length) {
+		const dates = await runGit(
+			repo,
+			["--no-replace-objects", "log", "--no-walk", "--format=%H %ct", ...existing, "--"],
+			localOptions(),
+		);
+		if (dates.ok)
+			for (const line of dates.stdout.split("\n")) {
+				const [sha, seconds] = line.split(" ");
+				const date = new Date(Number(seconds) * 1000);
+				if (sha && Number.isFinite(date.getTime())) commitTimes[sha] = date.toISOString();
+			}
+	}
+	const shallow = await runGit(repo, ["rev-parse", "--is-shallow-repository"], localOptions());
+	const pairs = [
+		["deploymentGreen", deployment, green],
+		["greenOrigin", green, originMain],
+		["deploymentOrigin", deployment, originMain],
+	] as const;
+	const results = await Promise.all(
+		pairs.map(async ([pair, left, right]) => {
+			if (!left || !right) return null;
+			const range = { pair, left: left.commit, right: right.commit };
+			const history =
+				left.commit === right.commit
+					? emptyHistory()
+					: shallow.ok &&
+							shallow.stdout === "false" &&
+							existing.includes(left.commit) &&
+							existing.includes(right.commit)
+						? await readDeploymentHistory(repo, range)
+						: null;
+			const raw = history?.raw ?? null;
+			const relation: NonNullable<LocalDeploymentStatusSnapshot["comparisons"]>[number]["relation"] = !raw
+				? "unknown"
+				: raw.ahead && raw.behind
+					? "diverged"
+					: raw.ahead
+						? "ahead"
+						: raw.behind
+							? "behind"
+							: "same";
+			return {
+				raw,
+				comparison: {
+					...range,
+					relation,
+					effective: history ? { ahead: history.left.length, behind: history.right.length } : null,
+				},
+			} as const;
+		}),
+	);
+	return {
+		packageVersion: packageJson.version,
+		platformKey,
+		deployment,
+		green,
+		originMain,
+		commitTimes,
+		distance: results[0]?.raw ?? null,
+		greenDistance: results[1]?.raw ?? null,
+		comparisons: results.flatMap((r) => (r ? [r.comparison] : [])),
+	};
 }
 
 // 同一工作区的并发刷新共享一次读取。打开详情只跳过已完成的缓存。
-const cache = new Map<string, { expires: number; result: Promise<LocalDeploymentStatusSnapshot> }>();
+const cache = new Map<
+	string,
+	{ expires: number; result: Promise<LocalDeploymentStatusSnapshot>; published?: LocalDeploymentStatusSnapshot }
+>();
 export function readLocalDeploymentStatus(scope: Scope, refresh = false) {
 	const key = JSON.stringify([scope.workspaceId, scope.workspacePath]);
 	const previous = cache.get(key);
 	if (previous && (previous.expires === Infinity || (!refresh && previous.expires > Date.now())))
 		return previous.result;
-	const entry = { expires: Infinity, result: inspect(scope) };
+	const entry = { expires: Infinity, result: inspect(scope), published: previous?.published };
 	if (cache.size >= 16) cache.delete(cache.keys().next().value ?? "");
 	cache.set(key, entry);
 	void entry.result.then(
-		() => {
+		(snapshot) => {
+			entry.published = snapshot;
 			entry.expires = Date.now() + 15000;
 		},
 		() => {
@@ -190,4 +257,65 @@ export function readLocalDeploymentStatus(scope: Scope, refresh = false) {
 		},
 	);
 	return entry.result;
+}
+
+function localOptions() {
+	return { timeoutMs: 5000, env: createNonInteractiveGitEnv({ GIT_NO_LAZY_FETCH: "1" }) };
+}
+function emptyHistory() {
+	return { raw: { ahead: 0, behind: 0 }, left: [] as string[], right: [] as string[] };
+}
+// --raw 的每条文件变化以冒号开头，路径中的换行由 Git 转义。合并节点只参加拓扑判定。
+export async function readDeploymentHistory(
+	repo: string,
+	{ left, right }: Pick<LocalDeploymentComparisonRequest, "left" | "right">,
+) {
+	if (!commitPattern.test(left) || !commitPattern.test(right)) return null;
+	const log = await runGit(
+		repo,
+		[
+			"--no-replace-objects",
+			"log",
+			"--left-right",
+			"--raw",
+			"--root",
+			"--no-renames",
+			"--diff-merges=off",
+			"--no-color",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--format=%m%H %P",
+			left + "..." + right,
+			"--",
+		],
+		localOptions(),
+	);
+	if (!log.ok) return null;
+	const result = emptyHistory();
+	let current: string | undefined;
+	let side = result.left;
+	for (const line of log.stdout.split("\n")) {
+		if (!line) continue;
+		if (line.startsWith(":")) {
+			if (current) side.push(current);
+			current = undefined;
+			continue;
+		}
+		const [sha, ...parents] = line.slice(1).trim().split(" ");
+		if (!sha || !commitPattern.test(sha) || !["<", ">"].includes(line[0] ?? "")) return null;
+		const ahead = line.startsWith("<");
+		result.raw[ahead ? "ahead" : "behind"]++;
+		side = ahead ? result.left : result.right;
+		current = parents.length < 2 ? sha : undefined;
+	}
+	return result;
+}
+
+// 区间查询不能触发远端观测，更不能根据请求构造任意 revision。
+export function currentDeploymentComparison(scope: Scope, input: LocalDeploymentComparisonRequest) {
+	const entry = cache.get(JSON.stringify([scope.workspaceId, scope.workspacePath]));
+	const status = entry?.published;
+	return status?.comparisons?.find(
+		(c) => c.pair === input.pair && c.left === input.left && c.right === input.right && c.effective,
+	);
 }

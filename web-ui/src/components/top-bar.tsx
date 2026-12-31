@@ -522,11 +522,15 @@ export function TopBar({
 
 				<ActionStrip {...(isMobile ? {} : { navigation })}>
 					{!isMobile && devicePaceControl}
-					{!isMobile ? <div className="flex shrink-0 items-center gap-1.5">{workspaceActions}</div> : null}
+					{!isMobile ? (
+						<div className="flex shrink-0 items-center gap-1.5 border-x border-border px-2">
+							{workspaceActions}
+						</div>
+					) : null}
 					<div
 						className={cn(
 							"flex flex-nowrap items-center pr-0.5 shrink-0",
-							isMobile ? "h-11 ml-auto min-w-0 max-w-full overflow-x-auto" : "h-10",
+							isMobile ? "h-11 ml-auto min-w-0 max-w-full overflow-x-auto" : "ml-auto h-10",
 						)}
 					>
 						{isMobile && devicePaceControl}

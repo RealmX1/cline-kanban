@@ -127,26 +127,32 @@ export function PeerStatusOverview({
 
 	const usageSection = useRef<HTMLElement>(null);
 	const target = controller.focusTarget;
-	const consumed = useRef<typeof target>(null);
+	const [view, setView] = useState<"overview" | "usage" | "activity">(target?.deviceUsageId ? "usage" : "overview");
+	const [selectedId, setSelectedId] = useState("");
+	const clearFocusTarget = controller.clearFocusTarget;
+	useEffect(() => {
+		if (target?.deviceUsageId) setView("usage");
+	}, [target]);
 	useEffect(() => {
 		if (
 			!target?.deviceUsageId ||
-			consumed.current === target ||
+			view !== "usage" ||
 			!adminData.hasRefreshedSinceOpen ||
 			(!usage.ready && !adminData.errorMessage)
 		)
 			return;
+		setSelectedId(target.deviceUsageId === "local" ? "" : target.deviceUsageId);
 		const section = usageSection.current;
 		if (!section) return;
 		const el =
 			Array.from(section.querySelectorAll<HTMLElement>("[data-usage-device]")).find(
 				(e) => e.dataset.usageDevice === target.deviceUsageId,
 			) ?? section;
-		consumed.current = target;
+		clearFocusTarget();
 		el.focus({ preventScroll: true });
 		el.scrollIntoView?.({ block: "start" });
-	}, [target, adminData.hasRefreshedSinceOpen, adminData.errorMessage, usage.ready]);
-	const [selectedId, setSelectedId] = useState("");
+	}, [target, clearFocusTarget, view, adminData.hasRefreshedSinceOpen, adminData.errorMessage, usage.ready]);
+
 	const [diagnostics, setDiagnostics] = useState(false);
 	const refreshAt = adminData.lastRefreshedAtEpochMs;
 	// 推流授权只用于使旧结果失效，查询始终由本机服务端按配对清单重新核验。
@@ -181,6 +187,31 @@ export function PeerStatusOverview({
 			aria-label="跨实例互联状态"
 		>
 			<div className="flex flex-wrap items-center gap-1.5">
+				<div role="group" aria-label="状态视图" className="flex gap-1 rounded-lg bg-surface-2 p-1">
+					{(
+						[
+							["overview", "总览"],
+							["usage", "设备用量"],
+							["activity", "设备负载"],
+						] as const
+					).map(([id, label]) => (
+						<button
+							key={id}
+							type="button"
+							aria-pressed={view === id}
+							className={cn(
+								"rounded px-2 py-1 font-medium max-sm:min-h-11",
+								view === id ? "bg-surface-3 text-text-primary" : "text-text-secondary hover:text-text-primary",
+							)}
+							onClick={() => {
+								if (target?.deviceUsageId) clearFocusTarget();
+								setView(id);
+							}}
+						>
+							{label}
+						</button>
+					))}
+				</div>
 				<span className="mr-1 text-text-secondary">已配对设备</span>
 				{devices.map((device) => {
 					const peer = displayedPeers.find((p) => p.peer.persistentKanbanInstanceId === device.id);
@@ -192,7 +223,7 @@ export function PeerStatusOverview({
 							aria-pressed={selected.id === device.id}
 							onClick={() => {
 								setSelectedId(device.id);
-								setDiagnostics(selected.id !== device.id || !diagnostics);
+								if (target?.deviceUsageId) clearFocusTarget();
 							}}
 							className={cn(
 								"inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 hover:bg-surface-3",
@@ -353,52 +384,72 @@ export function PeerStatusOverview({
 					{actionError}
 				</p>
 			) : null}
-			<DeviceComparison
-				devices={devices}
-				selected={selected.id}
-				onSelect={setSelectedId}
-				localId={adminData.overview?.identity.persistentKanbanInstanceId}
-			/>
-			<TestAndTrainDetails
-				key={JSON.stringify([selected.id, selected.grantId, selected.streamGrantId])}
-				device={selected}
-				onNavigate={() => controller.setIsOpen(false)}
-			/>
-			<section ref={usageSection} tabIndex={-1} aria-label="设备用量" className="space-y-3 pt-2 outline-none">
-				<div className="sticky top-0 z-10 flex flex-wrap items-baseline justify-between gap-2 bg-surface-1 py-2">
-					<h3 className="text-sm font-semibold text-text-primary">设备用量</h3>
-					<div className="flex flex-wrap items-center gap-3 text-[11px] text-text-secondary">
-						<span className="inline-flex items-center gap-1.5">
-							<span className="h-1.5 w-4 rounded bg-accent" />
-							已用额度
-						</span>
-						<span className="inline-flex items-center gap-1.5">
-							<span className="h-3 w-0.5 bg-white" />
-							已过时间
-						</span>
-						<span className="inline-flex items-center gap-1.5">
-							<span className="size-2 rotate-45 bg-amber-300" />
-							预计期末已用
-						</span>
-					</div>
-				</div>
-				{[
-					{ id: "local", name: adminData.overview ? `本机 · ${adminData.overview.identity.displayName}` : "本机" },
-					...displayedPeers.map(({ peer }) => ({ id: peer.persistentKanbanInstanceId, name: peer.displayName })),
-				].map((device) => (
-					<article
+			<div className={cn("grid min-w-0 items-start gap-4", view === "overview" && "@min-[56rem]:grid-cols-2")}>
+				{view !== "activity" && (
+					<section
+						ref={usageSection}
 						tabIndex={-1}
-						key={device.id}
-						data-usage-device={device.id}
-						className="min-w-0 scroll-mt-16 rounded-lg border border-border bg-surface-2 px-4 pb-1 focus:border-accent focus:outline-none"
+						aria-label="设备用量"
+						className="min-w-0 space-y-2 outline-none"
 					>
-						<h4 className="py-3 text-sm font-semibold text-text-primary [overflow-wrap:anywhere]">
-							{device.name}
-						</h4>
-						{usage.render(device.id)}
-					</article>
-				))}
-			</section>
+						<div className="sticky top-0 z-10 flex flex-wrap items-baseline justify-between gap-2 bg-surface-1 py-2">
+							<h3 className="text-sm font-semibold text-text-primary">设备用量</h3>
+							<div className="flex flex-wrap items-center gap-3 text-[11px] text-text-secondary">
+								<span className="inline-flex items-center gap-1.5">
+									<span className="h-1.5 w-4 rounded bg-accent" />
+									已用额度
+								</span>
+								<span className="inline-flex items-center gap-1.5">
+									<span className="h-3 w-0.5 bg-white" />
+									已过时间
+								</span>
+								<span className="inline-flex items-center gap-1.5">
+									<span className="size-2 rotate-45 bg-amber-300" />
+									预计期末已用
+								</span>
+							</div>
+						</div>
+						{[
+							{
+								id: "local",
+								name: adminData.overview ? `本机 · ${adminData.overview.identity.displayName}` : "本机",
+							},
+							...displayedPeers.map(({ peer }) => ({
+								id: peer.persistentKanbanInstanceId,
+								name: peer.displayName,
+							})),
+						].map((device) => (
+							<article
+								tabIndex={-1}
+								key={device.id}
+								data-usage-device={device.id}
+								data-selected={selected.id === (device.id === "local" ? "" : device.id)}
+								className="data-[selected=true]:border-status-blue/50 min-w-0 scroll-mt-16 rounded-lg border border-border bg-surface-2 px-2 pb-1 focus:border-accent focus:outline-none"
+							>
+								<h4 className="py-1.5 text-sm font-semibold text-text-primary [overflow-wrap:anywhere]">
+									{device.name}
+								</h4>
+								{usage.render(device.id)}
+							</article>
+						))}
+					</section>
+				)}
+				{view !== "usage" && (
+					<div className="min-w-0 space-y-3">
+						<DeviceComparison
+							devices={devices}
+							selected={selected.id}
+							onSelect={setSelectedId}
+							localId={adminData.overview?.identity.persistentKanbanInstanceId}
+						/>
+						<TestAndTrainDetails
+							key={JSON.stringify([selected.id, selected.grantId, selected.streamGrantId])}
+							device={selected}
+							onNavigate={() => controller.setIsOpen(false)}
+						/>
+					</div>
+				)}
+			</div>
 		</section>
 	);
 }

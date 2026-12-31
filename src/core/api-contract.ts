@@ -8560,7 +8560,41 @@ const deploymentCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$
 const commitDistanceSchema = z
 	.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() })
 	.nullable();
+
+const deploymentPairSchema = z.enum(["deploymentGreen", "greenOrigin", "deploymentOrigin"]);
+export const localDeploymentComparisonRequestSchema = z.strictObject({
+	pair: deploymentPairSchema,
+	left: deploymentCommitSchema,
+	right: deploymentCommitSchema,
+});
+export type LocalDeploymentComparisonRequest = z.infer<typeof localDeploymentComparisonRequestSchema>;
+const comparisonSideSchema = z.object({
+	tasks: z.array(
+		z.object({
+			instanceId: z.string(),
+			workspaceId: z.string(),
+			taskId: z.string(),
+			device: z.string(),
+			title: z.string(),
+			count: z.number().int().positive(),
+		}),
+	),
+	unconfirmed: z.number().int().nonnegative(),
+});
+export const localDeploymentComparisonTasksSchema = z
+	.object({ left: comparisonSideSchema, right: comparisonSideSchema })
+	.nullable();
+export type LocalDeploymentComparisonTasks = z.infer<typeof localDeploymentComparisonTasksSchema>;
 export const localDeploymentStatusSchema = z.object({
+	commitTimes: z.record(deploymentCommitSchema, z.string()).optional(),
+	comparisons: z
+		.array(
+			localDeploymentComparisonRequestSchema.extend({
+				relation: z.enum(["same", "ahead", "behind", "diverged", "unknown"]),
+				effective: commitDistanceSchema,
+			}),
+		)
+		.optional(),
 	originMain: z
 		.object({ commit: deploymentCommitSchema, observedAtIso: z.string(), stale: z.boolean() })
 		.nullable()

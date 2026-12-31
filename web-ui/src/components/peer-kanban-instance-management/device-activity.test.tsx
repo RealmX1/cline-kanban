@@ -144,7 +144,7 @@ it("撤权后丢弃在途结果，恢复时展示进度、待节点，按需读�
 		await act(async () => render(false, "new"));
 		expect(node.textContent).toContain("1/3 节点");
 		expect(node.textContent).toContain("待执行");
-		expect(node.querySelector("details")?.open).toBe(true);
+		expect(node.querySelector("details")?.open).toBe(false);
 		expect(read).toHaveBeenCalledTimes(2);
 		await act(async () => node.querySelector("button")?.click());
 		expect(read).toHaveBeenLastCalledWith(

@@ -316,6 +316,10 @@ export interface RuntimeStateHub {
 		},
 	) => void;
 	// 已知处于离线 / 撤权 / 协议不兼容状态的对端实例判定（供跨实例 Git 扇出跳过无谓超时）。
+	readDeploymentPeerTasks?: (
+		instanceId: string,
+		workspaceId: string,
+	) => Promise<{ device: string; titles: Map<string, string>; stillAuthorized: () => boolean } | null>;
 	isPeerKanbanInstanceKnownUnavailable?: (persistentKanbanInstanceId: string) => boolean;
 	// 对端实例连接代次（每次重连递增，供 Git 扇出冷却在升级重连后自动失效）。
 	getPeerKanbanInstanceConnectionGeneration?: (persistentKanbanInstanceId: string) => number;
@@ -3988,6 +3992,37 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		},
 		broadcastQueuedTaskPromptDeliveriesUpdated,
 		broadcastTaskResourceUsageSnapshotsUpdated,
+		readDeploymentPeerTasks: async (instanceId, workspaceId) => {
+			const source = peerKanbanInstanceRuntimeStateSource;
+			if (!source) return null;
+			// 由已授权的项目目录解析限定 ID，绝不把 Git 中的字符串当作本机工作区路径。
+			const lookup = () =>
+				source.listPeerProjectSummaries().find((project) => {
+					const id = parsePeerKanbanInstanceQualifiedWorkspaceId(project.id);
+					return (
+						id?.persistentKanbanInstanceId === instanceId &&
+						id.workspaceId === workspaceId &&
+						project.availability.status === "available" &&
+						project.owningPeerKanbanInstance?.reachabilityStatus === "reachable"
+					);
+				});
+			const project = lookup();
+			const peer = project?.owningPeerKanbanInstance;
+			if (!project || !peer?.grantId) return null;
+			const generation = getPeerKanbanInstanceConfigurationGeneration(instanceId);
+			const stillAuthorized = () =>
+				getPeerKanbanInstanceConfigurationGeneration(instanceId) === generation &&
+				lookup()?.owningPeerKanbanInstance?.grantId === peer.grantId &&
+				!source.isPeerKnownUnavailable?.(instanceId);
+			const { board } = await source.readWorkspaceState(project.id);
+			return {
+				device: peer.displayName,
+				stillAuthorized,
+				titles: new Map(
+					board.columns.flatMap((column) => column.cards.map((card) => [card.id, card.title] as const)),
+				),
+			};
+		},
 		isPeerKanbanInstanceKnownUnavailable: (persistentKanbanInstanceId) =>
 			peerKanbanInstanceRuntimeStateSource?.isPeerKnownUnavailable?.(persistentKanbanInstanceId) ?? false,
 		getPeerKanbanInstanceConnectionGeneration: (persistentKanbanInstanceId) =>

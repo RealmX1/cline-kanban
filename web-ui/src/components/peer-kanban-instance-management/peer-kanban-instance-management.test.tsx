@@ -358,11 +358,13 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 				"额度余 70%，时间余 60%，距重置 3h00m 预计期末已用 72%",
 			);
 			expect(trigger().querySelectorAll("[data-pace-forecast]")).toHaveLength(3);
+			expect(trigger().querySelectorAll('[data-pace-window="week"]')).toHaveLength(3);
 			await act(async () => vi.advanceTimersByTimeAsync(6000));
 			expect(trigger().getAttribute("aria-label")).toContain("Other");
 			await act(async () => vi.advanceTimersByTimeAsync(6000));
 			expect(trigger().getAttribute("aria-label")).toContain("客厅 Mac mini");
 			expect(trigger().getAttribute("aria-label")).toContain("周，");
+			expect(trigger().getAttribute("aria-label")).toContain("已重置 · 待采样");
 			expect(trigger().getAttribute("aria-label")).toContain("时间余 100%");
 			expect(usageQuery).toHaveBeenCalledTimes(1);
 			await act(async () => trigger().click());
@@ -450,14 +452,14 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 				expect(line.textContent).toContain("已登录");
 				const geminiLine = line.textContent?.includes("Gemini Models");
 				expect(line.querySelector('[data-window="short"]')?.textContent).toContain(
-					geminiLine ? "5h 未知" : "5h 41.0%",
+					geminiLine ? "5h 暂无" : "5h 41.0%",
 				);
 				expect(line.querySelector('[data-window="week"]')?.textContent).toContain(
-					geminiLine ? "周 27.5%" : "周 未知",
+					geminiLine ? "周 27.5%" : "周 暂无",
 				);
 			}
 			expect(text.match(/2 台共用/gu)).toHaveLength(6);
-			expect(text).toContain("3h 未知周 未知");
+			expect(text).toContain("周 暂无3h 暂无");
 			expect(text).not.toContain("读数来自");
 			expect(text).not.toMatch(/3 台共用|cccccccccccccccccccccccc/u);
 			expect(document.body.querySelector('[data-provider="antigravity"] time')).toBeNull();
@@ -594,8 +596,8 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		expect(text.match(/2 台共用/g)).toHaveLength(2);
 		expect(text.match(/已登录/g)).toHaveLength(2);
 		expect(text).toContain("3h 18%");
-		expect(text).toContain("周 未知");
-		expect(text).toContain("3h 未知");
+		expect(text).toContain("周 暂无");
+		expect(text).toContain("3h 暂无");
 		expect(text).toContain("周 61%");
 		expect(text).not.toContain("c".repeat(24));
 		expect(text).not.toContain("3h 重置");
@@ -636,8 +638,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 				peers: data.peers.map((peer) => ({ ...peer, status: "access_denied" })),
 			});
 			await act(async () => root.render(render(3)));
-			expect(container.querySelector('[title="Codex · 无权访问"]')).not.toBeNull();
-			expect(container.querySelector('[title="Codex · 无权访问"] [data-agent-brand-icon="codex"]')).not.toBeNull();
+			expect(container.textContent?.match(/无权访问/g)).toHaveLength(1);
 			expect(container.textContent).not.toContain("周重置");
 			expect(container.textContent).not.toContain("台共用");
 		}

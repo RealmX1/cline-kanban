@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-for (const width of [1280, 375]) {
+for (const width of [1280, 375, 800, 1440, 1920]) {
 	test(`设备用量 ${width}px 各计划进度条对齐且详情按需展示`, async ({ page }) => {
 		await page.setViewportSize({ width, height: 860 });
 		const errors: string[] = [];
@@ -82,9 +82,39 @@ for (const width of [1280, 375]) {
 		expect(await page.locator(".kb-top-bar").evaluate((el) => el.getBoundingClientRect().height)).toBeLessThanOrEqual(
 			width === 375 ? 90 : 40,
 		);
+		const short = trigger.locator('[data-pace-window="short"]').first();
+		if (width >= 800) {
+			await expect(short).toBeVisible();
+			await page.locator(".kb-top-bar").evaluate((el) => {
+				el.style.width = "500px";
+			});
+			await expect(short).toBeHidden();
+			await page.locator(".kb-top-bar").evaluate((el) => {
+				el.style.width = "";
+			});
+			await expect(short).toBeVisible();
+			await page.locator(".kb-top-bar").evaluate((el) => {
+				const tools = el.querySelector(".ml-auto");
+				if (tools instanceof HTMLElement) tools.style.minWidth = el.clientWidth - 400 + "px";
+			});
+			await expect(short).toBeHidden();
+			await page.locator(".kb-top-bar").evaluate((el) => {
+				const tools = el.querySelector(".ml-auto");
+				if (tools instanceof HTMLElement) tools.style.minWidth = "";
+			});
+			await expect(short).toBeVisible();
+		} else await expect(short).toBeHidden();
+		const week = trigger.locator('[data-pace-window="week"]');
+		await expect(week).toHaveCount(3);
+		const dims = await week.first().locator("[aria-hidden=true]").first().boundingBox();
+		expect(dims?.width).toBe(width === 375 ? 48 : 56);
+		expect(dims?.height).toBe(6);
 		await trigger.click();
 		const card = page.locator('[data-usage-device="local"]');
 		await expect(card).toBeFocused();
+		await expect(page.getByRole("button", { name: "设备用量", exact: true })).toHaveAttribute("aria-pressed", "true");
+		if (width >= 1280)
+			expect(await card.evaluate((el) => el.getBoundingClientRect().height)).toBeLessThanOrEqual(434 * 0.7);
 		await expect(card.locator("[data-pace-time]")).toHaveCount(8);
 		await expect(card.locator("[data-pace-forecast]")).toHaveCount(8);
 		await expect(card.locator("time")).toHaveCount(0);
@@ -112,6 +142,15 @@ for (const width of [1280, 375]) {
 		await bar.press("Escape");
 		await expect(bar).toHaveAttribute("aria-expanded", "false");
 		await expect(card).toBeVisible();
+		await page.getByRole("button", { name: "总览", exact: true }).click();
+		const load = page.getByRole("heading", { name: "设备负载与高负载工作" });
+		await expect(load).toBeVisible();
+		expect((await load.boundingBox())!.x > (await card.boundingBox())!.x + 50).toBe(width >= 1280);
+		await page.getByRole("button", { name: "设备负载", exact: true }).click();
+		await expect(card).toHaveCount(0);
+		await page.getByTestId("peer-management-tab-peers").click();
+		await page.getByTestId("peer-management-tab-overview").click();
+		await expect(page.getByRole("button", { name: "总览", exact: true })).toHaveAttribute("aria-pressed", "true");
 		expect(errors).toEqual([]);
 	});
 }

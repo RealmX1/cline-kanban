@@ -24,6 +24,10 @@ import type {
 } from "../core/api-contract";
 import { isLocalInterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { GetRelationNeighborhoodSummaryResponse } from "../core/work-unit-relation-read-api-contract";
+import {
+	type DeploymentTaskAccess,
+	readLocalDeploymentComparisonTasks,
+} from "../deployment/local-deployment-comparison-tasks";
 import { readLocalDeploymentStatus } from "../deployment/local-deployment-status";
 import { resolvePostDeployVerificationClosureProvableFromCurrentChecklist } from "../deployment/post-deploy-verification-closure-application";
 import { listPostDeployVerificationDeferredNaturalUsageObservationRecords } from "../deployment/post-deploy-verification-deferred-natural-usage-observation-records";
@@ -68,6 +72,7 @@ const PENDING_CONFIRMATION_TTL_MS = 15 * 60 * 1000;
 const AGENT_RESPONSE_PREVIEW_MAX_CHARS = 2000;
 
 export interface CreateDeploymentApiDependencies {
+	taskAccess?: DeploymentTaskAccess;
 	// 当前看板上该 workspace 的任务（taskId + 列）；供 reconcile、完成前列判定、confirm 的「已在 trash」校验。
 	loadBoardTasksForWorkspace: (scope: RuntimeTrpcWorkspaceScope) => Promise<ReconcileGroupBoardTask[]>;
 	// 任务最近一条 agent 回复预览（Cline=最后 assistant / 终端 agent=latestHookActivity.finalMessage），无则 null。
@@ -106,6 +111,8 @@ function describeConsumeFailure(reason: ConsumePendingConfirmationFailureReason 
 export function createDeploymentApi(deps: CreateDeploymentApiDependencies): RuntimeTrpcContext["deploymentApi"] {
 	const api: RuntimeTrpcContext["deploymentApi"] = {
 		getLocalDeploymentStatus: readLocalDeploymentStatus,
+		getLocalDeploymentComparisonTasks: async (scope, input) =>
+			deps.taskAccess ? readLocalDeploymentComparisonTasks(scope, input, deps.taskAccess) : null,
 		getPostDeployVerificationWorkspaceOverview: async (scope) => {
 			const state = await api.getPostDeployVerificationState(scope, {});
 			return summarizePostDeployVerificationWorkspace(state.deploymentGroups, state.activeDeploymentId);

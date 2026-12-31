@@ -331,6 +331,8 @@ import {
 	globalMarkdownDraftUpdateInputSchema,
 	globalMarkdownDraftUpdateResultSchema,
 	type LocalDeploymentStatusSnapshot,
+	localDeploymentComparisonRequestSchema,
+	localDeploymentComparisonTasksSchema,
 	localDeploymentStatusSchema,
 	type PublicMainScope,
 	publicMainConfirmationSchema,
@@ -1933,6 +1935,10 @@ export interface RuntimeTrpcContext {
 		ingest: (input: RuntimeHookIngestRequest) => Promise<RuntimeHookIngestResponse>;
 	};
 	deploymentApi: {
+		getLocalDeploymentComparisonTasks: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: z.infer<typeof localDeploymentComparisonRequestSchema>,
+		) => Promise<z.infer<typeof localDeploymentComparisonTasksSchema>>;
 		getLocalDeploymentStatus: (
 			scope: RuntimeTrpcWorkspaceScope,
 			refresh?: boolean,
@@ -3531,6 +3537,13 @@ function projectRuntimeTaskSessionActionResponse<Response extends { summary: Run
 }
 
 const runtimeApplicationRuntimeProcedureRouter = t.router({
+	getLocalDeploymentComparisonTasks: workspaceProcedure
+		.input(localDeploymentComparisonRequestSchema)
+		.output(localDeploymentComparisonTasksSchema)
+		.query(({ ctx, input }) => {
+			if (ctx.peerKanbanInstanceAccessorPrincipal) throw new TRPCError({ code: "FORBIDDEN" });
+			return ctx.deploymentApi.getLocalDeploymentComparisonTasks(ctx.workspaceScope, input);
+		}),
 	getLocalDeploymentStatus: workspaceProcedure
 		.input(z.object({ refresh: z.boolean() }).optional())
 		.output(localDeploymentStatusSchema)

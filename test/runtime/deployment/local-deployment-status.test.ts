@@ -3,7 +3,13 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeDeployMarker } from "../../../src/deployment/deploy-marker";
-import { deploymentDistance, readLocalDeploymentStatus } from "../../../src/deployment/local-deployment-status";
+import { readLocalDeploymentComparisonTasks } from "../../../src/deployment/local-deployment-comparison-tasks";
+import {
+	currentDeploymentComparison,
+	deploymentDistance,
+	readDeploymentHistory,
+	readLocalDeploymentStatus,
+} from "../../../src/deployment/local-deployment-status";
 import { getPostDeployVerificationStatePath } from "../../../src/deployment/post-deploy-verification-state";
 import { writePlatformMainlineTrainWatermark } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
 import { validationPlatformKey } from "../../../src/validation-cache/shared-validation-receipt-store";
@@ -67,12 +73,40 @@ describe.sequential("顶栏本机部署与平台绿水位", () => {
 		expect(await compare("a".repeat(40))).toBeNull();
 		expect(await compare("HEAD")).toBeNull();
 	});
+	it("计入合入分支的文档和撤销，排除空提交，保留零有效差距的分叉", async () => {
+		const base = commit("base");
+		repo.runGit(["checkout", "-b", "docs"]);
+		writeFileSync(join(repo.repositoryPath, "example.md"), "docs");
+		repo.runGit(["add", "example.md"]);
+		repo.runGit(["commit", "-m", "docs"]);
+		repo.runGit(["revert", "--no-edit", "HEAD"]);
+		repo.runGit(["checkout", "main"]);
+		repo.runGit(["merge", "--no-ff", "docs", "-m", "merge"]);
+		const head = repo.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		expect(await readDeploymentHistory(repo.repositoryPath, { left: base, right: head })).toMatchObject({
+			raw: { ahead: 0, behind: 3 },
+			left: [],
+			right: [expect.any(String), expect.any(String)],
+		});
+		repo.runGit(["commit", "--allow-empty", "-m", "empty"]);
+		const empty = repo.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		repo.runGit(["checkout", "--detach", head]);
+		repo.runGit(["commit", "--allow-empty", "-m", "other"]);
+		const other = repo.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		expect(await readDeploymentHistory(repo.repositoryPath, { left: other, right: empty })).toEqual({
+			raw: { ahead: 1, behind: 1 },
+			left: [],
+			right: [],
+		});
+	});
 	it.each(["match", "other", "unconfirmed"])("按运行中的部署归属比较并合并并发读取 %s", async (mode) => {
 		const scope = { workspaceId, workspacePath: repo.repositoryPath };
 		const deploymentId = randomUUID();
 		const deployed = commit("deployed");
 		const green = commit("green");
-		const remote = commit("remote");
+		const remote = commit(
+			"remote\n\nKanban-Origin-Instance-Id: peer\nKanban-Origin-Workspace-Id: project\nKanban-Origin-Task-Id: abcde",
+		);
 		mkdirSync(join(repo.repositoryPath, "push-only"));
 		repo.runGit(["remote", "set-url", "--push", "origin", repo.repositoryPath + "/push-only"]);
 		repo.runGit(["checkout", "--detach", deployed]);
@@ -128,17 +162,71 @@ describe.sequential("顶栏本机部署与平台绿水位", () => {
 				receiptPaths: {},
 			},
 		});
+		if (mode === "match") {
+			repo.runGit([
+				"notes",
+				"--ref=refs/notes/kanban-remote/deploy-impact",
+				"add",
+				"-m",
+				JSON.stringify({
+					kind: "deploy-impact-declaration",
+					schemaVersion: 1,
+					categories: ["restart-only"],
+					otherDescription: null,
+					reason: null,
+					declaredByInstanceId: "peer",
+					declaredByWorkspaceId: "project",
+					declaredByTaskId: "abcde",
+					declaredAtEpochMs: 100,
+				}),
+				green,
+			]);
+		}
 		const query = readLocalDeploymentStatus(scope);
 		expect(readLocalDeploymentStatus(scope)).toBe(query);
 		const status = await query;
 		expect(readLocalDeploymentStatus(scope)).toBe(query);
 		const fresh = readLocalDeploymentStatus(scope, true);
+		expect(
+			currentDeploymentComparison(scope, { pair: "greenOrigin", left: green, right: remote })?.effective?.behind,
+		).toBe(1);
 		expect(fresh).not.toBe(query);
 		expect(readLocalDeploymentStatus(scope, true)).toBe(fresh);
 		expect(await fresh).toMatchObject({
 			...status,
 			originMain: { commit: remote, stale: false },
 			greenDistance: { ahead: 0, behind: 1 },
+		});
+		expect(status.commitTimes?.[green]).toBeTruthy();
+		expect(status.comparisons).toContainEqual({
+			pair: "greenOrigin",
+			left: green,
+			right: remote,
+			relation: "behind",
+			effective: { ahead: 0, behind: 1 },
+		});
+		const input = { pair: "greenOrigin", left: green, right: remote } as const;
+		let allowed = true;
+		const access = {
+			localInstanceId: "local",
+			readDirectory: async (instance: string, project: string) =>
+				instance === "peer" && project === "project"
+					? { device: "开发机", titles: new Map([["abcde", "跨设备任务"]]), stillAuthorized: () => allowed }
+					: null,
+		};
+		expect(await readLocalDeploymentComparisonTasks(scope, { ...input, left: deployed }, access)).toBeNull();
+		expect(await readLocalDeploymentComparisonTasks(scope, input, access)).toMatchObject({
+			right: { tasks: [{ taskId: "abcde", title: "跨设备任务", device: "开发机", count: 1 }], unconfirmed: 0 },
+		});
+		if (mode === "match") {
+			const broad = { pair: "deploymentOrigin", left: deployed, right: remote } as const;
+			expect(await readLocalDeploymentComparisonTasks(scope, broad, access)).toMatchObject({
+				right: { tasks: [{ taskId: "abcde", count: 2 }], unconfirmed: 0 },
+			});
+		}
+		allowed = false;
+		expect(await readLocalDeploymentComparisonTasks(scope, input, access)).toMatchObject({
+			right: { tasks: [], unconfirmed: 1 },
 		});
 		repo.runGit(["branch", "-D", "main"]);
 		expect((await readLocalDeploymentStatus(scope, true)).originMain).toMatchObject({ commit: remote, stale: true });
