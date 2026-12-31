@@ -114,7 +114,7 @@ export async function dispatch(repo: string, sha: string, device: string, signal
 			const [local, remote] = await Promise.all([execute(false), execute(true)]);
 			return {
 				kind: "comparison-only",
-				uncovered: ["packages/desktop", "platforms other than darwin-arm64-node22"],
+				uncovered: ["packages/desktop", `platforms other than ${frozen.candidate.platform}`],
 				candidate: frozen.candidate,
 				device,
 				local,

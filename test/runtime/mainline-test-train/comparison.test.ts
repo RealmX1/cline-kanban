@@ -9,6 +9,7 @@ import { freeze, materialize, verifySnapshot } from "../../../src/mainline-test-
 import { available, exchange, withClaim } from "../../../src/mainline-test-train/comparison/dispatch";
 import { environment } from "../../../src/mainline-test-train/comparison/execute";
 import {
+	candidateSchema,
 	compare,
 	Lease,
 	leaseMs,
@@ -68,6 +69,12 @@ const report: Observation = {
 };
 const local = { ...report, ticket: { ...ticket, device: ticket.dispatcher } };
 describe("固定候选对照", () => {
+	it("允许 26 和原有 22 平台，仍拒绝对照范围外的平台", () => {
+		expect(candidateSchema.parse(ticket.candidate)).toEqual(ticket.candidate);
+		const candidate = { ...ticket.candidate, platform: "darwin-arm64-node26" };
+		expect(candidateSchema.parse(candidate)).toEqual(candidate);
+		expect(candidateSchema.safeParse({ ...candidate, platform: "linux-x64-node26" }).success).toBe(false);
+	});
 	it("只采纳当前代次一次，超时、撤销、错误来源或旧尝试不能恢复租约", () => {
 		const lease = new Lease(ticket, 0);
 		expect(lease.renew("other", 1)).toBe(false);
@@ -242,7 +249,7 @@ describe("固定候选对照", () => {
 			writeFileSync(join(seed, "test/mainline-test-train-policy.json"), "{}");
 			const base = save("base");
 			git.runGit(["update-ref", "refs/remotes/origin/main", base]);
-			const platform = ticket.candidate.platform;
+			const platform = "darwin-arm64-node26";
 			const baseline = await freeze(seed, base, platform);
 			expect(baseline.bundle).toBeNull();
 			writeFileSync(join(seed, "code.ts"), "export const value=1;");
@@ -277,7 +284,7 @@ describe("固定候选对照", () => {
 			fixture.cleanup();
 		}
 	}, 60000);
-	it.runIf(process.platform === "darwin" && process.arch === "arm64" && process.version.startsWith("v22."))(
+	it.runIf(process.platform === "darwin" && process.arch === "arm64" && /^v(?:22|26)\./u.test(process.version))(
 		"一次性执行器拒绝缺失基线并正常回收，重派旧代次不启动",
 		async () => {
 			const fixture = createIsolatedGitTestWorkspaceFixture({ fixtureRootDirectoryNamePrefix: "compare-worker" });
@@ -315,8 +322,14 @@ describe("固定候选对照", () => {
 						const replies = [];
 						for await (const line of lines) {
 							const row = JSON.parse(line);
-							if (row.ready) child.stdin.write(`${JSON.stringify({ ticket: local.ticket, bundle: null })}\n`);
-							else replies.push(row);
+							if (row.ready) {
+								const platform = process.version.startsWith("v26.")
+									? "darwin-arm64-node26"
+									: "darwin-arm64-node22";
+								expect(row.platform).toBe(platform);
+								const matched = { ...local.ticket, candidate: { ...local.ticket.candidate, platform } };
+								child.stdin.write(`${JSON.stringify({ ticket: matched, bundle: null })}\n`);
+							} else replies.push(row);
 						}
 						if (isRvfReviewerSession()) {
 							expect((await finished)[0]).toBe(2);

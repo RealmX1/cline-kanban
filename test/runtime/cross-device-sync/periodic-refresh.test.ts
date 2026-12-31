@@ -18,7 +18,7 @@ function commitFile(repo: IsolatedGitTestRepository, relativePath: string, conte
 }
 
 /** 返回一台落后于主线远端一个提交的「设备」仓库。 */
-function createDeviceBehindPublicRemote(name: string) {
+function createDeviceBehindPublicRemote(name: string, incomingPath = "next.txt") {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	const publicRemote = fixture.createBareRepository({ repositoryDirectoryName: `${name}-public.git` });
 	const writer = fixture.createNonBareRepository({
@@ -35,7 +35,7 @@ function createDeviceBehindPublicRemote(name: string) {
 	device.runGit(["remote", "add", "origin", publicRemote.repositoryPath]);
 	device.runGit(["fetch", "origin"]);
 	device.runGit(["reset", "--hard", "origin/main"]);
-	const remoteTip = commitFile(writer, "next.txt", "next\n");
+	const remoteTip = commitFile(writer, incomingPath, "next\n");
 	writer.runGit(["push", "origin", "main"]);
 	return { fixture, device, remoteTip };
 }
@@ -109,7 +109,7 @@ describe("cross-device-sync 定时拉取与建工作树前拉取", () => {
 		}
 	});
 	it("跳过或需要补装依赖时告警，同一状况连续出现只告警一次", async () => {
-		const blocked = createDeviceBehindPublicRemote("blocked");
+		const blocked = createDeviceBehindPublicRemote("blocked", "README.md");
 		writeFileSync(join(blocked.device.repositoryPath, "README.md"), "local edit\n");
 		const warnings: string[] = [];
 		const service = createCrossDevicePeriodicRefreshService({
