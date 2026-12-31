@@ -117,6 +117,7 @@ import {
 	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
 	readLocalRedeploymentSessionInterruptionAuthorization,
+	readSingleDeploymentRuntimeListener,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 import {
@@ -377,19 +378,6 @@ function matchesDeploymentRuntimeTarget(
 		report.runtimeIdentity.runtimeHomeDirectoryPath === target.runtimeHomeDirectoryPath &&
 		report.runtimeIdentity.runtimePort === target.runtimePort
 	);
-}
-
-async function readSingleDeploymentRuntimeListener(port: number): Promise<number | null> {
-	const binary = process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
-	try {
-		const { stdout } = await executeLocalRedeploymentFile(binary, ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], {
-			timeout: 3_000,
-		});
-		const listeners = [...new Set([...stdout.matchAll(/^p([1-9]\d*)$/gmu)].map((item) => Number(item[1])))];
-		return listeners.length === 1 ? listeners[0] : null;
-	} catch {
-		return null;
-	}
 }
 
 function printLoginWarning(message: string) {

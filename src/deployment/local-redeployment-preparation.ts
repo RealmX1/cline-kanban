@@ -39,6 +39,19 @@ export class LocalRedeploymentQualityFailure extends Error {
 }
 
 export const executeLocalRedeploymentFile = promisify(execFile);
+export async function readSingleDeploymentRuntimeListener(port: number): Promise<number | null> {
+	const binary = process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
+	try {
+		const { stdout } = await executeLocalRedeploymentFile(binary, ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], {
+			timeout: 3_000,
+		});
+		const listeners = [...new Set([...stdout.matchAll(/^p([1-9]\d*)$/gmu)].map((item) => Number(item[1])))];
+		return listeners.length === 1 ? listeners[0] : null;
+	} catch {
+		return null;
+	}
+}
+
 export const localRedeploymentSha256 = (value: string | Buffer): string =>
 	createHash("sha256").update(value).digest("hex");
 const absolutePath = z.string().min(1).refine(isAbsolute, "必须提供绝对路径");
@@ -647,17 +660,27 @@ export async function createBoundLocalRedeploymentSourceValidationArguments(
 			...discoveredSharedReceiptPaths,
 		]),
 	];
+	return sourceValidationArguments(directory, frozen, outputDirectory, combinedEvidencePaths);
+}
+
+// 历史复查只重建当时绑定的证据清单，不重新发现后续执行新增的收据。
+export function sourceValidationArguments(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	outputDirectory: string,
+	evidencePaths: string[],
+) {
 	return [
 		join(directory, LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME),
 		"--source-checkout-path",
-		candidateCheckoutPath,
+		join(directory, "candidate-source-checkout"),
 		"--candidate-source-commit",
 		frozen.request.candidateSourceCommit,
 		"--runtime-home-directory",
 		frozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
 		"--output-directory",
 		outputDirectory,
-		...combinedEvidencePaths.flatMap((path) => ["--source-validation-evidence-file-path", path]),
+		...evidencePaths.flatMap((path) => ["--source-validation-evidence-file-path", path]),
 	];
 }
 
