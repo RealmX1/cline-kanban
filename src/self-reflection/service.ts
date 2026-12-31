@@ -263,6 +263,7 @@ export class ReflectionService {
 			return true;
 		const handoff = resolveLastAgentConversationUserHandoffObservation(summary);
 		const since = Math.max(createdAt, policy.changedAt);
+		let backup = false;
 		const candidates =
 			pre || !handoff
 				? []
@@ -272,6 +273,9 @@ export class ReflectionService {
 						workspacePath: summary.workspacePath,
 						since,
 						until: handoff.observedAtMs,
+						onBackup: () => {
+							backup = true;
+						},
 					});
 		if (!pre && !cold && summary.agentId !== "codex" && !candidates.length) return true;
 		const gap = (reason: string, confirmed?: string) => {
@@ -281,7 +285,7 @@ export class ReflectionService {
 				store.gap(cardId, policy.revision, key, "handback", reason, key);
 			}
 		};
-		const boundary = await readBoundary(summary, pre?.turn, candidates);
+		const boundary = await readBoundary(summary, pre?.turn, candidates, { deadline, cold, backup });
 		if (!boundary) {
 			if (pre) return false;
 			// 刚刚交还时原生落盘可能尚未完成；超过时间窗不再反复扫描相同历史。

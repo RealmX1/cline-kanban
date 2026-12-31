@@ -10,8 +10,10 @@ import { projectLegacyState } from "../../../src/core/session-activity";
 import {
 	CodexForkTurns,
 	forwardHotForkExcerpt,
+	type HotFork,
 	type HotForkHost,
 	openHotFork,
+	openHotForkPair,
 	type ParentObservation,
 	queryHotFork,
 	readHotForkResult,
@@ -20,12 +22,20 @@ import {
 import { assessCalibration, measureFirstRead, type RequestUsage } from "../../../src/hot-fork/cache";
 import {
 	builtInCodex,
+	managedApplications,
 	managedCodex,
 	measuredCodex,
 	requireMeasuredParent,
 	taskCodex,
 } from "../../../src/hot-fork/capability";
-import { readBoundSource, verifyCompletedTurn, withCodexTaskHotFork } from "../../../src/hot-fork/task-host";
+import {
+	readBoundSource,
+	recoverDisconnectedChild,
+	verifyCompletedTurn,
+	withCodexTaskHotFork,
+	withCodexTaskHotForkPair,
+} from "../../../src/hot-fork/task-host";
+import * as toolProfile from "../../../src/hot-fork/tool-profile";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -104,6 +114,89 @@ describe("原生首请求逐条校准", () => {
 			}).status,
 		).toBe("unknown");
 	});
+	it("Claude SDK 按消息 UUID 的配对独立于订阅资格", () => {
+		const records = readFileSync("docs/measurement-evidence/hot-fork-claude-isolated.jsonl", "utf8")
+			.trim()
+			.split("\n")
+			.map(
+				(value) =>
+					JSON.parse(value) as {
+						mode: string;
+						profile: string;
+						declaration: string;
+						children: number;
+						captureRequests: number | null;
+						parentIsolated: boolean;
+						read: boolean;
+						continued: boolean;
+					},
+			);
+		const snapshots = records.filter((x) => x.mode === "sdk/forkSession");
+		expect(snapshots).toHaveLength(3);
+		for (const sample of snapshots) {
+			expect(sample).toMatchObject({
+				children: 2,
+				captureRequests: 0,
+				parentIsolated: true,
+				read: true,
+				continued: true,
+			});
+			const cfg = {
+				harness: "claude",
+				version: "2.1.331",
+				model: "claude-sonnet-4-6",
+				effort: "default",
+				route: "loopback",
+				path: sample.mode,
+				system: "bare",
+				tools: `${sample.profile}/${sample.declaration}`,
+				policy: "default",
+			} as const;
+			expect(queryHotFork(cfg).findings).toMatchObject({
+				history: "verified",
+				tools: "verified",
+				continue: "verified",
+				pair: "verified",
+				cache: "unknown",
+			});
+			expect(queryHotFork({ ...cfg, route: "subscription" }).findings.cache).toBe("unknown");
+		}
+	});
+	it("Gemini 双向父热、独立线程正确召回，首个新增请求零读即停止", () => {
+		const c = queryHotFork({
+			harness: "antigravity",
+			model: "gemini-4-neon-xhigh",
+			version: "1.6.7",
+			effort: "xhigh",
+			path: "stream-json/no-server/acp",
+			route: "google/subscription",
+			tools: "builtin",
+			system: "isolated-default",
+			policy: "default",
+		});
+		expect(c.findings).toMatchObject({ cache: "miss", history: "verified", continue: "unknown", tools: "unknown" });
+		if (!c.evidence) throw Error("missing");
+		const trace = rows(c.evidence);
+		expect(trace.filter((x) => x.role)).toHaveLength(5);
+		const get = (role: string) => {
+			const row = trace.find((x) => x.role === role);
+			if (!row) throw Error(role);
+			return usage(row.cached, row.input);
+		};
+		const before = trace.find((x) => x.role === "before")?.thread;
+		expect(before).toBe(trace.find((x) => x.role === "after")?.thread);
+		expect(before).not.toBe(trace.find((x) => x.role === "first")?.thread);
+		expect(
+			assessCalibration({
+				empty: get("empty"),
+				seed: get("seed"),
+				before: get("before"),
+				after: get("after"),
+				first: get("first"),
+				recalled: trace.at(-1)?.recalled === true,
+			}),
+		).toMatchObject({ status: "miss", read: { coldTokens: 45094, historyRead: 0 } });
+	});
 	it("公共前缀、无效对照和相对比例不能掩盖冷读", () => {
 		expect(measureFirstRead(usage(25000, 100000), 10000, 100000)).toMatchObject({
 			coldTokens: 75000,
@@ -166,7 +259,7 @@ async function setup() {
 		if (method === "thread/fork")
 			return {
 				...source.session,
-				thread: { id: "child", forkedFromId: "source" },
+				thread: { id: "child", forkedFromId: "source", ephemeral: true },
 				...(args.sandbox === "read-only"
 					? { approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false } }
 					: {}),
@@ -181,6 +274,180 @@ async function setup() {
 	const host: HotForkHost = { port: { request }, directory, turns, signal: stop.signal, observe: async () => source };
 	return { host, source, request, turn, stop, complete };
 }
+
+async function setupPair() {
+	const setupResult = await setup();
+	const { source, host, complete, turn } = setupResult;
+	Object.assign(source, {
+		config: { ...taskCodex, version: "0.180.0", protocol: "token_usage_record.model" },
+		contextWindow: 258400,
+		lastTurnRequestCount: 37,
+		responseId: "last-response",
+		transcriptDigest: "d".repeat(64),
+		session: {
+			...source.session,
+			approvalPolicy: "never",
+			sandbox: { type: "dangerFullAccess" },
+			serviceTier: "default",
+		},
+	});
+	let forks = 0;
+	const request = vi.fn(async (method: string, params: Record<string, unknown>): Promise<unknown> => {
+		if (method === "thread/fork") {
+			const id = `child-${++forks}`;
+			return { ...source.session, thread: { id, forkedFromId: "source", ephemeral: true } };
+		}
+		if (method === "turn/start") {
+			complete(String(params.threadId));
+			return { turn };
+		}
+		return setupResult.request(method, params);
+	});
+	host.port = { request };
+	return { source, host, request };
+}
+it("缺少默认应用配对证据时独立拒绝；明确要求双热对照也不得静默放行", async () => {
+	const { host, source, request } = await setupPair();
+	await expect(openHotForkPair(host, ["a", "b"], ["cache"])).rejects.toThrow("两路");
+	source.config = { ...managedApplications };
+	expect(requireMeasuredParent(source, ["cache"]).findings.cache).toBe("verified");
+	await expect(openHotForkPair(host, ["a", "b"])).rejects.toThrow("pair");
+	expect(request).not.toHaveBeenCalled();
+});
+it("官方目录变化需要独立自然上界与实时工具声明，不复用其他配置的工具摘要", async () => {
+	const { source, host, request } = await setupPair();
+	source.config = {
+		...managedApplications,
+		tools: `builtin+codex_tui+codex_apps/${"9".repeat(64)}`,
+		toolDeclaration: "1".repeat(64),
+	};
+	expect(() => requireMeasuredParent(source, ["cache"])).toThrow(
+		expect.objectContaining({ code: "parent_cache_unverified", detail: expect.stringContaining("上界") }),
+	);
+	source.priorInputUpper = 47000;
+	expect(() => requireMeasuredParent(source, ["cache"])).toThrow("自然热读");
+	source.priorInputUpper = 22000;
+	expect(requireMeasuredParent(source, ["cache"]).calibration.upper).toBe(22000);
+	const profile = vi
+		.spyOn(toolProfile, "readNativeToolProfile")
+		.mockResolvedValue({ tools: source.config.tools, declaration: "2".repeat(64) });
+	try {
+		const child = await openHotFork(host, "tool-change");
+		await expect(child.send("one", "hello")).rejects.toThrow("工具目录");
+		await child.close();
+		expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+	} finally {
+		profile.mockRestore();
+	}
+});
+it("只对有真实窗口余量的临时子线程调整过低的自动压缩阈值", async () => {
+	const { source, host, request } = await setupPair();
+	source.autoCompactTokenLimit = 43000;
+	const underlying = host.port;
+	host.port = {
+		request: (method, params) =>
+			method === "config/read"
+				? Promise.resolve({
+						config: {
+							shell_environment_policy: {},
+							model_auto_compact_token_limit: source.autoCompactTokenLimit,
+						},
+					})
+				: underlying.request(method, params),
+	};
+	const child = await openHotFork(host, "close-to-limit");
+	const needed = source.lastRequest.inputTokens + source.lastRequest.outputTokens + 8192;
+	expect(child.snapshot.childAutoCompactTokenLimit).toBe(needed);
+	expect(request).toHaveBeenCalledWith(
+		"thread/fork",
+		expect.objectContaining({
+			threadId: "source",
+			ephemeral: true,
+			config: expect.objectContaining({ model_auto_compact_token_limit: needed }),
+		}),
+	);
+	expect(source.autoCompactTokenLimit).toBe(43000);
+	expect(request.mock.calls.every(([m]) => !m.startsWith("config/"))).toBe(true);
+	await child.close();
+	source.contextWindow = needed - 1;
+	await expect(openHotFork(host, "does-not-fit")).rejects.toThrow();
+	expect(request.mock.calls.filter(([m]) => m === "thread/fork")).toHaveLength(1);
+});
+
+describe("双分身在同一个闭合边界创建", () => {
+	it("提交前核实相同父转录，独立工具与操作键，关闭一个不打断另一个", async () => {
+		const { source, host, request } = await setupPair();
+		const profile = vi
+			.spyOn(toolProfile, "readNativeToolProfile")
+			.mockResolvedValue({ tools: source.config.tools, declaration: undefined });
+		try {
+			const pair = await openHotForkPair(host, ["a", "b"], ["tools", "continue"]);
+			expect(request.mock.calls.filter(([m]) => m === "turn/start")).toHaveLength(0);
+			const ids = new Set(pair.map((x) => x.snapshot.childId));
+			expect(ids.size).toBe(2);
+			for (const child of pair) {
+				expect(child.snapshot).toMatchObject({
+					parentId: "source",
+					turnId: "completed",
+					generation: 2,
+					responseId: source.responseId,
+					transcriptDigest: source.transcriptDigest,
+					historyFingerprint: source.transcriptDigest,
+				});
+			}
+			for (const [, p] of request.mock.calls.filter(([m]) => m === "thread/fork"))
+				expect(p).toMatchObject({ threadId: "source", lastTurnId: "completed", ephemeral: true });
+			const [a, b] = await Promise.all(pair.map((x) => x.send("first", "hello")));
+			expect(a.threadId).not.toBe(b.threadId);
+			expect(profile).toHaveBeenCalledTimes(2);
+			await pair[0].close();
+			expect((await pair[1].send("second", "hello")).first).toBe(false);
+			await pair[1].close();
+			expect(
+				request.mock.calls.filter(([m, p]) => m === "thread/unsubscribe" && ids.has(String(p.threadId))),
+			).toHaveLength(2);
+			await expect(openHotForkPair(host, ["a", "b"])).rejects.toThrow("已登记");
+			expect(request.mock.calls.filter(([m]) => m === "thread/fork")).toHaveLength(2);
+		} finally {
+			profile.mockRestore();
+		}
+	});
+	it("首发前转录发生变化，拒绝同源并回收两条未推理分身", async () => {
+		const { source, host, request } = await setupPair();
+		host.observe = vi
+			.fn()
+			.mockResolvedValueOnce(source)
+			.mockResolvedValue({ ...source, transcriptDigest: "f".repeat(64) });
+		await expect(openHotForkPair(host, ["a", "b"])).rejects.toThrow("捕获边界");
+		expect(request.mock.calls.filter(([m]) => m === "thread/unsubscribe")).toHaveLength(2);
+		expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+	});
+	it("部分失败只释放有回执的一方，不重发、不触及父线程", async () => {
+		const { host, request } = await setupPair();
+		const port = host.port;
+		let calls = 0;
+		host.port = {
+			request: async (m, p) => {
+				if (m === "thread/fork" && ++calls === 2) throw new Error("missing receipt");
+				return port.request(m, p);
+			},
+		};
+		await expect(openHotForkPair(host, ["a", "b"])).rejects.toThrow("missing receipt");
+		expect(calls).toBe(2);
+		expect(request.mock.calls.filter(([m]) => m === "thread/unsubscribe")).toEqual([
+			["thread/unsubscribe", { threadId: "child-1" }],
+		]);
+		expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+	});
+	it("相同键、缺失截止证据和不兼容权限均不创建分身", async () => {
+		const { host, source, request } = await setupPair();
+		await expect(openHotForkPair(host, ["same", "same"])).rejects.toThrow("独立");
+		await expect(openHotForkPair(host, ["a", "b"], ["readOnly"])).rejects.toThrow("readOnly");
+		delete source.transcriptDigest;
+		await expect(openHotForkPair(host, ["a", "b"])).rejects.toThrow("同源边界");
+		expect(request).not.toHaveBeenCalled();
+	});
+});
 
 describe("热分身隔离、取消和恢复", () => {
 	it("能力按配置隔离，显式缺证零提交", async () => {
@@ -227,6 +494,15 @@ describe("热分身隔离、取消和恢复", () => {
 		if (reason === "policy") source.session.approvalPolicy = "never";
 		await expect(openHotFork(host, "test")).rejects.toThrow();
 		expect(request.mock.calls.some(([m]) => m === "turn/start" || m === "thread/unsubscribe")).toBe(false);
+	});
+	it("同一轮追加计量或窗口漂移不能发送到旧快照", async () => {
+		const { source, host, request } = await setup();
+		source.responseId = "original";
+		const child = await openHotFork(host, "meter-changed");
+		source.responseId = "new";
+		await expect(child.send("first", "stop")).rejects.toThrow("边界");
+		expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+		await child.close();
 	});
 	it("压缩代次变化拒绝首次发送", async () => {
 		const { host, source } = await setup();
@@ -478,7 +754,20 @@ describe("受管 TUI 真实订阅校准与公开入口", () => {
 		}
 		expect(request).not.toHaveBeenCalled();
 		expect(() => requireMeasuredParent({ ...source, contextWindow: 43000 }, [])).toThrow();
-		expect(() => requireMeasuredParent({ ...source, generation: 1 }, [])).toThrow();
+		expect(() => requireMeasuredParent({ ...source, generation: 1 }, [])).not.toThrow();
+		expect(() => requireMeasuredParent({ ...source, generation: -1 }, [])).toThrow();
+		const large = {
+			...source,
+			generation: 3,
+			contextWindow: 400000,
+			lastTurnRequestCount: 251,
+			lastRequest: usage(377001, 378383),
+		};
+		expect(requireMeasuredParent(large, ["cache"]).findings.cache).toBe("verified");
+		for (const lastTurnRequestCount of [-1, 0, NaN, 1.5, Infinity])
+			expect(() => requireMeasuredParent({ ...large, lastTurnRequestCount }, [])).toThrow();
+		expect(() => requireMeasuredParent({ ...large, contextWindow: 380000 }, [])).toThrow();
+		expect(() => requireMeasuredParent({ ...large, lastRequest: usage(80000, 378383) }, [])).toThrow();
 		expect(() => requireMeasuredParent({ ...source, lastRequest: usage(0, 42418) }, [])).toThrow();
 		expect(() =>
 			requireMeasuredParent({ ...source, session: { ...source.session, approvalPolicy: "on-request" } }, []),
@@ -557,6 +846,171 @@ it("父新轮不打断已捕获分身补证，任务绑定可直接回传片段�
 	} finally {
 		socket.mockRestore();
 	}
+});
+it("受管配对核验第二条连接的握手，拒绝父交互，消费者收到两个不同的同源子线程", async () => {
+	const { binding, summary } = await prepareBinding();
+	const { host, source, request } = await setupPair();
+	const endpoint = summary.codexNativeSessionControlEndpoint;
+	if (!endpoint) throw Error("missing");
+	endpoint.cliVersion = source.config.version;
+	const pairBinding = { ...binding, read: async () => ({ summary, observation: source }) };
+	let version = "0.172.0";
+	const socket = vi
+		.spyOn(control, "withRunningCodexAppServerControlSocketConnection")
+		.mockImplementation(async (operation, options) => {
+			const result = await operation({
+				serverVersion: version,
+				request: async (method, params) => {
+					if (method === "thread/loaded/list") return { data: ["source"], nextCursor: null };
+					if (method === "thread/turns/list") return { data: [{ id: "completed", status: "completed" }] };
+					return host.port.request(method, params);
+				},
+			});
+			expect(options?.acceptServerRequest?.("item/tool/call", { threadId: "source" })).toBe(false);
+			return result;
+		});
+	try {
+		const consume = vi.fn(async (left: HotFork, right: HotFork) => [left.snapshot.childId, right.snapshot.childId]);
+		await expect(withCodexTaskHotForkPair(pairBinding, ["one", "two"], [], consume)).rejects.toThrow("版本");
+		expect(consume).not.toHaveBeenCalled();
+		expect(request).not.toHaveBeenCalled();
+		version = source.config.version;
+		const result = await withCodexTaskHotForkPair(pairBinding, ["one", "two"], ["tools"], consume);
+		expect(new Set(result).size).toBe(2);
+		expect(consume).toHaveBeenCalledTimes(1);
+		expect(request.mock.calls.filter(([m]) => m === "thread/unsubscribe")).toHaveLength(2);
+		expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+	} finally {
+		socket.mockRestore();
+	}
+});
+it.each(["stop", "timeout", "disconnect", "owner-change"])(
+	"配对过程 %s 只按归属中断并等待子回执，审批不串线",
+	async (mode) => {
+		const { binding, summary } = await prepareBinding();
+		const { source, host } = await setupPair();
+		const endpoint = summary.codexNativeSessionControlEndpoint;
+		if (!endpoint) throw Error("endpoint");
+		endpoint.cliVersion = source.config.version;
+		const owner = { current: summary as RuntimeTaskSessionSummary | null };
+		const stop = new AbortController();
+		const children = new Map<string, string>();
+		const ended = new Set<string>();
+		const interrupts: string[] = [];
+		const cleanup: string[] = [];
+		const approvals: string[] = [];
+		const accepted: Promise<unknown>[] = [];
+		let signalApproval!: () => void;
+		const bothApprovals = new Promise<void>((yes) => {
+			signalApproval = yes;
+		});
+		let drop = () => {};
+		let release!: () => void;
+		const held = new Promise<void>((yes) => {
+			release = yes;
+		});
+		const pairBinding = {
+			...binding,
+			signal: stop.signal,
+			read: async () => ({ summary, observation: source }),
+			readOwner: async () => owner.current,
+			handleChildRequest: async (_method: string, p: Record<string, unknown>) => {
+				approvals.push(String(p.threadId));
+				if (approvals.length === 2) signalApproval();
+				await held;
+				return "approved";
+			},
+		};
+		const durable = vi
+			.spyOn(ownedLaunch, "readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification")
+			.mockResolvedValue(endpoint);
+		let connected = false;
+		const socket = vi
+			.spyOn(control, "withRunningCodexAppServerControlSocketConnection")
+			.mockImplementation(async (operation, options) => {
+				if (!connected) {
+					connected = true;
+					drop = () => options?.onConnectionClosed?.();
+				}
+				return operation({
+					serverVersion: source.config.version,
+					request: async (method, p) => {
+						const id = String(p.threadId);
+						if (method === "thread/loaded/list") return { data: ["source"], nextCursor: null };
+						if (method === "thread/turns/list") return { data: [{ id: "completed", status: "completed" }] };
+						if (method === "mcpServerStatus/list") return { data: [], nextCursor: null };
+						if (method === "turn/start") {
+							const turnId = `branch-${id}`;
+							children.set(id, turnId);
+							expect(options?.acceptServerRequest?.("approval", { threadId: "source", turnId })).toBe(false);
+							expect(options?.acceptServerRequest?.("approval", { threadId: id, turnId })).toBe(true);
+							const reply = options?.onServerRequest?.("approval", { threadId: id, turnId });
+							accepted.push(Promise.resolve(reply).catch(() => "refused"));
+							return { turn: { id: turnId } };
+						}
+						if (method === "thread/read") {
+							expect(children.has(id)).toBe(true);
+							return { thread: { id, ephemeral: true, status: { type: ended.has(id) ? "idle" : "active" } } };
+						}
+						if (method === "turn/interrupt") {
+							expect(children.get(id)).toBe(p.turnId);
+							interrupts.push(id);
+							ended.add(id);
+							return {};
+						}
+						if (method === "thread/backgroundTerminals/clean") {
+							expect(ended.has(id)).toBe(true);
+							cleanup.push(id);
+							return {};
+						}
+						return host.port.request(method, p);
+					},
+				});
+			});
+		try {
+			await withCodexTaskHotForkPair(pairBinding, ["a", "b"], ["tools"], async (left, right) => {
+				const first = left.send("first", "hello", mode === "timeout" ? 1000 : 6000);
+				const settled = Promise.allSettled([first, right.send("first", "hello", 6000)]);
+				await bothApprovals;
+				if (mode === "disconnect") drop();
+				else if (mode === "owner-change") {
+					owner.current = null;
+					release();
+					expect(await Promise.all(accepted)).toEqual(["refused", "refused"]);
+					stop.abort();
+				} else if (mode === "timeout") {
+					await expect(first).rejects.toThrow();
+					expect(interrupts).toEqual([left.snapshot.childId]);
+					await expect(left.send("another", "hello")).rejects.toThrow();
+					await left.close();
+					await right.close();
+				} else stop.abort();
+				expect((await settled).every((r) => r.status === "rejected")).toBe(true);
+			});
+			release();
+			expect(await Promise.all(accepted)).toEqual(["refused", "refused"]);
+			for (const ids of [approvals, interrupts, cleanup]) expect(ids.sort()).toEqual(["child-1", "child-2"]);
+		} finally {
+			release();
+			stop.abort();
+			durable.mockRestore();
+			socket.mockRestore();
+		}
+	},
+	16000,
+);
+
+it("持久分支或错误来源不允许发送或代为退订", async () => {
+	const { host, source, request } = await setup();
+	const port = host.port;
+	host.port = {
+		request: async (m, p) =>
+			m === "thread/fork"
+				? { ...source.session, thread: { id: "not-owned", forkedFromId: "source", ephemeral: false } }
+				: port.request(m, p),
+	};
+	await expect(openHotFork(host, "wrong-thread")).rejects.toThrow("身份");
+	expect(request.mock.calls.some(([m]) => m === "thread/unsubscribe" || m === "turn/start")).toBe(false);
 });
 it("父目标未结束或预检中停止均不会占用未送出的捕获键", async () => {
 	const { host, request } = await setup();
@@ -641,46 +1095,209 @@ it("只有捕获占位、还没有子回执时不将键误报为可用", async (
 	});
 	await expect(openHotFork(host, "capture")).rejects.toThrow("已登记");
 });
-it.each(["before_close", "during_interrupt"])("控制连接 %s 时只恢复同代临时子线程的清理", async (timing) => {
-	const { binding, host, summary } = await prepareBinding();
+it("两种实际容量下都按窗口比例判断强制压缩，不能把小窗口配置值用作真实容量", async () => {
+	const { source, host, request } = await setupPair();
+	for (const [window, available, forced] of [
+		[258400, 244000, 244799],
+		[828400, 784000, 784799],
+	]) {
+		source.contextWindow = window;
+		source.lastRequest = usage(available - 30, available);
+		expect(() => requireMeasuredParent(source, ["cache"])).not.toThrow();
+		source.lastRequest = usage(forced - 30, forced);
+		expect(() => requireMeasuredParent(source, ["cache"])).toThrow(
+			expect.objectContaining({ code: "window_too_small" }),
+		);
+	}
+	source.contextWindow = 828400;
+	source.lastRequest = usage(609920, 610000);
+	expect(() => requireMeasuredParent(source, ["cache"])).not.toThrow();
+	source.contextWindow = 258400;
+	source.lastRequest = usage(243900, 244000);
+	const child = await openHotFork(host, "test-window");
+	await expect(child.send("initial", "x".repeat(900))).rejects.toMatchObject({ code: "window_too_small" });
+	await child.close();
+	expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+});
+it("同名目录的定义变化也必须补充同一目录下的自然前缀证据", async () => {
+	const { source } = await setupPair();
+	const drift = { ...managedApplications, toolDeclaration: "5".repeat(64) };
+	expect(queryHotFork(drift).calibration?.requiresNaturalUpper).toBe(true);
+	expect(() => requireMeasuredParent({ ...source, config: drift }, ["cache"])).toThrow(
+		expect.objectContaining({ code: "parent_cache_unverified" }),
+	);
+	for (const config of [
+		{ ...managedApplications, toolDeclaration: undefined },
+		{ ...managedApplications, toolDeclaration: "malformed" },
+		{ ...source.config, toolDeclaration: "5".repeat(64) },
+	]) {
+		expect(queryHotFork(config).findings.cache).toBe("unknown");
+	}
+	expect(
+		requireMeasuredParent({ ...source, config: managedApplications, guidanceBytes: 2000 }, []).calibration.upper,
+	).toBe(16883);
+});
+it("显式自动压缩阈值下调或由默认值变为显式值时，不分叉、不发模型", async () => {
+	for (const old of [undefined, 70000]) {
+		const { source, host, request } = await setupPair();
+		source.autoCompactTokenLimit = old;
+		const port = host.port;
+		host.port = {
+			request: (m, p) =>
+				m === "config/read"
+					? Promise.resolve({ config: { shell_environment_policy: {}, model_auto_compact_token_limit: 30000 } })
+					: port.request(m, p),
+		};
+		await expect(openHotFork(host, "threshold")).rejects.toMatchObject({
+			code: "source_changed",
+			detail: "父自动压缩阈值已变化",
+		});
+		expect(request.mock.calls.some(([m]) => m === "thread/fork")).toBe(false);
+	}
+});
+it("重连必须核对原始握手，即使持久描述未写入探测版本也不能错连", async () => {
+	const { summary } = await prepareBinding();
+	const endpoint = summary.codexNativeSessionControlEndpoint;
+	if (!endpoint) throw Error("missing");
 	const durable = vi
 		.spyOn(ownedLaunch, "readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification")
-		.mockResolvedValue(summary.codexNativeSessionControlEndpoint ?? null);
-	const repair = vi.fn(async (method: string, params: Record<string, unknown>) => {
-		expect(params.threadId).toBe("child");
-		if (method === "thread/read") return { thread: { id: "child", ephemeral: true, status: { type: "active" } } };
+		.mockResolvedValue(endpoint);
+	const request = vi.fn();
+	const socket = vi
+		.spyOn(control, "withRunningCodexAppServerControlSocketConnection")
+		.mockImplementation(async (operation) => operation({ serverVersion: "0.199.0", request }));
+	try {
+		await expect(
+			recoverDisconnectedChild(
+				endpoint,
+				"child",
+				"thread/backgroundTerminals/clean",
+				{ threadId: "child" },
+				"0.180.0",
+			),
+		).rejects.toThrow("绑定");
+		expect(request).not.toHaveBeenCalled();
+	} finally {
+		socket.mockRestore();
+		durable.mockRestore();
+	}
+});
+it("第二份快照丢连接时回收已获得身份的一方，不向父会话投递", async () => {
+	const { binding, summary } = await prepareBinding();
+	const { source, host } = await setupPair();
+	const endpoint = summary.codexNativeSessionControlEndpoint;
+	if (!endpoint) throw Error("missing");
+	endpoint.cliVersion = source.config.version;
+	const durable = vi
+		.spyOn(ownedLaunch, "readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification")
+		.mockResolvedValue(endpoint);
+	const repair = vi.fn(async (m: string, p: Record<string, unknown>) => {
+		expect(p.threadId).toBe("child-1");
+		if (m === "thread/read") return { thread: { id: "child-1", ephemeral: true, status: { type: "idle" } } };
 		return {};
 	});
-	let opened = false;
+	let connected = false,
+		forks = 0;
 	const socket = vi
 		.spyOn(control, "withRunningCodexAppServerControlSocketConnection")
 		.mockImplementation(async (operation, options) => {
-			if (opened) return operation({ request: repair });
-			opened = true;
+			if (connected) return operation({ serverVersion: source.config.version, request: repair });
+			connected = true;
 			return operation({
+				serverVersion: source.config.version,
 				request: async (method, params) => {
 					if (method === "thread/loaded/list") return { data: ["source"], nextCursor: null };
 					if (method === "thread/turns/list") return { data: [{ id: "completed", status: "completed" }] };
-					if (method === "turn/start") {
-						if (timing === "before_close") options?.onConnectionClosed?.();
-						return { turn: { id: "child-turn" } };
+					if (method === "thread/fork" && ++forks === 2) {
+						options?.onConnectionClosed?.();
+						throw new Error("closed while capturing");
 					}
-					if (method === "turn/interrupt" || method === "thread/backgroundTerminals/clean")
-						throw new control.CodexAppServerControlSocketRequestError("connection_error", "socket");
 					return host.port.request(method, params);
 				},
 			});
 		});
+	const consume = vi.fn();
 	try {
 		await expect(
-			withCodexTaskHotFork(binding, "recover", [], (child) => child.send("first", "hello", 200)),
+			withCodexTaskHotForkPair(
+				{ ...binding, read: async () => ({ summary, observation: source }) },
+				["a", "b"],
+				[],
+				consume,
+			),
 		).rejects.toThrow();
+		expect(consume).not.toHaveBeenCalled();
 		expect(repair.mock.calls.filter(([m]) => m !== "thread/read")).toEqual([
-			["turn/interrupt", { threadId: "child", turnId: "child-turn" }],
-			["thread/backgroundTerminals/clean", { threadId: "child" }],
+			["thread/backgroundTerminals/clean", { threadId: "child-1" }],
 		]);
 	} finally {
 		socket.mockRestore();
 		durable.mockRestore();
 	}
 });
+
+it.each(["before_close", "during_interrupt", "after_ack"])(
+	"控制连接 %s 时只恢复同代临时子线程的清理",
+	async (timing) => {
+		const { binding, host, summary } = await prepareBinding();
+		const durable = vi
+			.spyOn(ownedLaunch, "readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification")
+			.mockResolvedValue(summary.codexNativeSessionControlEndpoint ?? null);
+		let afterInterrupt = 0;
+		const repair = vi.fn(async (method: string, params: Record<string, unknown>) => {
+			if (method === "turn/interrupt") afterInterrupt = 1;
+			if (method === "thread/backgroundTerminals/clean") expect(afterInterrupt).toBeGreaterThan(2);
+			expect(params.threadId).toBe("child");
+			if (method === "thread/read")
+				return {
+					thread: {
+						id: "child",
+						ephemeral: true,
+						status: { type: afterInterrupt && ++afterInterrupt > 2 ? "idle" : "active" },
+					},
+				};
+			return {};
+		});
+		let opened = false;
+		const socket = vi
+			.spyOn(control, "withRunningCodexAppServerControlSocketConnection")
+			.mockImplementation(async (operation, options) => {
+				if (opened) return operation({ serverVersion: "0.172.0", request: repair });
+				opened = true;
+				return operation({
+					request: async (method, params) => {
+						if (method === "thread/loaded/list") return { data: ["source"], nextCursor: null };
+						if (method === "thread/turns/list") return { data: [{ id: "completed", status: "completed" }] };
+						if (method === "turn/start") {
+							if (timing === "before_close") options?.onConnectionClosed?.();
+							return { turn: { id: "child-turn" } };
+						}
+						if (timing === "after_ack" && method === "turn/interrupt") {
+							afterInterrupt = 1;
+							return {};
+						}
+						if (timing === "after_ack" && method === "thread/read") {
+							options?.onConnectionClosed?.();
+							throw new control.CodexAppServerControlSocketRequestError("connection_closed", "closed");
+						}
+						if (method === "turn/interrupt" || method === "thread/backgroundTerminals/clean")
+							throw new control.CodexAppServerControlSocketRequestError("connection_error", "socket");
+						return host.port.request(method, params);
+					},
+				});
+			});
+		try {
+			await expect(
+				withCodexTaskHotFork(binding, "recover", [], (child) => child.send("first", "hello", 200)),
+			).rejects.toThrow();
+			expect(afterInterrupt).toBeGreaterThan(2);
+			expect(repair.mock.calls.filter(([m]) => m !== "thread/read")).toEqual([
+				...(timing === "after_ack" ? [] : [["turn/interrupt", { threadId: "child", turnId: "child-turn" }]]),
+				["thread/backgroundTerminals/clean", { threadId: "child" }],
+			]);
+		} finally {
+			socket.mockRestore();
+			durable.mockRestore();
+		}
+	},
+);
