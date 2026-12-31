@@ -1,0 +1,7 @@
+{"version":"1.6.7","model":"gemini-4-neon-xhigh","transport":"stream-json + ACP session/fork","credits":false,"embedded":true}
+{"role":"empty","model":"gemini-4-neon-xhigh","thread":"94847d45b82c7571","step":1,"input":12436,"cached":0,"output":28}
+{"role":"seed","model":"gemini-4-neon-xhigh","thread":"dae8e3193d949933","step":1,"input":44502,"cached":0,"output":53}
+{"role":"before","model":"gemini-4-neon-xhigh","thread":"dae8e3193d949933","step":4,"input":44796,"cached":42447,"output":53}
+{"role":"first","model":"gemini-4-neon-xhigh","thread":"5ae0e0904b8c80ce","step":7,"input":45094,"cached":0,"output":253}
+{"role":"after","model":"gemini-4-neon-xhigh","thread":"dae8e3193d949933","step":7,"input":45093,"cached":42749,"output":56}
+{"recalled":true,"independent":true,"upper":12436,"credits":false,"embedded":true}

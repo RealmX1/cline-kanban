@@ -7,7 +7,12 @@ import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { statSync } from "node:fs";
 import { createSyntheticForkCacheMeasurementPrompt as synthetic } from "./measure-native-agent-fork-prompt-cache.mjs";
+assert(process.argv.length === 2 || (process.argv.length === 3 && process.argv[2] === "--subscription"));
 const live = process.argv[2] === "--subscription";
+const binary = realpathSync(
+	process.env.KANBAN_AGY_NATIVE_SESSION_TEST_BINARY ||
+		spawnSync("/usr/bin/which", ["agy"], { encoding: "utf8" }).stdout.trim(),
+);
 const model = "gemini-4-neon-xhigh";
 const scratch = process.env.KANBAN_TASK_SCRATCH_DIR;
 const env = { HOME: process.env.HOME, PATH: process.env.PATH, AGY_CLI_DISABLE_AUTO_UPDATE: "1", TERM: "dumb" };
@@ -34,7 +39,7 @@ try {
 		'{"useG1Credits":false}',
 	];
 	const run = (params, input) => {
-		const p = spawnSync("agy", params, {
+		const p = spawnSync(binary, params, {
 			cwd,
 			env,
 			input,
@@ -47,13 +52,13 @@ try {
 		return p.stdout.trim();
 	};
 	const version = run(["--version"]);
-	assert.equal(version, "1.6.2");
+	assert(version && /^\d+\.\d+\.\d+$/u.test(version));
 	assert(run([...args, "models"]).includes(model));
 
 	// 与 Kanban 的 ACP 参数相同，隔离数据目录，保留原生登录 HOME。
 	async function fork(sessionId) {
 		const child = spawn(
-			"agy",
+			binary,
 			[
 				"acp",
 				"--stdio",
@@ -89,6 +94,11 @@ try {
 		try {
 			const init = await rpc(1, "initialize", { protocolVersion: 1, clientCapabilities: {} });
 			assert(init.agentCapabilities?.sessionCapabilities?.fork);
+			if (!sessionId) {
+				const empty = await rpc(10, "session/new", { cwd, mcpServers: [] });
+				sessionId = empty.sessionId;
+				assert(/^[a-f0-9-]{36}$/.test(sessionId));
+			}
 			const { sessionId: childId } = await rpc(2, "session/fork", { sessionId, cwd, mcpServers: [] });
 			assert(/^[a-f0-9-]{36}$/.test(childId) && childId !== sessionId);
 			if (init.agentCapabilities.sessionCapabilities.close) await rpc(3, "session/close", { sessionId: childId });
@@ -107,6 +117,7 @@ try {
 		const output = run(
 			[
 				...args,
+				"--no-server",
 				"--model",
 				model,
 				"--effort",
@@ -148,13 +159,18 @@ try {
 			cached: u.cache_read_tokens,
 			output: u.output_tokens,
 		});
-		assert(input > 0 && input <= 64000 && actual === model);
+		assert(input > 0 && input <= 64000 && u.output_tokens <= 2000 && actual === model);
+		assert.equal(typeof results[0].result.response, "string", "缺少可核对的最终回复");
 		return { id: cid, input, read: u.cache_read_tokens, text: results[0].result.response ?? "" };
+	}
+	if (!live) {
+		await fork();
+		log({ version, model, sessionFork: true, isolated: true, modelRequests: 0 });
 	}
 	if (live) {
 		assert(scratch, "missing task scratch");
 		mkdirSync(join(scratch, "agy-acp-started"));
-		log({ version, model, transport: "stream-json + ACP session/fork" });
+		log({ version, model, transport: "stream-json + ACP session/fork", credits: false, embedded: true });
 		const empty = turn("empty", "Only reply OK. No tools.");
 		for (let i = 0; i < 3; i++) {
 			const key = randomUUID();
@@ -168,11 +184,19 @@ try {
 			);
 			const after = turn("after", "Reply OK only. No tools. " + randomUUID(), parent.id);
 			const upper = Math.max(empty.input, parent.read);
-			log({ recalled: child.text.trim() === key });
+			log({
+				recalled: child.text.trim() === key,
+				independent: parent.id !== child.id,
+				upper,
+				credits: false,
+				embedded: true,
+			});
 			assert(child.text.trim() === key);
 			if (
 				[before, after].some((x) => x.input <= upper || x.read - upper < 0.8 * (x.input - upper)) ||
-				child.read - upper < 0.9 * Math.max(parent.input - upper, Math.min(before.read, after.read) - upper)
+				parent.input <= upper ||
+				child.input < parent.input * 0.9 ||
+				child.read - upper < 0.9 * Math.max(before.input - upper, Math.min(before.read, after.read) - upper)
 			)
 				break;
 		}

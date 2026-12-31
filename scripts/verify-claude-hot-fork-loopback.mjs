@@ -3,12 +3,19 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { forkSession, getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
 import { realpathSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
-const binary = execFileSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).trim();
+const binary = realpathSync(
+	process.env.KANBAN_CLAUDE_NATIVE_SESSION_TEST_BINARY ||
+		execFileSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).trim(),
+);
 const version = execFileSync(binary, ["--version"], { encoding: "utf8" }).trim();
-assert.match(version, /^2\.1\.331 /);
+assert.match(version, /^\d+\.\d+\.\d+ /u);
+const pin = process.argv.includes("--fixed");
+const inherit = process.argv.includes("--inherit-tools");
+const label = pin ? "sdk/forkSession" : "resume/fork-session";
 const root = realpathSync(mkdtempSync("/tmp/kanban-claude-"));
 const marker = randomUUID(),
 	fixtureValue = randomUUID(),
@@ -25,7 +32,7 @@ const server = createServer(async (req, res) => {
 	const input = JSON.stringify(messages);
 	const call = input.includes("CHILD_READ") && !input.includes(fixtureValue);
 	const n = observations.length + 1;
-	if (n > 5) {
+	if (n > (pin ? 8 : 5)) {
 		res.writeHead(400).end();
 		return;
 	}
@@ -34,6 +41,7 @@ const server = createServer(async (req, res) => {
 		child: input.includes("CHILD_READ"),
 		returned: input.includes(fixtureValue),
 		tools: tools.map((t) => t.name),
+		declaration: createHash("sha256").update(JSON.stringify(tools)).digest("hex"),
 	});
 	const block = call
 		? { type: "tool_use", id: "toolu_" + n, name: "Read", input: { file_path: root + "/fixture.txt" } }
@@ -94,10 +102,7 @@ try {
 				"--strict-mcp-config",
 				"--model",
 				"claude-sonnet-4-6",
-				"--tools",
-				"Read",
-				"--allowedTools",
-				"Read",
+				...(inherit ? [] : ["--tools", "Read", "--allowedTools", "Read"]),
 				...args,
 				"-p",
 				text,
@@ -110,19 +115,67 @@ try {
 		return result.session_id;
 	};
 	assert.equal(await run(marker, ["--session-id", parent]), parent);
-	const child = await run("CHILD_READ", ["--resume", parent, "--fork-session"]);
-	assert.notEqual(child, parent);
-	assert.equal(await run("CONTINUE_CHILD", ["--resume", child]), child);
+	const children = [];
+	if (pin) {
+		process.env.HOME = root;
+		process.env.CLAUDE_CONFIG_DIR = root + "/.claude";
+		const messages = await getSessionMessages(parent, { dir: root });
+		const last = messages.at(-1);
+		assert(last?.uuid && last.type === "assistant");
+		for (let i = 0; i < 2; i++) {
+			const child = await forkSession(parent, { dir: root, upToMessageId: last.uuid });
+			assert(child.sessionId && child.sessionId !== parent && !children.includes(child.sessionId));
+			const copy = await getSessionMessages(child.sessionId, { dir: root });
+			assert.deepEqual(
+				copy.map((x) => x.message),
+				messages.map((x) => x.message),
+			);
+			children.push(child.sessionId);
+		}
+		assert.equal(observations.length, 1);
+		for (const id of children) {
+			assert.equal(await run("CHILD_READ", ["--resume", id]), id);
+			assert.equal(await run("CONTINUE_CHILD", ["--resume", id]), id);
+		}
+	} else {
+		const child = await run("CHILD_READ", ["--resume", parent, "--fork-session"]);
+		assert.notEqual(child, parent);
+		assert.equal(await run("CONTINUE_CHILD", ["--resume", child]), child);
+		children.push(child);
+	}
 	assert.equal(await run("PARENT_AFTER", ["--resume", parent]), parent);
-	console.log(JSON.stringify({ version, observations }));
-	assert.equal(observations.length, 5);
-	assert(observations.every((x) => x.seed && x.tools.includes("Read")));
-	assert(
-		observations[1].child &&
-			observations[2].returned &&
-			observations[3].returned &&
-			!observations[4].child &&
-			!observations[4].returned,
+	assert.equal(observations.length, pin ? 8 : 5);
+	const original = observations[0],
+		after = observations.at(-1);
+	assert(original.tools.includes("Read") && (inherit ? original.tools.length > 1 : original.tools.length === 1));
+	assert(observations.every((x) => x.seed && x.declaration === original.declaration));
+	for (let i = 0; i < children.length; i++) {
+		const offset = 1 + i * 3;
+		assert(
+			observations[offset].child &&
+				!observations[offset].returned &&
+				observations[offset + 1].returned &&
+				observations[offset + 2].returned,
+		);
+	}
+	assert(!after.child && !after.returned);
+	console.log(
+		JSON.stringify({
+			version,
+			mode: label,
+			profile: inherit ? "bare-default" : "Read",
+			toolCount: original.tools.length,
+			declaration: original.declaration,
+			children: children.length,
+			independent: true,
+			retained: true,
+			read: true,
+			continued: true,
+			parentIsolated: true,
+			loopback: true,
+			modelRequests: observations.length,
+			captureRequests: pin ? 0 : null,
+		}),
 	);
 } finally {
 	server.close();

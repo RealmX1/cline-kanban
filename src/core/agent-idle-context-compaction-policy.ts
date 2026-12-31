@@ -171,7 +171,7 @@ type Recovery = RuntimeConversationContextUsage["recovery"];
 export function isMeasuredAntigravityModel(modelId?: string | null): boolean {
 	return !!modelId && ANTIGRAVITY_MEASURED_NEON_MODEL_PATTERN.test(modelId);
 }
-// 仅对已验证的原生执行渠道和精确版本放宽。见 docs/idle-context-compaction.md。
+// 仅对已验证的原生恢复渠道放宽。开始 Hook 和分身能力均不能证明压缩后可原地回退。见 docs/idle-context-compaction.md。
 export function resolveCompactionRecovery(summary: RuntimeTaskSessionSummary): Recovery {
 	if (
 		summary.agentId === "antigravity" &&
@@ -185,7 +185,8 @@ export function resolveCompactionRecovery(summary: RuntimeTaskSessionSummary): R
 	const endpoint = summary.codexNativeSessionControlEndpoint;
 	if (
 		summary.agentId === "codex" &&
-		endpoint?.cliVersion === "0.172.0" &&
+		endpoint?.compactionRecovery === "revert_before_turn" &&
+		summary.runtimeSessionIncarnationId &&
 		endpoint.conversationSessionId === summary.taskId &&
 		endpoint.runtimeSessionIncarnationId === summary.runtimeSessionIncarnationId
 	)
