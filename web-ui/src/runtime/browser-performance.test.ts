@@ -18,3 +18,16 @@ it("reports only foreground allowlisted operations once without recording identi
 		browserPerformanceSnapshot().operations["runtime.stopTaskSession.failed"]?.buckets.reduce((a, b) => a + b, 0),
 	).toBe(1);
 });
+
+it("分别统计分配任务 ID、受理、状态查询和批量落卡", () => {
+	for (const path of [
+		"workspace.allocateTaskIdForNewWebUiTaskCard",
+		"taskEditorCreation.submit",
+		"taskEditorCreation.getStatus",
+		"taskEditorCreation.listForTask",
+		"workspace.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart",
+	]) {
+		startBrowserMeasurement(path)?.();
+		expect(browserPerformanceSnapshot().operations[path]?.count).toBe(1);
+	}
+});

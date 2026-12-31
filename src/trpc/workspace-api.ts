@@ -507,6 +507,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 						baseRef: body.baseRef,
 						worktreeMode: body.worktreeMode,
 					}),
+				{ failed: (result) => !result.ok },
 			);
 			// 浏览器启动任务是两次独立 RPC：先 ensureWorktree、再 startTaskSession。这一步失败时浏览器只弹一条
 			// toast，卡片停在 In Progress 且没有会话，而 startTaskSession 根本没被调用——启动诊断日志里一行

@@ -22,7 +22,11 @@ import {
 } from "../notifications/notification-assessment-service";
 import { getNotificationLifecycleArchive } from "../notifications/notification-lifecycle-archive";
 import { persistCodexNativeDirectInputReadinessReconciliation } from "../state/persist-codex-native-direct-input-readiness-reconciliation";
-import { listWorkspaceIndexEntries, loadPersistedWorkspaceStateById } from "../state/workspace-state";
+import {
+	listWorkspaceIndexEntries,
+	loadPersistedWorkspaceStateById,
+	loadWorkspaceBoardById,
+} from "../state/workspace-state";
 import {
 	type ConversationRuntimeExitSessionSource,
 	listConversationSessionsInterruptedByRuntimeExit,
@@ -2117,8 +2121,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					const doneTaskIds = new Set<string>();
 					const panelStateSyncEntries: Array<{ taskId: string; isDone: boolean }> = [];
 					try {
-						const persisted = await loadPersistedWorkspaceStateById(workspaceId);
-						for (const column of persisted.board.columns) {
+						const board = await loadWorkspaceBoardById(workspaceId);
+						for (const column of board.columns) {
 							const isDone = column.id === "trash";
 							for (const card of column.cards) {
 								if (isDone) doneTaskIds.add(card.id);

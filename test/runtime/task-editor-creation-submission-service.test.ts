@@ -22,6 +22,7 @@ import { buildInterWorkUnitRelationWorkUnitKey } from "../../src/inter-work-unit
 import * as liveRelationProjection from "../../src/inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { createEmptyRecordedInterWorkUnitRelationProjectionState } from "../../src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events";
 import { writeDuplicateProjectConsolidationControl } from "../../src/state/duplicate-project-consolidation-status";
+import * as workspaceState from "../../src/state/workspace-state";
 import {
 	getWorkspaceDirectoryLockRequest,
 	loadPersistedWorkspaceStateById,
@@ -137,6 +138,7 @@ async function scenario(isolateLocks = false) {
 		}
 		return null;
 	});
+	const readDependencyFingerprint = vi.fn(async () => dependenciesVersion);
 	const makeService = (
 		resolveCreationSettings?: Parameters<
 			typeof createTaskEditorCreationSubmissionService
@@ -148,7 +150,7 @@ async function scenario(isolateLocks = false) {
 			persistCard: persist,
 			applyAcceptedRelations: applyRelations,
 			startAgent: start,
-			readDependencyFingerprint: async () => dependenciesVersion,
+			readDependencyFingerprint,
 			warn: warnings,
 			onStatusChanged,
 		});
@@ -221,6 +223,7 @@ async function scenario(isolateLocks = false) {
 			),
 		warnings,
 		onStatusChanged,
+		readDependencyFingerprint,
 		resolveIdentity,
 		source,
 		target,
@@ -239,6 +242,21 @@ async function scenario(isolateLocks = false) {
 }
 
 describe("编辑器持久创建提交", { timeout: 30000 }, () => {
+	it("创建提交服务成功路径反复核验资格，不额外读取整份会话与恢复依赖", async () => {
+		const test = await scenario();
+		// 身份账本单独隔离。默认测试替身每次查身份都会遍历两个项目的完整快照。
+		test.resolveIdentity.mockResolvedValue(null);
+		const readSnapshot = vi.spyOn(workspaceState, "loadPersistedWorkspaceStateById");
+		const request = test.request("cost1", false);
+		await test.service.submit(test.source, request, evidence);
+		await test.service.settle();
+		expect(readSnapshot).not.toHaveBeenCalled();
+		expect(test.readDependencyFingerprint).not.toHaveBeenCalled();
+		expect(test.persist).toHaveBeenCalledOnce();
+		expect(test.start).toHaveBeenCalledOnce();
+		expect((await test.service.getStatus(test.source, request))?.phase).toBe("completed");
+	});
+
 	it("没有剩余工作时撤销创建启动意图，重新读盘后不重新申请启动", async () => {
 		const test = await scenario();
 		test.start.mockImplementation(async (_scope, card) => ({
@@ -458,20 +476,27 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 	it("保存即发布确认，关系仍在等待；没有关系成功证据时不启动", async () => {
 		const test = await scenario();
 		const request = test.request();
+		let signalStarted!: () => void;
 		let finishRelations!: () => void;
-		test.applyRelations.mockImplementation(
-			() =>
-				new Promise<void>((resolve) => {
-					finishRelations = resolve;
-				}),
-		);
+		const started = new Promise<void>((resolve) => {
+			signalStarted = resolve;
+		});
+		const pending = new Promise<void>((resolve) => {
+			finishRelations = resolve;
+		});
+		test.applyRelations.mockImplementation(() => {
+			signalStarted();
+			return pending;
+		});
 		await test.service.submit(test.source, request, evidence);
-		await vi.waitFor(async () =>
-			expect((await test.service.getStatus(test.source, request))?.cardPersisted).toBe(true),
-		);
-		expect(test.start).not.toHaveBeenCalled();
-		await vi.waitFor(() => expect(finishRelations).toBeTypeOf("function"));
-		finishRelations();
+		// 用关系写入入口作观察屏障，期间不放行写入，也不依赖磁盘在一秒内完成。
+		try {
+			await started;
+			expect((await test.service.getStatus(test.source, request))?.cardPersisted).toBe(true);
+			expect(test.start).not.toHaveBeenCalled();
+		} finally {
+			finishRelations();
+		}
 		await test.service.settle();
 		expect(test.start).toHaveBeenCalledTimes(1);
 	});

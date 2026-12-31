@@ -1,5 +1,12 @@
 // 仅页面内存，供 DevTools / Playwright 读汇总。无 URL、任务标识、输入或逐条记录。
-const rpcPaths = new Set([
+const measuredOperations = new Set([
+	"taskEditorCreation.submit",
+	"taskEditorCreation.getStatus",
+	"taskEditorCreation.listForTask",
+	"workspace.allocateTaskIdForNewWebUiTaskCard",
+	"workspace.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart",
+	"terminal.inputToNextOutput",
+	"terminal.outputToParsed",
 	"runtime.stopTaskSession",
 	"runtime.sendTaskChatMessage",
 	"runtime.sendTaskSessionInput",
@@ -28,7 +35,7 @@ export function startBrowserMeasurement(name: string) {
 	if (
 		typeof document === "undefined" ||
 		document.hidden ||
-		(!rpcPaths.has(name) && name !== "initialSnapshot" && name !== "reconnectSnapshot")
+		(!measuredOperations.has(name) && name !== "initialSnapshot" && name !== "reconnectSnapshot")
 	)
 		return;
 	const epoch = visibilityEpoch;
@@ -38,7 +45,7 @@ export function startBrowserMeasurement(name: string) {
 		if (ended || epoch !== visibilityEpoch || document.hidden) return;
 		ended = true;
 		const ms = performance.now() - start;
-		const key = failed ? name + ".failed" : name;
+		const key = failed ? `${name}.failed` : name;
 		const row = observations.get(key) ?? {
 			count: 0,
 			errors: 0,

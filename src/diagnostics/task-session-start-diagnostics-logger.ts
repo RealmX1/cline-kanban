@@ -70,30 +70,40 @@ export function formatTaskSessionStartDiagnosticLine(
 	].join(" ");
 }
 
-export async function measureTaskSessionStartupPhase<T>(
-	context: Pick<
-		TaskSessionStartDiagnosticRecord,
-		"workspaceId" | "taskId" | "requestedAgentId" | "effectiveAgentId" | "phase" | "runtimeSessionIncarnationId"
-	>,
-	run: () => Promise<T>,
-): Promise<T> {
+type StartupPhaseContext = Pick<
+	TaskSessionStartDiagnosticRecord,
+	"workspaceId" | "taskId" | "requestedAgentId" | "effectiveAgentId" | "phase" | "runtimeSessionIncarnationId"
+>;
+
+/** 分界点在回调内部时（如获得锁），单独结束等待计时。失败原因可能含路径和正文，默认只写结果。 */
+export function startTaskSessionPhaseTimer(context: StartupPhaseContext) {
 	const startedAt = performance.now();
-	let error: string | null = null;
-	try {
-		return await run();
-	} catch (failure) {
-		error = failure instanceof Error ? failure.message : String(failure);
-		throw failure;
-	} finally {
+	return (success: boolean, error: string | null = null) => {
 		const phaseDurationMs = Math.round(performance.now() - startedAt);
 		void recordTaskSessionStartDiagnostic({
 			...context,
-			event: error === null ? "phase_completed" : "phase_failed",
+			event: success ? "phase_completed" : "phase_failed",
 			elapsedMs: phaseDurationMs,
 			phaseDurationMs,
 			error,
 			session: null,
 		});
+	};
+}
+
+export async function measureTaskSessionStartupPhase<T>(
+	context: StartupPhaseContext,
+	run: () => Promise<T>,
+	options?: { omitErrorDetails?: boolean; failed?: (result: T) => boolean },
+): Promise<T> {
+	const finish = startTaskSessionPhaseTimer(context);
+	try {
+		const result = await run();
+		finish(!options?.failed?.(result));
+		return result;
+	} catch (failure) {
+		finish(false, options?.omitErrorDetails ? null : failure instanceof Error ? failure.message : String(failure));
+		throw failure;
 	}
 }
 

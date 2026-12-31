@@ -30,7 +30,12 @@ kanban diagnostics performance overhead --since 24h
 
 延迟分桶的 p95 是上界，溢出桶取实测最大值。每次原生回合最多跟踪 1024 个不同工具项，接受前暂存最多四个候选回合。原生工具与 Hook 属于两条来源，禁止相加。资源报告中的工具总时长仅累计有测量的终态，计时覆盖由 timedToolCallCount 给出。全缺测返回 null，真实零保留。逐请求 Token 参考[今日进展](daily-work-progress-statistics.md)，估算费用与账单分开。
 
-在前台页面通过 DevTools 或 Playwright 执行 `window.readKanbanPerformance()`。只返回本页面内存中的固定桶、错误计数和最大值。initialSnapshot 从连接尝试到首份快照提交后的 React effect，重连用 reconnectSnapshot。四项 tRPC 操作覆盖发送对话、终端输入请求、停止和工作区快照查询，从发起到结果或错误，包含 nonce 恢复，失败单独按 .failed 统计。中途切后台丢弃。直接终端写入、屏幕绘制和原生接受另测。对照[远程终端实验](remote-terminal-response-implementation-and-validation.md)时分开确认抵达、解析和绘制。
+在前台页面通过 DevTools 或 Playwright 执行 `window.readKanbanPerformance()`。只返回本页面内存中的固定桶、错误计数和最大值。initialSnapshot 从连接尝试到首份快照提交后的 React effect，重连用 reconnectSnapshot。tRPC 操作覆盖发送对话、终端输入请求、停止、工作区快照查询、任务 ID 分配、建卡提交、批量落卡和状态查询，从发起到结果或错误，包含 nonce 恢复，失败单独按 `.failed` 统计。中途切后台丢弃。
+
+### 分辨打字延迟与建卡等待
+
+- 对前台挂载的终端，`terminal.inputToNextOutput` 从 xterm 键盘事件计到下一帧可见实时输出，同一帧前连续按键只计一次。回车、卸载、恢复和超过 30 秒的静默使该样本失效，鼠标、焦点和协议应答不启动计量。后台进度也可能先到，不能据此断言按键已回显。`terminal.outputToParsed` 从实时帧入队计到 xterm 写回调，含排队，不含显示器绘制或 ACK 回程。后者偏高时核对同窗服务端 `output-backpressure` 的原因与暂停时长。只有带标记的隔离输入才能匹配具体回显，见[远程终端实验](remote-terminal-response-implementation-and-validation.md)。
+- 建卡的 `taskEditorCreation.submit` 只量受理请求，`taskEditorCreation.getStatus` 每次查询独立计时。启动诊断中的 `persist_editor_task_card` 量实际保存调用，`resolve_editor_task_identity` 量每次尝试的初次身份与看板读取。新工作树的 `resolve_worktree_base`、`wait_for_worktree_setup_lock` 和 `add_task_worktree` 分别量基准刷新、进锁前等待、检出，与锁路径定位、过期注册清理、工作树初始化等子阶段均包含在 `ensure_task_worktree` 内。失败阶段记 `phase_failed`。命中已有工作树或提前失败可能无子阶段。提交终态时间还可能包含关系保存和启动后的复核。
 
 ## 持续调查与历史复验
 
