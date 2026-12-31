@@ -21,7 +21,8 @@ export function isCrossDeviceAutoRefreshDisabledByEnvironment(): boolean {
 	const raw = process.env[CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME]?.trim().toLowerCase();
 	return raw === "1" || raw === "true";
 }
-export const DEFAULT_DEPLOY_READY_PLATFORM = "darwin-arm64-node26";
+// 列车会在服务部署前加载主仓源码。平台迁移必须等新平台通过验证后逐机显式配置。
+export const DEFAULT_DEPLOY_READY_PLATFORM = "darwin-arm64-node22";
 const DEFAULT_PUBLIC_REMOTE = "origin";
 
 export interface CrossDeviceSyncConfig {

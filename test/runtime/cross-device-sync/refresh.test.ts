@@ -494,7 +494,7 @@ describe("cross-device-sync 主线远端 ff-only 拉取", () => {
 			publishBaseOnLanding: false,
 			autoDeploy: false,
 			autoDeployAuthorizationQuote: null,
-			deployReadyPlatforms: ["darwin-arm64-node26"],
+			deployReadyPlatforms: ["darwin-arm64-node22"],
 			requiredValidationEnvironments: [],
 			preferredValidationDevice: null,
 			autoDeployIntervalMinutes: 1440,
@@ -509,16 +509,25 @@ describe("cross-device-sync 主线远端 ff-only 拉取", () => {
 			publishBaseOnLanding: true,
 			autoDeploy: false,
 			autoDeployAuthorizationQuote: null,
-			deployReadyPlatforms: ["darwin-arm64-node26"],
+			deployReadyPlatforms: ["darwin-arm64-node22"],
 			requiredValidationEnvironments: [],
 			preferredValidationDevice: null,
 			autoDeployIntervalMinutes: 1440,
 		});
-		deviceB.runGit(["config", "kanban.crossDeviceSync.deployReadyPlatforms", "darwin-arm64-node22"]);
+		deviceB.runGit(["config", "--replace-all", "kanban.crossDeviceSync.coordinationRemote", "private"]);
+		expect((await readCrossDeviceSyncConfig(deviceB.repositoryPath)).coordinationRemote).toBe("private");
+	});
+
+	it("显式切到 Node 26 后清空配置，恢复 Node 22 的发布要求", async () => {
+		const { deviceB } = createTwoDeviceSetup();
+		const key = "kanban.crossDeviceSync.deployReadyPlatforms";
+		deviceB.runGit(["config", key, "darwin-arm64-node26"]);
+		expect((await readCrossDeviceSyncConfig(deviceB.repositoryPath)).deployReadyPlatforms).toEqual([
+			"darwin-arm64-node26",
+		]);
+		deviceB.runGit(["config", key, ""]);
 		expect((await readCrossDeviceSyncConfig(deviceB.repositoryPath)).deployReadyPlatforms).toEqual([
 			"darwin-arm64-node22",
 		]);
-		deviceB.runGit(["config", "--replace-all", "kanban.crossDeviceSync.coordinationRemote", "private"]);
-		expect((await readCrossDeviceSyncConfig(deviceB.repositoryPath)).coordinationRemote).toBe("private");
 	});
 });

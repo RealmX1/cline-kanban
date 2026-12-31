@@ -149,14 +149,14 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 | `autoRefresh` | `true` | runtime 是否自动 ff-only 拉取 |
 | `publishBaseOnLanding` | `false` | 旧技能落地时是否先条件推送主线远端，启用 Remote-first 前须关闭 |
 | `autoDeploy` / `autoDeployAuthorizationQuote` | `false` / 无 | deploy-ready 前进后是否派发「跟进部署」agent 任务；开启时必须登记用户授权原话 |
-| `deployReadyPlatforms` | darwin-arm64-node26 | 发布必需平台，逗号分隔，独立于设备配对。写法无效时暂停 |
+| `deployReadyPlatforms` | darwin-arm64-node22 | 发布必需平台，逗号分隔，独立于设备配对。写法无效时暂停 |
 | `requiredValidationEnvironments` | 空 | 额外固定必需环境，逗号分隔，每项为平台键、根环境 SHA256 和 Web 环境 SHA256，以冒号分隔 |
 | `preferredValidationDevice` | 空 | 验收后指定首选实例 ID。未配置时合格设备竞争 |
 | `autoDeployIntervalMinutes` | 1440 | 每台设备每仓库两次普通自动跟进启动之间的最少分钟数 |
 
 `setup --coordination-remote` 还会把部署影响 notes 加进 `notes.rewriteRef`，让 rebase/amend 带走声明；`setup --auto-deploy false` 会同时撤销登记的授权原话。
 
-迁移到 Node 26 时，先逐机验证相同补丁版本和原生依赖，待新平台有同一提交的严格绿证后，协调所有发布端与消费端显式设置 `deployReadyPlatforms=darwin-arm64-node26`。同时列出两个平台要求两者都通过。旧版默认值为 Node 22。未迁移设备升级前及回退到旧平台时，都要显式设置 `darwin-arm64-node22`，清空配置会采用新版默认值。保留原配置和历史绿灯。
+迁移到 Node 26 时，先记录原配置，逐机验证相同补丁版本和原生依赖。待新平台取得同一提交的严格绿证后，协调所有发布端与消费端显式设置 `deployReadyPlatforms=darwin-arm64-node26`。同时列出两个平台要求两者都通过。列车可能先于服务部署加载主仓源码，所以未设置或留空时仍要求 Node 22。回退时恢复原配置，保留历史绿灯。
 
 每台设备各自配置。主仓添加私有远端的命令：
 
