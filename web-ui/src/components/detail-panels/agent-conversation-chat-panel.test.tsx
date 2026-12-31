@@ -192,6 +192,27 @@ describe("AgentConversationChatPanel", () => {
 		await act(async () => container.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
 		expect(answer).toHaveBeenCalledWith("task-1", "q1", null, { target: ["测试项目"], actions: ["编译", "测试"] });
 	});
+	it("首次启动结果不明时先预览原题，明确确认才重发", async () => {
+		const run = vi.fn().mockResolvedValue({ ok: true });
+		await act(async () =>
+			renderPanel(
+				root,
+				<AgentConversationChatPanel
+					taskId="task-1"
+					agentId="codex"
+					summary={null}
+					sessionControl={{ action: "start", originalPromptToResend: "核对这条原题", run }}
+				/>,
+			),
+		);
+		const button = (label: string) =>
+			Array.from(document.querySelectorAll("button")).find((entry) => entry.textContent?.trim() === label);
+		await act(async () => button("用原 prompt 全新开局")?.click());
+		expect(document.body.textContent).toContain("核对这条原题");
+		expect(run).not.toHaveBeenCalled();
+		await act(async () => button("全新开局")?.click());
+		expect(run).toHaveBeenCalledTimes(1);
+	});
 	it("断网时保留选项和输入，重连验证前不可答复，清空或同名自由输入不会产生空项和重复项", async () => {
 		const question: AgentConversationChatMessage = {
 			id: "request",

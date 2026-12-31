@@ -9,6 +9,7 @@ sockets.on("connection", (socket) => {
 	let currentTurnId = null;
 	let nativeSessionId = "native-test-thread";
 	let forkCreated = false;
+	let failAfterClaim = 0;
 	socket.on("message", (bytes) => {
 		const request = JSON.parse(bytes.toString());
 		if (request.id === "permission" && !request.method) {
@@ -28,7 +29,10 @@ if (!request.method || request.id === undefined) return;
 		const notify = (method, params) => socket.send(JSON.stringify({ method, params: { threadId: nativeSessionId, ...params } }));
 		if (request.method === "initialize") reply({});
 		else if(request.method==="config/read")reply({config:{model_provider:"openai",chatgpt_base_url:"https://chatgpt.com/backend-api/"}});
-else if(request.method==="account/read")reply({account:{type:"chatgpt",planType:"plus"},userId:"user",workspaceRouting:{backendOrigin:"https://chatgpt.com",chatgptAccountId:"workspace"}});
+		else if (request.method === "account/read") {
+			if (failAfterClaim > 0 && --failAfterClaim === 0) reply({ account: null });
+			else reply({account:{type:"chatgpt",planType:"plus"},userId:"user",workspaceRouting:{backendOrigin:"https://chatgpt.com",chatgptAccountId:"workspace"}});
+		}
 else if (request.method === "thread/list") reply({ data: [{ id: "native-test-thread", forkedFromId: null, cwd: process.cwd() }, ...(forkCreated ? [{ id: "forked-test-thread", forkedFromId: "native-test-thread", cwd: process.cwd(), path: `${process.cwd()}/forked.jsonl` }] : [])], nextCursor: null });
 		else if (request.method === "thread/read") reply({ thread: { id: request.params.threadId, forkedFromId: request.params.threadId === "forked-test-thread" ? "native-test-thread" : null, cwd: process.cwd(), path: `${process.cwd()}/forked.jsonl` } });
 		else if (["thread/start", "thread/resume"].includes(request.method)) {
@@ -42,6 +46,8 @@ else if (request.method === "thread/list") reply({ data: [{ id: "native-test-thr
 				else history.push({ id: "removed-boundary-turn", status: "completed", items: [] });
 			}
 			if (process.env.KANBAN_COMPARISON_TEST_FORK_PREFIX_VALID === "1" && request.params.threadId !== "forked-test-thread") history.push({ id: "removed-boundary-turn", status: "completed", items: [] });
+			if (process.env.KANBAN_COMPARISON_TEST_FOREIGN_TURN === "1")
+				history.push({ id: "foreign-turn", status: "completed", items: [] });
 			reply({ data: history, nextCursor: null });
 		} else if (request.method === "thread/loaded/list") reply({ data: [...new Set([nativeSessionId, ...((forkCreated && process.env.KANBAN_COMPARISON_TEST_FORK_RESULT_WITHHELD !== "1") || process.env.KANBAN_COMPARISON_TEST_DISCOVER_EXISTING_FORK === "1" ? ["forked-test-thread"] : [])])], nextCursor: null });
 		else if (request.method === "thread/fork") {
@@ -58,15 +64,37 @@ if(request.params.input[0]?.text==="early"){
  reply({turn:{id:currentTurnId}});
  return;
 }
-			if (request.params.input[0]?.text === "invalid_turn_start_response") { reply({ turn: { id: 3 } }); return; }
+			if (request.params.input[0]?.text?.endsWith("invalid_turn_start_response")) { reply({ turn: { id: 3 } }); return; }
 			reply({ turn: { id: currentTurnId } });
 			const text = request.params.input[0]?.text;
+			if (text?.endsWith("native_unsupported")) {
+				socket.send(JSON.stringify({
+					id: "secret", method: "item/tool/requestUserInput",
+					params: { threadId: nativeSessionId, turnId: currentTurnId, questions: [{ id: "q", question: "secret", isSecret: true }] },
+				}));
+				return;
+			}
+			if (text === "native_files" || text === "unknown_files") {
+				notify("item/completed", { item: { type: "reasoning", id: "r1", summary: ["完整摘要"] } });
+				notify("item/reasoning/summaryTextDelta", { itemId: "r2", delta: "流式摘要" });
+				notify("item/completed", { item: { type: "reasoning", id: "r2", summary: ["流式摘要"] } });
+				notify("item/started", { item: { type: "fileChange", id: "edit1", changes: [
+					{ path: "src/example.ts", kind: { type: "update" }, diff: "-old\n+new" },
+				] } });
+				socket.send(JSON.stringify({
+					id: "permission",
+					method: "item/fileChange/requestApproval",
+					params: { threadId: nativeSessionId, turnId: currentTurnId, itemId: text === "native_files" ? "edit1" : "missing" },
+				}));
+				return;
+			}
 if(text?.endsWith("native_interrupt_test")) return;
 if(text?.endsWith("native_failed_test")){
 notify("turn/completed",{turn:{id:currentTurnId,status:"failed"}});
 return;
 }
-if(text==="permission"){
+if(text==="permission" || text?.endsWith("permission_success") || text?.endsWith("permission_failure")){
+ if (text.endsWith("permission_failure")) failAfterClaim = 2;
  socket.send(JSON.stringify({id:"permission",method:"item/commandExecution/requestApproval",params:{threadId:nativeSessionId,turnId:currentTurnId,command:"pwd",availableDecisions:["accept","decline"]}}));
  return;
 }

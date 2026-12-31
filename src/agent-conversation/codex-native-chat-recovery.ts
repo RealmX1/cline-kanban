@@ -37,8 +37,16 @@ export function createNativeChatRecovery(
 			matches[0].id !== turns.at(-1)?.id
 		)
 			throw new Error("尚无唯一的已完成回合证据。请稍后再查，或放弃等待。");
+		const previous = state.lastConfirmedTurnId;
 		state.input = { ...receipt, turn: matches[0].id };
-		await binding.save();
+		state.lastConfirmedTurnId = matches[0].id;
+		try {
+			await binding.save();
+		} catch (error) {
+			state.lastConfirmedTurnId = previous;
+			state.input = receipt;
+			throw error;
+		}
 		handlers.onNativeReceipt?.(connection.taskId, receipt.event, connection.sessionId);
 	}
 	function offer() {
@@ -54,14 +62,14 @@ export function createNativeChatRecovery(
 			kind: "elicitation_form",
 			promptMarkdown: unconfirmed
 				? "未确认送达。查证仅按原生消息 ID 匹配。放弃只结束等待，原消息仍可能生效，手动重发可能重复执行。"
-				: "确认以上计划？确认后请发送新消息开始执行，也可以直接输入修改意见继续规划。",
+				: "当前处于规划模式。确认切换后请发送新指令开始执行，也可以直接输入修改意见继续规划。",
 			options: unconfirmed
 				? [
 						{ optionId: "check", label: "重新查证", kind: "elicitation_choice" },
 						{ optionId: "abandon", label: "放弃等待，允许手动重发", kind: "reject_once" },
 					]
 				: [
-						{ optionId: "act", label: "确认计划，切换到执行", kind: "elicitation_choice" },
+						{ optionId: "act", label: "确认切换到执行", kind: "elicitation_choice" },
 						{ optionId: "plan", label: "继续规划", kind: "elicitation_choice" },
 					],
 			claim: async (resolution) => {
@@ -73,14 +81,33 @@ export function createNativeChatRecovery(
 					if (unconfirmed) {
 						if (resolution.optionId === "check") await checkReceipt();
 						else if (resolution.optionId === "abandon" && state.input === receipt) {
-							state.abandoned = [...(state.abandoned ?? []), receipt];
+							const abandoned = state.abandoned;
+							state.abandoned = [...(abandoned ?? []), receipt];
 							state.input = undefined;
-							await binding.save();
+							try {
+								await binding.save();
+							} catch (error) {
+								state.abandoned = abandoned;
+								state.input = receipt;
+								throw error;
+							}
+							handlers.onNativeReceiptAbandoned?.(connection.taskId, receipt.event, connection.sessionId);
 						}
 					} else {
+						const priorPlan = state.proposedPlan;
+						const priorAwaiting = state.awaitingHumanExecution;
+						const priorConfirmation = state.executionConfirmedAt;
 						state.proposedPlan = undefined;
-						state.awaitingHumanExecution = resolution.optionId === "act";
-						await connection.setSessionMode(state.awaitingHumanExecution ? "default" : "plan");
+						state.awaitingHumanExecution = resolution.outcome === "selected" && resolution.optionId === "act";
+						state.executionConfirmedAt = state.awaitingHumanExecution ? Date.now() : undefined;
+						try {
+							await connection.setSessionMode(state.awaitingHumanExecution ? "default" : "plan");
+						} catch (error) {
+							state.proposedPlan = priorPlan;
+							state.awaitingHumanExecution = priorAwaiting;
+							state.executionConfirmedAt = priorConfirmation;
+							throw error;
+						}
 					}
 				} finally {
 					claiming = false;
@@ -103,6 +130,9 @@ export function createNativeChatRecovery(
 			assertIdle();
 			if (claiming) throw new Error("正在处理用户决定，请稍后再试。");
 		},
-		expire,
+		expire() {
+			if (claiming) throw new Error("正在处理用户决定，请稍后再试。");
+			expire();
+		},
 	};
 }

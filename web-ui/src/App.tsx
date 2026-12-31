@@ -1,3 +1,4 @@
+import { DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS } from "@runtime-agent-session-transport-selection";
 import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	formatTaskIncarnationKeyInUnifiedBoard,
@@ -1064,6 +1065,8 @@ export default function App(): ReactElement {
 		setNewTaskCodexReasoningEffortOverride,
 		newTaskAgentPermissionMode,
 		setNewTaskAgentPermissionMode,
+		newTaskUsesNativeChat,
+		setNewTaskUsesNativeChat,
 		newTaskConversationMode,
 		setNewTaskConversationMode,
 		isNewTaskStartInPlanModeDisabled,
@@ -1147,8 +1150,8 @@ export default function App(): ReactElement {
 		currentProjectId: projectRuntimeWorkspaceId,
 		selectedAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
 		newTaskStartInPlanModeByDefault: runtimeProjectConfig?.newTaskStartInPlanModeByDefault ?? true,
-		// 配置还没到（首屏）时回落 TUI —— 与运行时 DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS 同值。
-		ompAgentSessionTransportForNewTasks: runtimeProjectConfig?.ompAgentSessionTransportForNewTasks ?? "pty_terminal",
+		ompAgentSessionTransportForNewTasks:
+			runtimeProjectConfig?.ompAgentSessionTransportForNewTasks ?? DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS,
 		isNewTaskStartInPlanModeDefaultLoaded: runtimeProjectConfig !== null,
 		// 全局那个旧开关如今只决定「新任务的默认权限档」，不再直接作用于会话启动。
 		newTaskAgentPermissionModeByDefault: "bypass_all_permission_prompts",
@@ -2956,6 +2959,8 @@ export default function App(): ReactElement {
 					startInPlanMode={editingTaskId ? editTaskStartInPlanMode : newTaskStartInPlanMode}
 					onStartInPlanModeChange={editingTaskId ? setEditTaskStartInPlanMode : setNewTaskStartInPlanMode}
 					taskAgentPermissionMode={editingTaskId ? editTaskAgentPermissionMode : newTaskAgentPermissionMode}
+					usesNativeChat={editingTaskId ? undefined : newTaskUsesNativeChat}
+					onUsesNativeChatChange={editingTaskId ? undefined : setNewTaskUsesNativeChat}
 					onTaskAgentPermissionModeChange={
 						editingTaskId ? setEditTaskAgentPermissionMode : setNewTaskAgentPermissionMode
 					}

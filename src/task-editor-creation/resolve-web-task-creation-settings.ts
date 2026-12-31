@@ -54,8 +54,9 @@ export function describeWebTaskCreationSettings(
 					: agentId === "codex"
 						? card.initialSessionTransport
 						: undefined,
-			// OMP 卡可能自动固化了全局默认。Codex 对话只有主动选择才写入，沿用 explicit_request。
-			sessionTransportSelectionSource: agentId === "omp" && card.ompAgentSessionTransport ? "unknown" : undefined,
+			// 两种通道都可能来自自动选择，卡片没有记录用户是否手动点选。
+			sessionTransportSelectionSource:
+				card.ompAgentSessionTransport || card.initialSessionTransport ? "unknown" : undefined,
 			defaultSessionTransport: agentId === "omp" ? config.ompAgentSessionTransportForNewTasks : undefined,
 		}),
 		baseRef: { value: card.baseRef, source: "unknown" },

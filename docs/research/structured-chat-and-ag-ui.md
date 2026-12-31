@@ -1,10 +1,10 @@
 # Kanban 原生结构化会话实施计划
 
-**首批交付是桌面端的 Codex 主会话。** 用户新建任务时选「对话」，用现有 ChatGPT 登录，在看板内发消息、查看工具执行、回答问题、处理审批、暂停和恢复。整个交互过程无需启动 TUI、挂载 PTY、解析屏幕或模拟按键。通过真实任务验收后即可试用，Claude Code 和 Antigravity 分别接入。
+**首批交付是桌面端的 Codex 主会话。** 本机新建 Codex 任务时，环境探测通过便默认选中「对话」，用现有 ChatGPT 登录，在看板内发消息、查看工具执行、回答问题、处理审批、暂停和恢复。整个交互过程无需启动 TUI、挂载 PTY、解析屏幕或模拟按键。通过真实任务验收后即可试用，Claude Code 和 Antigravity 分别接入。
 
 **AG-UI 冻结为技术储备。** 保留[协议资料](https://docs.ag-ui.com/spec/1.0)和[初稿评审记录](#5-独立评审与处置)。移除事件映射、对照实验、依赖、导出器和相关验收，不为将来接入预设接口。出现独立客户端或跨产品互操作需求时再单独评估。Antigravity 仍采用 ACP。
 
-本版依据 `origin/main` 的 `924499ac5` 修订。前一轮调研基线为 `dc92e78e6`，上游样本为 Orca `1af78380` 和 T3 Code `fe80c688`。本次只更新规划，[实施批次与验收](#4-实施与验收)均待执行。
+本版依据 `origin/main` 的 `924499ac5` 修订。前一轮调研基线为 `dc92e78e6`，上游样本为 Orca `1af78380` 和 T3 Code `fe80c688`。[首批](#4-实施与验收)第 1–4 项已有实现，第 5 项的安装版真实回合与费用归属尚待验证。
 
 ## 1. 主线变化与复用边界
 
@@ -37,7 +37,7 @@
 
 - 使用官方登录流程。看板不代收、提取、中转或保存订阅令牌，不提供自建 Claude 账号登录。核对 [OpenAI 登录](https://learn.chatgpt.com/docs/app-server)与[套餐](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)、[Claude 套餐](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)与[凭据边界](https://code.claude.com/docs/en/legal-and-compliance)、[Google ACP 登录](https://antigravity.google/docs/ide/extensions/acp/)与[用量](https://antigravity.google/docs/cli/commands/usage/)。个人本机使用的结论不外推到代用户调用、共享账号或托管服务。
 - 订阅模式在启动、恢复、重新登录、每次可能触发模型调用的投递或答复前复核官方程序、认证方式与目标身份，隔离会改变路由的 API Key、云端配置与代理覆盖，不改用户全局设置。无法确认、登录失效、额度耗尽或需额外付费时停止新投递并保留草稿，提示本人处理。禁止自动购买、重置额度、切账号或改走付费 API。认证有检查与使用之间的时间差，已发出的请求或在途回合仍可能计费，不承诺零费用。测试启动后切换账号、项目注入密钥和自动唤醒，不得沿用过期结论。
-- 获准实测时在隔离的测试项目内，每家用同一账号先确认套餐和超额付费设置，串行运行最小已知请求，通过厂商账单或用量界面核对归属。区分登录成功与账单证据，若后台延迟或无法核实则标未知，不开放默认。只留脱敏结论、版本和时间。[配额控制面](../subscription-quota-observability-and-quota-blind-isolation.md)继续独立，禁止把余额、令牌或账户明细送进工作 Agent、通用 WS 和日志。
+- 获准实测时在隔离的测试项目内，每家用同一账号先确认套餐和超额付费设置，串行运行最小已知请求，通过厂商账单或用量界面核对归属。区分登录成功与账单证据，若后台延迟或无法核实则标未知。新任务预选对话不证明计费归属，运行时仍须核验官方路由与登录，失败时不自动转用其他凭据。只留脱敏结论、版本和时间。[配额控制面](../subscription-quota-observability-and-quota-blind-isolation.md)继续独立，禁止把余额、令牌或账户明细送进工作 Agent、通用 WS 和日志。
 
 每家接入前分别确认政策适用范围和可取得的证据。Claude 必须明确指定官方原版可执行路径，记录生效 CLI 与 SDK 版本、配置来源，区分 SDK 自带程序和本机程序。验证允许规则、拒绝规则、Hooks 与 SDK 回调的实际优先级，不能只靠 `canUseTool` 做门禁。若政策、个人登录或费用归属不成立，暂停该 Agent 试点并保留原路径，不把其余 Agent 一并阻断。
 
@@ -45,7 +45,7 @@
 
 ### 启动和执行
 
-1. **新建与切换分开。** 扩充[通道选择](../../src/core/agent-session-transport-selection.ts)和[创建快照](../../src/core/creation-startup-settings.ts)。首次启动使用卡片保存的选择，侧会话单独保存。旧卡缺值沿用原路径，新通道不读取 OMP 的偏好，老 OMP 卡与 TUI ⇄ ACP 切换行为不变。首批保留 Terminal 默认值，允许新建 Codex 任务时选择「对话」，不提供运行中切换开关。
+1. **新建与切换分开。** 扩充[通道选择](../../src/core/agent-session-transport-selection.ts)和[创建快照](../../src/core/creation-startup-settings.ts)。首次启动使用卡片保存的选择，侧会话单独保存。既有 Codex 终端卡不迁移。旧 OMP 已启动会话按自身通道续跑，无固化值且从未启动的卡沿用全局默认，保留 TUI ⇄ ACP 切换。本机新建 Codex 主会话且没有历史来源时，探测通过默认选「对话」。探测中允许直接选终端，探测失败时预选终端。手选、已冻结的请求和续跑优先，远端和既有终端不自动迁移。原生 Codex 主会话在支持交接与复刻前明确关闭这两项入口，保留全新上下文协作。首次启动结果不明时仅在用户预览原题并确认后允许重发。OMP 新任务默认 ACP，保留全局终端偏好。
 2. **按实际执行者分流。** [运行时入口](../../src/trpc/runtime-api.ts)按所属实例、项目、卡片代次、目标会话、原生绑定和进程代次校验，活会话以 `sessionTransport` 为准。启动、输入、审批、回合中断、Stop、回收、后台唤醒和诊断均指向同一执行者。通道不可用时说明原因，发送前允许用户改选终端。发送结果不明时禁止自动切换。
 3. **Codex 无终端启动。** 沿用 `codex_app_server_subprocess`，复用[连接原型](../../src/agent-conversation/codex-native-conversation-connection-runtime.ts)的 Unix socket、线程 ID 和事件投影。[原控制宿主](../../src/codex-native-session-control-host/codex-native-session-control-host-process-entry.ts)依赖 TUI 退出，新增通道应独立持有 App Server、处理启动失败与退出，并复用原生配置回读。核验模型、权限、沙箱、审批接收方和 Plan 模式。恢复只能续接明确的线程 ID。
 4. **按后端注入连接。** 通过[既有连接接口](../../src/agent-conversation/structured-agent-conversation-connection-runtime.ts)为每个后端注入独立连接，复用[会话服务](../../src/acp-client-session/acp-task-session-service.ts)中的状态、投递、待答及推流。恢复和异常诊断按实际通道处理。[生产回收器](../../src/server/transport-aware-agent-session-reclamation.ts)目前拒绝接管比较原型。仅对确认拥有执行权的正式会话开放回收，保留对实验宿主的保护。只对真正的 ACP 连接执行协议握手，保留原有 OMP 行为。
@@ -96,7 +96,7 @@
 
 **首批验收流程**
 
-在有测试授权的本机上用已有订阅登录，新建「对话」任务，在 Plan 模式下让 Codex 检查测试文件并提出澄清问题。用户答复、确认计划，在需审批的权限档下允许一次编辑并拒绝另一项操作。核对文件变化和工具结果。执行时追加一条普通消息，刷新后检查 Queue、草稿及已确认的答案，再分别验证 Interrupt 和 Stop。重启运行时，核对原线程、权限、回合边界与未发送内容。登录需要在宿主机完成时明确提示，不在手机或其他设备代收凭据。
+在有测试授权的本机上用已有订阅登录，确认新建 Codex 任务预选「对话」，另建手选终端的对照卡。在对话的 Plan 模式下让 Codex 检查测试文件并提出澄清问题。用户答复、确认计划，在需审批的权限档下允许一次编辑并拒绝另一项操作。核对文件变化和工具结果。执行时追加一条普通消息，刷新后检查 Queue、草稿及已确认的答案，再分别验证 Interrupt 和 Stop。重启运行时，核对原线程、权限、回合边界与未发送内容。登录需要在宿主机完成时明确提示，不在手机或其他设备代收凭据。
 
 ### 后续批次
 
@@ -105,7 +105,7 @@
 | 6 · M2 | 5 | 长历史与实时尾部、文件和 Diff、附件、子 Agent、手机 Focus View、Peer 和 By the way。验证同文不同题、先骨架后全文、切卡及多端答复。补 Codex Steer 和原生分支控制 |
 | 7 · M3 | 5 | 本机 Claude Agent SDK 持续会话。固定官方程序路径，验证 Hooks 与回调去重、权限规则、原生续接。测试同卡本地会话和远程委派并存，消息、审批、停止和恢复互不影响 |
 | 8 · M4 | 5 | Antigravity 经官方 `agy acp` 接入。验证登录、工具审批、忙时串行输入、取消迟到、load 与 resume 差异、重启 Plan 和权限。无可靠 Steer 或撤销能力时关闭对应操作 |
-| 9 · M5 | 6 及对应后端验收 | 按 Agent 分别验证跨机本人访问、认领、Fork、精确 Rewind 和 Handover。旧端不支持或身份不明时只读。先开放每个 Agent 的偏好和单任务覆盖，再经确认切换合格 Agent 的新任务默认值。存量不自动迁移 |
+| 9 · M5 | 6 及对应后端验收 | 按 Agent 分别验证跨机本人访问、认领、Fork、精确 Rewind 和 Handover。旧端不支持或身份不明时只读。为其余完成适配的 Agent 开放新任务默认对话和单任务覆盖。存量不自动迁移 |
 
 6、7、8 可并行，后两家各自复跑首批交互与恢复场景。跨设备新建需让通道进入请求指纹，并验证旧端握手、撤销信任和重试幂等。分支操作须确认原生身份、回合边界及原执行者退出，失败保留原分支。会话回退不承诺恢复工作树文件。
 

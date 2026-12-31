@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createDefaultAcpSummary } from "../../../src/acp-client-session/acp-session-state";
 import * as records from "../../../src/cockpit/records";
 import type { RuntimeWorkspaceStateSaveRequest } from "../../../src/core/api-contract";
+import { buildTaskCardDetailUserShellTerminalSessionTaskId } from "../../../src/core/user-shell-terminal-session-task-id";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../../../src/trpc/app-router";
 import {
 	checkNativeChatWrite,
@@ -282,6 +283,109 @@ describe("本机 Codex 对话访问范围", () => {
 		await expect(
 			checkNativeChatWrite("taskCommandExecution.cancel", { taskId }, "local", lookup, true),
 		).resolves.toBeUndefined();
+	});
+	it("远端不能修改本机对话的工作树和任务草稿，按实际写入字段逐项核对", async () => {
+		const remote = caller("remote");
+		await expect(remote.workspace.ensureWorktree({ taskId, baseRef: "main" })).rejects.toMatchObject(forbidden);
+		await expect(remote.workspace.deleteWorktree({ taskId })).rejects.toMatchObject(forbidden);
+		await expect(remote.workspace.discardGitChanges({ taskId, baseRef: "main" })).rejects.toMatchObject(forbidden);
+		const path = "runtime.mutateWorkspaceTaskEditDrafts";
+		for (const mutation of [
+			{ kind: "save_task_edit_draft", draft: { taskId }, taskId: "other" },
+			{ kind: "clear_task_edit_draft", taskId, draft: { taskId: "other" } },
+			{
+				kind: "merge_task_edit_drafts_migrated_from_browser_local_storage",
+				drafts: [{ taskId: "other" }, { taskId }],
+			},
+		]) {
+			await expect(checkNativeChatWrite(path, { mutation }, "local", lookup, false)).rejects.toMatchObject(
+				forbidden,
+			);
+		}
+		const other = { mutation: { kind: "save_task_edit_draft", draft: { taskId: "other" }, taskId } };
+		await expect(checkNativeChatWrite(path, other, "local", lookup, false)).resolves.toBeUndefined();
+		await expect(
+			checkNativeChatWrite("workspace.deleteWorktree", { taskId }, "local", lookup, true),
+		).rejects.toMatchObject(forbidden);
+	});
+	it("远端按实际会话、详情终端和探索任务校验，不影响普通卡或同卡的独立终端侧会话", async () => {
+		const { runtime, exploratory } = caller("remote");
+		await expect(
+			runtime.renameTaskConversationSession({
+				taskId,
+				taskConversationSessionId: taskId,
+				conversationSessionName: "改名",
+				expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+				expectedNameVersion: 0,
+			}),
+		).rejects.toMatchObject(forbidden);
+		const shellId = buildTaskCardDetailUserShellTerminalSessionTaskId(taskId);
+		for (const workspaceTaskId of [taskId, undefined]) {
+			await expect(
+				runtime.startShellSession({ taskId: shellId, workspaceTaskId, baseRef: "main" }),
+			).rejects.toMatchObject(forbidden);
+		}
+		await expect(
+			exploratory.requestExplorationThreadGraphMaintenance({ explorationId: taskId }),
+		).rejects.toMatchObject(forbidden);
+		for (const [path, raw] of [
+			["runtime.renameTaskConversationSession", { taskId, taskConversationSessionId: "side" }],
+			["runtime.startShellSession", { taskId: buildTaskCardDetailUserShellTerminalSessionTaskId("other") }],
+			["exploratory.requestExplorationThreadGraphMaintenance", { explorationId: "other" }],
+		] as const)
+			await expect(checkNativeChatWrite(path, raw, "local", lookup, false)).resolves.toBeUndefined();
+	});
+	it("首启失败后提交缺少会话的整板仍保留本机警告，删除卡片时不复活", () => {
+		const cold = { ...summary, startedAt: null, warningMessage: "未确认首启" };
+		const source: RuntimeWorkspaceStateSaveRequest = {
+			board: { columns: [{ id: "backlog", title: "Backlog", cards: [card] }] },
+			sessions: { [taskId]: cold },
+		};
+		for (const local of [false, true]) {
+			const incoming = { board: structuredClone(source.board), sessions: {} };
+			protectNativeChatSnapshot(source, incoming, [], local);
+			expect(incoming.sessions).toEqual(source.sessions);
+		}
+		const deleted = { board: { columns: [] }, sessions: {} };
+		protectNativeChatSnapshot(source, deleted, [], true);
+		expect(deleted.sessions).toEqual({});
+	});
+	it("远端旧整板不反向覆盖本机已改回终端的卡，也不接受换代或同版强开对话", () => {
+		const terminal = { ...card, updatedAt: 2, agentId: "claude" as const, initialSessionTransport: undefined };
+		const source: RuntimeWorkspaceStateSaveRequest = {
+			board: { columns: [{ id: "backlog", title: "Backlog", cards: [terminal] }] },
+			sessions: {},
+		};
+		const request = (change = {}): RuntimeWorkspaceStateSaveRequest => ({
+			board: { columns: [{ id: "backlog", title: "Backlog", cards: [{ ...card, ...change }] }] },
+			sessions: { [taskId]: summary },
+		});
+		const incoming = request();
+		protectNativeChatSnapshot(source, incoming, [], false);
+		expect(incoming).toEqual(source);
+		for (const change of [{ updatedAt: 2 }, { createdAt: 0 }])
+			expect(() => protectNativeChatSnapshot(source, request(change), [], false)).toThrow("本机浏览器");
+	});
+	it("远端提交普通卡时，过期的同代对话卡恢复为本机原件及其所在列", () => {
+		const current = { ...card, updatedAt: 3, title: "本机新名称" };
+		const other = { ...card, id: "other", initialSessionTransport: undefined };
+		const source: RuntimeWorkspaceStateSaveRequest = {
+			board: {
+				columns: [
+					{ id: "backlog", title: "Backlog", cards: [other] },
+					{ id: "in_progress", title: "Active", cards: [current] },
+				],
+			},
+			sessions: {},
+		};
+		const incoming = structuredClone(source);
+		const changed = { ...other, title: "普通卡改名" };
+		const [backlog, active] = incoming.board.columns;
+		if (!backlog || !active) throw new Error("缺少测试列");
+		backlog.cards = [changed, { ...card, prompt: "旧正文" }];
+		active.cards = [];
+		protectNativeChatSnapshot(source, incoming, [], false);
+		expect(incoming.board.columns.map((column) => column.cards)).toEqual([[changed], [current]]);
 	});
 	it("整板快照拒绝注入、删改和权限变更，保留冷会话的服务端身份", () => {
 		const snapshot: RuntimeWorkspaceStateSaveRequest = {

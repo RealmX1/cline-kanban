@@ -449,9 +449,9 @@ function runtimeStateStreamReducer(
 				action.payload.initiativeSnapshotIsAuthoritative ?? action.payload.initiatives !== undefined,
 			workspaceState: didProjectChange ? null : state.workspaceState,
 			workspaceMetadata: didProjectChange ? null : state.workspaceMetadata,
+			taskChatGapRevisionByTaskId: didProjectChange ? {} : state.taskChatGapRevisionByTaskId,
 			latestTaskChatMessage: didProjectChange ? null : state.latestTaskChatMessage,
 			taskChatMessagesByTaskId: didProjectChange ? {} : state.taskChatMessagesByTaskId,
-			taskChatGapRevisionByTaskId: didProjectChange ? {} : state.taskChatGapRevisionByTaskId,
 			// 就绪通知是跨项目的（服务端投给所有客户端），切项目不清：单标签页切项目途中别的项目刚完成的任务
 			// 还要弹通知。事件本身 60 秒过期，消费侧按 candidateId 去重。
 			latestTaskReadyForReview: state.latestTaskReadyForReview,
@@ -971,12 +971,12 @@ export function useRuntimeStateStream(
 						return;
 					}
 					if (payload.type === "snapshot") {
-						chatCursors.clear();
-						observeChatGenerations(Object.values(payload.workspaceState?.sessions ?? {}));
 						interruptedInitialSnapshotAttempts = 0;
 						observePeerAccessTransitions(payload.projects);
 						observeDailyWorkProgressStatisticsUpdated(true);
 						notifySubscriptionQuotaForecastInvalidated();
+						chatCursors.clear();
+						observeChatGenerations(Object.values(payload.workspaceState?.sessions ?? {}));
 						detachTaskVisualizationStreamSender?.();
 						detachTaskVisualizationStreamSender = attachTaskVisualizationRuntimeStreamSender(
 							payload.currentProjectId,

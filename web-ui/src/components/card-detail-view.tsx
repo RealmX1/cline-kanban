@@ -1384,10 +1384,14 @@ export function CardDetailView({
 				agentId: effectiveTaskConversationSessionAgentId,
 				cardPinnedSessionTransport:
 					effectiveTaskConversationSessionAgentId === "codex"
-						? isMainTaskConversationSessionSelected
+						? isMainTaskConversationSessionSelected && selectedTaskConversationSessionId === selection.card.id
 							? selection.card.initialSessionTransport
 							: null
-						: (selection.card.ompAgentSessionTransport ?? null),
+						: effectiveTaskConversationSessionAgentId === "omp" &&
+								selectedTaskConversationSessionId === selection.card.id
+							? (selection.card.ompAgentSessionTransport ??
+								(selection.card.mostRecentlyLaunchedAgentSessionAgentId === "omp" ? "pty_terminal" : null))
+							: null,
 				globalDefaultSessionTransportForNewTasks: runtimeConfig?.ompAgentSessionTransportForNewTasks ?? null,
 			}).effectiveSessionTransport
 		: null;
@@ -2030,24 +2034,35 @@ export function CardDetailView({
 		!isSelectedConversationSessionLive &&
 		isTaskCardMainSessionNeverSuccessfullyLaunched(selection.card, activeTaskConversationSessionSummary);
 	const nativeChatAction = isSelectedConversationSessionLive ? "stop" : "restart";
+	const nativeChatStartUnconfirmed =
+		nativeChatNeedsFirstStart &&
+		!selection.card.mainTaskConversationSessionId &&
+		!selection.card.taskShelvingState?.isShelved &&
+		!isTaskExecutionWriteDisabled &&
+		Boolean(selection.card.prompt.trim()) &&
+		(selection.card.backlogTaskStartReadinessReview?.phase === "waiting_for_evidence" ||
+			selection.card.backlogTaskStartReadinessReview?.phase === "start_failed" ||
+			Boolean(activeTaskConversationSessionSummary?.warningMessage));
 	const messageSendBlockedReason = isMovedOutTaskReadOnly
 		? "任务已迁到另一台设备，请在那边发送"
 		: isDoneTaskReadOnly
 			? "任务已结案，重新打开后才能发送"
 			: isPeerInstanceReadOnlyGrant
 				? "这台设备只给了只读权限，不能发送"
-				: isTaskMessageComposerColumn || isSelectedConversationSessionLive
-					? null
-					: "任务还没开始，启动后才能发送";
+				: nativeChatReadOnly
+					? "请在本机桌面打开 Codex 主会话后发送"
+					: isTaskMessageComposerColumn || isSelectedConversationSessionLive
+						? null
+						: "任务还没开始，启动后才能发送";
 	// ACP 直接使用聊天面板的输入框。可写 TUI 的草稿覆盖实时终端，其他面板保持行内找回入口。
 	const messageComposer =
 		messageDraftTarget &&
 		effectiveTaskConversationSessionAgentId !== "cline" &&
-		(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled)
+		(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled || nativeChatReadOnly)
 			? {
 					target: messageDraftTarget,
 					sendBlockedReason: messageSendBlockedReason,
-					isShownOnlyWithUnsentContent: isDoneTaskReadOnly || !isTaskMessageComposerColumn,
+					isShownOnlyWithUnsentContent: isDoneTaskReadOnly || nativeChatReadOnly || !isTaskMessageComposerColumn,
 					isAgentTurnRunning:
 						owningPeerKanbanInstance === null &&
 						activeTaskConversationSessionSummary !== null &&
@@ -2093,6 +2108,7 @@ export function CardDetailView({
 		<AgentConversationChatPanel
 			isPanelVisible={isAgentPanelVisible}
 			ref={agentConversationChatPanelRef}
+			key={isNativeChat ? sessionIdentityKeySuffix : undefined}
 			refreshKey={
 				isNativeChat
 					? `${runtimeStreamSnapshotGeneration}:${taskChatGapRevisionByTaskId?.[selectedTaskConversationSessionId] ?? 0}`
@@ -2105,13 +2121,22 @@ export function CardDetailView({
 					: nativeChatNeedsFirstStart &&
 							onStartTask &&
 							(selection.column.id === "backlog" || selection.column.id === "in_progress")
-						? {
-								action: "start",
-								run: async () => {
-									onStartTask(selection.card.id);
-									return { ok: true };
-								},
-							}
+						? nativeChatStartUnconfirmed && onStartFreshTaskSessionWithOriginalPrompt
+							? {
+									action: "start",
+									originalPromptToResend: selection.card.prompt,
+									run: async () => {
+										await onStartFreshTaskSessionWithOriginalPrompt(selection.card.id);
+										return { ok: true };
+									},
+								}
+							: {
+									action: "start",
+									run: async () => {
+										onStartTask(selection.card.id);
+										return { ok: true };
+									},
+								}
 						: !nativeChatNeedsFirstStart && isTaskMessageComposerColumn && onControlNativeChatSession
 							? { action: nativeChatAction, run: () => onControlNativeChatSession(nativeChatAction) }
 							: undefined

@@ -44,10 +44,17 @@ const launch = () => ({
 	startInPlanMode: true,
 });
 function fixture() {
+	const onNativeReceipt = vi.fn();
 	const updates: string[] = [];
+	const prompts: string[] = [];
+	const thoughts: string[] = [];
+	const tools: string[] = [];
 	const decisions: RuntimeTaskAgentUserDecision[] = [];
 	const broker = new AcpPendingUserDecisionBroker({
-		presentDecision: ({ decision }) => decisions.push(decision),
+		presentDecision: ({ decision, promptMarkdown }) => {
+			decisions.push(decision);
+			prompts.push(promptMarkdown);
+		},
 		settleDecision: vi.fn(),
 	});
 	const requests: string[] = [];
@@ -57,10 +64,13 @@ function fixture() {
 			onSessionUpdate(_id, notification) {
 				const u = notification.update;
 				if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") updates.push(u.content.text);
+				if (u.sessionUpdate === "agent_thought_chunk" && u.content.type === "text") thoughts.push(u.content.text);
+				if (u.sessionUpdate === "tool_call") tools.push(u.title);
 			},
 			onPermissionRequest: async () => ({ outcome: { outcome: "cancelled" } }),
 			onElicitationRequest: async () => ({ action: "cancel" }),
 			onNativeDecision: (taskId, request) => broker.requestNative(taskId, request),
+			onNativeReceipt,
 			onNativeRequestExpired: (taskId, id) => broker.expireNative(taskId, id),
 			onConnectionClosed: () => broker.cancelPendingDecisions("task1"),
 		},
@@ -76,7 +86,7 @@ function fixture() {
 		},
 	);
 	sessions.push(runtime);
-	return { runtime, updates, requests, broker, decisions, modes };
+	return { runtime, updates, requests, broker, decisions, modes, prompts, thoughts, tools, onNativeReceipt };
 }
 
 describe("本机 Codex 对话", () => {
@@ -144,6 +154,112 @@ describe("本机 Codex 对话", () => {
 		await done;
 		expect(updates).toEqual(["decline"]);
 	});
+	it("认领后写出前认证失效，明确中止本代宿主，原生请求不再挂起", async () => {
+		const { runtime, broker, decisions, updates } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		const done = connection.prompt([{ type: "text", text: "permission" }]);
+		await vi.waitFor(() => expect(decisions).toHaveLength(1), { timeout: 5000 });
+		const id = decisions[0].decisionId;
+		const answer = { outcome: "selected" as const, optionId: "accept" };
+		expect(await broker.claimNative("task1", id, answer)).toBe(true);
+		environment.OPENAI_API_KEY = "injected";
+		broker.resolvePendingDecision("task1", id, answer);
+		await expect(done).rejects.toThrow(/答复写入未确认/);
+		await vi.waitFor(() => expect(runtime.getConnection("task1")).toBeNull(), { timeout: 5000 });
+		expect(updates).toEqual([]);
+	});
+	it.each(["native_files", "unknown_files"])("按 itemId 核对文件修改并去重推理摘要 · %s", async (text) => {
+		const { runtime, broker, decisions, prompts, thoughts, tools } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		const done = connection.prompt([{ type: "text", text }]);
+		await vi.waitFor(() => expect(decisions).toHaveLength(1), { timeout: 5000 });
+		expect(tools[0]).toContain("src/example.ts");
+		expect(thoughts).toEqual(["完整摘要", "流式摘要"]);
+		const id = decisions[0].decisionId;
+		if (text === "native_files") {
+			expect(prompts[0]).toContain("src/example.ts");
+			expect(prompts[0]).toContain("+new");
+		} else {
+			expect(prompts[0]).toContain("只能拒绝");
+			expect(await broker.claimNative("task1", id, { outcome: "selected", optionId: "accept" })).toBe(false);
+		}
+		const answer = { outcome: "selected" as const, optionId: "decline" };
+		expect(await broker.claimNative("task1", id, answer)).toBe(true);
+		broker.resolvePendingDecision("task1", id, answer);
+		await expect(done).resolves.toEqual({ stopReason: "end_turn" });
+	});
+	it("敏感请求中断本轮并报告具体原因，原宿主可以继续使用", async () => {
+		const { runtime, decisions, requests } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		await expect(connection.prompt([{ type: "text", text: "native_unsupported" }])).rejects.toThrow(/敏感/);
+		expect(decisions).toEqual([]);
+		expect(requests).toContain("turn/interrupt");
+		expect(runtime.getConnection("task1")).toBe(connection);
+		await expect(connection.prompt([{ type: "text", text: "继续" }])).resolves.toEqual({ stopReason: "end_turn" });
+	});
+	it.each(["permission_failure", "permission_success"])("生产审批只在原生答复写出后结算 · %s", async (text) => {
+		vi.stubEnv("CODEX_HOME", join(cwd, ".codex"));
+		vi.stubEnv("KANBAN_COMPARISON_TEST_WS_MODULE_PATH", require.resolve("ws"));
+		for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"])
+			vi.stubEnv(k, undefined);
+		const service = createAcpTaskSessionService({ workspaceId: "native-test", workspaceRepositoryPath: cwd });
+		const outcomes: unknown[] = [];
+		service.onMessage((_taskId, message) => {
+			if (message.meta?.userDecision) outcomes.push(message.meta.userDecision.resolvedOutcome);
+		});
+		try {
+			await service.startTaskSession({
+				...launch(),
+				startInPlanMode: false,
+				prompt: "",
+				workspaceTaskId: "task1",
+				beforeAgentProcessLaunch: async () => {},
+			});
+			await service.sendTaskSessionInput("task1", text, undefined, vi.fn(), text);
+			const approval = () => service.listMessages("task1").find((m) => m.meta?.userDecision)?.meta?.userDecision;
+			await vi.waitFor(() => expect(approval()).toBeTruthy(), { timeout: 5000 });
+			const id = approval()?.decisionId;
+			if (!id) throw new Error("没有审批卡");
+			const answer = service.answerUserDecision("task1", id, { outcome: "selected", optionId: "accept" });
+			if (text === "permission_failure") {
+				await expect(answer).rejects.toThrow(/答复写入未确认/);
+				expect(approval()).toMatchObject({ resolvedOutcome: "cancelled", resolvedOptionId: null });
+				expect(outcomes).not.toContain("selected");
+			} else {
+				await expect(answer).resolves.toBe(true);
+				expect(approval()).toMatchObject({ resolvedOutcome: "selected", resolvedOptionId: "accept" });
+			}
+		} finally {
+			await service.stopTaskSession("task1");
+		}
+	});
+	it.each([false, true])("恢复先核验末回合，拒绝外部推进且不写回候选回执 · 存在待确认消息 %s", async (pending) => {
+		const { runtime, onNativeReceipt } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		if (pending)
+			await expect(connection.prompt([{ type: "text", text: "invalid_turn_start_response" }])).rejects.toThrow();
+		await runtime.stopTaskConnectionAndConfirmExit("task1");
+		const base = join(cwd, ".cline", "kanban", "codex-native-chat");
+		const [folder] = await readdir(base);
+		const path = join(base, folder, "binding.json");
+		const prior = JSON.parse(await readFile(path, "utf8"));
+		if (pending) environment.KANBAN_COMPARISON_TEST_RECEIPT = prior.input.clientId;
+		environment.KANBAN_COMPARISON_TEST_FOREIGN_TURN = "1";
+		await expect(
+			runtime.startTaskConnection({
+				...launch(),
+				observedAgentNativeSessionId: connection.sessionId,
+				priorAgentConversationResumption: createPriorAgentConversationResumption(
+					"durable_task_conversation_session_resume",
+				),
+			}),
+		).rejects.toThrow(/回合边界已变化/);
+		await runtime.stopTaskConnectionAndConfirmExit("task1");
+		expect(onNativeReceipt).not.toHaveBeenCalled();
+		const final = JSON.parse(await readFile(path, "utf8"));
+		expect(final.input).toEqual(prior.input);
+		expect(final.lastConfirmedTurnId).toBeUndefined();
+	});
 	it("明确拒收可继续，回执未明需人工放弃，旧回合迟到不结束当前回合", async () => {
 		const { runtime, broker, decisions } = fixture();
 		const connection = await runtime.startTaskConnection(launch());
@@ -177,6 +293,47 @@ describe("本机 Codex 对话", () => {
 		await connection.prompt([{ type: "text", text: "start work" }]);
 		expect(modes).toEqual(["plan", "plan", "default"]);
 	});
+	it("纯文本规划也能退出，确认后的新排队指令可执行，旧队列即使晚到也只能规划", async () => {
+		const { runtime, broker, decisions, modes } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		await connection.prompt([{ type: "text", text: "请分析" }]);
+		connection.notifyReadyForInput?.();
+		const id = decisions[0].decisionId;
+		const choice = { outcome: "selected" as const, optionId: "act" };
+		expect(await broker.claimNative("task1", id, choice)).toBe(true);
+		broker.resolvePendingDecision("task1", id, choice);
+		for (const humanQueuedAt of [undefined, Date.now() + 1, 1]) {
+			await connection.prompt([{ type: "text", text: "queued" }], {
+				queued: true,
+				humanQueuedAt,
+				eventId: `queued-${humanQueuedAt}`,
+				assertCurrent: vi.fn(),
+				accepted: vi.fn(),
+			});
+		}
+		expect(modes).toEqual(["plan", "plan", "default", "plan"]);
+	});
+	it("放弃未知回执后重启仍检查最后确认的回合", async () => {
+		const { runtime, broker, decisions } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		await connection.prompt([{ type: "text", text: "early" }]);
+		await expect(connection.prompt([{ type: "text", text: "invalid_turn_start_response" }])).rejects.toThrow();
+		connection.notifyReadyForInput?.();
+		const id = decisions[0].decisionId;
+		const choice = { outcome: "selected" as const, optionId: "abandon" };
+		expect(await broker.claimNative("task1", id, choice)).toBe(true);
+		broker.resolvePendingDecision("task1", id, choice);
+		await runtime.stopTaskConnectionAndConfirmExit("task1");
+		await expect(
+			runtime.startTaskConnection({
+				...launch(),
+				observedAgentNativeSessionId: connection.sessionId,
+				priorAgentConversationResumption: createPriorAgentConversationResumption(
+					"durable_task_conversation_session_resume",
+				),
+			}),
+		).rejects.toThrow(/回合边界已变化/);
+	});
 	it("写前取消不留下无法解除的 receipt", async () => {
 		const { runtime, requests } = fixture();
 		const connection = await runtime.startTaskConnection(launch());
@@ -199,7 +356,13 @@ describe("本机 Codex 对话", () => {
 		for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"])
 			vi.stubEnv(k, undefined);
 		const create = () => createAcpTaskSessionService({ workspaceId: "native-test", workspaceRepositoryPath: cwd });
-		const start = { ...launch(), prompt: "", workspaceTaskId: "task1", beforeAgentProcessLaunch: async () => {} };
+		const start = {
+			...launch(),
+			taskCreatedAt: 42,
+			prompt: "",
+			workspaceTaskId: "task1",
+			beforeAgentProcessLaunch: async () => {},
+		};
 		let service = create();
 		try {
 			const ready = await service.startTaskSession(start);
@@ -226,9 +389,27 @@ describe("本机 Codex 对话", () => {
 				pid: ready.pid,
 				userTurnKind: "error",
 			});
+			await submit("invalid_turn_start_response");
+			await waitIdle();
+			const recovery = service.listMessages("task1").at(-1)?.meta?.userDecision;
+			if (!recovery) throw new Error("缺少回执恢复入口");
+			expect(service.getSummary("task1")?.userTurnKind).toBe("plan_review");
+			expect(
+				await service.answerUserDecision("task1", recovery.decisionId, {
+					outcome: "selected",
+					optionId: "abandon",
+				}),
+			).toBe(true);
+			expect(service.getSummary("task1")?.agentConversationPromptSubmissionAcceptance).toBeNull();
 			await submit("same-message");
 			await waitIdle();
+			expect(service.getSummary("task1")?.userTurnKind).toBe("review");
+			const snapshot = service.listMessages("task1").map((m) => m.id);
 			const stopped = await service.stopTaskSession("task1");
+			expect(stopped?.runtimeSessionIncarnationId).toBeNull();
+			expect(service.getChatProjection("task1")?.generation).toBe("cold");
+			expect(service.listMessages("task1").map((m) => m.id)).toEqual(snapshot);
+			expect(service.listMessages("task1").every((m) => m.projection?.generation === "cold")).toBe(true);
 			if (!stopped?.agentConversationPromptSubmissionAcceptance) throw new Error("缺少接受证据");
 			stopped.agentConversationPromptSubmissionAcceptance.status = "unconfirmed";
 			const base = join(cwd, ".cline", "kanban", "codex-native-chat");
@@ -254,6 +435,13 @@ describe("本机 Codex 对话", () => {
 				},
 			});
 			expect(service.listMessages("task1").filter((m) => m.role === "user")).toHaveLength(1);
+			await service.stopTaskSession("task1");
+			service = create();
+			// 工作区未写入原生身份就中断。仅凭同代本机绑定恢复原线程，不重发请求里的原题。
+			const recovered = await service.startTaskSession({ ...start, prompt: "禁止重复的原题" });
+			expect(recovered.liveness).toBe("live");
+			expect(recovered.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(ledger.thread);
+			expect(service.listMessages("task1").some((m) => m.content.includes("禁止重复的原题"))).toBe(false);
 		} finally {
 			await service.stopTaskSession("task1");
 		}

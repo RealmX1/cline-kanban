@@ -90,15 +90,39 @@ const stateSchema = z.object({
 	mode: z.enum(["plan", "default"]),
 	proposedPlan: z.string().optional(),
 	awaitingHumanExecution: z.boolean().optional(),
+	executionConfirmedAt: z.number().optional(),
 	abandoned: z.array(z.object({ event: z.string(), clientId: z.string(), turn: z.string().optional() })).optional(),
 	model: z.string().optional(),
 	effort: z.string().nullish(),
 	permission: z.string(),
 	input: z.object({ event: z.string(), clientId: z.string(), turn: z.string().optional() }).optional(),
+	lastConfirmedTurnId: z.string().optional(),
 	lastIntent: z.string().optional(),
 	decisions: z.record(z.string(), z.enum(["claimed", "writing", "written", "resolved"])).optional(),
 });
 type NativeBinding = z.infer<typeof stateSchema>;
+
+function bindingDirectory(workspaceId: string, taskId: string, taskCreatedAt?: number) {
+	return join(getRuntimeHomePath(), "codex-native-chat", digest([workspaceId, taskId, taskCreatedAt ?? null]));
+}
+
+async function readBinding(path: string) {
+	try {
+		return stateSchema.parse(JSON.parse(await readFile(path, "utf8")));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw new Error("原生对话绑定不可读，未启动。");
+	}
+}
+
+// 崩溃可能发生在写入原生输入凭据与工作区发布摘要之间。这个只读提示不授予写权限，
+// 真正启动时仍须在锁内重新核对同一绑定、目录、权限、进程与登录。
+export async function readBoundCodexThreadForRecovery(workspaceId: string, taskId: string, taskCreatedAt: number) {
+	const prior = await readBinding(join(bindingDirectory(workspaceId, taskId, taskCreatedAt), "binding.json"));
+	if (!prior?.thread || !(prior.input || prior.abandoned?.length || prior.lastConfirmedTurnId)) return null;
+	if (!prior.account) throw new Error("原生对话缺少账号绑定，未重发原题。");
+	return prior.thread;
+}
 
 function pidMayBeAlive(pid: number | null) {
 	if (!pid) return false;
@@ -140,11 +164,7 @@ export async function acquireCodexChatOwner(
 		)
 			delete childEnvironment[key];
 	}
-	const dir = join(
-		getRuntimeHomePath(),
-		"codex-native-chat",
-		digest([workspaceId, input.taskId, input.taskCreatedAt ?? null]),
-	);
+	const dir = bindingDirectory(workspaceId, input.taskId, input.taskCreatedAt);
 	await mkdir(dir, { recursive: true, mode: 0o700 });
 	const path = join(dir, "binding.json");
 	const unlock = await lockedFileSystem.acquireLock({
@@ -154,12 +174,7 @@ export async function acquireCodexChatOwner(
 		retries: 0,
 	});
 	try {
-		const prior = await readFile(path, "utf8")
-			.then((raw) => stateSchema.parse(JSON.parse(raw)))
-			.catch((error: unknown) => {
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("原生对话绑定不可读，未启动。");
-				return null;
-			});
+		const prior = await readBinding(path);
 		if (prior && (pidMayBeAlive(prior.ownerPid) || pidMayBeAlive(prior.childPid)))
 			throw new Error("上一个原生宿主尚未确认退出。");
 		if (
@@ -170,7 +185,11 @@ export async function acquireCodexChatOwner(
 				(prior.permission !== input.permissionMode && input.permissionMode !== "ask_for_every_tool_use"))
 		)
 			throw new Error("原生线程、目录或权限与保存的绑定不符。");
-		if (!input.observedAgentNativeSessionId && prior?.thread && (prior.input || prior.abandoned?.length))
+		if (
+			!input.observedAgentNativeSessionId &&
+			prior?.thread &&
+			(prior.input || prior.abandoned?.length || prior.lastConfirmedTurnId)
+		)
 			throw new Error("此任务已有原生线程，请恢复原会话。");
 		const state: NativeBinding = {
 			...(prior?.thread && input.observedAgentNativeSessionId ? prior : {}),

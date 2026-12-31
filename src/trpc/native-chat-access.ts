@@ -2,14 +2,17 @@ import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import { TRPCError } from "@trpc/server";
 import { getRequest } from "../cockpit/records";
+import { isCodexNativeChatSession } from "../core/agent-catalog";
 import type {
 	CockpitAction,
 	RuntimeBoardData,
 	RuntimeTaskSessionSummary,
 	RuntimeWorkspaceStateSaveRequest,
+	WorkspaceTaskEditDraftMutation,
 } from "../core/api-contract";
 import { initialSessionTransportAfterEdit } from "../core/task-board-mutations";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
 import {
 	readAgentRaisedPendingUserDecisions,
 	resolveAgentRaisedPendingUserDecisionThroughDuplicateSupersession,
@@ -53,14 +56,6 @@ export function isLocalChatRequest({
 	return true;
 }
 
-function isNative(summary: RuntimeTaskSessionSummary | undefined) {
-	return (
-		summary?.sessionTransport === nativeTransport ||
-		summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ===
-			nativeTransport
-	);
-}
-
 // 实时审批和历史待答是不同的记录。后者有些接口只收 decisionId，按服务端的归属取目标。
 export async function targetsNativeChat(
 	workspaceId: string,
@@ -87,7 +82,9 @@ export async function targetsNativeChat(
 			ids.add(resolveMainTaskConversationSessionId(card));
 		}
 	}
-	return [...ids].some((id) => isNative(live(id) ?? undefined) || isNative(sessions[id]));
+	return [...ids].some(
+		(id) => isCodexNativeChatSession(live(id) ?? undefined) || isCodexNativeChatSession(sessions[id]),
+	);
 }
 
 export function denyNativeChatWrite(): never {
@@ -115,17 +112,21 @@ export function protectNativeChatSnapshot(
 ) {
 	const cards = (board: RuntimeBoardData) =>
 		board.columns.flatMap(({ cards, id }) => cards.map((card) => ({ card, column: id })));
-	const nativeCards = new Map(
-		cards(persisted.board)
-			.filter(({ card }) => card.initialSessionTransport)
-			.map((entry) => [entry.card.id, entry]),
-	);
-	const existing = new Set(cards(persisted.board).map(({ card }) => card.id));
+	const existing = new Map(cards(persisted.board).map((entry) => [entry.card.id, entry]));
+	const nativeCards = new Map([...existing].filter(([, { card }]) => card.initialSessionTransport));
 	const remaining = new Set(nativeCards.keys());
+	const stale = new Set<string>();
 	for (const { card, column } of cards(incoming.board)) {
 		const before = nativeCards.get(card.id);
 		if (!before && !card.initialSessionTransport) continue;
 		if (!before) {
+			// 本机已将未启动的卡改回终端。远端仍夹带旧通道时只回填本机新版本，不重新启用对话。
+			const saved = existing.get(card.id)?.card;
+			if (!localBrowser && saved && saved.createdAt === card.createdAt && card.updatedAt < saved.updatedAt) {
+				if (stale.has(card.id)) denyNativeChatWrite();
+				stale.add(card.id);
+				continue;
+			}
 			// 本机批量新建可能先于单卡持久化到达。不能借这个入口将旧卡切换为原生对话。
 			if (
 				!localBrowser ||
@@ -141,6 +142,10 @@ export function protectNativeChatSnapshot(
 			continue;
 		}
 		if (!remaining.delete(card.id) || card.createdAt !== before.card.createdAt) denyNativeChatWrite();
+		if (!localBrowser && card.updatedAt < before.card.updatedAt && card.initialSessionTransport === nativeTransport) {
+			stale.add(card.id);
+			continue;
+		}
 		const expected = initialSessionTransportAfterEdit(
 			before.card,
 			before.column,
@@ -152,24 +157,50 @@ export function protectNativeChatSnapshot(
 		if (!localBrowser && (column !== before.column || !isDeepStrictEqual(card, before.card))) denyNativeChatWrite();
 	}
 	if (!localBrowser && remaining.size) denyNativeChatWrite();
+	// 远端保存普通任务时，整板可能带上本机已推进的旧版对话卡。在锁内整张恢复服务端原件及其列位置。
+	if (stale.size) {
+		const columns = new Map(incoming.board.columns.map((column) => [column.id, column]));
+		if (columns.size !== incoming.board.columns.length) denyNativeChatWrite();
+		for (const column of columns.values()) column.cards = column.cards.filter((card) => !stale.has(card.id));
+		for (const column of persisted.board.columns) {
+			for (const [index, card] of column.cards.entries()) {
+				if (!stale.has(card.id)) continue;
+				const target = columns.get(column.id);
+				if (!target) denyNativeChatWrite();
+				target.cards.splice(index, 0, card);
+			}
+		}
+	}
 
 	const current = new Map(live.map((summary) => [summary.taskId, summary]));
 	for (const [key, proposed] of Object.entries(incoming.sessions)) {
 		if (
 			nativeCards.has(key) ||
 			nativeCards.has(proposed.taskId) ||
-			isNative(proposed) ||
-			isNative(persisted.sessions[key])
+			isCodexNativeChatSession(proposed) ||
+			isCodexNativeChatSession(persisted.sessions[key])
 		) {
 			const actual = current.get(key) ?? persisted.sessions[key];
 			if (!actual) delete incoming.sessions[key];
 			else incoming.sessions[key] = actual;
 		}
 	}
+	// 首启失败没有 startedAt，通用的已启动会话保全不会回填。只保护本次保存后仍在的同代对话。
+	for (const column of incoming.board.columns) {
+		for (const card of column.cards) {
+			if (card.initialSessionTransport !== nativeTransport || !existing.has(card.id)) continue;
+			const observed = current.get(card.id);
+			const actual = isCodexNativeChatSession(observed) ? observed : persisted.sessions[card.id];
+			if (actual?.taskId === card.id && isCodexNativeChatSession(actual)) incoming.sessions[card.id] = actual;
+		}
+	}
 }
 
 // 只按 procedure 实际使用的目标字段判断。workspaceTaskId 可能只是宿主卡，额外的伪造字段不会改变目标。
 const byTaskId = new Set([
+	"workspace.ensureWorktree",
+	"workspace.deleteWorktree",
+	"workspace.discardGitChanges",
 	"runtime.startTaskSession",
 	"runtime.stopTaskSession",
 	"runtime.switchAgentSessionTransport",
@@ -251,8 +282,17 @@ function writeTarget(path: string, data: Record<string, unknown>): Target | unde
 		case "runtime.dismissConnectionRetrySessions":
 			return sessionIds(data.taskIds);
 		case "runtime.exitCodexTaskConversationSessionPlanMode":
+		case "runtime.renameTaskConversationSession":
 		case "runtime.resumeTaskConversationSession":
 			return sessionIds(data.taskConversationSessionId);
+		case "runtime.startShellSession":
+			return sessionIds([
+				data.taskId,
+				data.workspaceTaskId,
+				parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId(stringId(data.taskId)),
+			]);
+		case "exploratory.requestExplorationThreadGraphMaintenance":
+			return sessionIds(data.explorationId);
 		case "runtime.sendTaskChatMessage":
 		case "runtime.deliverPeerInstanceOriginatedTaskMessage":
 		case "runtime.reportTaskConversationSession":
@@ -261,6 +301,13 @@ function writeTarget(path: string, data: Record<string, unknown>): Target | unde
 			return sessionIds(stringId(data.attemptId) || data.taskId);
 		case "runtime.mutateTaskPromptDeliveryQueue":
 			return sessionIds((data.mutation as { taskId?: string })?.taskId);
+		case "runtime.mutateWorkspaceTaskEditDrafts": {
+			const mutation = data.mutation as WorkspaceTaskEditDraftMutation | undefined;
+			if (mutation?.kind === "save_task_edit_draft") return sessionIds(mutation.draft?.taskId);
+			if (mutation?.kind === "merge_task_edit_drafts_migrated_from_browser_local_storage")
+				return sessionIds(Array.isArray(mutation.drafts) ? mutation.drafts.map((draft) => draft?.taskId) : []);
+			return sessionIds(mutation?.taskId);
+		}
 		case "taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup": {
 			const selection = data.permanentlyDeletedTaskCardSelection as Record<string, unknown>;
 			return selection?.permanentlyDeletedTaskCardSelectionKind === "every_task_card_in_board_column"

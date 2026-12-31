@@ -39,6 +39,7 @@ export interface AcpUserDecisionResolution {
 
 export interface NativeDecision {
 	local?: boolean;
+	replyWritten?: Promise<boolean>;
 	requestId: string;
 	options: RuntimeTaskAgentUserDecisionOption[];
 	questions?: RuntimeTaskAgentUserDecision["questions"];
@@ -49,6 +50,7 @@ export interface NativeDecision {
 interface PendingDecisionRecord {
 	native?: NativeDecision;
 	claiming?: boolean;
+	replySubmitted?: boolean;
 	taskId: string;
 	kind: RuntimeTaskAgentUserDecision["kind"];
 	resolve(resolution: AcpUserDecisionResolution): void;
@@ -71,6 +73,14 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 	releaseClaim(decisionId: string) {
 		const pending = this.pendingByDecisionId.get(decisionId);
 		if (pending) pending.claiming = false;
+	}
+	// 唤醒原生请求处理器但保留待答卡，直到 socket 明确报告写出结果。期间仍由原窗口独占认领。
+	submitClaimedReply(taskId: string, decisionId: string, resolution: AcpUserDecisionResolution) {
+		const pending = this.pendingByDecisionId.get(decisionId);
+		if (pending?.taskId !== taskId || !pending.claiming || !pending.native?.replyWritten) return;
+		pending.replySubmitted = true;
+		pending.resolve(resolution);
+		return pending.native.replyWritten;
 	}
 	hasPending(taskId: string) {
 		return Array.from(this.pendingByDecisionId.values()).some((x) => x.taskId === taskId);
@@ -162,7 +172,7 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 		}
 		this.pendingByDecisionId.delete(decisionId);
 		this.handlers.settleDecision(taskId, decisionId, resolution);
-		pending.resolve(resolution);
+		if (!pending.replySubmitted) pending.resolve(resolution);
 		return true;
 	}
 

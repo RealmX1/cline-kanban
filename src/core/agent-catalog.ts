@@ -283,6 +283,17 @@ export function usesStructuredConversationService(transport: RuntimeAgentSession
 	return transport === "acp_stdio_subprocess" || transport === "codex_app_server_subprocess";
 }
 
+/** 交接或复刻前也要检查未启动的持久设置，避免把只属于本机原任务的宿主交给新会话。 */
+export function isCodexNativeChatSession(
+	summary: Pick<RuntimeTaskSessionSummary, "sessionTransport" | "taskConversationSessionMetadata"> | null | undefined,
+) {
+	return (
+		summary?.sessionTransport === "codex_app_server_subprocess" ||
+		summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ===
+			"codex_app_server_subprocess"
+	);
+}
+
 export function isStructuredConversationSession(
 	summary: Pick<RuntimeTaskSessionSummary, "agentId" | "sessionTransport"> | null | undefined,
 ) {

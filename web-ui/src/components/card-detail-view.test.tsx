@@ -1450,57 +1450,78 @@ describe("CardDetailView", () => {
 		);
 	});
 
-	it.each(["start", "restart", "stop"] as const)("本机 Codex 主会话按启动记录与在线状态提供 %s", async (action) => {
-		const selection = createSelection();
-		selection.card.agentId = "codex";
-		selection.card.initialSessionTransport = "codex_app_server_subprocess";
-		selection.column = { ...selection.column, id: "in_progress" };
-		if (action !== "start") selection.card.mostRecentlyLaunchedAgentSessionAgentId = "codex";
-		const summary =
-			action === "stop"
-				? createSessionSummary(selection.card.id, {
-						sessionTransport: "codex_app_server_subprocess",
-						runtimeSessionIncarnationId: "gen",
-					})
-				: null;
-		const control = vi.fn().mockResolvedValue({ ok: true });
-		const start = vi.fn();
-		await act(async () =>
-			root.render(
-				<CardDetailView
-					selection={selection}
-					currentProjectId="workspace-1"
-					selectedAgentId="codex"
-					sessionSummary={summary}
-					taskSessions={summary ? { [selection.card.id]: summary } : {}}
-					onSessionSummary={() => {}}
-					onMoveToTrash={() => {}}
-					onStartTask={start}
-					onControlNativeChatSession={control}
-					bottomTerminalOpen={false}
-					bottomTerminalTaskId={null}
-					bottomTerminalSummary={null}
-					onBottomTerminalClose={() => {}}
-					runtimeStreamSnapshotGeneration={3}
-					taskChatGapRevisionByTaskId={{ "task-1": 1 }}
-				/>,
-			),
-		);
-		const panel = mockAgentConversationChatPanel.mock.calls.at(-1)?.[0] as {
-			sessionControl: { action: string; run: () => Promise<unknown> };
-			refreshKey: string;
-		};
-		expect(panel.refreshKey).toBe("3:1");
-		expect(panel.sessionControl.action).toBe(action);
-		await panel.sessionControl.run();
-		if (action === "start") {
-			expect(start).toHaveBeenCalledWith(selection.card.id);
-			expect(control).not.toHaveBeenCalled();
-		} else {
-			expect(control).toHaveBeenCalledWith(action);
-			expect(start).not.toHaveBeenCalled();
-		}
-	});
+	it.each(["start", "restart", "stop", "fresh"] as const)(
+		"本机 Codex 主会话按启动记录与在线状态提供 %s",
+		async (action) => {
+			const selection = createSelection();
+			selection.card.agentId = "codex";
+			selection.card.initialSessionTransport = "codex_app_server_subprocess";
+			selection.column = { ...selection.column, id: "in_progress" };
+			if (action === "fresh")
+				selection.card.backlogTaskStartReadinessReview = {
+					phase: "waiting_for_evidence",
+					operationId: "11111111-2222-4333-8444-555555555555",
+					summary: "未确认启动",
+					updatedAtEpochMs: 55,
+				};
+			const fresh = vi.fn(async () => {});
+			if (action === "stop" || action === "restart")
+				selection.card.mostRecentlyLaunchedAgentSessionAgentId = "codex";
+			const summary =
+				action === "stop"
+					? createSessionSummary(selection.card.id, {
+							sessionTransport: "codex_app_server_subprocess",
+							runtimeSessionIncarnationId: "gen",
+						})
+					: null;
+			const control = vi.fn().mockResolvedValue({ ok: true });
+			const start = vi.fn();
+			await act(async () =>
+				root.render(
+					<CardDetailView
+						selection={selection}
+						currentProjectId="workspace-1"
+						selectedAgentId="codex"
+						sessionSummary={summary}
+						taskSessions={summary ? { [selection.card.id]: summary } : {}}
+						onSessionSummary={() => {}}
+						onMoveToTrash={() => {}}
+						onStartTask={start}
+						onControlNativeChatSession={control}
+						onStartFreshTaskSessionWithOriginalPrompt={fresh}
+						bottomTerminalOpen={false}
+						bottomTerminalTaskId={null}
+						bottomTerminalSummary={null}
+						onBottomTerminalClose={() => {}}
+						runtimeStreamSnapshotGeneration={3}
+						taskChatGapRevisionByTaskId={{ "task-1": 1 }}
+					/>,
+				),
+			);
+			const panel = mockAgentConversationChatPanel.mock.calls.at(-1)?.[0] as {
+				sessionControl: { action: string; originalPromptToResend?: string; run: () => Promise<unknown> };
+				refreshKey: string;
+			};
+			expect(panel.refreshKey).toBe("3:1");
+			if (action === "fresh") {
+				expect(panel.sessionControl.originalPromptToResend).toBe(selection.card.prompt);
+				expect(fresh).not.toHaveBeenCalled();
+				await panel.sessionControl.run();
+				expect(fresh).toHaveBeenCalledWith(selection.card.id);
+				expect(start).not.toHaveBeenCalled();
+				return;
+			}
+			expect(panel.sessionControl.action).toBe(action);
+			await panel.sessionControl.run();
+			if (action === "start") {
+				expect(start).toHaveBeenCalledWith(selection.card.id);
+				expect(control).not.toHaveBeenCalled();
+			} else {
+				expect(control).toHaveBeenCalledWith(action);
+				expect(start).not.toHaveBeenCalled();
+			}
+		},
+	);
 
 	it("ACP 会话渲染共享聊天面板", async () => {
 		await act(async () => {

@@ -6,6 +6,20 @@ export function readNativeProtocolRecord(value: unknown): Record<string, unknown
 		: {};
 }
 
+// 文件审批通常只有 itemId。时间线和审批共用同一份变更，缺少任一目标或内容时不得授权。
+export function describeCodexFileChanges(value: unknown) {
+	if (!Array.isArray(value) || !value.length) return null;
+	const paths: string[] = [];
+	const changes: string[] = [];
+	for (const entry of value) {
+		const { path, kind, diff } = readNativeProtocolRecord(entry);
+		if (typeof path !== "string" || !path.trim() || typeof diff !== "string") return null;
+		paths.push(path);
+		changes.push(`${JSON.stringify(path)} ${JSON.stringify(kind ?? "")}\n${diff}`);
+	}
+	return { title: `文件修改 · ${paths.join("、")}`, text: changes.join("\n\n") };
+}
+
 export function projectCodexNativeNotification(
 	sessionId: string,
 	method: string,
@@ -95,21 +109,21 @@ export function projectCodexNativeNotification(
 			: method === "item/completed"
 				? "completed"
 				: "in_progress";
+	const files = item.type === "fileChange" ? describeCodexFileChanges(item.changes) : null;
+	const output = files?.text ?? item.aggregatedOutput;
 	return [
 		{
 			sessionId,
 			update: {
 				sessionUpdate: "tool_call",
 				toolCallId: item.id,
-				title: String(item.command ?? item.tool ?? item.type),
+				title: files?.title ?? String(item.command ?? item.tool ?? item.type),
 				kind: item.type === "commandExecution" ? "execute" : item.type === "fileChange" ? "edit" : "other",
 				status,
 				rawInput: { command: item.command, cwd: item.cwd },
-				...(typeof item.aggregatedOutput === "string"
+				...(typeof output === "string"
 					? {
-							content: [
-								{ type: "content" as const, content: { type: "text" as const, text: item.aggregatedOutput } },
-							],
+							content: [{ type: "content" as const, content: { type: "text" as const, text: output } }],
 						}
 					: {}),
 				rawOutput: Object.fromEntries(

@@ -71,6 +71,8 @@ export interface SendTaskChatMessageAcrossSessionTransportsDependencies {
 	preserveExistingComposerDraft?: boolean;
 	owningCommandExecutionId?: string;
 	programmaticSubmissionAttemptId?: string;
+	// 只接受队列托管者核验后的真人排队时间。浏览器和 CLI 均不能从请求正文传入。
+	humanQueuedAt?: number;
 }
 
 function buildTerminalTaskChatDeliveryMessage(input: {
@@ -352,6 +354,14 @@ async function sendTaskChatMessageThroughSelectedTransport(
 						};
 					},
 					deps.owningCommandExecutionId,
+					...(acpCurrentSummary?.sessionTransport === "codex_app_server_subprocess"
+						? [
+								{
+									humanQueuedAt: deps.humanQueuedAt,
+									programmatic: body.source != null && deps.humanQueuedAt == null,
+								},
+							]
+						: []),
 				);
 			} catch (error) {
 				if (!notStartedReceipt) throw error;

@@ -1,3 +1,4 @@
+import { isCodexNativeChatSession } from "./agent-catalog";
 import {
 	mergeLastEffectiveAgentConversationActivityObservation,
 	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
@@ -90,6 +91,9 @@ export function resolveTaskConversationSessionMainContextForkSelection(input: {
 		return { forkRejectionReason: null };
 	}
 	const mainSummary = input.mainSessionSummary;
+	if (isCodexNativeChatSession(mainSummary)) {
+		return { forkRejectionReason: "Codex 原生对话暂不支持复刻为侧会话，请使用全新上下文。" };
+	}
 	if (mainSummary?.agentId && mainSummary.agentId !== input.launchAgentId) {
 		return {
 			forkRejectionReason: isTaskCollaborator

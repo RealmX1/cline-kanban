@@ -1,6 +1,6 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as RadixSwitch from "@radix-ui/react-switch";
-import { isRuntimeAgentLaunchSupported } from "@runtime-agent-catalog";
+import { isRuntimeAgentLaunchSupported, RUNTIME_LAUNCH_SUPPORTED_AGENT_IDS } from "@runtime-agent-catalog";
 import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-work-unit-relation-ledger-event-contract";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { isTaskCardMainSessionNeverSuccessfullyLaunched } from "@runtime-session-activity";
@@ -64,6 +64,7 @@ import {
 	type TaskBranchLoad,
 	useGitRepositoryInfoOfOtherProjectForTaskEditorDialog,
 } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
+import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useReferenceRelationModelingEditor } from "@/hooks/use-reference-relation-modeling-editor";
 import { buildTaskBranchOptions, resolveDefaultTaskBranchRef } from "@/hooks/use-task-branch-options";
 import { useTaskEditorClipboardTaskReference } from "@/hooks/use-task-editor-clipboard-task-reference";
@@ -95,6 +96,7 @@ import {
 import { startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime } from "@/state/task-card-action-commands-for-any-workspace";
 import {
 	clearConfirmedPendingTaskEditorCreationSubmission,
+	codexBatchSettingsSchema,
 	confirmTaskEditorCreationCardPersistence,
 	type PendingTaskEditorCreationSubmission,
 	readPendingTaskEditorCreationSubmission,
@@ -129,6 +131,10 @@ import {
 	overlayLiveTaskCreationTargetAvailability,
 	resolveSelectedTaskCreationTargetUnavailableReason,
 } from "@/utils/task-creation-target-selectable-projects";
+
+function probeNativeChat(workspaceId: string) {
+	return fetchCodexChatAvailability(workspaceId).catch(() => "无法核实本机 Codex 能力，请检查连接或选择终端。");
+}
 
 function resolveSelectedTargetProjectDisplayName(
 	projectField: TaskCreationTargetProjectField | undefined,
@@ -198,7 +204,7 @@ export function hasTaskCreateFormEdits(current: TaskCreateFormSnapshot, baseline
 		current.startInPlanMode !== baseline.startInPlanMode ||
 		current.taskAgentPermissionMode !== baseline.taskAgentPermissionMode ||
 		current.codexReasoningEffortOverride !== baseline.codexReasoningEffortOverride ||
-		Boolean(current.usesNativeChat) !== Boolean(baseline.usesNativeChat) ||
+		current.usesNativeChat !== baseline.usesNativeChat ||
 		current.taskConversationMode !== baseline.taskConversationMode ||
 		current.branchRef !== baseline.branchRef ||
 		current.worktreeMode !== baseline.worktreeMode ||
@@ -296,7 +302,7 @@ export function TaskEditorDialogForm({
 	onTaskAgentPermissionModeChange,
 	codexReasoningEffortOverride,
 	onCodexReasoningEffortOverrideChange,
-	usesNativeChat,
+	usesNativeChat: nativeChatPreference,
 	taskConversationMode,
 	onUsesNativeChatChange,
 	onTaskConversationModeChange,
@@ -372,7 +378,7 @@ export function TaskEditorDialogForm({
 	onCodexReasoningEffortOverrideChange?: (value: string | undefined) => void;
 	usesNativeChat?: boolean;
 	taskConversationMode: RuntimeTaskConversationMode;
-	onUsesNativeChatChange?: (value: boolean) => void;
+	onUsesNativeChatChange?: (value: boolean | undefined) => void;
 	onTaskConversationModeChange: (value: RuntimeTaskConversationMode) => void;
 	startInPlanModeDisabled?: boolean;
 	workspaceId: string | null;
@@ -770,12 +776,17 @@ export function TaskEditorDialogForm({
 	// 所选建卡目标在另一台设备上、而那台设备此刻不能受理（读不到、只读、关着「接收新任务」）：只拦这个目标，
 	// 原因显示在目标字段下与提交按钮旁，改选别的项目即解除。编辑已有卡不走这条判断。
 	const editingBacklog = taskEditorMode === "edit";
+	const isMobile = useIsMobile();
+	const creatingCodexTask =
+		!editingBacklog &&
+		!targetIsProjectOfAnotherKanbanInstance &&
+		(agentId ?? effectiveDefaultAgentIdForStartupSettings) === "codex";
 	const probeWorkspace =
 		open &&
-		!editingBacklog &&
+		creatingCodexTask &&
+		!isMobile &&
 		onUsesNativeChatChange &&
-		!targetIsProjectOfAnotherKanbanInstance &&
-		(agentId ?? effectiveDefaultAgentIdForStartupSettings) === "codex" &&
+		!taskAgentSessionInitialization &&
 		isBrowserOnTheSameMachineAsAgentRuntimeHostOfProject(targetWorkspaceId)
 			? targetWorkspaceId
 			: null;
@@ -787,27 +798,37 @@ export function TaskEditorDialogForm({
 			setNativeAvailability(null);
 			return;
 		}
+		if (nativeAvailability?.workspaceId === probeWorkspace) return;
 		let stale = false;
-		void fetchCodexChatAvailability(probeWorkspace)
-			.catch(() => "无法核实本机 Codex 能力，请检查连接或选择终端。")
-			.then((reason) => {
-				if (!stale) setNativeAvailability({ workspaceId: probeWorkspace, reason });
-			});
+		void probeNativeChat(probeWorkspace).then((reason) => {
+			if (!stale) setNativeAvailability({ workspaceId: probeWorkspace, reason });
+		});
 		return () => {
 			stale = true;
 		};
-	}, [probeWorkspace]);
+	}, [probeWorkspace, nativeAvailability?.workspaceId]);
+	const checkingNativeChat = Boolean(probeWorkspace && nativeAvailability?.workspaceId !== probeWorkspace);
+	const waitingForDefault = checkingNativeChat && nativeChatPreference === undefined;
 	const nativeChatUnavailableReason = !isBrowserOnTheSameMachineAsAgentRuntimeHostOfProject(targetWorkspaceId)
 		? "对话仅限运行 Codex 的本机桌面，请在本机打开看板或选择终端。"
-		: taskAgentSessionInitialization
-			? "从已有会话起步仅支持终端。"
-			: probeWorkspace && nativeAvailability?.workspaceId !== probeWorkspace
-				? "正在检查本机 Codex…"
-				: (nativeAvailability?.reason ?? null);
+		: isMobile
+			? "当前窗口过窄，对话只能查看。请加宽窗口或选择终端。"
+			: taskAgentSessionInitialization
+				? "从已有会话起步仅支持终端。"
+				: checkingNativeChat
+					? "正在检查本机 Codex…"
+					: (nativeAvailability?.reason ?? null);
+	// 只有未选择过的窗口才跟随能力探测。手选终端可以立即提交，迟到的结果不能覆盖它。
+	const usesNativeChat =
+		creatingCodexTask && (nativeChatPreference ?? Boolean(probeWorkspace && !nativeChatUnavailableReason));
+	const codexBatchSettings =
+		mode === "multi" && creatingCodexTask && targetWorkspaceId
+			? { workspaceId: targetWorkspaceId, baseRef: branchRef, nativeChatPreference: nativeChatPreference ?? null }
+			: undefined;
 	const editingNativeChat =
 		editingBacklog && editingTaskSnapshot?.initialSessionTransport === "codex_app_server_subprocess";
 	const keepsNativeChat = editingNativeChat && agentId === "codex" && !taskAgentSessionInitialization;
-	const nativeChatBlocked = Boolean(usesNativeChat && nativeChatUnavailableReason);
+	const nativeChatBlocked = waitingForDefault || Boolean(usesNativeChat && nativeChatUnavailableReason);
 	const editingUnavailable =
 		editingBacklog &&
 		((editingTaskSnapshot &&
@@ -917,7 +938,7 @@ export function TaskEditorDialogForm({
 		startInPlanMode,
 		taskAgentPermissionMode,
 		codexReasoningEffortOverride,
-		usesNativeChat,
+		usesNativeChat: codexBatchSettings ? nativeChatPreference : usesNativeChat,
 		taskConversationMode,
 		worktreeMode,
 		agentId,
@@ -1510,6 +1531,32 @@ export function TaskEditorDialogForm({
 						})
 					: { workspaceId: targetWorkspaceId, baseRef: branchRef };
 			if (!assignment) return false;
+			// 浮窗沿用开窗时的默认 Agent。归属分析可以换项目，Codex CLI 探测必须按最终目录重做。
+			let assignedNativeChat = usesNativeChat;
+			if (taskEditorMode === "create" && !priorPending) {
+				if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(assignment.workspaceId)) {
+					setRelationAwareCreationError("分析建议的项目在其他设备上，请在所属项目中选择目标后再提交。");
+					return false;
+				}
+				await ensureOneRuntimeAllocatedTaskIdReadyForTaskEditorSubmission(assignment.workspaceId);
+				if (latestSubmissionInputRef.current !== inputSnapshot) return false;
+				if (probeWorkspace && assignment.workspaceId !== targetWorkspaceId && nativeChatPreference !== false) {
+					setTaskEditorOperationStatusText("正在检查目标项目的 Codex…");
+					const reason = await probeNativeChat(assignment.workspaceId);
+					if (latestSubmissionInputRef.current !== inputSnapshot) return false;
+					if (!codexBatchSettings) setNativeAvailability({ workspaceId: assignment.workspaceId, reason });
+					if (reason && nativeChatPreference) {
+						if (codexBatchSettings) {
+							setRelationAwareCreationError(`目标项目无法使用已选的 Codex 对话。${reason}`);
+							return false;
+						}
+						setSelectedTargetWorkspaceId(assignment.workspaceId);
+						onBranchRefChange(assignment.baseRef);
+						return false;
+					}
+					assignedNativeChat = !reason;
+				}
+			}
 			setTaskEditorOperationStatusText("正在保存任务…");
 			if (batchProgress) {
 				submissionProgress.update({
@@ -1521,26 +1568,29 @@ export function TaskEditorDialogForm({
 					diagnostics: { workspaceId: assignment.workspaceId, baseRef: assignment.baseRef },
 				});
 			}
-			if (taskEditorMode === "create" && !priorPending)
-				await ensureOneRuntimeAllocatedTaskIdReadyForTaskEditorSubmission(assignment.workspaceId);
 			if (attachmentPreparationPendingRef.current || latestSubmissionInputRef.current !== inputSnapshot)
 				return false;
-			acceptedAssignmentInputSnapshot = JSON.stringify({
-				...(JSON.parse(inputSnapshot) as Record<string, unknown>),
-				workspaceId: assignment.workspaceId,
-				branchRef: assignment.baseRef,
-			});
+			if (!codexBatchSettings)
+				acceptedAssignmentInputSnapshot = JSON.stringify({
+					...(JSON.parse(inputSnapshot) as Record<string, unknown>),
+					workspaceId: assignment.workspaceId,
+					branchRef: assignment.baseRef,
+					usesNativeChat: assignedNativeChat,
+				});
 			setIsTaskEditorPersisting(true);
 			if (taskEditorMode === "create") {
 				let pending: PendingTaskEditorCreationSubmission | null = priorPending;
 				if (!pending) {
-					setSelectedTargetWorkspaceId(assignment.workspaceId);
-					onBranchRefChange(assignment.baseRef);
+					if (!codexBatchSettings) {
+						setSelectedTargetWorkspaceId(assignment.workspaceId);
+						onBranchRefChange(assignment.baseRef);
+					}
 					let allocatedCard: BoardCard | null = null;
 					const taskId = onCreate({
 						keepDialogOpen: true,
 						preserveFormUntilCreationConfirmed: true,
 						delegateNewTaskCardPersistenceToRuntimeCreationSubmission: true,
+						usesNativeChat: assignedNativeChat,
 						promptOverride: submittingPrompt,
 						taskNameOverride: submittingTitle,
 						taskDescriptionOverride: taskDescription,
@@ -1564,6 +1614,7 @@ export function TaskEditorDialogForm({
 						openTaskAfterPersistence: action === "start_and_open",
 						keepEditorOpenAfterPersistence: keepOpenOverride ?? createMore,
 						batchPromptsAfterCurrentCard: batchPromptsAfterCurrentCard ?? null,
+						codexBatchSettings,
 						keepEditorOpenAfterBatchCompletion: createMore,
 						request: {
 							submissionId: createRandomUuidV4WithInsecureContextFallback(),
@@ -1869,18 +1920,21 @@ export function TaskEditorDialogForm({
 			!hasUnstagedRelationForm
 		) {
 			const card = pending.request.newTaskCard;
-			const restoreNativeChat = card.initialSessionTransport === "codex_app_server_subprocess";
-			if (restoreNativeChat) {
-				onAgentIdChange?.("codex");
-				onUsesNativeChatChange?.(true);
-			}
+			const batch = pending.codexBatchSettings;
+			const restoreNativeChat = batch
+				? (batch.nativeChatPreference ?? undefined)
+				: card.initialSessionTransport === "codex_app_server_subprocess";
+			const restoredAgentId = batch || restoreNativeChat ? "codex" : card.agentId;
+			if (restoredAgentId) onAgentIdChange?.(restoredAgentId);
+			if ((restoredAgentId ?? agentId ?? effectiveDefaultAgentIdForStartupSettings) === "codex")
+				onUsesNativeChatChange?.(restoreNativeChat);
 			setPromptDraft(card.prompt);
 			propagatePromptDraft(card.prompt);
 			setTaskName(card.title);
 			onBacklogTaskStartReadinessConditionsTextChange?.(card.backlogTaskStartReadinessConditionsText ?? "");
 			onImagesChange(card.images ?? []);
-			setSelectedTargetWorkspaceId(pending.workspaceId);
-			onBranchRefChange(card.baseRef);
+			setSelectedTargetWorkspaceId(batch?.workspaceId ?? pending.workspaceId);
+			onBranchRefChange(batch?.baseRef ?? card.baseRef);
 			const batchPrompts = pending.batchPromptsAfterCurrentCard
 				? [card.prompt, ...pending.batchPromptsAfterCurrentCard]
 				: [];
@@ -1889,9 +1943,10 @@ export function TaskEditorDialogForm({
 			pending.editorInputSnapshot = JSON.stringify({
 				// 直接沿用表单键序，避免 JSON 往返丢弃原本为空的 Agent 字段，造成冻结请求误判为已修改。
 				...submissionInput,
-				...(restoreNativeChat ? { agentId: "codex", usesNativeChat: true } : {}),
-				workspaceId: pending.workspaceId,
-				branchRef: card.baseRef,
+				...(restoredAgentId ? { agentId: restoredAgentId } : {}),
+				usesNativeChat: restoreNativeChat,
+				workspaceId: batch?.workspaceId ?? pending.workspaceId,
+				branchRef: batch?.baseRef ?? card.baseRef,
 				prompt: card.prompt,
 				backlogTaskStartReadinessConditionsText: card.backlogTaskStartReadinessConditionsText ?? "",
 				title: card.title,
@@ -1912,15 +1967,31 @@ export function TaskEditorDialogForm({
 			if (Array.isArray(remaining) && remaining.every((entry) => typeof entry === "string") && remaining.length) {
 				setMode("multi");
 				setTaskPrompts(remaining);
-				if (
-					saved &&
-					typeof saved === "object" &&
-					"initialSessionTransport" in saved &&
-					saved.initialSessionTransport === "codex_app_server_subprocess"
-				) {
-					onAgentIdChange?.("codex");
-					onUsesNativeChatChange?.(true);
+				const batch =
+					saved && typeof saved === "object" && "codexBatchSettings" in saved
+						? codexBatchSettingsSchema.safeParse(saved.codexBatchSettings).data
+						: undefined;
+				if (batch) {
+					setSelectedTargetWorkspaceId(batch.workspaceId);
+					onBranchRefChange(batch.baseRef);
 				}
+				const restoreNativeChat = batch
+					? (batch.nativeChatPreference ?? undefined)
+					: Boolean(
+							saved &&
+								typeof saved === "object" &&
+								"initialSessionTransport" in saved &&
+								saved.initialSessionTransport === "codex_app_server_subprocess",
+						);
+				const restoredAgentId =
+					batch || restoreNativeChat
+						? "codex"
+						: saved && typeof saved === "object" && "agentId" in saved
+							? RUNTIME_LAUNCH_SUPPORTED_AGENT_IDS.find((id) => id === saved.agentId)
+							: undefined;
+				if (restoredAgentId) onAgentIdChange?.(restoredAgentId);
+				if ((restoredAgentId ?? agentId ?? effectiveDefaultAgentIdForStartupSettings) === "codex")
+					onUsesNativeChatChange?.(restoreNativeChat);
 				if (
 					saved &&
 					typeof saved === "object" &&
@@ -2111,7 +2182,11 @@ export function TaskEditorDialogForm({
 						`${key}:remaining-batch-prompts`,
 						JSON.stringify({
 							prompts: remaining,
-							initialSessionTransport: pending.request.newTaskCard.initialSessionTransport,
+							agentId: pending.request.newTaskCard.agentId ?? effectiveDefaultAgentIdForStartupSettings,
+							codexBatchSettings: pending.codexBatchSettings,
+							initialSessionTransport: pending.codexBatchSettings
+								? undefined
+								: pending.request.newTaskCard.initialSessionTransport,
 							backlogTaskStartReadinessConditionsText:
 								pending.request.newTaskCard.backlogTaskStartReadinessConditionsText ?? "",
 						}),
@@ -2232,7 +2307,8 @@ export function TaskEditorDialogForm({
 					batchStorageKey,
 					JSON.stringify({
 						prompts: remaining,
-						initialSessionTransport: usesNativeChat ? "codex_app_server_subprocess" : undefined,
+						agentId: agentId ?? effectiveDefaultAgentIdForStartupSettings,
+						codexBatchSettings,
 						backlogTaskStartReadinessConditionsText,
 					}),
 				);
@@ -2431,7 +2507,7 @@ export function TaskEditorDialogForm({
 		startInPlanMode,
 		taskAgentPermissionMode,
 		codexReasoningEffortOverride,
-		usesNativeChat,
+		usesNativeChat: nativeChatPreference,
 		taskConversationMode,
 		branchRef,
 		worktreeMode,
@@ -2681,7 +2757,13 @@ export function TaskEditorDialogForm({
 			label: "会话模式",
 			summary: [
 				taskConversationMode === "exploratory" ? "探索" : "执行",
-				usesNativeChat || keepsNativeChat ? "对话" : null,
+				usesNativeChat || keepsNativeChat
+					? "对话"
+					: probeWorkspace
+						? waitingForDefault
+							? "检查中"
+							: "终端"
+						: null,
 			]
 				.filter(Boolean)
 				.join(" · "),
@@ -2703,7 +2785,7 @@ export function TaskEditorDialogForm({
 											<input
 												type="radio"
 												name={`codex-transport-${createMoreId}`}
-												checked={Boolean(usesNativeChat) === chat}
+												checked={!waitingForDefault && usesNativeChat === chat}
 												disabled={chat && Boolean(nativeChatUnavailableReason)}
 												onChange={() => onUsesNativeChatChange(chat)}
 											/>
@@ -2713,7 +2795,7 @@ export function TaskEditorDialogForm({
 								</div>
 								<p className="text-[11px] text-text-tertiary">
 									{nativeChatUnavailableReason ??
-										"对话使用本机 Codex 的 ChatGPT 登录，无需打开终端。启动后不能切换。"}
+										"默认使用对话，启动时核验本机 Codex 的 ChatGPT 登录。需要跨设备操作或切换 Agent 时请选择终端。"}
 								</p>
 							</fieldset>
 						) : null}
@@ -3190,6 +3272,24 @@ export function TaskEditorDialogForm({
 							<p role="alert" className="px-4 py-2 text-xs text-status-orange">
 								没有可复用的会话，请填写任务正文后再保存。
 							</p>
+						) : null}
+						{nativeChatBlocked && nativeChatUnavailableReason ? (
+							<div
+								role={checkingNativeChat ? "status" : "alert"}
+								className="flex flex-wrap items-center gap-2 px-4 py-2 text-xs text-text-secondary"
+							>
+								<span>{nativeChatUnavailableReason}</span>
+								{onUsesNativeChatChange && (
+									<button
+										type="button"
+										className="underline underline-offset-2 hover:text-text-primary"
+										disabled={isTaskEditorPersisting}
+										onClick={() => onUsesNativeChatChange(false)}
+									>
+										改用终端
+									</button>
+								)}
+							</div>
 						) : null}
 						{selectedTaskCreationTargetUnavailableReason ? (
 							<p

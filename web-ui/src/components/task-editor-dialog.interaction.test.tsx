@@ -8,6 +8,7 @@ import { buildRelatedTaskCreationDraftSeed } from "@/components/task-creation-dr
 import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import * as mobileViewport from "@/hooks/use-is-mobile";
 import * as relationModelingHooks from "@/hooks/use-reference-relation-modeling-editor";
 import {
 	EMPTY_ADD_REFERENCE_RELATION_DIALOG_DRAFT,
@@ -211,7 +212,7 @@ function makeProps(overrides: Partial<Props> = {}): Props {
 				baseRef: options.baseRefOverride ?? props.branchRef,
 				images: props.images,
 				startInPlanMode: props.startInPlanMode,
-				...(props.usesNativeChat
+				...(options.usesNativeChat
 					? { agentId: "codex" as const, initialSessionTransport: "codex_app_server_subprocess" as const }
 					: {}),
 				createdAt: 41,
@@ -352,6 +353,189 @@ describe("TaskEditorDialog interactions", () => {
 			);
 		});
 	}
+
+	it.each([true, false])("本机新建 Codex 由探测决定默认通道，支持跟随项目默认（可用 %s）", async (available) => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		const probe = vi
+			.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability")
+			.mockResolvedValue(available ? null : "未安装所需的 Codex CLI");
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		const props = makeProps({
+			defaultAgentId: "codex",
+			onUsesNativeChatChange: vi.fn(),
+			prompt: "测试默认通道",
+			onCreate: vi.fn(() => "local"),
+		});
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		expect(probe).toHaveBeenCalledWith("project-1");
+		const radios = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+		expect(radios[1]?.checked).toBe(available);
+		expect(radios[0]?.checked).toBe(!available);
+		expect(props.onUsesNativeChatChange).not.toHaveBeenCalled();
+		await act(async () => findButtonByText("创建任务")?.click());
+		expect(props.onCreate).toHaveBeenCalledWith(expect.objectContaining({ usesNativeChat: available }));
+	});
+
+	it.each(["底栏", "会话模式"])("本机探测中可以从%s改用终端，迟到的成功结果不会覆盖手选", async (entry) => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		let finish!: () => void;
+		vi.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability").mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					finish = () => resolve(null);
+				}),
+		);
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		const props = makeProps({ agentId: "codex", prompt: "选择终端", onCreate: vi.fn(() => "local") });
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<ControlledCreationRecoveryEditor input={props} />
+				</TooltipProvider>,
+			),
+		);
+		await act(async () => resolveDraftRead(null));
+		const radios = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+		expect(findButtonByText("创建任务")?.disabled).toBe(true);
+		const switchButton = findButtonByText("改用终端");
+		expect(switchButton?.parentElement?.textContent).toContain("正在检查本机 Codex");
+		await act(async () => (entry === "底栏" ? switchButton : radios[0])?.click());
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		expect(findButtonByText("改用终端")).toBeUndefined();
+		await act(async () => finish());
+		expect(radios[0]?.checked).toBe(true);
+		await act(async () => findButtonByText("创建任务")?.click());
+		expect(props.onCreate).toHaveBeenCalledWith(expect.objectContaining({ usesNativeChat: false }));
+	});
+
+	it("本机窄窗只读时默认终端，手选过对话则提示加宽窗口", async () => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		vi.spyOn(mobileViewport, "useIsMobile").mockReturnValue(true);
+		const probe = vi.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability").mockResolvedValue(null);
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		const props = makeProps({ defaultAgentId: "codex", prompt: "窄窗建卡", onUsesNativeChatChange: vi.fn() });
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		const options = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+		expect(options[0]?.checked).toBe(true);
+		expect(options[1]?.disabled).toBe(true);
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		await render({ ...props, usesNativeChat: true });
+		expect(findButtonByText("创建任务")?.disabled).toBe(true);
+		expect(findButtonByText("改用终端")?.parentElement?.textContent).toContain("加宽窗口");
+		expect(probe).not.toHaveBeenCalled();
+	});
+
+	it.each([undefined, true, false])("归属分析换项目后按目标目录和手选通道提交（%s）", async (choice) => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockRejectedValue(new Error("分支暂不可读"));
+		const probe = vi
+			.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability")
+			.mockImplementation(async (id) => (id === "project-1" ? null : "该项目的 Codex 不可用"));
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		vi.mocked(taskProjectAssignmentPreflight.runTaskProjectAssignmentPreflight).mockResolvedValueOnce({
+			workspaceId: "project-2",
+			baseRef: "main",
+		});
+		const props = makeProps({
+			defaultAgentId: "codex",
+			usesNativeChat: choice,
+			onUsesNativeChatChange: vi.fn(),
+			prompt: "改投其他项目",
+			onCreate: vi.fn(() => "new01"),
+		});
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		await act(async () =>
+			document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="自动分析项目归属"]')?.click(),
+		);
+		await act(async () => findButtonByText("创建任务")?.click());
+		if (choice !== false) expect(probe).toHaveBeenCalledWith("project-2");
+		if (choice) {
+			expect(props.onCreate).not.toHaveBeenCalled();
+			expect(findButtonByText("改用终端")?.parentElement?.textContent).toContain("该项目的 Codex 不可用");
+		} else {
+			expect(props.onCreate).toHaveBeenCalledWith(
+				expect.objectContaining({ targetWorkspaceIdOverride: "project-2", usesNativeChat: false }),
+			);
+		}
+	});
+
+	it.each(["claude", "codex"])("剩余批量任务仅为原 Codex 草稿恢复终端选择（%s）", async (agentId) => {
+		const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "batch-tab");
+		vi.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability").mockResolvedValue(null);
+		const key = `${creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1")}:remaining-batch-prompts`;
+		localStorage.setItem(key, JSON.stringify({ agentId, prompts: ["待建立的任务"] }));
+		const props = makeProps({ defaultAgentId: "codex", onAgentIdChange: vi.fn(), onUsesNativeChatChange: vi.fn() });
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		expect(props.onAgentIdChange).toHaveBeenCalledWith(agentId);
+		if (agentId === "codex") expect(props.onUsesNativeChatChange).toHaveBeenCalledWith(false);
+		else expect(props.onUsesNativeChatChange).not.toHaveBeenCalled();
+	});
+
+	it.each([undefined, false, true])("批量首项改投后刷新，剩余项沿用原项目和通道偏好（%s）", async (choice) => {
+		vi.stubGlobal("location", new URL("http://localhost:3484/"));
+		vi.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability").mockImplementation(async (id) =>
+			id === "project-1" || choice ? null : "目标目录的 Codex 不可用",
+		);
+		const { resolveDraftRead, readDraft } = prepareDeferredRelationDraftRead();
+		vi.mocked(taskProjectAssignmentPreflight.runTaskProjectAssignmentPreflight).mockResolvedValueOnce({
+			workspaceId: "project-2",
+			baseRef: "other",
+		});
+		vi.spyOn(creationBrowserRecovery, "confirmTaskEditorCreationCardPersistence").mockRejectedValueOnce(
+			new Error("第一项待确认"),
+		);
+		const props = makeProps({
+			defaultAgentId: "codex",
+			usesNativeChat: choice,
+			onUsesNativeChatChange: vi.fn(),
+			prompt: "- 第一项\n- 第二项",
+			onCreate: vi.fn(() => "new01"),
+		});
+		await render(props);
+		await act(async () => resolveDraftRead(null));
+		await act(async () => findButtonByText("Split into 2 tasks")?.click());
+		await act(async () =>
+			document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="自动分析项目归属"]')?.click(),
+		);
+		await act(async () => findButtonByText("Create 2 tasks")?.click());
+		const key = creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1");
+		const pending = creationBrowserRecovery.readPendingTaskEditorCreationSubmission(key);
+		if (!pending) throw new Error("缺少首项请求");
+		expect(pending.workspaceId).toBe("project-2");
+		expect(pending.request.newTaskCard.initialSessionTransport).toBe(
+			choice ? "codex_app_server_subprocess" : undefined,
+		);
+		const batch = { workspaceId: "project-1", baseRef: "main", nativeChatPreference: choice ?? null };
+		expect(pending.codexBatchSettings).toEqual(batch);
+		const readRemaining = () => JSON.parse(localStorage.getItem(`${key}:remaining-batch-prompts`) ?? "null");
+		expect(readRemaining()).toMatchObject({ codexBatchSettings: batch });
+		readDraft.mockResolvedValue(null);
+		vi.mocked(creationQueries.readTaskEditorCreationSubmissionStatus).mockResolvedValue(
+			creationStatus(pending.request, pending.workspaceId),
+		);
+		// 第一次刷新确认改投请求，第二次刷新只从剩余批量缓存恢复。
+		for (let reload = 0; reload < 2; reload++) {
+			await act(async () => root.unmount());
+			root = createRoot(container);
+			const reloaded = makeProps({ defaultAgentId: "codex" });
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<ControlledCreationRecoveryEditor input={reloaded} />
+					</TooltipProvider>,
+				),
+			);
+			expect(creationBrowserRecovery.readPendingTaskEditorCreationSubmission(key)).toBeNull();
+			expect(readRemaining()).toMatchObject({ prompts: ["第二项"], codexBatchSettings: batch });
+			const options = document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]');
+			expect(options[1]?.checked).toBe(choice !== false);
+		}
+	});
 
 	it("远程浏览器禁用本机 Codex 对话并说明原因，终端仍可选择", async () => {
 		vi.stubGlobal("location", new URL("https://agent.tailnet.ts.net/"));

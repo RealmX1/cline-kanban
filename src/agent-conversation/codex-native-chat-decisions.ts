@@ -23,6 +23,9 @@ const choices = [
 	{ optionId: "decline", label: "拒绝", kind: "reject_once" },
 ];
 
+// 仅包含本机生成的固定提示，不携带原始请求参数。
+export class CodexNativeInteractionError extends Error {}
+
 export async function handleNativeRequest(input: {
 	handlers: AcpConnectionRuntimeHandlers;
 	taskId: string;
@@ -30,6 +33,8 @@ export async function handleNativeRequest(input: {
 	method: string;
 	parameters: Record<string, unknown>;
 	requestId: string;
+	replyWritten: Promise<boolean>;
+	fileChanges?: string;
 	binding: CodexChatOwner;
 	port: CodexAppServerRequestPort;
 	assertCurrent: () => void;
@@ -39,6 +44,7 @@ export async function handleNativeRequest(input: {
 	const key = JSON.stringify([binding.state.generation, input.threadId, p.turnId, requestId]);
 	const decision: NativeDecision = {
 		requestId,
+		replyWritten: input.replyWritten,
 		kind: "tool_permission",
 		options: choices,
 		promptMarkdown: "",
@@ -51,11 +57,22 @@ export async function handleNativeRequest(input: {
 			if (seen[key]) throw new Error("此原生请求已认领，未重复提交。");
 			seen[key] = "claimed";
 			// 只保留答复意图的指纹，恢复时不自动重放授权或私人文字。
-			binding.state.lastIntent = createHash("sha256")
+			const intent = createHash("sha256")
 				.update(JSON.stringify([key, resolution]))
 				.digest("hex");
-			await binding.save();
-			input.assertCurrent();
+			binding.state.lastIntent = intent;
+			try {
+				await binding.save();
+				input.assertCurrent();
+			} catch (error) {
+				// 尚未向 socket 返回答复，允许用户在恢复后重新认领同一请求。
+				if (seen[key] === "claimed") {
+					delete seen[key];
+					if (binding.state.lastIntent === intent) delete binding.state.lastIntent;
+					await binding.save().catch(() => binding.invalidate());
+				}
+				throw error;
+			}
 		},
 	};
 	if (method === "item/tool/requestUserInput") {
@@ -65,7 +82,7 @@ export async function handleNativeRequest(input: {
 			new Set(parsed.data.map((q) => q.id)).size !== parsed.data.length ||
 			parsed.data.some((q) => ["__proto__", "constructor", "prototype"].includes(q.id))
 		)
-			throw new Error("不支持敏感或格式不明的问题。");
+			throw new CodexNativeInteractionError("不支持敏感或格式不明的问题。");
 		decision.kind = "elicitation_form";
 		decision.promptMarkdown = "请回答 Codex 的问题";
 		decision.options = [];
@@ -82,13 +99,16 @@ export async function handleNativeRequest(input: {
 		method === "item/permissions/requestApproval"
 	) {
 		const permissions = method === "item/permissions/requestApproval";
+		const fileChange = method === "item/fileChange/requestApproval";
+		if (fileChange && !input.fileChanges)
+			decision.options = choices.filter((option) => option.optionId === "decline");
 		if (method === "item/commandExecution/requestApproval") {
 			const available = p.availableDecisions;
 			if (Array.isArray(available)) {
 				decision.options = choices.filter((option) => available.includes(option.optionId));
-				if (!decision.options.length) throw new Error("命令审批未提供可用的单次答复。");
+				if (!decision.options.length) throw new CodexNativeInteractionError("命令审批未提供可用的单次答复。");
 			}
-			if (p.kind === "execCommandInput") throw new Error("暂不支持向既有命令输入内容。");
+			if (p.kind === "execCommandInput") throw new CodexNativeInteractionError("暂不支持向既有命令输入内容。");
 		}
 		if (
 			permissions &&
@@ -96,10 +116,11 @@ export async function handleNativeRequest(input: {
 				.strictObject({ fileSystem: z.unknown().optional(), network: z.unknown().optional() })
 				.safeParse(p.permissions).success
 		)
-			throw new Error("未知权限范围。");
+			throw new CodexNativeInteractionError("未知权限范围。");
 		const details = permissions
 			? JSON.stringify(p.permissions, null, 2)
 			: [
+					fileChange ? (input.fileChanges ?? "未能核验本次修改的路径和内容，只能拒绝。") : undefined,
 					p.command,
 					p.cwd,
 					p.grantRoot,
@@ -108,19 +129,15 @@ export async function handleNativeRequest(input: {
 				]
 					.filter((v) => typeof v === "string")
 					.join("\n");
-		if (!details && method !== "item/fileChange/requestApproval") throw new Error("原生审批缺少请求内容。");
+		if (!details) throw new CodexNativeInteractionError("原生审批缺少请求内容。");
 		decision.promptMarkdown = [
-			permissions
-				? "授权本回合使用以下权限"
-				: method === "item/fileChange/requestApproval"
-					? "允许这次文件修改"
-					: "允许执行这条命令",
+			permissions ? "授权本回合使用以下权限" : fileChange ? "允许这次文件修改" : "允许执行这条命令",
 			details
 				.split("\n")
 				.map((s) => `    ${s}`)
 				.join("\n"),
 		].join("\n\n");
-	} else throw new Error("未知原生请求，未授权。");
+	} else throw new CodexNativeInteractionError("未知原生请求，未授权。");
 	const resolution = await handlers.onNativeDecision(input.taskId, decision);
 	input.assertCurrent();
 	if (resolution.outcome !== "selected" || binding.state.decisions?.[key] !== "claimed")

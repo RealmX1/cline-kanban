@@ -475,6 +475,16 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 						},
 					}),
 				).rejects.toMatchObject({ code: "BAD_REQUEST" });
+				// 来访写入与直连浏览器一样，在事项已失效时不得把请求交给真实的写入口。
+				const write = vi.spyOn(service, "saveDraft");
+				const checked = runtimeAppRouter.createCaller({ ...base, targetsNativeChat: async () => true }).cockpit;
+				await expect(
+					checked.serve({
+						name: "saveDraft",
+						input: { itemId: "missing", orderedQuestionAnswers: [], answerDraftEditVersion: 1 },
+					}),
+				).rejects.toMatchObject({ code: "CONFLICT" });
+				expect(write).not.toHaveBeenCalled();
 				// 请求期间 grant 已不存在，不能返回结果。
 				await expect(valid.serve({ name: "listItems", input: {} })).rejects.toMatchObject({ code: "FORBIDDEN" });
 				expect(list).toHaveBeenCalledOnce();

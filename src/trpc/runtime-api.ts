@@ -2836,6 +2836,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				) {
 					throw new Error("原生对话仅支持新建的本机 Codex 主会话及原线程恢复。");
 				}
+				// 老 OMP 卡可能还没有固化值。续跑沿用实际通道，避免新任务默认值迁移正在使用的终端。
+				const previousOmpSession =
+					effectiveAgentId === "omp" &&
+					isResumingExistingConversation &&
+					(body.taskId !== workspaceTaskId || !owningCard?.ompAgentSessionTransport)
+						? resolvePreferredTaskSessionSummary(
+								(await deps.getScopedAcpTaskSessionService(workspaceScope)).getSummary(body.taskId),
+								terminalManager.getSummary(body.taskId),
+								(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[body.taskId],
+							)
+						: undefined;
 				const resolvedAgentSessionTransport = resolveAgentSessionTransportForLaunch({
 					agentId: effectiveAgentId,
 					explicitlyRequestedSessionTransport:
@@ -2845,11 +2856,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 							: undefined) ??
 						taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ??
 						null,
-					cardPinnedSessionTransport: isTaskCollaborator
-						? null
-						: nativeChat
-							? owningCard?.initialSessionTransport
-							: owningCard?.ompAgentSessionTransport,
+					cardPinnedSessionTransport: nativeChat
+						? owningCard?.initialSessionTransport
+						: ((body.taskId === workspaceTaskId ? owningCard?.ompAgentSessionTransport : undefined) ??
+							(previousOmpSession?.agentId === "omp"
+								? resolveRuntimeAgentSessionTransportFromSummary(previousOmpSession)
+								: effectiveAgentId === "omp" && isResumingExistingConversation
+									? "pty_terminal"
+									: undefined)),
 					globalDefaultSessionTransportForNewTasks:
 						effectiveAgentId === "omp" ? scopedRuntimeConfig.ompAgentSessionTransportForNewTasks : undefined,
 				});
@@ -3397,7 +3411,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 							})
 						: resolveAgentSessionTransportForLaunch({
 								agentId: effectiveAgentId,
-								cardPinnedSessionTransport: card.initialSessionTransport ?? card.ompAgentSessionTransport,
+								cardPinnedSessionTransport:
+									body.taskId === card.id
+										? (card.initialSessionTransport ??
+											card.ompAgentSessionTransport ??
+											(card.mostRecentlyLaunchedAgentSessionAgentId === "omp" ? "pty_terminal" : undefined))
+										: undefined,
 								globalDefaultSessionTransportForNewTasks:
 									scopedRuntimeConfig.ompAgentSessionTransportForNewTasks,
 							}).effectiveSessionTransport);

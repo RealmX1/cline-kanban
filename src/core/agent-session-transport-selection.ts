@@ -11,6 +11,9 @@
 import { getRuntimeAgentSessionTransport } from "./agent-catalog";
 import type { RuntimeAgentId, RuntimeAgentSessionTransport } from "./api-contract";
 
+// 新任务在建卡时固化。catalog 的 PTY 仍用于辨认没有通道标记的旧会话。
+export const DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS = "acp_stdio_subprocess";
+
 // 每个「有第二条通道」的 agent 的可选通道全集（含它的 catalog 默认）。
 // omp 是目前唯一一个：TUI（PTY）与 ACP 两条通道共用同一份磁盘会话存储（omp 的 SessionManager
 // 按 cwd 建库，ACP 的 session/new 与 TUI 走的是同一条路径），所以「同一段对话」在两条通道上
@@ -71,8 +74,6 @@ export interface ResolvedAgentSessionTransportForLaunch {
 //
 // 为什么卡片值优先于全局：全局开关的语义是**严格的「新任务默认值」**，建卡那一刻就固化到卡上，
 // 之后改全局不追溯已有卡片（「活的全局回退」是另一件事，不在本轮）。
-// 为什么老卡片（无固化值）落到全局默认而不是 catalog 默认：这正是「现存 omp 卡片从 ACP 翻到 TUI」
-// 这一次有意为之的默认切换的实现点——见 runtimeBoardCardSchema.ompAgentSessionTransport 的注释。
 //
 // 不支持请求通道的 agent 一律回落到它的 catalog 默认并如实标记 degraded：这里没有「保守方向」
 // 可言（两条通道无强弱之分），故不做静默兜底，由调用方决定是报错还是继续。
@@ -120,7 +121,9 @@ export function resolveAgentSessionTransportPinnedAtTaskCreation(input: {
 		return undefined;
 	}
 	const catalogDefault = getRuntimeAgentSessionTransport(agentId);
-	const globalDefault = input.globalDefaultSessionTransportForNewTasks ?? catalogDefault;
+	const globalDefault =
+		input.globalDefaultSessionTransportForNewTasks ??
+		(agentId === "omp" ? DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS : catalogDefault);
 	if (!doesAgentSupportSessionTransport(agentId, globalDefault)) {
 		return catalogDefault;
 	}

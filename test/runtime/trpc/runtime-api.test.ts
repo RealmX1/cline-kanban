@@ -2971,11 +2971,13 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			append: { status: "awaiting_user_prompt", source: "启动用户消息", text: "Recorded guidance" },
 			replayNativeBase: null,
 		} satisfies NonNullable<RuntimeTaskSessionSummary["sessionSystemPromptSnapshot"]>;
+		// 持久层拒绝用早一代覆盖晚一代。固定先后，避免先构造 refreshed 跨毫秒时把原会话写成更新的一代。
 		const refreshed = createSummary({
 			runtimeSessionIncarnationId: "refreshed-generation",
+			startedAt: 2,
 			sessionSystemPromptSnapshot: snapshot,
 		});
-		let live = createSummary({ runtimeSessionIncarnationId: "original-generation" });
+		let live = createSummary({ runtimeSessionIncarnationId: "original-generation", startedAt: 1 });
 		const persistedSessions: Record<string, RuntimeTaskSessionSummary> = { [live.taskId]: live };
 		workspaceStateMocks.mutateWorkspaceState.mockImplementation(async (_path, _intent, mutate) => {
 			const board = await workspaceStateMocks.loadWorkspaceBoardById("workspace-1");
@@ -3015,7 +3017,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		});
 	});
 
-	it("摘要缺少 agentId 时使用卡片最近实际启动的 agent 恢复", async () => {
+	it.each(["codex", "omp"] as const)("摘要缺失或没有 agentId 时沿用卡片最近实际启动的 %s 终端", async (agentId) => {
 		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
 		// 卡片没有 agentId（用户从未显式选过 agent，走项目默认档）——正是 2026-07 那次修复漏掉的那类卡片。
 		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
@@ -3032,7 +3034,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 							baseRef: "main",
 							createdAt: 1,
 							updatedAt: 1,
-							mostRecentlyLaunchedAgentSessionAgentId: "codex",
+							mostRecentlyLaunchedAgentSessionAgentId: agentId,
 						},
 					],
 				},
@@ -3046,13 +3048,18 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			args: [],
 		}));
 		const terminalManager = {
-			getSummary: vi.fn(() => createSummary({ agentId: null, startedAt: null, pid: null })),
-			refreshTaskTerminal: vi.fn(async () => createSummary({ agentId: "codex" })),
+			getSummary: vi.fn(() =>
+				agentId === "omp" ? null : createSummary({ agentId: null, startedAt: null, pid: null }),
+			),
+			refreshTaskTerminal: vi.fn(async () => createSummary({ agentId })),
 		};
 		const api = createTestRuntimeApi({
 			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
-			// 项目默认档是 claude；卡片记下的最近一次启动是 codex，后者才是这个会话的真相。
-			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			// 新建默认 ACP 不得阻止没有通道标记的旧 OMP 终端恢复。
+			loadScopedRuntimeConfig: vi.fn(async () => ({
+				...createRuntimeConfigState(),
+				ompAgentSessionTransportForNewTasks: "acp_stdio_subprocess" as const,
+			})),
 			setActiveRuntimeConfig: vi.fn(),
 			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
 			resolveInteractiveShellCommand: vi.fn(),
@@ -3066,7 +3073,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 
 		expect(response.ok).toBe(true);
 		expect(terminalManager.refreshTaskTerminal).toHaveBeenCalledWith(
-			expect.objectContaining({ agentId: "codex" }),
+			expect.objectContaining({ agentId }),
 			expect.any(String),
 		);
 	});

@@ -100,6 +100,7 @@ export interface AcpConnectionRuntimeHandlers {
 	onNativeDecision?: (taskId: string, request: NativeDecision) => Promise<AcpUserDecisionResolution>;
 	onNativeMode?: (taskId: string, mode: "plan" | "default") => void;
 	onNativeReceipt?: (taskId: string, eventId: string, sessionId: string) => void;
+	onNativeReceiptAbandoned?: (taskId: string, eventId: string, sessionId: string) => void;
 	onNativeRequestExpired?: (taskId: string, id: string) => void;
 
 	// 已按 sessionId 反查到 taskId 的 session/update。
@@ -121,7 +122,13 @@ export interface AcpTaskConnection {
 	readonly initializeResponse: AcpInitializeResponse;
 	prompt(
 		promptBlocks: AcpContentBlock[],
-		evidence?: { queued?: boolean; eventId: string; accepted: () => void; assertCurrent: () => void },
+		evidence?: {
+			queued?: boolean;
+			humanQueuedAt?: number;
+			eventId: string;
+			accepted: () => void;
+			assertCurrent: () => void;
+		},
 	): Promise<AcpPromptResponse>;
 	cancel(): Promise<void>;
 	setSessionMode(sessionModeId: string): Promise<void>;

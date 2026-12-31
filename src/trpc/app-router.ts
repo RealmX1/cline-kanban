@@ -2296,7 +2296,11 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 				message: "其他实例只能访问任务的 agent 会话，不能访问所属设备上用户自己的终端或侧边栏会话。",
 			});
 		}
-		const result = await next({ getRawInput });
+		// 驾驶舱转发和本机路由都在解析入参、验证浏览器身份后调用同一组受保护的写方法。
+		const result =
+			path === "cockpit.serve" && ctx.cockpit
+				? await next({ ctx: { cockpit: guardCockpitChatWrites(ctx, ctx.cockpit) } })
+				: await next({ getRawInput });
 		const failedCreation =
 			path === "projects.serveCreation" &&
 			result.ok &&
@@ -2884,7 +2888,25 @@ async function checkCockpitChatWrite(ctx: RuntimeTrpcContext, input: CockpitActi
 		denyNativeChatWrite();
 }
 
-const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+function guardCockpitChatWrites(ctx: RuntimeTrpcContext, service: CockpitService): CockpitService {
+	if (localChatBrowser(ctx) || !ctx.targetsNativeChat) return service;
+	return {
+		...service,
+		async handleItem(input, ...args) {
+			const retry = await checkCockpitChatWrite(ctx, input);
+			if (!retry) return service.handleItem(input, ...args);
+			const receipt = await service.getHandlingResult(retry);
+			if (!receipt) throw new TRPCError({ code: "CONFLICT" });
+			return receipt;
+		},
+		async saveDraft(input) {
+			await checkCockpitChatWrite(ctx, input);
+			return service.saveDraft(input);
+		},
+	};
+}
+
+const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next, path }) => {
 	if (
 		!isVerifiedHumanBrowserSession(ctx) ||
 		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin ||
@@ -2893,7 +2915,11 @@ const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }
 	)
 		throw new TRPCError({ code: "FORBIDDEN", message: "请在本实例看板页面打开驾驶舱。" });
 	if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "驾驶舱暂不可用。" });
-	return next({ ctx: { cockpit: ctx.cockpit } });
+	const cockpit =
+		path === "cockpit.handleItem" || path === "cockpit.saveDraft"
+			? guardCockpitChatWrites(ctx, ctx.cockpit)
+			: ctx.cockpit;
+	return next({ ctx: { cockpit } });
 });
 async function assertOrdinaryOperation(
 	ctx: RuntimeTrpcContext,
@@ -3035,25 +3061,10 @@ const cockpitRouter = t.router({
 	}),
 	serve: peerKanbanInstanceIngressGuardedBaseProcedure
 		.input(cockpitOperationSchema)
-		.mutation(async ({ ctx, input, signal }) => {
+		.mutation(({ ctx, input, signal }) => {
 			const browser = peerCockpitBrowser(ctx);
 			if (!browser) throw new TRPCError({ code: "FORBIDDEN" });
 			if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
-			if (input.name === "handleItem" || input.name === "saveDraft") {
-				const retry = await checkCockpitChatWrite(ctx, input.input);
-				if (retry) {
-					// 仍经过 serveCockpit 的会话与授权复核，只查原回执，不重放写入。
-					const result = await serveCockpit(
-						ctx.cockpit,
-						{ name: "getHandlingResult", input: retry },
-						browser.peer,
-						browser.session,
-						signal,
-					);
-					if (!result) throw new TRPCError({ code: "CONFLICT" });
-					return result;
-				}
-			}
 			return serveCockpit(ctx.cockpit, input, browser.peer, browser.session, signal);
 		}),
 	ask: workspaceProcedure
@@ -3119,12 +3130,6 @@ const cockpitRouter = t.router({
 		.output(cockpitReceiptSchema)
 		.mutation(async ({ ctx, input }) => {
 			if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
-			const retry = await checkCockpitChatWrite(ctx, input);
-			if (retry) {
-				const result = await ctx.cockpit.getHandlingResult(retry);
-				if (!result) throw new TRPCError({ code: "CONFLICT" });
-				return result;
-			}
 			return ctx.cockpit.handleItem(input, ctx.cockpitSessionId);
 		}),
 	getHandlingResult: cockpitProcedure
@@ -3134,10 +3139,7 @@ const cockpitRouter = t.router({
 	saveDraft: cockpitProcedure
 		.input(cockpitDraftSchema)
 		.output(z.boolean())
-		.mutation(async ({ ctx, input }) => {
-			await checkCockpitChatWrite(ctx, input);
-			return ctx.cockpit.saveDraft(input);
-		}),
+		.mutation(({ ctx, input }) => ctx.cockpit.saveDraft(input)),
 	waitForChange: cockpitProcedure
 		.input(z.object({ generation: z.string().max(100) }))
 		.output(z.string())

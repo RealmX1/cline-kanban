@@ -78,6 +78,7 @@ export interface CodexAppServerControlSocketConnectionInput {
 	/** 生产宿主在 socket 写出的同一同步区间复核代次。失效时不回错误帧，以免推进模型。 */
 	mayReplyToServerRequest?: (id: string | number, parameters: Record<string, unknown>) => boolean;
 	onServerReplyWritten?: (id: string | number, parameters: Record<string, unknown>) => void;
+	onServerReplyFailed?: (id: string | number, parameters: Record<string, unknown>, error?: unknown) => void;
 	onConnectionClosed?: () => void;
 }
 
@@ -260,24 +261,22 @@ export async function withRunningCodexAppServerControlSocketConnection<T>(
 				if (typeof id !== "string" && typeof id !== "number") return;
 				const method = envelope.method;
 				const handleServerRequest = input.onServerRequest;
+				const failed = (error?: unknown) => input.onServerReplyFailed?.(id, parameters, error);
 				void Promise.resolve()
 					.then(() => handleServerRequest(method, parameters, id))
-					.then(
-						(result) => {
-							if (
-								socket.readyState !== WebSocket.OPEN ||
-								input.mayReplyToServerRequest?.(id, parameters) === false
-							)
-								return;
-							socket.send(JSON.stringify({ id, result }), (error) => {
-								if (!error) input.onServerReplyWritten?.(id, parameters);
-							});
-						},
-						() => {
-							if (!input.mayReplyToServerRequest && socket.readyState === WebSocket.OPEN)
-								socket.send(JSON.stringify({ id, error: { code: -32603, message: "原生交互未完成。" } }));
-						},
-					);
+					.then((result) => {
+						if (socket.readyState !== WebSocket.OPEN || input.mayReplyToServerRequest?.(id, parameters) === false)
+							return failed();
+						socket.send(JSON.stringify({ id, result }), (error) => {
+							if (error) failed();
+							else input.onServerReplyWritten?.(id, parameters);
+						});
+					})
+					.catch((error: unknown) => {
+						failed(error);
+						if (!input.mayReplyToServerRequest && socket.readyState === WebSocket.OPEN)
+							socket.send(JSON.stringify({ id, error: { code: -32603, message: "原生交互未完成。" } }));
+					});
 			} else if (!("id" in envelope)) {
 				try {
 					input?.onNotification?.(envelope.method, parameters);

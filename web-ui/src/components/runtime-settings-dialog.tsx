@@ -8,6 +8,7 @@ import * as RadixSelect from "@radix-ui/react-select";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
 import { macOSLoginSessionWarnings } from "@runtime-agent-session-pty-host-diagnostics-contract";
+import { DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS } from "@runtime-agent-session-transport-selection";
 import {
 	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
@@ -520,7 +521,7 @@ function RuntimeSettingsDialogForm({
 	// omp 新任务的默认通话通道。严格是「新任务默认值」：建卡时固化到卡上，改它不追溯已有卡片。
 	// 已存在的会话要换通道走详情页会话工具条上的那个开关，与本项无关。
 	const [ompAgentSessionTransportForNewTasks, setOmpAgentSessionTransportForNewTasks] =
-		useState<RuntimeAgentSessionTransport>("pty_terminal");
+		useState<RuntimeAgentSessionTransport>(DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS);
 	const [readyForReviewNotificationsEnabled, setReadyForReviewNotificationsEnabled] = useState(true);
 	const [notificationSoundEnabled, setNotificationSoundEnabled] = useState(true);
 	const [autoContinueOnConnectionDropEnabled, setAutoContinueOnConnectionDropEnabled] = useState(true);
@@ -802,7 +803,7 @@ function RuntimeSettingsDialogForm({
 		idleCompactionCodexIdleMinutesDraft.trim() !== initialIdleCompactionCodexIdleMinutesDraft;
 	const initialNewTaskStartInPlanModeByDefault = config?.newTaskStartInPlanModeByDefault ?? true;
 	const initialOmpAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport =
-		config?.ompAgentSessionTransportForNewTasks ?? "pty_terminal";
+		config?.ompAgentSessionTransportForNewTasks ?? DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS;
 	const initialReadyForReviewNotificationsEnabled = config?.readyForReviewNotificationsEnabled ?? true;
 	const initialNotificationSoundEnabled = config?.notificationSoundEnabled ?? true;
 	const initialAutoContinueOnConnectionDropEnabled = config?.autoContinueOnConnectionDropEnabled ?? true;
@@ -991,7 +992,9 @@ function RuntimeSettingsDialogForm({
 		);
 		setAgentSessionPtyHostEnablementPreferenceEnabled(config?.agentSessionPtyHostEnablementPreference !== "disabled");
 		setNewTaskStartInPlanModeByDefault(config?.newTaskStartInPlanModeByDefault ?? true);
-		setOmpAgentSessionTransportForNewTasks(config?.ompAgentSessionTransportForNewTasks ?? "pty_terminal");
+		setOmpAgentSessionTransportForNewTasks(
+			config?.ompAgentSessionTransportForNewTasks ?? DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS,
+		);
 		setReadyForReviewNotificationsEnabled(config?.readyForReviewNotificationsEnabled ?? true);
 		setNotificationSoundEnabled(config?.notificationSoundEnabled ?? true);
 		setAutoContinueOnConnectionDropEnabled(config?.autoContinueOnConnectionDropEnabled ?? true);
@@ -1600,9 +1603,7 @@ function RuntimeSettingsDialogForm({
 							</span>
 						</div>
 						<p className="text-text-secondary text-[13px] ml-11 mt-0 mb-0">
-							Off (default) runs Oh My Pi as a terminal TUI, like Claude Code and Codex. ACP renders the session
-							as a chat panel instead. Either way you can switch an individual session at any time from its
-							toolbar; this only sets the starting point for new tasks.
+							新建 Oh My Pi 任务默认使用 ACP 对话。关闭后使用终端。已有任务可在会话工具栏单独切换。
 						</p>
 						<div
 							className="mt-4 pt-3 border-t border-border/60"

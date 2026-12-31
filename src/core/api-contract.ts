@@ -636,10 +636,7 @@ export const runtimeBoardCardSchema = z
 		// omp 这张卡「下次启动该用哪条通道」。与 startInPlanMode / taskAgentPermissionMode 同为
 		// **建卡时固化**的快照：建卡那一刻把全局默认写死在卡上，之后改全局默认不追溯已有卡片。
 		// 只在 spawn 那一刻被消费；活会话实际用的通道读 summary.sessionTransport，不读这里。
-		// 老卡片没有这个字段 ⇒ 回退到当时的全局默认（即 TUI），这会把现存 omp 卡片从 ACP 翻到 TUI，
-		// 是本次有意为之的默认切换（ACP 会话纯内存不落盘，无数据损失）。
-		// 注意：本字段落在**卡**上，隐含「一张 omp 卡只有一条 agent 会话」。omp 一旦获得 By the way
-		// 支持（一个 task 会有多条会话），必须改成按会话 id 的映射。
+		// 本机新建的 Codex 对话单独固化，缺值时沿用原终端路径。
 		initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
 		ompAgentSessionTransport: runtimeAgentSessionTransportSchema.optional(),
 		// 这张卡的会话模式声明（探索/操作，蓝图 §A.1）：用户建卡/编辑卡片时声明；缺省 =

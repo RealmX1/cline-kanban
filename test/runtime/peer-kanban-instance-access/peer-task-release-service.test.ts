@@ -3,6 +3,7 @@ import { mkdir, realpath, writeFile } from "node:fs/promises";
 import type * as NodeOs from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDefaultAcpSummary } from "../../../src/acp-client-session/acp-session-state";
 import { encodeClaudeProjectDirectoryName } from "../../../src/agent-session-history/bounded-agent-transcript-reader";
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import type { PeerTaskReleaseStatus } from "../../../src/core/peer-task-claim-protocol-contract";
@@ -1490,6 +1491,57 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 			expect((await s.readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
 		} finally {
 			await s.service.close();
+		}
+	});
+
+	it.each(["card", "session"])("本机 Codex 对话凭 %s 阻止在线认领和离线合龙，不设来源围栏", async (evidence) => {
+		const { scope, service, sourceTask, readCard } = await scenario({
+			withoutWorktree: true,
+			cardOverrides: {
+				agentId: "codex",
+				initialSessionTransport: evidence === "card" ? "codex_app_server_subprocess" : undefined,
+			},
+		});
+		try {
+			const { taskId } = sourceTask;
+			if (evidence === "session") {
+				await mutateWorkspaceState(
+					scope.workspacePath,
+					buildTaskMutationIntentForKanbanRuntimeSystemComponent("test_seed_local_chat", "test"),
+					(state) => ({
+						board: state.board,
+						sessions: {
+							[taskId]: {
+								...createDefaultAcpSummary(taskId, "codex"),
+								sessionTransport: "codex_app_server_subprocess",
+								startedAt: 1,
+							},
+						},
+						value: undefined,
+					}),
+				);
+			}
+			const preview = await service.preview(scope, { taskIds: [taskId], prerequisiteHaveCommits: [] });
+			expect(preview.tasks[0]?.blockers[0]?.detailCode).toBe("local_native_chat_binding");
+			const origin = originOf("grant-1");
+			const request = await service.request(scope, origin, {
+				items: [{ claimId: randomUUID(), sourceTask, busyStrategy: "interrupt", transferMode: "card_only" }],
+				prerequisiteHaveCommits: [],
+			});
+			expect(request.results[0]).toMatchObject({ outcome: "rejected", rejectionCode: "blocked" });
+			const reconciliation = await service.reconcileOfflineCapsuleTakeover(scope, origin, {
+				claimId: randomUUID(),
+				capsuleId: randomUUID(),
+				sourceTask,
+				claimedTaskOnPeerInstance: { ...sourceTask, workspaceId: "ws-b" },
+				expectedSourceBoardColumnId: "in_progress",
+				expectedSourceCardUpdatedAtEpochMs: sourceTask.taskIncarnationCreatedAtEpochMs,
+				expectedSourceGitTrees: null,
+			});
+			expect(reconciliation).toMatchObject({ outcome: "diverged", divergenceReason: "local_native_chat_binding" });
+			expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+		} finally {
+			await service.close();
 		}
 	});
 });

@@ -1,3 +1,4 @@
+import { DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS } from "@runtime-agent-session-transport-selection";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "@runtime-task-agent-permission-mode";
 import { type ComponentProps, useEffect, useRef, useState } from "react";
@@ -103,7 +104,8 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		selectedAgentId: props.defaultAgentId ?? null,
 		newTaskStartInPlanModeByDefault: props.startInPlanMode,
 		isNewTaskStartInPlanModeDefaultLoaded: true,
-		ompAgentSessionTransportForNewTasks: props.ompAgentSessionTransportForNewTasks ?? "pty_terminal",
+		ompAgentSessionTransportForNewTasks:
+			props.ompAgentSessionTransportForNewTasks ?? DEFAULT_OMP_AGENT_SESSION_TRANSPORT_FOR_NEW_TASKS,
 		// 编辑态的 props 已包含旧草稿恢复出的档位，不能再次把它当作权限默认值。
 		newTaskAgentPermissionModeByDefault: editing ? DEFAULT_TASK_AGENT_PERMISSION_MODE : props.taskAgentPermissionMode,
 		openTaskInOtherProjectAfterStart: props.onOpenCreatedTaskWithRelations,
@@ -125,7 +127,7 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		(editing ? controller.setEditTaskStartInPlanMode : controller.setNewTaskStartInPlanMode)?.(props.startInPlanMode);
 		if (!editing) {
 			controller.setNewTaskAgentPermissionMode(props.taskAgentPermissionMode);
-			controller.setNewTaskUsesNativeChat(Boolean(props.usesNativeChat));
+			controller.setNewTaskUsesNativeChat(props.usesNativeChat);
 		}
 		(editing
 			? controller.setEditTaskCodexReasoningEffortOverride

@@ -279,6 +279,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		onProgrammaticTerminalDeliverySettled: TaskChatInputDeliveryOutcomeObserver,
 		injectionLedgerTaskId?: string,
 		validateBeforeTerminalWrite?: TaskChatDeliveryWriteValidator,
+		humanQueuedAt?: number,
 	) => Promise<RuntimeTaskChatSendResponse>;
 	// 既有 cancelTaskChatDelivery（PTY 单飞槽的取消）。
 	cancelProgrammaticTerminalDelivery: (
@@ -1656,6 +1657,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					// 旧的程序队列有 link 但未单列账本任务 ID，仍须用原任务查证；人工队列才没有 link。
 					programmaticInjectionLink ? (programmaticInjectionLink.injectionLedgerTaskId ?? taskId) : undefined,
 					validate,
+					programmaticInjectionLink ? undefined : claimedHead.enqueuedAt,
 				);
 			} catch (error) {
 				if (stopped) return;

@@ -1475,6 +1475,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			onProgrammaticTerminalDeliverySettled,
 			injectionLedgerTaskId,
 			validateBeforeTerminalWrite,
+			humanQueuedAt,
 		) =>
 			await sendTaskChatMessageAcrossSessionTransports(
 				{
@@ -1486,6 +1487,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					programmaticTerminalDeliveryReceiptPersistenceOwner: "queued_task_prompt_delivery_store",
 					programmaticInjectionLedgerTaskId: injectionLedgerTaskId,
 					validateBeforeTerminalWrite,
+					humanQueuedAt,
 				},
 				scope,
 				request,

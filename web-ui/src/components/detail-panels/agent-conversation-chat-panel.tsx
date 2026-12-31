@@ -76,6 +76,7 @@ export interface AgentConversationChatPanelProps {
 	isRuntimeDisconnected?: boolean;
 	sessionControl?: {
 		action: "stop" | "restart" | "start";
+		originalPromptToResend?: string;
 		run: () => Promise<AgentConversationChatActionResult>;
 	};
 	onResolveUserDecision?: (
@@ -259,6 +260,9 @@ export const AgentConversationChatPanel = React.forwardRef<
 	});
 	const [draftImages, setDraftImages] = useState<TaskImage[]>([]);
 	const [isControlling, setIsControlling] = useState(false);
+	const [promptPreview, setPromptPreview] = useState<string | null>(null);
+	const originalPrompt = sessionControl?.originalPromptToResend;
+	useEffect(() => setPromptPreview(null), [originalPrompt, summary?.runtimeSessionIncarnationId]);
 	const disconnectedKey = useRef<number | string | undefined>(undefined);
 	useEffect(() => {
 		if (isRuntimeDisconnected) disconnectedKey.current = refreshKey;
@@ -429,30 +433,70 @@ export const AgentConversationChatPanel = React.forwardRef<
 					) : null}
 				</div>
 			) : null}
-			{!isReadOnly && sessionControl && (
-				<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs text-text-secondary">
-					<span>Codex · {summary?.mode === "plan" ? "计划" : "对话"}</span>
-					<Button
-						size="sm"
-						disabled={offline || isControlling}
-						onClick={() => void controlSession()}
-						icon={
-							sessionControl.action === "stop" ? (
-								<Square size={12} />
-							) : sessionControl.action === "restart" ? (
-								<RotateCw size={13} />
-							) : (
-								<Play size={13} />
-							)
-						}
-					>
-						{sessionControl.action === "stop"
-							? "停止任务（含侧会话）"
-							: sessionControl.action === "restart"
-								? "重新启动主会话"
-								: "启动任务"}
-					</Button>
+			{!isReadOnly && originalPrompt ? (
+				<div className="border-b border-border p-3 text-xs text-text-secondary">
+					<p>未确认 Codex 对话是否已建立。请先核对本机登录与原生历史，确认原任务未执行后再重发。</p>
+					{promptPreview === originalPrompt ? (
+						<>
+							<p className="mt-2 text-status-orange">
+								若找到原线程的输入记录，仅恢复对话。否则会重新发送下面的原题，里面的操作可能再次执行。
+							</p>
+							<pre className="my-2 max-h-48 overflow-auto whitespace-pre-wrap">{promptPreview}</pre>
+							<div className="flex gap-2">
+								<Button size="sm" onClick={() => setPromptPreview(null)}>
+									取消
+								</Button>
+								<Button
+									size="sm"
+									variant="primary"
+									disabled={offline || isControlling}
+									onClick={() => {
+										setPromptPreview(null);
+										void controlSession();
+									}}
+								>
+									全新开局
+								</Button>
+							</div>
+						</>
+					) : (
+						<Button
+							size="sm"
+							className="mt-2"
+							disabled={offline || isControlling}
+							onClick={() => setPromptPreview(originalPrompt)}
+						>
+							用原 prompt 全新开局
+						</Button>
+					)}
 				</div>
+			) : (
+				!isReadOnly &&
+				sessionControl && (
+					<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs text-text-secondary">
+						<span>Codex · {summary?.mode === "plan" ? "计划" : "对话"}</span>
+						<Button
+							size="sm"
+							disabled={offline || isControlling}
+							onClick={() => void controlSession()}
+							icon={
+								sessionControl.action === "stop" ? (
+									<Square size={12} />
+								) : sessionControl.action === "restart" ? (
+									<RotateCw size={13} />
+								) : (
+									<Play size={13} />
+								)
+							}
+						>
+							{sessionControl.action === "stop"
+								? "停止任务（含侧会话）"
+								: sessionControl.action === "restart"
+									? "重新启动主会话"
+									: "启动任务"}
+						</Button>
+					</div>
+				)
 			)}
 			{!isReadOnly &&
 			summary &&

@@ -76,6 +76,8 @@ export interface TaskEditorSubmitOptions {
 	// 显式钉住这个 Agent ID 一起发出，避免对端默认漂移导致模型不匹配。
 	peerOwningInstanceDefaultAgentId?: RuntimeAgentId | null;
 	delegateNewTaskCardPersistenceToRuntimeCreationSubmission?: boolean;
+	/** 本窗口按项目探测、用户选择和恢复请求确定的本次建卡方式。 */
+	usesNativeChat?: boolean;
 	onTaskPersistenceRequested?: (persistence: Promise<boolean>) => void;
 	targetWorkspaceIdOverride?: string;
 	baseRefOverride?: string;

@@ -287,7 +287,7 @@ export function addTaskToColumn(
 	const parentSessionId = input.parentSessionId?.trim();
 	const prepFilePath = input.prepFilePath?.trim();
 	// 建卡快照：与 startInPlanMode / taskAgentPermissionMode 同一范式——固化「此刻」的全局默认，
-	// 之后改全局默认不追溯本卡。调用方没传全局默认时（老调用点 / 测试）落到 catalog 默认。
+	// 之后改全局默认不追溯本卡。调用方没传全局默认时使用同一套新任务默认值。
 	const ompAgentSessionTransport = resolveAgentSessionTransportPinnedAtTaskCreation({
 		agentIdTheNewTaskWillRunWith: input.agentId ?? input.workspaceDefaultAgentIdForNewTasks,
 		globalDefaultSessionTransportForNewTasks: input.ompAgentSessionTransportForNewTasks,

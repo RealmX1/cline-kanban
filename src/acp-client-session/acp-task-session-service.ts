@@ -1,6 +1,8 @@
 // 任务级门面：runtime-api 唯一的 ACP 入口。编排「连接运行时 + 会话账本 + SessionUpdate 适配器」
 // 三者。
 import { randomUUID } from "node:crypto";
+import { CodexNativeInteractionError } from "../agent-conversation/codex-native-chat-decisions";
+import { readBoundCodexThreadForRecovery } from "../agent-conversation/codex-native-chat-owner";
 import type {
 	StructuredAgentConversationTaskConnection as AcpTaskConnection,
 	StructuredAgentConversationBackendDefinition,
@@ -255,6 +257,10 @@ export class AcpTaskSessionService {
 			);
 			this.decisionMessageIdByDecisionId.set(decision.decisionId, message.id);
 			this.emitMessage(taskId, message);
+			// 本地 Plan 切换不占原生请求，排队的补充输入可以继续在规划模式下投递。
+			const isModeChoice =
+				this.pendingUserDecisionBroker.isLocal(decision.decisionId) &&
+				decision.options.some((option) => option.optionId === "act");
 			// agent 停下来等人了：把卡片翻成「等你处理」，人轴按决策类型区分
 			// （plan 审批 → plan_review，工具授权 → permission）。
 			this.emitSummary(
@@ -263,7 +269,13 @@ export class AcpTaskSessionService {
 						"awaiting_review",
 						"hook",
 						{ pid: entry.summary.pid, agentId: entry.summary.agentId ?? "omp" },
-						decision.questions ? "question" : decision.kind === "elicitation_form" ? "plan_review" : "permission",
+						isModeChoice
+							? "review"
+							: decision.questions
+								? "question"
+								: decision.kind === "elicitation_form"
+									? "plan_review"
+									: "permission",
 					),
 					reviewReason: "hook",
 				}),
@@ -361,6 +373,17 @@ export class AcpTaskSessionService {
 					}),
 				);
 			},
+			onNativeReceiptAbandoned: (taskId, eventId, sessionId) => {
+				const entry = this.registry.getEntry(taskId);
+				const acceptance = entry?.summary.agentConversationPromptSubmissionAcceptance;
+				if (
+					entry &&
+					acceptance?.eventId === eventId &&
+					acceptance.nativeSessionId === sessionId &&
+					acceptance.status !== "accepted"
+				)
+					this.emitSummary(updateAcpSummary(entry, { agentConversationPromptSubmissionAcceptance: null }));
+			},
 			onNativeRequestExpired: (taskId, id) => this.pendingUserDecisionBroker.expireNative(taskId, id),
 			onPermissionRequest: async (taskId, request) => {
 				if (!this.connectionRuntime.isReplayingPersistedConversationHistory(taskId))
@@ -416,7 +439,18 @@ export class AcpTaskSessionService {
 		if (!(await this.pendingUserDecisionBroker.claimNative(taskId, decisionId, resolution))) return false;
 		try {
 			this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
+			const written = this.pendingUserDecisionBroker.submitClaimedReply(taskId, decisionId, resolution);
+			if (written && !(await written))
+				throw new CodexNativeInteractionError("原生交互答复写入未确认，请核验后恢复。");
 			return this.resolveUserDecision(taskId, decisionId, resolution);
+		} catch (error) {
+			// 已认领但执行资格或写出结果无法核验。结束待答，不能显示为已回答。
+			if (this.registry.getEntry(taskId)?.projection && !this.pendingUserDecisionBroker.isLocal(decisionId))
+				this.pendingUserDecisionBroker.resolvePendingDecision(taskId, decisionId, {
+					outcome: "cancelled",
+					optionId: null,
+				});
+			throw error;
 		} finally {
 			this.pendingUserDecisionBroker.releaseClaim(decisionId);
 		}
@@ -493,6 +527,34 @@ export class AcpTaskSessionService {
 
 	async startTaskSession(request: StartAcpTaskSessionRequest): Promise<RuntimeTaskSessionSummary> {
 		assertNotHomeAgentSession(request.taskConversationSessionMetadata?.workspaceTaskId);
+		const owner = this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment;
+		if (
+			owner &&
+			!this.structuredConversationBackend &&
+			request.agentId === "codex" &&
+			request.taskCreatedAt != null &&
+			request.workspaceTaskId === request.taskId &&
+			!request.observedAgentNativeConversationSessionIdentity &&
+			!this.registry.getEntry(request.taskId)?.summary.agentNativeConversationSessionIdentity
+		) {
+			const thread = await readBoundCodexThreadForRecovery(owner.workspaceId, request.taskId, request.taskCreatedAt);
+			if (thread) {
+				request = {
+					...request,
+					prompt: "",
+					images: undefined,
+					priorAgentConversationResumption:
+						request.priorAgentConversationResumption ??
+						createPriorAgentConversationResumption("durable_task_conversation_session_resume"),
+					observedAgentNativeConversationSessionIdentity: {
+						sourceAgentId: "codex",
+						nativeSessionId: thread,
+						transcriptPath: null,
+						observedAt: now(),
+					},
+				};
+			}
+		}
 		// 进程启动的最底层闸，与终端侧 admitTaskProcessLaunch 对位：回收后重新拉起、待答问题答复前的恢复都经过这里。
 		this.assertTaskSessionAdmittedUnderExecutionFence(
 			request.taskId,
@@ -1012,6 +1074,7 @@ export class AcpTaskSessionService {
 		programmaticPromptSubmissionIdempotencyKey?: string,
 		onPromptSubmissionNotStarted?: (reason: "connection_unavailable" | "request_busy") => void,
 		owningCommandExecutionId?: string,
+		delivery?: { humanQueuedAt?: number; programmatic: boolean },
 	): Promise<RuntimeTaskSessionSummary | null> {
 		// 输入侧的最底层闸：在登记任何提交之前拒绝，入口层会先给出更易懂的说明。
 		this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
@@ -1058,6 +1121,7 @@ export class AcpTaskSessionService {
 			onPromptAcceptanceSettled,
 			programmaticPromptSubmissionIdempotencyKey,
 			owningCommandExecutionId,
+			delivery,
 		);
 		return cloneAcpSummary(entry.summary);
 	}
@@ -1249,6 +1313,13 @@ export class AcpTaskSessionService {
 		else this.connectionRuntime.disposeTaskConnection(taskId);
 		if (this.registry.getEntry(taskId) !== entry || entry.summary.runtimeSessionIncarnationId !== stoppedGeneration)
 			return this.getSummary(taskId);
+		// 停止清空进程代次。与冷读快照使用同一代次，保留消息顺序和已结算的待答。
+		if (entry.projection) {
+			entry.projection.generation = "cold";
+			entry.messages = entry.messages.map((message) =>
+				message.projection ? { ...message, projection: { ...message.projection, generation: "cold" } } : message,
+			);
+		}
 		const summary = updateAcpSummary(entry, {
 			...deriveAcpFacetPatch("interrupted", null, { pid: null, agentId: entry.summary.agentId ?? "omp" }),
 			interruptionEvidence: buildTaskInterruptionEvidence(
@@ -1604,6 +1675,7 @@ export class AcpTaskSessionService {
 		onPromptAcceptanceSettled?: (accepted: boolean) => void,
 		programmaticPromptSubmissionIdempotencyKey?: string,
 		owningCommandExecutionId?: string,
+		delivery?: { humanQueuedAt?: number; programmatic: boolean },
 	): Promise<void> {
 		const entry = this.registry.getEntry(taskId);
 		const runtimeSessionIncarnationId = entry?.summary.runtimeSessionIncarnationId;
@@ -1748,7 +1820,10 @@ export class AcpTaskSessionService {
 				connection.agentId === "codex"
 					? await connection.prompt(blocksForProtocolRequest, {
 							eventId: pending.eventId,
-							queued: !!programmaticPromptSubmissionIdempotencyKey,
+							queued: delivery
+								? delivery.programmatic || delivery.humanQueuedAt !== undefined
+								: !!programmaticPromptSubmissionIdempotencyKey,
+							humanQueuedAt: delivery?.humanQueuedAt,
 							assertCurrent: () => {
 								if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending))
 									throw new Error("原生投递已取消或失效。");
@@ -1992,11 +2067,13 @@ export class AcpTaskSessionService {
 		const kind = requiresLogin ? "authentication" : (classifyTaskInterruptionError(reason) ?? fallback);
 		// 失败可能附带整个请求。告警槽会随摘要广播，错误正文只允许在单卡详情中按需查证。
 		const warningMessage =
-			entry.summary.sessionTransport === "codex_app_server_subprocess"
-				? /登录|订阅|路由|API Key|账号/.test(message)
-					? CODEX_CHAT_LOGIN_WARNING
-					: `Codex 对话 ${taskInterruptionLabels[kind]}`
-				: `ACP ${taskInterruptionLabels[kind]}`;
+			error instanceof CodexNativeInteractionError
+				? error.message
+				: entry.summary.sessionTransport === "codex_app_server_subprocess"
+					? /登录|订阅|路由|API Key|账号/.test(message)
+						? CODEX_CHAT_LOGIN_WARNING
+						: `Codex 对话 ${taskInterruptionLabels[kind]}`
+					: `ACP ${taskInterruptionLabels[kind]}`;
 		this.emitMessage(
 			taskId,
 			appendAcpMessage(
