@@ -364,6 +364,8 @@ export const WEB_UI_SHARED_SOURCE_FILES = [
 ] as const;
 
 export const WEB_UI_SHARED_CONFIG_TRIGGER_FILES = [
+	"scripts/worktree-write-paths.mjs",
+	"scripts/worktree-write-paths.d.mts",
 	"package.json",
 	"package-lock.json",
 	"tsconfig.base.json",

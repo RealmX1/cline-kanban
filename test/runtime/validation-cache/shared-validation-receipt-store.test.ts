@@ -91,6 +91,8 @@ describe("shared-validation-receipt-store", () => {
 		writeFileSync(join(root, "src", "server", "backend-only.ts"), "export const BACKEND = 1;\n");
 		writeFileSync(join(root, "src", "trpc", "app-router.ts"), "export type AppRouter = { v: 1 };\n");
 		writeFileSync(join(root, "scripts", "run-resource-gated-command.ts"), "export const GATE = 1;\n");
+		writeFileSync(join(root, "web-ui", "vite.config.ts"), 'import "../scripts/worktree-write-paths.mjs";\n');
+		writeFileSync(join(root, "scripts", "worktree-write-paths.mjs"), "export {};\n");
 		writeFileSync(
 			join(root, "web-ui", "vitest.config.ts"),
 			'import { resolve } from "node:path";\nexport default { resolve: { alias: { "@runtime-contract": resolve(__dirname, "../src/core/api-contract.ts") } } };\n',
@@ -216,6 +218,7 @@ describe("shared-validation-receipt-store", () => {
 		const { repo, root, storeRoot } = createMiniRepoFixture();
 		expect(WEB_UI_SHARED_TREE_DIRS).toContain("src/core");
 		expect(WEB_UI_SHARED_CONFIG_TRIGGER_FILES).toContain("scripts/run-resource-gated-command.ts");
+		expect(WEB_UI_SHARED_CONFIG_TRIGGER_FILES).toContain("scripts/worktree-write-paths.d.mts");
 		expect(WEB_UI_SHARED_CONFIG_TRIGGER_FILES).toContain("test/runtime-integration-serial-files.ts");
 
 		const initialWeb = await recordReceipt(storeRoot, root, {

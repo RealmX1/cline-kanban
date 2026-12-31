@@ -39,7 +39,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 ```
 
 - `npm test` 走 `test:guarded`，**禁直接 `npx vitest`**。优先 `check:task`/`test:affected`，任务会话默认拦无过滤全量，RVF 审核席禁全量 → `test/README.md`、`docs/mainline-test-train-and-resource-gated-testing.md`。
-- **先查软链 realpath**：验证构建须隔离 `dist`、`web-ui/dist` 并设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`。装依赖前逐层检查 `node_modules`、包（含 `@scope`）、`.bin` 及入口，先移除指向树外的软链 → `installation.md`。
+- **先查软链 realpath**：验证构建须隔离 `dist`、`web-ui/dist` 并设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`。装依赖前跑 `node scripts/check-worktree-write-paths.mjs install . web-ui packages/desktop`，隔离 `node_modules`、包（含 `@scope`）、`.bin` 及入口外链 → `installation.md`。
 - **主仓依赖**。已部署主仓自动跟进时空闲补装根和 `web-ui` 普通包，风险或失败看工作监控。其余由合入方随即补装。先核授权和软链，经 `node scripts/use-dependencies.mjs write npm install` 增量装并核锁；Git 换 SHA 先备份包和入口 → `installation.md`。
 - 测试隔离：真实 git 测试只经 `test/git-repository-mutation-safety/isolated-git-test-workspace-fixture.ts`；tmux 测试只经 `isolated-test-owned-tmux-server.ts`（禁 `kill-server`，派生 env 须清 `TMUX/TMUX_PANE`）；runtime 子进程在 `afterEach` 显式回收；计时/资源阈值按 `test/README.md` 用两档等待，不用宿主 CPU 争用放过失败。
 - pre-commit（husky）为纯静态：`biome check --staged`；涉 `test/` TS 跑 `test:policy`；涉根代码/配置跑 `typecheck`。

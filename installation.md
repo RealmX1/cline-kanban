@@ -48,13 +48,16 @@ Plan 开关用于新会话起步。按 ID 续接后可在终端用 `Shift+Tab` �
 npm run install:all
 ```
 
-等价于：
+该入口先检查三个项目的实际写入路径，全部通过后才依次安装。若手动分步安装，请在仓库根目录先执行同一检查。直接调用 `npm install` 或 `npm ci` 不会自动经过此检查。
 
 ```bash
+node scripts/check-worktree-write-paths.mjs install . web-ui packages/desktop
 npm install
 npm --prefix web-ui install
 npm --prefix packages/desktop install
 ```
+
+若发现跨依赖目录的软链或无法解析的链接，先确认归属，只移开本工作树里的链接或含链接的依赖目录，再独立安装。不要清空链接目标。Git 关联工作树的根安装会跳过 Husky 初始化。桌面项目的 `postinstall` 检查只保护后续原生依赖重建和补丁写入，无法保护此前的 npm 安装。
 
 CI 走的是 `npm ci` 对三处分别安装，见 `.github/workflows/test.yml`。**在 `packages/` 下新增 workspace 时必须同步给该 workflow 补 install/test 步骤**，否则新 workspace 会悄悄掉出 CI 覆盖。
 

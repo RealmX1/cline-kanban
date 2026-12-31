@@ -46,8 +46,8 @@
   },
   "scripts": {
     "clean": "shx rm -rf dist coverage",
-    "install:all": "node scripts/use-dependencies.mjs write npm install --then npm --prefix web-ui install --then npm --prefix packages/desktop install",
-    "prebuild": "node scripts/use-dependencies.mjs read node scripts/verify-notification-archive-native-runtime.mjs",
+    "install:all": "node scripts/use-dependencies.mjs write node scripts/check-worktree-write-paths.mjs install . web-ui packages/desktop --then npm install --then npm --prefix web-ui install --then npm --prefix packages/desktop install",
+    "prebuild": "node scripts/use-dependencies.mjs read node scripts/check-worktree-write-paths.mjs build --then node scripts/verify-notification-archive-native-runtime.mjs",
     "build": "node scripts/use-dependencies.mjs read npm run web:build --then node scripts/build.mjs",
     "build:train": "node scripts/use-dependencies.mjs read npm run prebuild --then npm --prefix web-ui run build:assets --then node scripts/build.mjs",
     "dogfood": "node scripts/dogfood.mjs",
@@ -93,7 +93,7 @@
     "train:trigger": "node scripts/launch-mainline-test-train.mjs trigger",
     "train:launchd": "node --import tsx scripts/install-mainline-test-train-launchd.ts",
     "verify:packaged-browser": "node --import ./scripts/hold-dependencies.mjs --import tsx scripts/run-packaged-browser-acceptance.ts",
-    "prepare": "husky",
+    "prepare": "node scripts/prepare-husky.mjs",
     "prepublishOnly": "npm run build && npm run check"
   },
   "license": "Apache-2.0",
