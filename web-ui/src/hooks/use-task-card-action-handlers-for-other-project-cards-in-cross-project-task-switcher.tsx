@@ -414,12 +414,15 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					: () => setPendingDeleteConfirmation({ workspaceId, taskCard }),
 				onSaveTitle: isPeerProjectWriteDisabled
 					? undefined
-					: (taskId, title) => {
+					: (taskId, title, taskSubtitle) => {
 							void updateTaskCardFieldValuesThroughRuntime({
 								workspaceId,
 								taskId,
 								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-								taskCardFieldValuePatch: { title: title.trim() === "" ? null : title },
+								taskCardFieldValuePatch: {
+									...(title !== undefined ? { title: title.trim() || null } : {}),
+									...(taskSubtitle !== undefined ? { taskSubtitle: taskSubtitle.trim() || null } : {}),
+								},
 							}).then((result) => reportTaskCardActionCommandFailure("rename the task", result));
 						},
 				onEditTask:

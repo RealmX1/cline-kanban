@@ -9,6 +9,7 @@ import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
 export interface TaskSessionContextOverviewMetadata {
 	title?: string | null;
+	taskSubtitle?: string | null;
 	taskDescription?: string | null;
 	initialPrompt?: string | null;
 	sessionDisplayName?: string | null;
@@ -63,7 +64,9 @@ export function TaskSessionContextAnchorHeader({
 	const descriptionParagraphRef = useRef<HTMLParagraphElement | null>(null);
 
 	const title = taskOverview?.title?.trim() || "当前任务";
-	const taskDescription = taskOverview?.taskDescription?.trim() || "";
+	const subtitle = taskOverview?.taskSubtitle?.trim();
+	const taskDescription =
+		taskOverview?.taskDescription?.trim() === subtitle ? "" : taskOverview?.taskDescription?.trim() || "";
 	const initialPrompt = taskOverview?.initialPrompt?.trim() || "";
 	const isSideSession = Boolean(taskOverview?.isSideSession);
 	const sessionDisplayName = taskOverview?.sessionDisplayName?.trim() || null;
@@ -101,7 +104,7 @@ export function TaskSessionContextAnchorHeader({
 			(estimateVisualCharacterUnits(taskDescription) >= DESCRIPTION_FALLBACK_VISUAL_UNITS_THRESHOLD ||
 				taskDescription.split("\n").length > 3));
 
-	const hasAnyBodyContent = Boolean(taskDescription || initialPrompt || summary);
+	const hasAnyBodyContent = Boolean((subtitle && subtitle !== title) || taskDescription || initialPrompt || summary);
 	if (!taskOverview && !summary) {
 		return null;
 	}
@@ -134,8 +137,15 @@ export function TaskSessionContextAnchorHeader({
 							title={resolveAgentDisplayName(taskOverview.agentId)}
 						/>
 					) : null}
-					<span className="min-w-0 truncate text-xs font-semibold text-text-primary" title={title}>
-						{title}
+					<span className="min-w-0">
+						<span className="block truncate text-xs font-semibold text-text-primary" title={title}>
+							{title}
+						</span>
+						{collapsed && subtitle && subtitle !== title ? (
+							<span className="block truncate text-xs text-text-secondary" title={subtitle}>
+								{subtitle}
+							</span>
+						) : null}
 					</span>
 				</button>
 				{isSideSession ? (
@@ -160,6 +170,9 @@ export function TaskSessionContextAnchorHeader({
 						isCompact ? "max-h-24" : "max-h-48",
 					)}
 				>
+					{subtitle && subtitle !== title ? (
+						<p className="break-words text-xs text-text-secondary">{subtitle}</p>
+					) : null}
 					{taskDescription ? (
 						<div data-task-context-description="" className="space-y-0.5">
 							<p

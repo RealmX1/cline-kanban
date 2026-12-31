@@ -77,7 +77,14 @@ export function MobileFocusedTaskCardHeader({
 					}}
 				>
 					<span className="min-w-0 flex-1 truncate text-text-primary">
-						{isExpanded ? "任务信息" : cardBusinessProps.card.title}
+						<span className="block truncate">{isExpanded ? "任务信息" : cardBusinessProps.card.title}</span>
+						{!isExpanded &&
+						cardBusinessProps.card.taskSubtitle &&
+						cardBusinessProps.card.taskSubtitle !== cardBusinessProps.card.title ? (
+							<span className="block truncate text-[11px] text-text-secondary">
+								{cardBusinessProps.card.taskSubtitle}
+							</span>
+						) : null}
 					</span>
 					<span className="inline-flex shrink-0 items-center gap-1" title={stageDisplayName}>
 						<ColumnIndicator columnId={cardBusinessProps.columnId} size={12} />

@@ -33,6 +33,7 @@ export const taskEditorCreationSubmissionRequestSchema: z.ZodType<TaskEditorCrea
 		.pick({
 			id: true,
 			title: true,
+			taskSubtitle: true,
 			taskDescription: true,
 			backlogTaskStartReadinessConditionsText: true,
 			prompt: true,

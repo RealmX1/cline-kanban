@@ -3656,18 +3656,34 @@ export function createTaskCardActionApi(
 							resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, identity.taskId),
 							state.sessions,
 						);
-					if (found.taskCard.title === input.title) return { board: state.board, value: snapshot(), save: false };
+					const nextTitle = input.title ?? found.taskCard.title;
+					const nextSubtitle =
+						input.taskSubtitle === undefined ? found.taskCard.taskSubtitle : input.taskSubtitle || undefined;
+					if (found.taskCard.title === nextTitle && nextSubtitle === found.taskCard.taskSubtitle)
+						return { board: state.board, value: snapshot(), save: false };
 					const timestamp = Date.now();
 					const updated = updateTask(
 						state.board,
 						identity.taskId,
 						buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch(found.taskCard, {
 							title: input.title,
+							taskSubtitle: input.taskSubtitle,
 							taskCommentEntries: [
 								...(found.taskCard.taskCommentEntries ?? []),
 								{
 									taskCommentEntryId: randomUUID(),
-									commentText: `Agent 自行改名：${found.taskCard.title} → ${input.title}\n原因：${input.reason}\n时间：${new Date(timestamp).toISOString()}`,
+									commentText: [
+										found.taskCard.title === nextTitle
+											? ""
+											: `Agent 自行改名：${found.taskCard.title} → ${nextTitle}`,
+										nextSubtitle !== found.taskCard.taskSubtitle
+											? `副标题：${found.taskCard.taskSubtitle ?? "（空）"} → ${nextSubtitle ?? "（空）"}`
+											: "",
+										`原因：${input.reason}`,
+										`时间：${new Date(timestamp).toISOString()}`,
+									]
+										.filter(Boolean)
+										.join("\n"),
 									createdAt: timestamp,
 									updatedAt: timestamp,
 								},

@@ -25,6 +25,7 @@ export interface TaskCreationTargetOwningPeerInstanceFileTransferAccess {
 }
 
 export interface TaskCreationTargetAvailability {
+	supportsTaskSubtitle?: boolean;
 	canOperateTasks: boolean;
 	taskCreationUnavailableReason: string | null;
 	sameRepositoryLocalWorkspaceId: string | null;
@@ -51,6 +52,9 @@ export function buildTaskCreationTargetAvailabilityByWorkspaceId(
 		const taskCreationUnavailableReason =
 			describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(project);
 		availabilityByWorkspaceId.set(project.id, {
+			...(project.owningPeerKanbanInstance
+				? { supportsTaskSubtitle: project.owningPeerKanbanInstance.supportsTaskSubtitle === true }
+				: {}),
 			canOperateTasks: canOperateProjectTasks(project.id, project),
 			taskCreationUnavailableReason,
 			sameRepositoryLocalWorkspaceId: taskCreationUnavailableReason

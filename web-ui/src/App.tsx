@@ -1062,6 +1062,8 @@ export default function App(): ReactElement {
 		taskEditorSessionWorkspaceId,
 		taskEditorDefaultAgentId,
 		newTaskName,
+		setNewTaskSubtitle,
+		newTaskSubtitle,
 		setNewTaskName,
 		newTaskPrompt,
 		setNewTaskPrompt,
@@ -1090,6 +1092,8 @@ export default function App(): ReactElement {
 		setNewTaskAgentSessionInitialization,
 		editingTaskId,
 		editTaskName,
+		setEditTaskSubtitle,
+		editTaskSubtitle,
 		setEditTaskName,
 		editTaskPrompt,
 		setEditTaskPrompt,
@@ -2956,6 +2960,8 @@ export default function App(): ReactElement {
 					onOpenChange={handleCreateDialogOpenChange}
 					taskEditorMode={editingTaskId ? "edit" : "create"}
 					creatingTaskName={newTaskName}
+					taskSubtitle={editingTaskId ? editTaskSubtitle : newTaskSubtitle}
+					onTaskSubtitleChange={editingTaskId ? setEditTaskSubtitle : setNewTaskSubtitle}
 					onCreatingTaskNameChange={setNewTaskName}
 					editorSessionWorkspaceId={taskEditorSessionWorkspaceId}
 					editingTaskName={editTaskName}

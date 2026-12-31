@@ -127,6 +127,7 @@ export async function applyKanbanCliTaskBoardMutation(
 					"backlog",
 					{
 						title: fieldValues.title,
+						taskSubtitle: fieldValues.taskSubtitle,
 						taskDescription: fieldValues.taskDescription,
 						backlogTaskStartReadinessConditionsText: fieldValues.backlogTaskStartReadinessConditionsText,
 						terminalAgentModelOverrideSettings: fieldValues.terminalAgentModelOverrideSettings,
