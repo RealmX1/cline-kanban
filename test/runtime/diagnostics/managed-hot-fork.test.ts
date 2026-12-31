@@ -12,6 +12,7 @@ import { childShellExclusions } from "../../../src/hot-fork/codex";
 import {
 	completedParentRequest,
 	createCodexTaskForkBinding,
+	ParentNotReadyError,
 	verifyControlVersion,
 } from "../../../src/hot-fork/parent-observation";
 import { observedCatalogUpper, readNativeToolProfile } from "../../../src/hot-fork/tool-profile";
@@ -730,10 +731,40 @@ it("真实摘要适配使用同代 socket、原生单次记录与生效配置，
 			contextWindow: 258400,
 		});
 		await expect(binding.read({ ...port, serverVersion: "new" })).rejects.toThrow("版本");
+		// 单轮总量大于 8 MiB，单行恰好 8 MiB 仍可解码。长度含多字节正文，不含 LF。
+		const maxBytes = 8 * 1024 * 1024;
+		const prefix = row("response_item", { type: "message", role: "assistant", text: "汉字🙂".repeat(420000) });
+		const exact = prefix + " ".repeat(maxBytes - Buffer.byteLength(prefix));
 		const large = transcript();
-		large.splice(4, 0, row("response_item", { type: "message", role: "assistant", text: "汉字🙂".repeat(860000) }));
+		large.splice(4, 0, prefix, exact);
 		await writeFile(path, `${large.join("\n")}\n`);
 		expect((await binding.read(port))?.observation.lastRequest.inputTokens).toBe(42445);
+		const overflow = { code: "history_record_too_large", message: "父转录单条记录超过 8 MiB" };
+		const listCount = () => request.mock.calls.filter(([method]) => method === "mcpServerStatus/list").length;
+		const previous = listCount();
+		const tooLarge = `${exact} `;
+		// 超限不能跳行继续，不能丢掉末尾半行，也不应再尝试取工具目录。
+		const bad = transcript();
+		bad.splice(4, 0, tooLarge);
+		expect(() => completedParentRequest(bad, source)).toThrow(expect.objectContaining(overflow));
+		await writeFile(path, `${bad.join("\n")}\n`);
+		await expect(binding.read(port)).rejects.toMatchObject(overflow);
+		await writeFile(path, `${transcript().join("\n")}\n${tooLarge}`);
+		await expect(binding.read(port)).rejects.toMatchObject(overflow);
+		// session_meta 有单独的流式预读路径；被过滤掉的 base_instructions 也要计字节。
+		const hugeHeader = row("session_meta", { ...meta, base_instructions: { text: "x".repeat(maxBytes) } });
+		await writeFile(path, `${hugeHeader}\n`);
+		await expect(binding.read(port)).rejects.toMatchObject(overflow);
+		await writeFile(path, hugeHeader);
+		await expect(binding.read(port)).rejects.toMatchObject(overflow);
+		// 白名单字段的元数据预算不能抢在原始行限长前报错。
+		await writeFile(path, `${row("session_meta", { ...meta, title: "x".repeat(maxBytes) })}\n`);
+		await expect(binding.read(port)).rejects.toMatchObject(overflow);
+		expect(listCount()).toBe(previous);
+		const boundary = transcript();
+		boundary[0] += " ".repeat(maxBytes - Buffer.byteLength(boundary[0]));
+		await writeFile(path, `${boundary.join("\n")}\n`);
+		expect((await binding.read(port))?.observation.turnId).toBe("completed");
 		await writeFile(path, `${transcript().join("\n")}\n`);
 		config.features.plugins = true;
 		await expect(binding.read(port)).rejects.toThrow("插件");
@@ -795,6 +826,26 @@ it("真实摘要适配使用同代 socket、原生单次记录与生效配置，
 			`${currentSegment(base) + row("session_meta", { ...header, history_base: base })}\n`,
 		);
 		await expect(binding.read(paginated)).rejects.toThrow();
+		await writeFile(
+			parentPath,
+			`${row("session_meta", { ...header, base_instructions: { text: "x".repeat(maxBytes) } })}\n`,
+		);
+		await writeFile(currentPath, currentSegment(base));
+		await expect(binding.read(paginated)).rejects.toMatchObject(overflow);
+		const longAncestor = `${bytes + tooLarge}\n`;
+		await writeFile(parentPath, longAncestor);
+		await writeFile(
+			currentPath,
+			currentSegment({
+				...base,
+				end_byte_offset: Buffer.byteLength(longAncestor),
+				end_ordinal_exclusive: base.end_ordinal_exclusive + 1,
+			}),
+		);
+		await expect(binding.read(paginated)).rejects.toMatchObject(overflow);
+		// 同一个物理父段的无关尾部不在当前会话来源之内。
+		await writeFile(currentPath, currentSegment(base));
+		expect((await binding.read(paginated))?.observation.transcriptDigest).toBe(digest);
 		guard.mockResolvedValue(null);
 		expect(await binding.read(port)).toBeNull();
 		expect(request.mock.calls.some(([m]) => m === "thread/resume" || m === "turn/start")).toBe(false);
@@ -813,6 +864,69 @@ it("自然上界仅接受声明就绪之后、再次观测之前的独立父请�
 	expect(observedCatalogUpper(owner, "different-schema", { ...record, at: 160 }, 220)).toBeUndefined();
 	expect(observedCatalogUpper("another", "different-schema", { ...record, at: 218 }, 240)).toBeUndefined();
 });
+it("热窗边界前后都允许一次就绪响应，无响应时归入过期，非法时间不查目录", async () => {
+	const request = vi.fn(async () => {
+		await new Promise((r) => setTimeout(r, 20));
+		return {
+			data: [
+				{
+					name: "codex_apps",
+					httpOrigin: "https://chatgpt.com",
+					runtimeStatus: "connected",
+					tools: { example: {} },
+				},
+			],
+		};
+	});
+	for (const invalid of [NaN, Infinity]) {
+		await expect(readNativeToolProfile({ request }, "parent", true, undefined, invalid)).rejects.toMatchObject({
+			code: "cache_expired",
+		});
+	}
+	expect(request).not.toHaveBeenCalled();
+	expect(
+		(await readNativeToolProfile({ request }, "parent", true, undefined, Date.now() + 1)).declaration,
+	).toBeTruthy();
+	expect(request).toHaveBeenCalledTimes(1);
+	const hung = vi.fn(() => new Promise<unknown>(() => {}));
+	await Promise.all(
+		[Date.now() - 1, Date.now() + 2].map((expires) =>
+			expect(readNativeToolProfile({ request: hung }, "parent", true, undefined, expires)).rejects.toMatchObject({
+				code: "cache_expired",
+			}),
+		),
+	);
+	expect(hung).toHaveBeenCalledTimes(2);
+});
+it("父目录正在启动时只查一次，下一次观察可用；子线程等待保持独立", async () => {
+	const app = { name: "codex_apps", httpOrigin: "https://chatgpt.com", runtimeStatus: "starting", tools: {} };
+	const ready = { data: [{ ...app, runtimeStatus: "connected", tools: { tool: {} } }] };
+	const request = vi
+		.fn()
+		.mockResolvedValueOnce({ data: [app] })
+		.mockResolvedValue(ready);
+	const expires = Date.now() + 60000;
+	await expect(readNativeToolProfile({ request }, "parent", true, undefined, expires)).rejects.toBeInstanceOf(
+		ParentNotReadyError,
+	);
+	expect(request).toHaveBeenCalledTimes(1);
+	const current = await readNativeToolProfile({ request }, "parent", true, undefined, expires);
+	request.mockClear().mockResolvedValueOnce({ data: [app] });
+	expect(await readNativeToolProfile({ request }, "child", true)).toEqual(current);
+	expect(request).toHaveBeenCalledTimes(2);
+});
+it("父目录无响应时有独立的时限，外部 Stop 的原因优先", async () => {
+	const request = vi.fn(() => new Promise<unknown>(() => {}));
+	await expect(
+		readNativeToolProfile({ request }, "parent", true, undefined, Date.now() + 60000),
+	).rejects.toBeInstanceOf(ParentNotReadyError);
+	expect(request).toHaveBeenCalledTimes(1);
+	const stop = new AbortController();
+	const pending = readNativeToolProfile({ request }, "parent", true, stop.signal, Date.now() + 60000);
+	stop.abort(Error("explicit-stop"));
+	await expect(pending).rejects.toThrow("explicit-stop");
+}, 5000);
+
 it("热窗过期可以读取已就绪的应用目录，不为尚在启动的目录延长资格", async () => {
 	const app = {
 		name: "codex_apps",
@@ -851,6 +965,11 @@ it("应用目录仅接受官方服务并核验声明，不接受额外 MCP 或�
 	for (const data of [[], [{ ...app, runtimeStatus: "notStarted" }]]) {
 		request.mockClear().mockResolvedValue({ data });
 		await expect(readNativeToolProfile({ request }, "child", true)).rejects.toThrow("实际应用注册");
+		expect(request).toHaveBeenCalledTimes(1);
+		request.mockClear();
+		await expect(readNativeToolProfile({ request }, "parent", true, undefined, Date.now() + 60000)).rejects.toThrow(
+			"实际应用注册",
+		);
 		expect(request).toHaveBeenCalledTimes(1);
 	}
 	request.mockResolvedValue({ data: [app], nextCursor: "next" });

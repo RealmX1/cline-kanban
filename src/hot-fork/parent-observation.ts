@@ -9,6 +9,7 @@ import {
 import { withCodexNativeObservationReadSlot } from "../agent-session-history/codex-native-agent-turn-execution-reader";
 import { openCodexTranscriptHistoryReadSource } from "../agent-session-history/codex-transcript-history-read-source";
 import {
+	CodexTranscriptRecordTooLargeError,
 	codexTranscriptMetadataMatchesPersistentMainConversation,
 	scanNativeTranscriptPrefix,
 } from "../agent-session-history/codex-transcript-read-source";
@@ -24,10 +25,15 @@ import { resolveSessionFacets } from "../core/session-activity";
 import { type RequestUsage, requestUsage } from "./cache";
 import { type ForkConfiguration, hotForkObservationWindowMs, type ParentObservation } from "./capability";
 import { childShellExclusions } from "./codex";
-import { HotForkRejection } from "./rejection";
+import { HotForkRejection, ParentNotReadyError } from "./rejection";
 import type { TaskForkBinding } from "./task-host";
 import { observedCatalogUpper, readNativeToolProfile } from "./tool-profile";
 
+// 单条 JSONL 的原始字节数，不含 LF。与转录总长、单轮请求数和模型窗口无关。
+const maximumRecordBytes = 8 * 1024 * 1024;
+function checkRecordBytes(bytes: number) {
+	if (bytes > maximumRecordBytes) throw new HotForkRejection("history_record_too_large");
+}
 const nativeUsage = z
 	.object({ input_tokens: z.int(), cached_input_tokens: z.int(), output_tokens: z.int() })
 	.transform((x) => ({
@@ -324,7 +330,10 @@ function parentHistory(source: Source) {
 
 export function completedParentRequest(lines: readonly string[], source: Source) {
 	const history = parentHistory(source);
-	for (const line of lines) history.consume(line);
+	for (const line of lines) {
+		checkRecordBytes(Buffer.byteLength(line));
+		history.consume(line);
+	}
 	return history.finish();
 }
 
@@ -347,9 +356,17 @@ async function fileVersion(file: Transcript, source: Source) {
 		]),
 	};
 }
+async function openParentHistory(path: string, threadId: string) {
+	try {
+		return await openCodexTranscriptHistoryReadSource(path, threadId, maximumRecordBytes);
+	} catch (error) {
+		if (error instanceof CodexTranscriptRecordTooLargeError) throw new HotForkRejection("history_record_too_large");
+		throw error;
+	}
+}
 // 每个绑定最多保留一份无正文的观测。缓存命中仍需重新核验宿主和每段物理版本。
 async function readCompletion(path: string, source: Source, signal?: AbortSignal, cache?: EvidenceCache) {
-	const file = await openCodexTranscriptHistoryReadSource(path, source.threadId);
+	const file = await openParentHistory(path, source.threadId);
 	try {
 		const stat = await fileVersion(file, source);
 		signal?.throwIfAborted();
@@ -368,6 +385,7 @@ async function readCompletion(path: string, source: Source, signal?: AbortSignal
 			for (;;) {
 				const eol = chunk.indexOf(10, start);
 				if (eol < 0) break;
+				checkRecordBytes(offset + eol - lineStart);
 				const part = chunk.subarray(start, eol);
 				const segmentStart = lineStart > 0 && file.segmentStartOffsets?.has(lineStart) === true;
 				lineStart = offset + eol + 1;
@@ -378,12 +396,13 @@ async function readCompletion(path: string, source: Source, signal?: AbortSignal
 				} else history.consume(decoder.decode(part), segmentStart);
 				start = eol + 1;
 			}
+			checkRecordBytes(offset + chunk.length - lineStart);
 			if (start < chunk.length) tail.push(Buffer.from(chunk.subarray(start)));
 			offset += chunk.length;
 		});
 		signal?.throwIfAborted();
 		if (tail.length || offset !== stat.size) throw new Error("父转录未写完或核验期间已变化");
-		const latest = await openCodexTranscriptHistoryReadSource(path, source.threadId);
+		const latest = await openParentHistory(path, source.threadId);
 		try {
 			if ((await fileVersion(latest, source)).version !== stat.version)
 				throw new Error("父转录未写完或核验期间已变化");
@@ -399,11 +418,7 @@ async function readCompletion(path: string, source: Source, signal?: AbortSignal
 	}
 }
 
-export class ParentNotReadyError extends Error {
-	constructor() {
-		super("原生父回合尚未进入空闲边界，未提交分身请求");
-	}
-}
+export { ParentNotReadyError };
 const idleThread = z.object({
 	thread: z.object({
 		id: z.string(),

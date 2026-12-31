@@ -5,6 +5,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { inspectCodexNativeConversationTranscriptBeforeResume } from "../../../src/agent-session-history/codex-native-conversation-transcript-location-for-resume";
 import {
+	CodexTranscriptRecordTooLargeError,
 	createCodexTranscriptReadSourceCache,
 	openCodexTranscriptReadSource,
 	readCodexDecodedTranscriptChunks,
@@ -287,6 +288,31 @@ describe("Codex 普通与压缩转录的共享只读源", () => {
 		await writeFile(`${path}.replacement`, compressedCodexTranscriptFixtureBytes("persistent-main"));
 		await rename(`${path}.replacement`, `${path}.zst`);
 		expect((await readAll(await cache.open(path))).toString("utf8")).not.toContain("合成历史问题 1");
+	});
+	it("同一压缩句柄更换首行上限时复用成功读取的字节边界，失败不污染后续读取", async () => {
+		const { cache, path } = await fixture();
+		const source = await cache.open(path);
+		try {
+			const read = vi.spyOn(source, "read");
+			for (const limit of [NaN, -1, 1.2, 0]) {
+				await expect(readCodexTranscriptSessionMetadata(source, limit)).rejects.toThrow(RangeError);
+			}
+			expect(read).not.toHaveBeenCalled();
+			await expect(readCodexTranscriptSessionMetadata(source, 1)).rejects.toBeInstanceOf(
+				CodexTranscriptRecordTooLargeError,
+			);
+			const metadata = await readCodexTranscriptSessionMetadata(source, 8 * 1024 * 1024);
+			expect(metadata.record.type).toBe("session_meta");
+			read.mockClear();
+			expect(await readCodexTranscriptSessionMetadata(source)).toBe(metadata);
+			expect(await readCodexTranscriptSessionMetadata(source, metadata.endByteOffset - 1)).toBe(metadata);
+			await expect(readCodexTranscriptSessionMetadata(source, metadata.endByteOffset - 2)).rejects.toBeInstanceOf(
+				CodexTranscriptRecordTooLargeError,
+			);
+			expect(read).not.toHaveBeenCalled();
+		} finally {
+			await source.close();
+		}
 	});
 	it("大首行按流解析，只保留归属字段和真实逻辑行尾", async () => {
 		const { cache, path } = await fixture();

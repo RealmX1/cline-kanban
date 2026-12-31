@@ -461,10 +461,17 @@ const sharedCodexTranscriptReadSourceCache = createCodexTranscriptReadSourceCach
 export const readCumulativeCodexCompressedTranscriptCacheMetricsByReadSource =
 	sharedCodexTranscriptReadSourceCache.readCumulativeMetricsByReadSource;
 
+export class CodexTranscriptRecordTooLargeError extends Error {
+	constructor() {
+		super("Codex 转录单条记录超过读取上限。");
+	}
+}
+
 export async function openCodexTranscriptReadSource(
 	path: string,
 	nativeSessionId?: string,
 	readSource?: CodexCompressedTranscriptReadSource,
+	maximumHeaderBytes?: number,
 ): Promise<CodexTranscriptReadSource> {
 	try {
 		return await sharedCodexTranscriptReadSourceCache.open(path, readSource);
@@ -493,7 +500,7 @@ export async function openCodexTranscriptReadSource(
 			if (
 				!codexTranscriptMetadataMatchesPersistentMainConversation(
 					nativeSessionId,
-					(await readCodexTranscriptSessionMetadata(source)).record,
+					(await readCodexTranscriptSessionMetadata(source, maximumHeaderBytes)).record,
 				)
 			)
 				throw new Error("Codex 当前原生指针的会话身份不可验证。");
@@ -562,19 +569,40 @@ export async function readCodexTranscriptCompleteLinesFromSource(
 }
 
 /** 巨型 base_instructions 不进入内存对象；首行本身仍完整解析，返回原始 JSONL 字节边界。 */
-const sessionMetadataReads = new WeakMap<
-	NativeTranscriptReadHandle,
-	Promise<{ record: Record<string, unknown>; endByteOffset: number }>
->();
-export function readCodexTranscriptSessionMetadata(handle: NativeTranscriptReadHandle) {
-	let pending = sessionMetadataReads.get(handle);
-	if (!pending) {
-		pending = readCodexTranscriptSessionMetadataUncached(handle);
-		sessionMetadataReads.set(handle, pending);
+type MetadataRead = {
+	limit: number;
+	bytes?: number;
+	pending: Promise<{ record: Record<string, unknown>; endByteOffset: number }>;
+};
+const sessionMetadataReads = new WeakMap<NativeTranscriptReadHandle, MetadataRead>();
+export function readCodexTranscriptSessionMetadata(handle: NativeTranscriptReadHandle, maximumHeaderBytes = Infinity) {
+	if (maximumHeaderBytes !== Infinity && (!Number.isSafeInteger(maximumHeaderBytes) || maximumHeaderBytes <= 0))
+		return Promise.reject(new RangeError("Codex 首行字节上限必须是正整数"));
+	const cached = sessionMetadataReads.get(handle);
+	if (cached?.bytes !== undefined) {
+		if (cached.bytes > maximumHeaderBytes) return Promise.reject(new CodexTranscriptRecordTooLargeError());
+		return cached.pending;
 	}
-	return pending;
+	if (cached?.limit === maximumHeaderBytes) return cached.pending;
+	const entry: MetadataRead = {
+		limit: maximumHeaderBytes,
+		pending: readCodexTranscriptSessionMetadataUncached(handle, maximumHeaderBytes),
+	};
+	sessionMetadataReads.set(handle, entry);
+	void entry.pending.then(
+		({ endByteOffset }) => {
+			entry.bytes = endByteOffset - 1;
+		},
+		() => {
+			if (sessionMetadataReads.get(handle) === entry) sessionMetadataReads.delete(handle);
+		},
+	);
+	return entry.pending;
 }
-async function readCodexTranscriptSessionMetadataUncached(handle: NativeTranscriptReadHandle) {
+async function readCodexTranscriptSessionMetadataUncached(
+	handle: NativeTranscriptReadHandle,
+	maximumHeaderBytes: number,
+) {
 	const sourceByteLength = (await handle.stat()).size;
 	const deadlineAt = performance.now() + 3000;
 	let endByteOffset = 0;
@@ -588,19 +616,30 @@ async function readCodexTranscriptSessionMetadataUncached(handle: NativeTranscri
 				Math.min(
 					handle.streamingRangeReads ? 16 * 1024 * 1024 : TRANSCRIPT_READ_CHUNK_BYTES,
 					sourceByteLength - endByteOffset,
+					maximumHeaderBytes - endByteOffset + 1,
 				),
 			);
 			const { bytesRead } = await handle.read(chunk, 0, chunk.length, endByteOffset);
 			if (bytesRead === 0) break;
 			const newline = chunk.subarray(0, bytesRead).indexOf(10);
 			const length = newline < 0 ? bytesRead : newline + 1;
+			// 首行会先经过 stream-json；超长的键也不能在过滤元数据前无限累积。
+			if (endByteOffset + (newline < 0 ? bytesRead : newline) > maximumHeaderBytes)
+				throw new CodexTranscriptRecordTooLargeError();
 			endByteOffset += length;
 			terminated = newline >= 0;
 			yield chunk.subarray(0, length);
 		}
 	}
+	// 限长调用先按字节确认整行边界，避免异常键或超长保留字段先被 JSON 解析器接收。
+	// 普通无上限调用仍走流式解析，不能把巨型首行全部驻留内存。
+	const chunks = firstLineChunks();
+	const verified: Uint8Array[] = [];
+	if (Number.isFinite(maximumHeaderBytes)) {
+		for await (const part of chunks) verified.push(part);
+	}
 	await pipeline(
-		Readable.from(firstLineChunks()),
+		Readable.from(Number.isFinite(maximumHeaderBytes) ? verified : chunks),
 		streamJson.parser({ packValues: false, packKeys: true }),
 		new Filter({
 			filter:

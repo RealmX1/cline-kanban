@@ -5,6 +5,7 @@ import { z } from "zod";
 import { listKnownCodexTranscriptSegmentPaths } from "./codex-native-conversation-transcript-location-for-resume";
 import {
 	type CodexTranscriptReadSource,
+	CodexTranscriptRecordTooLargeError,
 	codexTranscriptJsonlPath,
 	codexTranscriptMetadataMatchesPersistentMainConversation,
 	codexTranscriptNativeStorageRoot,
@@ -29,16 +30,20 @@ type HistorySource = CodexTranscriptReadSource & {
 export async function openCodexTranscriptHistoryReadSource(
 	path: string,
 	nativeSessionId: string,
+	maximumRecordBytes = Infinity,
 ): Promise<HistorySource> {
 	const ownedSources: CodexTranscriptReadSource[] = [];
 	const segments: { source: CodexTranscriptReadSource; endByteOffset: number }[] = [];
 	const visitedPaths = new Set<string>();
-	const root = await openCodexTranscriptReadSource(path, nativeSessionId);
+	const root = await openCodexTranscriptReadSource(path, nativeSessionId, undefined, maximumRecordBytes);
 	ownedSources.push(root);
 	try {
 		const rootMetadata = await root.stat();
 		let knownPaths: string[] | null = null;
-		const rootHeader = (await readCodexTranscriptSessionMetadata(root)).record.payload as Record<string, unknown>;
+		const rootHeader = (await readCodexTranscriptSessionMetadata(root, maximumRecordBytes)).record.payload as Record<
+			string,
+			unknown
+		>;
 		const appendSegment = async (
 			source: CodexTranscriptReadSource,
 			endByteOffset: number,
@@ -48,7 +53,7 @@ export async function openCodexTranscriptHistoryReadSource(
 			if (visitedPaths.has(logicalPath) || visitedPaths.size >= 64)
 				throw new Error("Codex 历史分片有循环或超过读取预算。");
 			visitedPaths.add(logicalPath);
-			const { record } = await readCodexTranscriptSessionMetadata(source);
+			const { record } = await readCodexTranscriptSessionMetadata(source, maximumRecordBytes);
 			if (!codexTranscriptMetadataMatchesPersistentMainConversation(nativeSessionId, record))
 				throw new Error("Codex 历史分片的原生会话身份不匹配。");
 			const metadata = record.payload as Record<string, unknown>;
@@ -78,9 +83,19 @@ export async function openCodexTranscriptHistoryReadSource(
 			if (endByteOffset > (await source.stat()).size) throw new Error("Codex 历史分片被截断。");
 			if (expectedRecordCount !== null) {
 				let localRecordCount = 0;
+				let recordBytes = 0;
 				let lastByte = -1;
 				await scanNativeTranscriptPrefix(source, endByteOffset, (chunk) => {
-					for (const byte of chunk) if (byte === 10) localRecordCount += 1;
+					let start = 0;
+					while (start < chunk.length) {
+						const eol = chunk.indexOf(10, start);
+						recordBytes += (eol < 0 ? chunk.length : eol) - start;
+						if (recordBytes > maximumRecordBytes) throw new CodexTranscriptRecordTooLargeError();
+						if (eol < 0) break;
+						localRecordCount++;
+						recordBytes = 0;
+						start = eol + 1;
+					}
 					lastByte = chunk.at(-1) ?? lastByte;
 				});
 				if (lastByte !== 10 || localRecordCount + inheritedRecordCount !== expectedRecordCount)

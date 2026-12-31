@@ -1,5 +1,6 @@
-// 面向内部调用方的稳定拒因。message 沿用旧的消费映射，detail 不含原生正文或工具参数。
+// 消费端按 code 分类。已有拒因保留原 message，新增拒因须由消费端显式接入。detail 不含原生正文或工具参数。
 const messages = {
+	history_record_too_large: "父转录单条记录超过 8 MiB",
 	host_version_mismatch: "控制握手与绑定的可执行文件版本不一致或缺证",
 	source_changed: "原生绑定已变化",
 	parent_usage_unavailable: "缺少可交叉核验的父轮、配置或单次用量",
@@ -18,5 +19,11 @@ export class HotForkRejection extends Error {
 		super(messages[code]);
 		this.name = "HotForkRejection";
 		this.detail = detail ?? messages[code];
+	}
+}
+
+export class ParentNotReadyError extends Error {
+	constructor(message = "原生父回合尚未进入空闲边界，未提交分身请求") {
+		super(message);
 	}
 }
