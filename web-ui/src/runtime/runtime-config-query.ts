@@ -29,6 +29,14 @@ export async function saveRuntimeConfig(
 	return saved;
 }
 
+export async function fetchNativeChatAvailability(workspaceId: string, agentId: "claude" | "antigravity") {
+	return await getRuntimeTrpcClient(workspaceId).runtime.getNativeChatAvailability.query(
+		{ agentId },
+		{
+			context: { sendAsIndependentHttpRequest: true },
+		},
+	);
+}
 export async function fetchCodexChatAvailability(workspaceId: string) {
 	return await getRuntimeTrpcClient(workspaceId).runtime.getCodexNativeChatAvailability.query(undefined, {
 		context: { sendAsIndependentHttpRequest: true },

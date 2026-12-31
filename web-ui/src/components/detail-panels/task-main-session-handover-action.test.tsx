@@ -102,6 +102,31 @@ describe("主会话交接入口", () => {
 		Array.from(document.querySelectorAll("button")).find(
 			(element) => element.textContent === text,
 		) as HTMLButtonElement;
+	it.each([
+		{ resumeSessionTransport: "pty_terminal" },
+		{ initialSessionTransport: "claude_agent_sdk_subprocess", resumeSessionTransport: "pty_terminal" },
+		{
+			sessionTransportSwitch: {
+				id: "switch",
+				phase: "waiting",
+				targetSessionTransport: "claude_agent_sdk_subprocess",
+			},
+		},
+	] as const)("本机受保护的主会话回到终端或预约时关闭交接入口 %o", async (fields) => {
+		expect(button("交接主会话")).toBeDefined();
+		await act(async () =>
+			root.render(
+				<TaskMainSessionHandoverAction
+					workspaceId="workspace"
+					taskCard={{ ...card, ...fields }}
+					mainSessionSummary={{ ...source, sessionTransport: "pty_terminal" }}
+				/>,
+			),
+		);
+		expect(button("交接主会话")).toBeUndefined();
+		expect(container.textContent).toContain("原生对话暂不支持交接");
+		expect(requests.prepare).not.toHaveBeenCalled();
+	});
 	async function click(text: string) {
 		await act(async () => button(text).click());
 	}

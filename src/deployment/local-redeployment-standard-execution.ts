@@ -232,6 +232,7 @@ export function canonicalizeInterruptedSessionsForHandover(
 		const sessionKind =
 			session.sessionTransport === "acp_stdio_subprocess" ||
 			session.sessionTransport === "codex_app_server_subprocess" ||
+			session.sessionTransport === "claude_agent_sdk_subprocess" ||
 			session.sessionTransport === "in_process_cline_sdk"
 				? session.sessionTransport
 				: session.ownership === "runtime_process"
@@ -300,6 +301,7 @@ export function resolveAuthorizedOwnerSessionFromBlockingInventory(input: {
 		}
 		if (
 			session.sessionTransport !== "codex_app_server_subprocess" &&
+			session.sessionTransport !== "claude_agent_sdk_subprocess" &&
 			session.sessionTransport !== "acp_stdio_subprocess" &&
 			session.sessionTransport !== "in_process_cline_sdk"
 		) {

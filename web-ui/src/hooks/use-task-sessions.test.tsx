@@ -248,8 +248,24 @@ describe("useTaskSessions", () => {
 		expect(args).not.toHaveProperty("images");
 		expect(args).not.toHaveProperty("cols");
 		expect(args).not.toHaveProperty("rows");
+		for (const [agentId, resumeSessionTransport] of [
+			["claude", "claude_agent_sdk_subprocess"],
+			["antigravity", "acp_stdio_subprocess"],
+		] as const) {
+			startTaskSessionMutateMock.mockResolvedValueOnce({ ok: true, summary: { taskId: "task-1" } });
+			const resumed = await snapshot.startTaskSession(
+				{ ...createTask(), agentId, resumeSessionTransport },
+				"restart_native_chat",
+			);
+			expect(resumed.ok).toBe(true);
+			expect(startTaskSessionMutateMock.mock.calls.at(-1)?.[0]).toMatchObject({
+				agentId,
+				prompt: "",
+				requestedAgentSessionTransport: resumeSessionTransport,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+			});
+		}
 	});
-
 	it("快捷命令的终端输入失败不向运行时回落发送", async () => {
 		let snapshot!: HookSnapshot;
 		await act(async () =>
