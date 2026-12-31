@@ -1690,6 +1690,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				supportsTaskInterruptionDetails: true,
 				supportsTaskEvidenceSearch: true,
 				supportsTaskEvidenceFilter: true,
+				supportsTaskDeployment: true,
 				defaultAgentId: advertisedAgents.defaultAgentId,
 				...(advertisedAgents.installedAgentIds !== undefined
 					? { installedAgentIds: advertisedAgents.installedAgentIds }

@@ -350,6 +350,22 @@ describe("kanban task get 的跨 project 解析", () => {
 		);
 	});
 
+	it("专项部署查询拒绝已永久删除的任务", async () => {
+		harness.kanbanBoardCardIdentityCandidates = [
+			createKanbanBoardCardIdentityCandidate({
+				workspaceId: OWNING_WORKSPACE_OF_CANDIDATE.workspaceId,
+				workspaceRepositoryPath: OWNING_WORKSPACE_OF_CANDIDATE.repoPath,
+				permanentlyRemovedFromBoardAt: 5,
+			}),
+		];
+		const { exitCode, output } = await runKanbanTaskGetFromCurrentDirectory([
+			"deployment-status",
+			"--task-id",
+			CROSS_PROJECT_TASK_ID,
+		]);
+		expect(exitCode).toBe(1);
+		expect(output.error).toEqual(expect.stringContaining("已永久删除"));
+	});
 	it("只有墓碑候选：照旧返回永久删除的身份墓碑", async () => {
 		harness.kanbanBoardCardIdentityCandidates = [
 			createKanbanBoardCardIdentityCandidate({

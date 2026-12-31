@@ -1,8 +1,9 @@
-import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { copyFile, mkdir, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { build } from "esbuild";
 import { expect, it } from "vitest";
 import type {
@@ -219,21 +220,102 @@ it("隔离打包实例经真实 API 更新部署覆盖，raw worktree 缓存命�
 					],
 				}),
 			);
+		const invoke = async (...args: string[]) => {
+			const { stdout } = await promisify(execFile)(
+				process.execPath,
+				[cli, "task", ...args, "--project-path", repository.repositoryPath],
+				{
+					cwd: repository.repositoryPath,
+					env: fixture.createIsolatedChildProcessEnvironment({
+						NODE_ENV: "test",
+						KANBAN_RUNTIME_PORT: String(address.port),
+						KANBAN_RUNTIME_HOST: "127.0.0.1",
+					}),
+					timeout: 30000,
+				},
+			);
+			return JSON.parse(stdout);
+		};
 		record(first, "10000000-0000-4000-8000-000000000001");
 		expect(await readCoverage()).toMatchObject({
 			knownTaskCommitCount: 2,
 			matchedTaskCommitCountInCurrentDeployment: 1,
+		});
+		expect(await invoke("deployment-status", "--task-id", taskId)).toMatchObject({
+			ok: true,
+			workspaceId,
+			taskId,
+			deployment: {
+				status: "partial",
+				matchedCommits: 1,
+				knownCommits: 2,
+				unmatchedCommits: [second],
+				deployedSourceCommit: first,
+			},
 		});
 		record(base, "10000000-0000-4000-8000-000000000002");
 		expect(await readCoverage()).toMatchObject({
 			knownTaskCommitCount: 2,
 			matchedTaskCommitCountInCurrentDeployment: 0,
 		});
+		expect(await invoke("get", "--task-id", taskId)).toMatchObject({
+			task: { id: taskId, deployment: { status: "none", matchedCommits: 0 } },
+		});
 		record(second, "10000000-0000-4000-8000-000000000003");
 		expect(await readCoverage()).toMatchObject({
 			coverageStatus: "all_known_task_commits_in_current_deployment",
 			knownTaskCommitCount: 2,
 			matchedTaskCommitCountInCurrentDeployment: 2,
+		});
+		expect(await invoke("list", "--include-deployment", "--summary")).toMatchObject({
+			tasks: [{ id: taskId, deployment: { status: "all", matchedCommits: 2 } }],
+		});
+		const mixed = await fetch(`http://127.0.0.1:${address.port}/api/trpc/support.taskDeployment`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ tasks: [Date.now(), 1].map((createdAt) => ({ taskId, workspaceId, createdAt })) }),
+		});
+		expect(((await mixed.json()) as { result: { data: unknown } }).result.data).toMatchObject([
+			{ deployment: { status: "unknown" } },
+			{ deployment: { status: "all" } },
+		]);
+		// 旧世提交保留在同号新任务的记录里，单看最新观测时间不足以证明归属。
+		const provenanceFile = join(workspaceDirectory, "task-commit-integration-provenance.json");
+		const currentHistory = readFileSync(provenanceFile, "utf8");
+		const oldHistory = JSON.parse(currentHistory);
+		oldHistory.tasks[taskId].incarnations.unshift({
+			...oldHistory.tasks[taskId].incarnations[0],
+			incarnationId: "previous",
+			startedAt: 0,
+		});
+		writeFileSync(provenanceFile, JSON.stringify(oldHistory));
+		expect(await invoke("deployment-status", "--task-id", taskId)).toMatchObject({
+			deployment: { status: "unknown", unavailableReason: "task_commit_ownership_history_incomplete" },
+		});
+		// 来历明确绑定卡片时，浏览器时间领先不影响结果。
+		oldHistory.tasks[taskId].taskCreatedAt = 1;
+		writeFileSync(provenanceFile, JSON.stringify(oldHistory));
+		expect(await invoke("deployment-status", "--task-id", taskId)).toMatchObject({ deployment: { status: "all" } });
+		oldHistory.tasks[taskId].taskCreatedAt = 2;
+		writeFileSync(provenanceFile, JSON.stringify(oldHistory));
+		expect(await invoke("deployment-status", "--task-id", taskId)).toMatchObject({
+			deployment: { status: "unknown" },
+		});
+		writeFileSync(provenanceFile, currentHistory);
+		// 无网页订阅，专项查询应自行观察最新 HEAD。
+		const live = repository.createLinkedWorktree({
+			worktreeDirectoryName: "packaged-coverage-project",
+			isolatedWorktreeParentDirectoryPath: join(fixture.isolatedHomeDirectoryPath, ".cline", "worktrees", taskId),
+			branchName: "coverage",
+		});
+		writeFileSync(join(live.worktreePath, "third.txt"), "third");
+		const third = repository.commitAllRepositoryFilesAtDate({
+			workingDirectoryPath: live.worktreePath,
+			message: "new",
+			authorAndCommitterIsoDate: "2026-10-23T10:00:00Z",
+		});
+		expect(await invoke("deployment-status", "--task-id", taskId)).toMatchObject({
+			deployment: { knownCommits: 3, matchedCommits: 2, unmatchedCommits: [third] },
 		});
 	} finally {
 		await sigkillChildProcessAndWaitForExit(child);

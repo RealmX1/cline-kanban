@@ -18,6 +18,7 @@ import {
 	AllProjectsTaskGroupQueryRuntimeCompatibilityError,
 	runAllProjectsTaskGroupMonitor,
 } from "./all-projects-task-group-monitor";
+import type { DeploymentLookup } from "./task-deployment";
 import {
 	addTaskEstimatedCostCliOptions,
 	attachEstimatedCostToAllProjectsQueryResult,
@@ -36,11 +37,14 @@ interface TaskGroupQueryCommandOptions extends TaskEstimatedCostCliFlagOptions {
 	intervalMs?: number;
 	exitWhenEmpty?: boolean;
 	includeMovedOut?: boolean;
+	includeDeployment?: boolean;
+	targetInstance?: string;
 	summary?: boolean;
 	verbose?: boolean;
 }
 
 interface TaskGroupQueryCommandDependencies {
+	lookupDeployment?: DeploymentLookup;
 	querySnapshot: (
 		request: RuntimeAllProjectsTaskGroupQueryRequest,
 		signal: AbortSignal,
@@ -54,6 +58,8 @@ interface TaskGroupQueryCommandDependencies {
 		column?: RuntimeBoardColumnId;
 		closureOutcome?: TaskClosureOutcome;
 		includeMovedOut?: boolean;
+		includeDeployment?: boolean;
+		targetInstance?: string;
 		summary?: boolean;
 		verbose?: boolean;
 		includeEstimatedCost?: boolean;
@@ -185,6 +191,8 @@ export function registerAllProjectsTaskGroupQueryCommands(
 ): void {
 	addTaskGroupQueryOptions(task.command("list").description("列出当前项目任务，或按 All Projects 分组查询全项目。"))
 		.option("--project-path <path>", "项目主仓库路径；默认使用当前目录所属项目。")
+		.option("--include-deployment", "附带当前部署覆盖。")
+		.option("--target-instance <name|id>", "指定部署目标并附带覆盖，默认本机。")
 		.option("--include-moved-out", "同时显示已迁出到其他设备的只读墓碑卡（默认隐藏）。")
 		.option(
 			"--summary",
@@ -200,6 +208,8 @@ export function registerAllProjectsTaskGroupQueryCommands(
 						projectPath: options.projectPath,
 						column: options.column,
 						closureOutcome: options.closureOutcome,
+						includeDeployment: options.includeDeployment,
+						targetInstance: options.targetInstance,
 						...(options.includeMovedOut ? { includeMovedOut: true } : {}),
 						...(options.summary ? { summary: true } : {}),
 						...(options.verbose ? { verbose: true } : {}),
@@ -214,22 +224,41 @@ export function registerAllProjectsTaskGroupQueryCommands(
 				const snapshot = await readCompatibleSnapshot(dependencies, options.recentDays ?? 7, signal);
 				const result = buildAllProjectsTaskGroupQueryResult(snapshot, options);
 				if (!result.ok) process.exitCode = 1;
-				if (!estimatedCostRequest.includeEstimatedCost) return result;
-				if (!dependencies.queryEstimatedCostBatch) {
-					return attachEstimatedCostToAllProjectsQueryResult(result, null, "当前命令上下文未接入估算成本查询接口");
-				}
-				try {
-					const snapshotWorkspaceIds = [
-						...new Set(snapshot.projects.map((project) => project.workspaceId).filter(Boolean)),
-					].slice(0, 200);
-					const batchResponse = await dependencies.queryEstimatedCostBatch(
-						{ workspaceIds: snapshotWorkspaceIds, recentWindowMinutes: estimatedCostRequest.recentWindowMinutes },
-						signal,
-					);
-					return attachEstimatedCostToAllProjectsQueryResult(result, batchResponse);
-				} catch (error) {
-					return attachEstimatedCostToAllProjectsQueryResult(result, null, safeErrorMessage(error));
-				}
+				const tasks = result.groups.flatMap((group) => group.tasks);
+				const deploymentRead =
+					(options.includeDeployment || options.targetInstance !== undefined) && dependencies.lookupDeployment
+						? dependencies.lookupDeployment(tasks, { targetInstance: options.targetInstance, list: true })
+						: null;
+				const withCost = async () => {
+					if (!estimatedCostRequest.includeEstimatedCost) return result;
+					if (!dependencies.queryEstimatedCostBatch) {
+						return attachEstimatedCostToAllProjectsQueryResult(
+							result,
+							null,
+							"当前命令上下文未接入估算成本查询接口",
+						);
+					}
+					try {
+						const snapshotWorkspaceIds = [
+							...new Set(snapshot.projects.map((project) => project.workspaceId).filter(Boolean)),
+						].slice(0, 200);
+						const batchResponse = await dependencies.queryEstimatedCostBatch(
+							{
+								workspaceIds: snapshotWorkspaceIds,
+								recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,
+							},
+							signal,
+						);
+						return attachEstimatedCostToAllProjectsQueryResult(result, batchResponse);
+					} catch (error) {
+						return attachEstimatedCostToAllProjectsQueryResult(result, null, safeErrorMessage(error));
+					}
+				};
+				const [output, lookup] = await Promise.all([withCost(), deploymentRead]);
+				if (lookup)
+					for (const group of output.groups)
+						for (const task of group.tasks) Object.assign(task, { deployment: lookup(task) });
+				return output;
 			}),
 		);
 

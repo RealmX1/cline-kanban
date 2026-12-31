@@ -36,7 +36,7 @@ import {
 import type { KanbanActorResolutionLookups } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { recordFactObservedByActiveKanbanRuntimeWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
-import { createTaskWorkspaceGitStatusQueryCache } from "../server/task-workspace-git-status-query-cache";
+import { readTaskWorkspaceGitStatusesThroughSharedQueryCache } from "../server/task-workspace-git-status-query-cache";
 import { discardAntigravityForkPromptsForDeletedTasks } from "../state/antigravity-pending-fork-prompt";
 import {
 	collectTaskIdsRemovedFromBoard,
@@ -103,10 +103,6 @@ import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router
 import { applyKanbanCliTaskBoardMutation } from "./kanban-cli-task-board-mutation-api";
 import { protectNativeChatSnapshot } from "./native-chat-access";
 import { persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart } from "./web-ui-new-backlog-task-card-persistence-before-agent-session-start-api";
-
-const readTaskWorkspaceGitStatusesThroughSharedQueryCache = createTaskWorkspaceGitStatusQueryCache({
-	loadWorkspaceBoardById,
-});
 
 // 「写之前的 board」与随后的差集清理是一条**纯兜底**的旁路：它存在的意义是让 CLI / 未来的服务端写入
 // 路径也别留下孤儿草稿。所以这两步的任何失败都必须就地咽掉——一次草稿清理绝不该有能力让用户的看板

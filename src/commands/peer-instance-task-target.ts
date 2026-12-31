@@ -28,6 +28,7 @@ export function resetActivePeerInstanceTaskTargetForTest(): void {
 // 已接入跨实例目标的子命令（相对 `kanban task` 的命令路径）。其余子命令带 --instance 时直接拒绝：
 // 它们会在 CLI 进程里读写本机的项目状态文件，对着另一个实例的项目执行只会读错或写错地方。
 export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<string> = new Set([
+	"deployment-status",
 	"get",
 	"search",
 	"list",
