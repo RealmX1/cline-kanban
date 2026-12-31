@@ -51,6 +51,31 @@ function buildExitedUserTurnSummary(overrides: Partial<RuntimeTaskSessionSummary
 }
 
 describe("decideStaleAgentTerminalSessionAutomaticResumeEligibility", () => {
+	it("Codex 无身份首退及路由熔断在丢失镜像后仍需人工恢复，正常回收仍可续接", () => {
+		const check = (overrides: Partial<RuntimeTaskSessionSummary>) =>
+			decideStaleAgentTerminalSessionAutomaticResumeEligibility({
+				summary: buildExitedUserTurnSummary({ agentId: "codex", exitCode: 1, ...overrides }),
+				latestRestoreSnapshotTrustedAsEvidenceOfServerTerminalMirrorLoss: true,
+			}).kind;
+		expect(check({})).toBe("ineligible");
+		expect(
+			check({
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "codex",
+					nativeSessionId: "original",
+					observedAt: 1,
+					transcriptPath: null,
+				},
+				interruptionEvidence: {
+					kind: "routing_failed",
+					observedAtMs: 2,
+					runtimeSessionIncarnationId: "incarnation-reclaimed",
+					turnSequence: 0,
+				},
+			}),
+		).toBe("ineligible");
+		expect(check({ agentSessionRuntimeReclamationOutcome: buildReclamationOutcome() })).toBe("eligible");
+	});
 	it("被 Kanban 空闲回收结束、mirror 还在（快照非空）→ 续：这正是用户反复手动重启的那一类", () => {
 		expect(
 			decideStaleAgentTerminalSessionAutomaticResumeEligibility({

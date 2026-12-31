@@ -68,6 +68,8 @@ export const ACTIVE_PROCESS_STATE_FIELD_DISPOSITION_ACROSS_RUNTIME_RESTART = {
 	terminalSessionIncarnationToken: "reset_on_adoption",
 	terminalSessionIncarnationSpawnedAtEpochMs: "taken_from_agent_session_pty_host",
 	establishedProgressInThisIncarnation: "carried_in_adoption_record",
+	// 接管时 restartRequest 已清空，不继承旧运行时的一次性重试。
+	isCodexRoutingRetry: "reset_on_adoption",
 	antigravityNativeConversationObserved: "carried_in_adoption_record",
 	antigravityLastTerminalState: "carried_in_adoption_record",
 	antigravityNativeBackgroundWorkObservation: "carried_in_adoption_record",

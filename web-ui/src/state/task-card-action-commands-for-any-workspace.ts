@@ -16,6 +16,7 @@ import {
 	updateTaskCardFieldValuesInWorkspace,
 } from "@/runtime/task-card-action-query";
 import type {
+	InitialPromptRecovery,
 	RuntimeAgentTerminalGeometryForTaskSessionSpawn,
 	RuntimePermanentlyDeletedTaskCardSelection,
 	RuntimePostDeployVerificationDoneEntryClosureRequest,
@@ -191,6 +192,7 @@ export async function moveTaskCardBetweenNonTrashColumnsThroughRuntime(input: {
 export async function startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime(input: {
 	skipTaskProjectAssignmentPreflight?: boolean;
 	discardPriorAgentConversationAndStartFresh?: true;
+	confirmInitialPromptRecovery?: InitialPromptRecovery;
 	overrideUnmetBacklogTaskStartConditions?: { operationId: string; reason: string };
 	workspaceId: string;
 	taskId: string;
@@ -267,6 +269,9 @@ export async function startTaskCardAgentSessionMovingItIntoInProgressThroughRunt
 			startTaskCardAgentSessionMovingItIntoInProgressInWorkspace(input.workspaceId, {
 				taskId: input.taskId,
 				overrideUnmetBacklogTaskStartConditions: input.overrideUnmetBacklogTaskStartConditions,
+				...(input.confirmInitialPromptRecovery
+					? { confirmInitialPromptRecovery: input.confirmInitialPromptRecovery }
+					: {}),
 				...(input.discardPriorAgentConversationAndStartFresh
 					? { discardPriorAgentConversationAndStartFresh: true as const }
 					: {}),

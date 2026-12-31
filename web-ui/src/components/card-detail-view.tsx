@@ -127,6 +127,7 @@ import {
 } from "@/runtime/queued-task-prompt-delivery-status-wording";
 import { startTaskFileDownload } from "@/runtime/task-file-download-query";
 import type {
+	InitialPromptRecovery,
 	RuntimeAgentId,
 	RuntimeAgentSessionTransport,
 	RuntimeConfigResponse,
@@ -876,7 +877,7 @@ export function CardDetailView({
 	onMoveCardToReview?: (taskId: string) => void;
 	onRestoreTaskFromTrash?: (taskId: string) => void;
 	// 「对话从未建立」时以卡片原 prompt 全新开局（终端面板的恢复提示条调用；面板负责先让人确认 prompt）。
-	onStartFreshTaskSessionWithOriginalPrompt?: (taskId: string) => Promise<void>;
+	onStartFreshTaskSessionWithOriginalPrompt?: (taskId: string, confirmation?: InitialPromptRecovery) => Promise<void>;
 	onDeleteTask?: (taskId: string) => void;
 	// Task Pinboard：Focus View 主卡上的置顶 / 取消置顶与搁置。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
@@ -2308,7 +2309,7 @@ export function CardDetailView({
 				isMainTaskConversationSessionSelected &&
 				!selection.card.mainTaskConversationSessionId &&
 				onStartFreshTaskSessionWithOriginalPrompt
-					? () => onStartFreshTaskSessionWithOriginalPrompt(selection.card.id)
+					? (confirmation) => onStartFreshTaskSessionWithOriginalPrompt(selection.card.id, confirmation)
 					: undefined
 			}
 			taskOverview={taskContextOverviewMetadata}

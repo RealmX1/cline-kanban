@@ -78,6 +78,8 @@ export function doesTaskSessionStartOriginCountAsHumanInterventionClearingAutoRe
 }
 
 export type TaskSessionAutoRestartCircuitBreakReason =
+	| "codex_routing_retry_startup_error"
+	| "codex_routing_retry_unavailable"
 	| "immediate_startup_error_exit"
 	| "consecutive_fast_exit_auto_restarts_exhausted"
 	| "per_task_rolling_hour_auto_restart_cap_reached"
@@ -101,6 +103,8 @@ export interface TaskSessionAutoRestartDecisionInput {
 	previousIncarnationEstablishedProgressBeforeExit?: boolean;
 	// 缺少独立子身份时，由协作 fork 的恢复流程等待补证或明确拒绝续接，仍受退避和次数上限约束。
 	forkChildIdentityMissing?: boolean;
+	// 路由发现本身可能耗尽 30 秒。只允许按已核验的原生身份续接一次。
+	codexRoutingFailure?: "retry" | "stop" | "retry_startup_error";
 	consecutiveFailedFastExitAutoRestartCount: number;
 	// 两个窗口都必须由调用方先按 AUTO_RESTART_ROLLING_HOUR_WINDOW_MS 裁剪过（用 pruneAutoRestart…）。
 	recentAutoRestartTimestampsForThisTaskWithinRollingHour: readonly number[];
@@ -144,6 +148,7 @@ export function deriveTaskSessionAutoRestartDecision(
 	input: TaskSessionAutoRestartDecisionInput,
 ): TaskSessionAutoRestartDecision {
 	const previousIncarnationCountsAsHealthy =
+		!input.codexRoutingFailure &&
 		input.previousIncarnationLifetimeMs !== null &&
 		input.previousIncarnationLifetimeMs >= MINIMUM_PTY_LIFETIME_TO_COUNT_AS_HEALTHY_TASK_SESSION_START_MS;
 
@@ -154,11 +159,23 @@ export function deriveTaskSessionAutoRestartDecision(
 		? Math.max(0, input.consecutiveFailedFastExitAutoRestartCount - 1)
 		: input.consecutiveFailedFastExitAutoRestartCount + 1;
 
+	if (input.codexRoutingFailure === "stop" || input.codexRoutingFailure === "retry_startup_error")
+		return {
+			kind: "circuit_broken",
+			circuitBreakReason:
+				input.codexRoutingFailure === "stop"
+					? "codex_routing_retry_unavailable"
+					: "codex_routing_retry_startup_error",
+			previousIncarnationCountsAsHealthy,
+			nextConsecutiveFailedFastExitAutoRestartCount,
+		};
+
 	// 启动后未达健康时长、且本代尚未建立原生会话/可信对话活动即以非零错误码（1..127）退出
 	// （如网络/认证/账号路由/配置错误、命令缺失导致退出码 1/126/127）：
 	// 立即停手不自动重启，让终端停在原始报错上，不以 0ms 退避清屏反复闪烁。
 	if (
 		!previousIncarnationCountsAsHealthy &&
+		!input.codexRoutingFailure &&
 		!input.previousIncarnationEstablishedProgressBeforeExit &&
 		!input.forkChildIdentityMissing &&
 		isImmediateStartupErrorExitCode(input.exitCode)
@@ -210,7 +227,10 @@ export function deriveTaskSessionAutoRestartDecision(
 
 	return {
 		kind: "restart_after_backoff",
-		backoffMs: deriveTaskSessionAutoRestartBackoffMs(nextConsecutiveFailedFastExitAutoRestartCount),
+		backoffMs:
+			input.codexRoutingFailure === "retry"
+				? 10_000
+				: deriveTaskSessionAutoRestartBackoffMs(nextConsecutiveFailedFastExitAutoRestartCount),
 		previousIncarnationCountsAsHealthy,
 		nextConsecutiveFailedFastExitAutoRestartCount,
 	};
@@ -233,7 +253,16 @@ export function describeTaskSessionAutoRestartCircuitBreak(
 		: "";
 	const refreshSentence =
 		"刷新终端会用同样的启动参数再试一次；若退出原因是确定性的（参数错误、要续的会话不存在之类），刷新同样会失败，需先排除成因。";
+	const exitCodeText = exitCode === null ? "" : `（退出码 ${exitCode}）`;
 	switch (reason) {
+		case "codex_routing_retry_startup_error":
+			return `Codex 重试时启动失败${exitCodeText}，已停止自动重启。${lastOutputSentence}请检查报错后手动续接原会话。`;
+		case "codex_routing_retry_unavailable":
+			return (
+				`Codex 工作区路由发现未成功${exitCodeText}，已停止自动重启。` +
+				lastOutputSentence +
+				"请检查连接后手动续接原会话。若首条需求未确认，请先核对投递情况。"
+			);
 		case "immediate_startup_error_exit":
 			return `会话启动后立即异常退出${exitCode !== null ? `（退出码 ${exitCode}）` : ""}，已停止自动重启以保留上方报错。${lastOutputSentence}${undispatchedPromptSentence}${refreshSentence}`;
 		case "consecutive_fast_exit_auto_restarts_exhausted":
