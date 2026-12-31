@@ -944,7 +944,7 @@ it.each(["stop", "timeout", "disconnect", "owner-change"])(
 							children.set(id, turnId);
 							expect(options?.acceptServerRequest?.("approval", { threadId: "source", turnId })).toBe(false);
 							expect(options?.acceptServerRequest?.("approval", { threadId: id, turnId })).toBe(true);
-							const reply = options?.onServerRequest?.("approval", { threadId: id, turnId });
+							const reply = options?.onServerRequest?.("approval", { threadId: id, turnId }, `approval-${id}`);
 							accepted.push(Promise.resolve(reply).catch(() => "refused"));
 							return { turn: { id: turnId } };
 						}
