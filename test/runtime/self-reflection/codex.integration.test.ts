@@ -35,6 +35,7 @@ async function setup(variation: string) {
 	}
 	parent.codexNativeSessionControlEndpoint = {
 		socketPath,
+		cliVersion: variation === "resumed" ? "0.180.0" : "0.172.0",
 		workspaceId: scope,
 		conversationSessionId: parent.taskId,
 		runtimeSessionIncarnationId: incarnation,
@@ -124,6 +125,20 @@ async function setup(variation: string) {
 			effort: "xhigh",
 			sandbox_policy: { type: "danger-full-access" },
 		}),
+		...(variation === "resumed"
+			? [
+					row("compacted", {}),
+					row("event_msg", { type: "context_compacted" }),
+					...Array.from({ length: 16 }, (_, i) =>
+						row("token_usage_record", {
+							turn_id: "last",
+							thread_id: "parent",
+							response_id: `earlier-${i}`,
+							usage,
+						}),
+					),
+				]
+			: []),
 		row("response_item", { type: "message", role: "assistant", content: [] }),
 		row("token_usage_record", { turn_id: "last", thread_id: "parent", response_id: "res", usage }),
 		row("event_msg", {
@@ -134,6 +149,7 @@ async function setup(variation: string) {
 		row("event_msg", { type: "task_complete", turn_id: "last", error: variation === "failed" ? "cancelled" : null }),
 	];
 	await writeFile(path, `${records.join("\n")}\n`);
+	let continueTools: (() => void) | undefined;
 	const calls: { method: string; params: Record<string, unknown> }[] = [];
 	const server = createServer();
 	const sockets = new WebSocketServer({ server });
@@ -158,7 +174,7 @@ async function setup(variation: string) {
 			if (!r.id) return;
 			calls.push(r);
 			const result = (value: unknown) => socket.send(JSON.stringify({ id: r.id, result: value }));
-			const portVersion = variation === "version" ? "0.175.0" : "0.172.0";
+			const portVersion = variation === "version" ? "0.175.0" : variation === "resumed" ? "0.180.0" : "0.172.0";
 			switch (r.method) {
 				case "initialize":
 					return result({ userAgent: `codex/${portVersion} (darwin)` });
@@ -200,6 +216,10 @@ async function setup(variation: string) {
 				case "account/read":
 					return result({ account: { type: "chatgpt" } });
 				case "mcpServerStatus/list":
+					if (variation === "slow" && calls.filter((c) => c.method === "mcpServerStatus/list").length === 1) {
+						continueTools = () => result({ data: [], nextCursor: null });
+						return;
+					}
 					return result({ data: [], nextCursor: null });
 				case "config/read":
 					return result({
@@ -223,7 +243,7 @@ async function setup(variation: string) {
 						},
 					});
 				case "thread/fork":
-					return result({ ...profile, thread: { id: "child", forkedFromId: "parent" } });
+					return result({ ...profile, thread: { id: "child", forkedFromId: "parent", ephemeral: true } });
 				case "turn/start": {
 					if (variation === "no_ack") return socket.terminate();
 					if (variation === "advance") {
@@ -302,52 +322,64 @@ async function setup(variation: string) {
 		await service.sweep([{ workspaceId: scope }]);
 		await service.drain();
 	};
-	return { service, calls, scan, parent };
+	return { service, calls, scan, parent, readyTools: () => continueTools?.() };
 }
 
 describe("已校准控制面联调", () => {
-	it.each(["managed", "alias"])("%s 受管完成轮仅派一个继承工具权限的子分身，冻结且不操作父线程", async (kind) => {
-		const { service, calls, scan } = await setup(kind);
-		await scan();
-		await scan();
-		expect(
-			calls.filter((c) => c.method === "thread/fork").map((c) => c.params),
-			JSON.stringify([calls.map((c) => c.method), service.status(scope).recent]),
-		).toEqual([
-			expect.objectContaining({
-				threadId: "parent",
-				lastTurnId: "last",
-				ephemeral: true,
-				sandbox: "danger-full-access",
-				approvalPolicy: "never",
-				config: expect.objectContaining({
-					"shell_environment_policy.exclude": expect.arrayContaining([
-						"EXISTING_*",
-						"KANBAN_TASK_ID",
-						"CLINE_KANBAN_TASK_ID",
-						"KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID",
-					]),
-					"shell_environment_policy.set.KANBAN_HOT_FORK_SESSION": "1",
+	it.each(["managed", "alias", "resumed"])(
+		"%s 受管完成轮仅派一个继承工具权限的子分身，冻结且不操作父线程",
+		async (kind) => {
+			const { service, calls, scan } = await setup(kind);
+			await scan();
+			await scan();
+			expect(
+				calls.filter((c) => c.method === "thread/fork").map((c) => c.params),
+				JSON.stringify([calls.map((c) => c.method), service.status(scope).recent]),
+			).toEqual([
+				expect.objectContaining({
+					threadId: "parent",
+					lastTurnId: "last",
+					ephemeral: true,
+					sandbox: "danger-full-access",
+					approvalPolicy: "never",
+					config: expect.objectContaining({
+						"shell_environment_policy.exclude": expect.arrayContaining([
+							"EXISTING_*",
+							"KANBAN_TASK_ID",
+							"CLINE_KANBAN_TASK_ID",
+							"KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID",
+						]),
+						"shell_environment_policy.set.KANBAN_HOT_FORK_SESSION": "1",
+					}),
 				}),
-			}),
-		]);
-		expect(
-			calls
-				.filter((c) =>
-					["turn/start", "turn/interrupt", "thread/backgroundTerminals/clean", "thread/unsubscribe"].includes(
-						c.method,
-					),
-				)
-				.map((c) => [c.method, c.params.threadId]),
-		).toEqual([
-			["turn/start", "child"],
-			["thread/backgroundTerminals/clean", "child"],
-			["thread/unsubscribe", "child"],
-		]);
-		expect(calls.some((c) => c.method === "thread/resume")).toBe(false);
-		expect(service.read(scope, {}).items).toMatchObject([
-			{ text: "一次可追溯的观察", source: { turnId: "last", nativeSessionId: "parent" } },
-		]);
+			]);
+			expect(
+				calls
+					.filter((c) =>
+						["turn/start", "turn/interrupt", "thread/backgroundTerminals/clean", "thread/unsubscribe"].includes(
+							c.method,
+						),
+					)
+					.map((c) => [c.method, c.params.threadId]),
+			).toEqual([
+				["turn/start", "child"],
+				["thread/backgroundTerminals/clean", "child"],
+				["thread/unsubscribe", "child"],
+			]);
+			expect(calls.some((c) => c.method === "thread/resume")).toBe(false);
+			expect(service.read(scope, {}).items).toMatchObject([
+				{ text: "一次可追溯的观察", source: { turnId: "last", nativeSessionId: "parent" } },
+			]);
+		},
+	);
+	it("应用目录未就绪时释放扫表，查询继续且只派发一次", async () => {
+		const { service, calls, readyTools } = await setup("slow");
+		await service.sweep([{ workspaceId: scope }]);
+		expect(calls.some((c) => c.method === "thread/fork")).toBe(false);
+		readyTools();
+		await service.drain();
+		expect(calls.filter((c) => c.method === "thread/fork")).toHaveLength(1);
+		expect(service.status(scope).reports).toBe(1);
 	});
 	it("Stop 信号早于原生父回合收尾时保留资格，下一次确认空闲才派发", async () => {
 		const { service, scan, calls } = await setup("pending");
@@ -416,6 +448,7 @@ describe("已校准控制面联调", () => {
 			expect(calls.some((c) => c.method === "turn/start" || c.method === "thread/fork")).toBe(false);
 			expect(service.read(scope, {}).items).toEqual([]);
 			if (kind === "unowned") expect(calls).toEqual([]);
+			if (kind === "version") expect(service.status(scope).recent[0]?.reason).toBe("host_version_mismatch");
 		},
 	);
 });

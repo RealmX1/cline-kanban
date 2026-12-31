@@ -19,6 +19,7 @@ import {
 import { withCodexAppServerRequestConnection } from "../../../src/codex-native-session-protocol/codex-app-server-request-connection";
 import { LockedFileSystem, lockedFileSystem } from "../../../src/fs/locked-file-system";
 import { readCodexCliVersionForPeerTaskClaimPreview } from "../../../src/peer-kanban-instance-access/peer-task-native-conversation/native-agent-cli-version";
+import * as reflectionStore from "../../../src/self-reflection/store";
 import { clearCachedAgentCliCapabilityProbeOutcomes } from "../../../src/terminal/agent-cli-capability-probe-runner";
 import { prepareAgentLaunch } from "../../../src/terminal/agent-session-adapters";
 import { getTerminalAgentModelSelectionOptions } from "../../../src/terminal/terminal-agent-model-selection";
@@ -588,13 +589,26 @@ if (args.includes("app-server") && args.includes("--stdio")) {
   });
 }
 `;
-		const daemonVersionProbeLogPath = join(fixture.root, "daemon-version-probe.log");
+		const schemaProbeLogPath = join(fixture.root, "daemon-schema-probe.log");
 		const daemon0177Script = `${nodeScriptHeader()}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  fs.appendFileSync(${JSON.stringify(daemonVersionProbeLogPath)}, process.argv[1] + "\\n");
   process.stdout.write("codex-cli 0.177.3\\n");
+  process.exit(0);
+}
+if (args[0] === "app-server" && args[1] === "generate-json-schema") {
+  const path = require("node:path");
+  if (process.env.CLICOLOR_FORCE || process.env.FORCE_COLOR || !process.env.NO_COLOR) process.exit(3);
+  const out = args[args.indexOf("--out")+1];
+  fs.appendFileSync(${JSON.stringify(schemaProbeLogPath)}, process.argv[1] + "\\n");
+  fs.mkdirSync(path.join(out, "v2"), {recursive:true});
+  for (const event of ["HookStartedNotification", "HookCompletedNotification"]) {
+    fs.writeFileSync(path.join(out, "v2",event+".json"), JSON.stringify({
+      definitions:{HookEventName:{enum:["preCompact","postCompact"]}},
+      properties:{threadId:{type:"string"},turnId:{type:["string","null"]}}
+    }));
+  }
   process.exit(0);
 }
 if (args[0] === "debug" && args[1] === "models") {
@@ -613,7 +627,7 @@ if (args[0] === "--help") {
   process.exit(0);
 }
 if (args[0] === "app-server" && args[1] === "--help") {
-  process.stdout.write("--listen unix://PATH\\n");
+  process.stdout.write("\\u001b[32mgenerate-json-schema\\u001b[0m\\n--listen unix://PATH\\n");
   process.exit(0);
 }
 if (args.includes("app-server") && args.includes("--stdio")) {
@@ -650,6 +664,8 @@ if (args.includes("app-server") && args.includes("--stdio")) {
 		const isolatedEnv: NodeJS.ProcessEnv = {
 			HOME: fixture.homeDir,
 			CODEX_HOME: managedHome,
+			CLICOLOR_FORCE: "1",
+			FORCE_COLOR: "1",
 			PATH: fixture.pathBinDir,
 		};
 		vi.stubEnv("PATH", fixture.pathBinDir);
@@ -717,6 +733,7 @@ if (args.includes("app-server") && args.includes("--stdio")) {
 		expect(await realpath(pinnedMigrationRpcResult.binaryPath)).toBe(standalone.binaryRealpath);
 
 		// 4. Adapter 启动入口（带 workspaceId 覆盖 compaction hook 能力探测接线）：返回并探测 0.177.3 realpath
+		vi.spyOn(reflectionStore, "isReflectionEnabled").mockReturnValue(true);
 		const adapterLaunch = await prepareAgentLaunch({
 			taskId: "task-codex-version-drift",
 			workspaceId: "workspace-codex-version-drift",
@@ -729,9 +746,9 @@ if (args.includes("app-server") && args.includes("--stdio")) {
 			codexConversationStorageHomeDirectoryPath: managedHome,
 		});
 		expect(adapterLaunch.binary).toBe(daemon0177.binaryRealpath);
-		expect((await readFile(daemonVersionProbeLogPath, "utf8")).trim().split("\n")).toContain(
-			daemon0177.binaryRealpath,
-		);
+		expect(adapterLaunch.codexAutomaticCompactionPhaseHooksConfigured).toBe(true);
+		expect(preparedControlHost.endpoint.compactionRecovery).toBeUndefined();
+		expect((await readFile(schemaProbeLogPath, "utf8")).trim().split("\n")).toContain(daemon0177.binaryRealpath);
 
 		// 5. 跨实例认领版本预检：与实际执行保持一致，报出 0.177.3 而非旧版 0.172.0
 		expect(await readCodexCliVersionForPeerTaskClaimPreview()).toBe("codex-cli 0.177.3");

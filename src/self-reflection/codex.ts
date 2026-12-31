@@ -5,6 +5,7 @@ import {
 	AlreadyRegistered,
 	type Capability,
 	createCodexTaskForkBinding,
+	HotForkRejection,
 	HotForkUnconfirmedError,
 	ParentNotReadyError,
 	queryHotFork,
@@ -22,6 +23,7 @@ const maximumRequestsPerTurn = 4;
 
 // 仅把上游固定错误归入公开的原因类别，不能把原生错误、外部工具名和路径原文写进管理读面。
 function sourceError(error: unknown) {
+	if (error instanceof HotForkRejection) return new Rejected(error.code);
 	if (error instanceof ParentNotReadyError) return new Rejected("parent_not_ready");
 	if (error instanceof Error) {
 		if (error.name === "TimeoutError") return new Rejected("native_observation_timeout");
@@ -29,12 +31,14 @@ function sourceError(error: unknown) {
 			case "实际分身工具目录与父会话不一致":
 			case "实际应用注册与宿主配置不一致":
 				return new Rejected("tool_profile_changed");
+			case "父转录未写完或核验期间已变化":
+				return new Rejected("parent_not_ready");
+			case "父缓存已过期或缺少时间证据":
+				return new Rejected("cache_expired");
 			case "原生绑定已变化":
 			case "原生末轮与捕获边界不符":
 			case "捕获边界已过期":
 				return new Rejected("source_changed");
-			case "未校准当前控制宿主版本":
-				return new Rejected("version_not_measured");
 			case "父转录超过热分身核验范围":
 				return new Rejected("history_too_large");
 			case "当前任务存在未校准的自定义指导":
@@ -48,10 +52,6 @@ function sourceError(error: unknown) {
 			case "未确认 ChatGPT 订阅通道":
 			case "存在未校准的自定义模型路由":
 				return new Rejected("route_not_measured");
-			case "缺少可交叉核验的父轮、配置或单次用量":
-				return new Rejected("parent_usage_unavailable");
-			case "父输入规模或最近自然热读不满足实测条件":
-				return new Rejected("parent_cache_unverified");
 		}
 	}
 	return error;
@@ -99,7 +99,10 @@ export function codexReflectionProvider(current: Current): ForkProvider {
 			if (!initial) throw new Rejected("missing_binding");
 			const observed = initial.observation;
 			const { config, generation, contextWindow, cacheExpiresAt } = observed;
-			if (!contextWindow || contextWindow < observed.lastRequest.inputTokens + 8192)
+			if (
+				!contextWindow ||
+				contextWindow < observed.lastRequest.inputTokens + observed.lastRequest.outputTokens + 8192
+			)
 				throw new Rejected("window_too_small");
 			if (
 				observed.turnId !== s.turnId ||
@@ -108,7 +111,7 @@ export function codexReflectionProvider(current: Current): ForkProvider {
 			)
 				return;
 			const capability = queryHotFork(config);
-			if (!capability.evidence) return;
+			if (!capability.evidence) throw new Rejected("unverified_configuration");
 			if (caps.some((k) => capability.findings[k] !== "verified")) throw new Rejected("boundary_not_measured");
 			if (cacheExpiresAt <= Date.now()) throw new Rejected("cache_expired");
 			try {

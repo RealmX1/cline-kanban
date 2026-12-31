@@ -314,16 +314,19 @@ async function resolveExecutableFromPath(
 	return null;
 }
 
+export async function resolveCodexLaunchExecutable(binary: string, environment: NodeJS.ProcessEnv, cwd: string) {
+	return !binary.includes("/") && !binary.includes("\\")
+		? await resolveExecutableFromPath(binary, environment, cwd, process.platform)
+		: await verifyExecutableFile(resolve(cwd, binary), process.platform, false);
+}
+
 // 固定到实际启动的二进制。恢复旧会话时，历史 session_meta 不能证明当前版本。
 export async function readCodexLaunchVersion(
 	binary: string,
 	environment: NodeJS.ProcessEnv,
 	cwd: string,
 ): Promise<string | undefined> {
-	const executable =
-		!binary.includes("/") && !binary.includes("\\")
-			? await resolveExecutableFromPath(binary, environment, cwd, process.platform)
-			: await verifyExecutableFile(resolve(cwd, binary), process.platform, false);
+	const executable = await resolveCodexLaunchExecutable(binary, environment, cwd);
 	if (!executable) return undefined;
 	const version = await resolveCodexBinaryVersion(executable, environment, cwd, process.platform);
 	if (!version || version.prerelease.length) return undefined;
