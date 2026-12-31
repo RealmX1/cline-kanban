@@ -62,7 +62,15 @@ export function AgentAvatar({ design }: { design: Avatar }) {
 	);
 }
 
-export function AvatarMenu({ design, select }: { design: Avatar; select: (next: Avatar) => void }) {
+export function AvatarMenu({
+	design,
+	select,
+	resetPosition,
+}: {
+	design: Avatar;
+	select: (next: Avatar) => void;
+	resetPosition: () => void;
+}) {
 	return (
 		<Menu.Root modal={false}>
 			<Menu.Trigger
@@ -105,6 +113,13 @@ export function AvatarMenu({ design, select }: { design: Avatar; select: (next: 
 						</Menu.RadioItem>
 					))}
 				</Menu.RadioGroup>
+				<Menu.Separator className="my-1 border-t border-border" />
+				<Menu.Item
+					onSelect={resetPosition}
+					className="flex min-h-11 cursor-pointer items-center rounded-md px-2 outline-none data-highlighted:bg-surface-3"
+				>
+					恢复形象默认位置
+				</Menu.Item>
 			</Menu.Content>
 		</Menu.Root>
 	);

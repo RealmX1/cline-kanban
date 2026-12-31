@@ -129,6 +129,7 @@ function Delivery({ row }: { row: CockpitRow }) {
 	) : null;
 }
 function Detail({
+	clearance,
 	onFooterResize,
 	paging,
 	onPartChange,
@@ -138,6 +139,7 @@ function Detail({
 	readonly,
 	move,
 }: {
+	clearance: number;
 	onFooterResize: (height: number) => void;
 	paging: ReactNode;
 	move: (href: string) => void;
@@ -199,7 +201,10 @@ function Detail({
 		.join("\n\n");
 	return (
 		<article className="flex min-h-0 min-w-0 flex-1 flex-col text-sm [overflow-wrap:anywhere]">
-			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3 md:px-4">
+			<div
+				style={clearance ? { paddingBottom: clearance, scrollPaddingBottom: clearance } : undefined}
+				className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3 md:px-4"
+			>
 				<div className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
 					<span className="rounded bg-status-blue/10 px-2 py-1 font-medium text-status-blue">
 						{item.waitingOn && item.section === "pending" ? `在等${item.waitingOn}` : sections[item.section]}
@@ -379,7 +384,7 @@ function Detail({
 			</div>
 			<div
 				data-testid="decision-actions"
-				className="@container shrink-0 border-t border-border bg-surface-1 px-2 pt-1 pb-[max(.25rem,env(safe-area-inset-bottom))] empty:hidden md:px-4"
+				className="@container max-h-1/2 shrink-0 overflow-y-auto border-t border-border bg-surface-1 px-2 pt-1 pb-[max(.25rem,env(safe-area-inset-bottom))] empty:hidden md:px-4"
 				ref={setFooter}
 			/>
 		</article>
@@ -583,6 +588,43 @@ export function CockpitPage() {
 	);
 	const transcript = useTranscriptPane(wide);
 	const [footerHeight, setFooterHeight] = useState(0);
+	const cockpit = useRef<HTMLDivElement>(null);
+	// 手机软键盘只缩小视觉视口，100dvh 仍可能延伸到键盘后。缩放时保留浏览器的平移行为。
+	useEffect(() => {
+		const viewport = window.visualViewport;
+		const root = cockpit.current;
+		if (!root || !viewport || !mobile || !active) return;
+		let frame = 0;
+		let previousHeight = window.innerHeight;
+		const update = (event?: Event) => {
+			const compact = viewport.scale === 1 && viewport.height < window.innerHeight - 1;
+			root.style.height = compact ? `${viewport.height}px` : "";
+			root.style.top = compact ? `${viewport.offsetTop}px` : "";
+			if (event?.type === "scroll") return;
+			const shrinking = viewport.height < previousHeight - 1;
+			previousHeight = viewport.height;
+			cancelAnimationFrame(frame);
+			if (compact && shrinking)
+				frame = requestAnimationFrame(() => {
+					const field = document.activeElement;
+					if (field instanceof HTMLTextAreaElement && root.contains(field) && field.closest("article")) {
+						field.scrollIntoView({ block: "nearest", inline: "nearest" });
+					}
+				});
+		};
+		update();
+		viewport.addEventListener("resize", update, true);
+		viewport.addEventListener("scroll", update, true);
+		return () => {
+			cancelAnimationFrame(frame);
+			root.style.height = "";
+			root.style.top = "";
+			viewport.removeEventListener("resize", update, true);
+			viewport.removeEventListener("scroll", update, true);
+		};
+	}, [active, mobile]);
+	const [agentArea, setAgentArea] = useState<HTMLDivElement | null>(null);
+	const [clearance, setClearance] = useState(0);
 	const [chatOpen, setChatOpen] = useState(false);
 	const chatTrigger = useRef<HTMLButtonElement>(null);
 	const [originMessage, setOriginMessage] = useState<string | null>(null);
@@ -1135,7 +1177,10 @@ export function CockpitPage() {
 		/>
 	);
 	return (
-		<div className="flex h-dvh flex-col bg-surface-0 text-text-primary">
+		<div
+			ref={cockpit}
+			className="flex h-dvh flex-col bg-surface-0 text-text-primary max-[769px]:fixed max-[769px]:inset-x-0 max-[769px]:top-0"
+		>
 			<header
 				data-testid="cockpit-header"
 				aria-hidden={modal || undefined}
@@ -1240,13 +1285,23 @@ export function CockpitPage() {
 				</div>
 				<main
 					data-testid="inbox-main"
-					className="flex min-h-0 flex-1 divide-x divide-border-bright overflow-hidden bg-surface-1"
+					className="relative flex min-h-0 flex-1 divide-x divide-border-bright overflow-hidden bg-surface-1 [--inbox-width:min(21%,272px)]"
 				>
+					{/* 由宿主划定可移动范围，浮窗本身无需知道清单、顶栏和答题操作的布局。 */}
+					<div
+						ref={setAgentArea}
+						aria-hidden="true"
+						className={cn(
+							"pointer-events-none absolute inset-x-0 border-none min-[769px]:left-(--inbox-width)",
+							mobile && showList ? "bottom-0 h-24 max-h-full" : "top-0",
+						)}
+						style={{ bottom: mobile && showList ? 0 : footerHeight }}
+					/>
 					{(!mobile || showList) && (
 						<nav
 							aria-hidden={modal || undefined}
 							aria-label="收件箱"
-							className="w-full shrink-0 space-y-1 overflow-auto bg-surface-0 p-2 min-[769px]:w-[21%] min-[769px]:max-w-[272px]"
+							className="w-full shrink-0 space-y-1 overflow-auto bg-surface-0 p-2 max-[769px]:mb-24 min-[769px]:w-(--inbox-width)"
 						>
 							<div className="flex items-center justify-between gap-2 px-3 py-2">
 								<strong>收件箱</strong>
@@ -1402,6 +1457,7 @@ export function CockpitPage() {
 							) : item ? (
 								<>
 									<Detail
+										clearance={wide && transcript.expanded ? 0 : clearance}
 										onFooterResize={setFooterHeight}
 										key={JSON.stringify([item.owner, item.itemId, item.occurrenceId, item.revision])}
 										device={label(item.owner)}
@@ -1442,6 +1498,7 @@ export function CockpitPage() {
 					)}
 					{transcript.expanded && (
 						<TranscriptPane
+							clearance={clearance ? clearance + footerHeight : 0}
 							item={item}
 							wide={wide}
 							close={transcript.toggle}
@@ -1453,8 +1510,8 @@ export function CockpitPage() {
 				</main>
 				<ConversationDock
 					trial={trial}
-					footerHeight={footerHeight}
-					avoidFooter={!transcript.expanded || !wide}
+					area={agentArea}
+					onClearanceChange={setClearance}
 					host={host}
 					hostProblem={hostProblem}
 					trigger={chatTrigger}
