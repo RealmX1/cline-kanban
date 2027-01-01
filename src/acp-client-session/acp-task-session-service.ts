@@ -197,9 +197,9 @@ const ACP_USER_ACTIVITY_IDLE_RETENTION_REANCHOR_THROTTLE_MS = 60_000;
 type AcceptanceListener = (accepted: boolean, nativeInput?: NativeInputAcceptance) => void;
 
 type PromptDelivery = {
-	approvedPlanVersion?: string;
 	humanQueuedAt?: number;
 	programmatic: boolean;
+	approvedPlanVersion?: string;
 	provenance?: MessageProvenance;
 	onStartupWireSha256?: (digest: string) => void;
 };
