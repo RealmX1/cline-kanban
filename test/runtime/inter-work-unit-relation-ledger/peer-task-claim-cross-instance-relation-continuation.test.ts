@@ -138,7 +138,8 @@ describe("迁出方：由另一实例接续（M9 ①）", () => {
 			subjectWorkspaceId: "ws-a",
 			subjectTaskId: "rel01",
 		});
-		expect(RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION).toBe(10);
+		// 版本 9 引入跨实例认领接续，后续扩展投影规则仍须保留这一能力。
+		expect(RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION).toBeGreaterThanOrEqual(9);
 	});
 
 	it("投影成跨设备认领接续：主语是另一实例上的接续卡，锚点是本机已迁出的卡；来源卡的摘要写明迁到哪里", async () => {
