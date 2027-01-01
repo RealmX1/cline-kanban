@@ -302,20 +302,26 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 	});
 	it("保存确认与阻塞启动即时通知，持久进度按项目恢复，Stop 立即排除旧记录", async () => {
 		const test = await scenario();
+		let notifyStart!: () => void;
+		const startEntered = new Promise<void>((resolve) => {
+			notifyStart = resolve;
+		});
 		let releaseStart = () => {};
 		const startGate = new Promise<void>((resolve) => {
 			releaseStart = resolve;
 		});
 		test.start.mockImplementation(async () => {
+			notifyStart();
 			await startGate;
 			throw new Error("隔离启动暂不可用");
 		});
 		const request = test.request("start", false);
 		await test.service.submit(test.target, request, evidence);
 		try {
-			await expect
-				.poll(async () => (await test.readStartupProgress(test.target.workspaceId)).get("start")?.phase)
-				.toBe("starting_agent");
+			// 启动入口必须在进度持久化之后到达。若服务提前结束，也要立即检查并报告失败。
+			await Promise.race([startEntered, test.service.settle()]);
+			expect(test.start).toHaveBeenCalledTimes(1);
+			expect((await test.readStartupProgress(test.target.workspaceId)).get("start")?.phase).toBe("starting_agent");
 			expect(test.onStatusChanged).toHaveBeenCalled();
 			expect(await test.readStartupProgress(test.source.workspaceId)).toEqual(new Map());
 			expect((await test.readStartupProgress(test.target.workspaceId)).get("start")).toMatchObject({

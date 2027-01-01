@@ -21,6 +21,7 @@ import type {
 	RuntimeTaskWorktreeMode,
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
+import { runtimeTaskSubtitleSchema } from "../core/api-contract";
 import {
 	assertCreationPlanModeWasExplicitlySelected,
 	resolveCreationStartupSettings,
@@ -66,6 +67,7 @@ export interface TaskCreateRequestedSettings {
 	modelId?: string;
 	requestedAgentSessionTransport?: RuntimeAgentSessionTransport;
 	title?: string | undefined;
+	taskSubtitle?: string | undefined;
 	taskDescription?: string | undefined;
 	prompt: string;
 	baseRef?: string | undefined;
@@ -207,6 +209,8 @@ export async function resolveTaskCreateEffectiveSettings(
 	input: TaskCreateEffectiveSettingsResolutionInput,
 ): Promise<TaskCreateEffectiveSettingsResolution> {
 	const { requested, runtimeConfig, repositoryGitInfo } = input;
+	if (requested.taskSubtitle !== undefined && !runtimeTaskSubtitleSchema.safeParse(requested.taskSubtitle).success)
+		throw new Error("副标题最多 120 字。");
 	assertCreationPlanModeWasExplicitlySelected(requested.startInPlanMode);
 
 	const rememberedBaseRefForProject = input.workspaceId

@@ -28,7 +28,8 @@ function buildSelectedCounterpartFromTaskSearchDocument(
 		counterpartKanbanBoardCardWorkspaceId: document.projectId,
 		counterpartKanbanBoardCardTaskId: document.taskId,
 		counterpartTaskIncarnationCreatedAtEpochMs: document.taskCreatedAtEpochMs,
-		counterpartKanbanBoardCardTitle: document.title || document.prompt.slice(0, 80) || `task ${document.taskId}`,
+		counterpartKanbanBoardCardTitle:
+			document.title.split("\n", 1)[0] || document.prompt.slice(0, 80) || `task ${document.taskId}`,
 		counterpartKanbanProjectDisplayName: document.projectName,
 	};
 }

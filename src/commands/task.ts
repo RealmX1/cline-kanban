@@ -31,6 +31,7 @@ import {
 	POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX,
 	runtimeAgentIdSchema,
 	runtimeTaskAgentPermissionModeSchema,
+	runtimeTaskSubtitleSchema,
 	runtimeTaskWorktreeModeSchema,
 	taskAskFileSchema,
 	taskAskRequestSchema,
@@ -549,6 +550,7 @@ function formatTaskRecordWithSessionSummary(
 		// 卡片 schema 的 transform 已把 title 归一成「卡片上实际显示的标题」（缺省时由 prompt 派生），
 		// 这里直接透出，让 CLI 消费方看到的标题与看板一致。
 		title: task.title,
+		taskSubtitle: task.taskSubtitle,
 		taskDescription: task.taskDescription,
 		backlogTaskStartReadinessConditionsText: task.backlogTaskStartReadinessConditionsText,
 		backlogTaskCreationRepositoryBaseline: task.backlogTaskCreationRepositoryBaseline,
@@ -1130,6 +1132,7 @@ interface TaskCreateCommandInput {
 	modelId?: string;
 	cwd: string;
 	title?: string;
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	prompt: string;
@@ -1173,6 +1176,7 @@ async function createTaskOnPeerInstance(
 	const client = createRuntimeTrpcClient(peerInstanceTarget.qualifiedWorkspaceId);
 	const requested = {
 		title: input.title,
+		taskSubtitle: runtimeTaskSubtitleSchema.optional().parse(input.taskSubtitle) || undefined,
 		taskDescription: input.taskDescription,
 		backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
 		prompt: input.prompt,
@@ -1301,6 +1305,7 @@ async function createTaskOnPeerInstance(
 			...(created
 				? {
 						title: created.title,
+						taskSubtitle: created.taskSubtitle,
 						prompt: created.prompt,
 						baseRef: created.baseRef,
 						startInPlanMode: created.startInPlanMode,
@@ -1317,6 +1322,7 @@ function toTaskCreateRequestedSettings(input: TaskCreateCommandInput): TaskCreat
 	return {
 		modelId: input.modelId,
 		title: input.title,
+		taskSubtitle: input.taskSubtitle,
 		taskDescription: input.taskDescription,
 		prompt: input.prompt,
 		baseRef: input.baseRef,
@@ -1465,6 +1471,7 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 		backlogTaskCardFieldValuesResolvedByKanbanCli: {
 			resolvedStartupSettings: effectiveSettings.resolvedSettings,
 			title: input.title,
+			taskSubtitle: input.taskSubtitle,
 			taskDescription: input.taskDescription,
 			backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
 			prompt: input.prompt,
@@ -1514,6 +1521,7 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 			column: "backlog",
 			workspacePath: workspaceRepoPath,
 			title: created.title,
+			taskSubtitle: created.taskSubtitle,
 			prompt: created.prompt,
 			baseRef: created.baseRef,
 			startInPlanMode: created.startInPlanMode,
@@ -1533,6 +1541,7 @@ async function updateTaskCommand(input: {
 	cwd: string;
 	taskId: string;
 	title?: string;
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	projectPath?: string;
@@ -1549,6 +1558,7 @@ async function updateTaskCommand(input: {
 }): Promise<JsonRecord> {
 	if (
 		input.title === undefined &&
+		input.taskSubtitle === undefined &&
 		input.taskDescription === undefined &&
 		input.backlogTaskStartReadinessConditionsText === undefined &&
 		input.prompt === undefined &&
@@ -1601,6 +1611,7 @@ async function updateTaskCommand(input: {
 			taskCardFieldUpdateInputKind: "kanban_cli_task_update_command_raw_arguments",
 			kanbanCliTaskCardFieldUpdateRawInput: {
 				title: input.title,
+				taskSubtitle: input.taskSubtitle,
 				taskDescription: input.taskDescription,
 				backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
 				prompt: input.prompt,
@@ -3799,12 +3810,13 @@ export function registerTaskCommand(program: Command): void {
 		.option("--previous-outcome <outcome>", "上一条结果：completed | abandoned。")
 		.option("--outcome-explanation <text>", "完成或放弃原因。")
 		.option("--title <text>", "核对后的任务名称。")
+		.option("--subtitle <text>", "可选的发现、方案或结果（最多 120 字），空字符串清除。")
 		.option("--description <text>", "独立任务简介，不改 Initial Prompt。")
 		.option(
 			"--delivery-objective-mutations-json <json>",
 			"可选：同步附带跨轮交付目标变更（JSON 数组，须同时传 --expected-task-updated-at）。",
 		)
-		.option("--implementation-started", "声明已获准开始实施；必须提供 title 与 description。")
+		.option("--implementation-started", "已获准开始实施，核对主标题并提供 description。省略 title 保留原名。")
 		.option(
 			"--expected-task-updated-at <epoch-ms>",
 			"更新概况或交付目标时，照抄 task get-current-task 返回的 task.updatedAt（并发版本，毫秒）。",
@@ -3820,6 +3832,7 @@ export function registerTaskCommand(program: Command): void {
 				previousOutcome?: string;
 				outcomeExplanation?: string;
 				title?: string;
+				subtitle?: string;
 				description?: string;
 				deliveryObjectiveMutationsJson?: string;
 				implementationStarted?: boolean;
@@ -3850,6 +3863,7 @@ export function registerTaskCommand(program: Command): void {
 										})(),
 						outcomeExplanation: options.outcomeExplanation,
 						taskTitle: options.title,
+						taskSubtitle: options.subtitle,
 						taskDescription: options.description,
 						...(deliveryObjectiveMutations
 							? { deliveryObjectiveMutations: deliveryObjectiveMutations as never }
@@ -4165,16 +4179,21 @@ export function registerTaskCommand(program: Command): void {
 	task
 		.command("rename-current-task")
 		.description("按调用环境身份给自己的 Task 改名，并记录原因。")
-		.requiredOption("--title <text>", "新名称（最多 80 字）。")
+		.option("--title <text>", "新名称（最多 80 字），只改副标题时省略。")
+		.option("--subtitle <text>", "副标题，留空字符串可清除。")
 		.requiredOption("--reason <text>", "改名原因（最多 500 字）。")
-		.action(async (options: { title: string; reason: string }) => {
+		.action(async (options: { title?: string; subtitle?: string; reason: string }) => {
 			await runTaskCommand(async () => {
 				const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
 				if (!projectPath || !process.env.KANBAN_TASK_ID?.trim()) {
 					throw new Error("当前调用环境缺少 KANBAN_TASK_ID 或 KANBAN_PROJECT_PATH；不会从 cwd 推测。 ");
 				}
 				const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
-				const renamed = await createRuntimeTrpcClient(workspaceId).taskCardAction.renameCurrentTask.mutate(options);
+				const renamed = await createRuntimeTrpcClient(workspaceId).taskCardAction.renameCurrentTask.mutate({
+					title: options.title,
+					reason: options.reason,
+					taskSubtitle: options.subtitle,
+				});
 				return { ok: true, task: renamed.taskCardSnapshotAfterAction.taskCard };
 			});
 		});
@@ -4189,6 +4208,7 @@ export function registerTaskCommand(program: Command): void {
 ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		)
 		.option("--title <text>", "Task title.")
+		.option("--subtitle <text>", "可选的发现、方案或结果（最多 120 字），空字符串清除。")
 		.option("--description <text>", "独立任务简介：问题、范围与当前方案。")
 		.option("--backlog-task-start-readiness-conditions-text <text>", "适合开启的条件；自然语言声明，空字符串清除。")
 		.option("--model <id>", "单次模型覆盖，缺省采用 Agent 当前默认配置。")
@@ -4235,6 +4255,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				idempotencyKey?: string;
 				model?: string;
 				title?: string;
+				subtitle?: string;
 				description?: string;
 				backlogTaskStartReadinessConditionsText?: string;
 				prompt?: string;
@@ -4282,6 +4303,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						modelId: options.model,
 						cwd: process.cwd(),
 						title: options.title,
+						taskSubtitle: options.subtitle,
 						taskDescription: options.description,
 						backlogTaskStartReadinessConditionsText: options.backlogTaskStartReadinessConditionsText,
 						prompt,
@@ -4326,6 +4348,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		.description("Update an existing task.")
 		.requiredOption("--task-id <id>", "Task ID.")
 		.option("--title <text>", "Replacement task title.")
+		.option("--subtitle <text>", "可选的发现、方案或结果（最多 120 字），空字符串清除。")
 		.option("--description <text>", "独立任务简介；空字符串清除，不修改 Initial Prompt。")
 		.option("--backlog-task-start-readiness-conditions-text <text>", "适合开启的条件；自然语言声明，空字符串清除。")
 		.option("--prompt <text>", "Replacement task prompt.")
@@ -4360,6 +4383,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			async (options: {
 				taskId: string;
 				title?: string;
+				subtitle?: string;
 				description?: string;
 				backlogTaskStartReadinessConditionsText?: string;
 				prompt?: string;
@@ -4380,6 +4404,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 							cwd: process.cwd(),
 							taskId: options.taskId,
 							title: options.title,
+							taskSubtitle: options.subtitle,
 							taskDescription: options.description,
 							backlogTaskStartReadinessConditionsText: options.backlogTaskStartReadinessConditionsText,
 							projectPath: options.projectPath,

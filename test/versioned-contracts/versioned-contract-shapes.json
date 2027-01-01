@@ -40,8 +40,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "8b1fdb70e4fa270efeef2d53b67b74d6cc8e9489ec00b48dd12a63d90214f13b",
-		"compatibleChangeReason": "握手新增可选 supportsTaskWorkspaceFiles 和 supportsTaskDeployment。旧端可忽略，新端分别核对能力。文件读取仍要求视同本人授权，部署证据只需读取权限，缺少部署查询能力时返回未知。"
+		"shapeSha256": "10f398709c4770e974f37bc692be240f825d69f7c3e606eaa30ab6870729e5e5",
+		"compatibleChangeReason": "任务副标题及能力声明可选，旧端仍读写主标题，整板保存保留同代副标题。新端归一空白后限制 120 字，跨设备写入副标题时先校验实例身份、授权和支持能力，旧端或能力未知时整批拒绝。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

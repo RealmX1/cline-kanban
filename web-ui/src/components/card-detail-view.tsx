@@ -877,7 +877,7 @@ export function CardDetailView({
 	onSessionSummary: (summary: RuntimeTaskSessionSummary) => void;
 	onStartTask?: (taskId: string) => void;
 	onEditTask?: (card: BoardCard) => void;
-	onSaveTaskTitle?: (taskId: string, title: string) => void;
+	onSaveTaskTitle?: (taskId: string, title: string | undefined, taskSubtitle?: string) => void;
 	onAgentCommitTask?: (taskId: string) => void;
 	onAgentOpenPrTask?: (taskId: string) => void;
 	onMoveReviewCardToTrash?: (taskId: string) => void;
@@ -1884,6 +1884,7 @@ export function CardDetailView({
 	const taskContextOverviewMetadata = useMemo<TaskSessionContextOverviewMetadata>(
 		() => ({
 			title: selection.card.title,
+			taskSubtitle: selection.card.taskSubtitle ?? null,
 			taskDescription: selection.card.taskDescription ?? null,
 			initialPrompt: selection.card.prompt,
 			isSideSession: !isMainTaskConversationSessionSelected,
@@ -1902,6 +1903,7 @@ export function CardDetailView({
 			selectedConversationSessionMeta?.conversationSessionName,
 			selectedConversationSessionMeta?.taskConversationSessionRole,
 			selection.card.prompt,
+			selection.card.taskSubtitle,
 			selection.card.taskDescription,
 			selection.card.title,
 		],

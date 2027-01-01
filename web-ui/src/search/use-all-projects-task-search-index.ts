@@ -3,7 +3,11 @@ import { useCallback, useMemo } from "react";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeAllProjectsTaskSearchIndexProjectEntry } from "@/runtime/types";
 import { useTrpcQuery } from "@/runtime/use-trpc-query";
-import { buildTaskBoardSearchDocument, type TaskBoardSearchDocument } from "@/search/task-board-search";
+import {
+	buildTaskBoardSearchDocument,
+	type TaskBoardSearchDocument,
+	taskSearchTitle,
+} from "@/search/task-board-search";
 
 export type AllProjectsTaskSearchIndexStatus = "idle" | "loading" | "ready" | "error";
 
@@ -17,7 +21,7 @@ function buildDocumentsFromProjectEntry(
 			taskId: task.taskId,
 			closureOutcome: resolveTaskClosureOutcomeForBoardColumn(task.columnId, task.taskClosureSummary) ?? undefined,
 			columnId: task.columnId,
-			title: task.title,
+			title: taskSearchTitle(task),
 			prompt: task.prompt,
 			taskCreatedAtEpochMs: task.createdAt,
 			taskLastModifiedAtEpochMs: task.updatedAt,

@@ -51,6 +51,7 @@ export type TaskCommentEntry = RuntimeTaskCommentEntry;
  */
 export interface NewTaskFieldsForOwningPeerKanbanInstanceCreation {
 	title: string;
+	taskSubtitle?: string;
 	taskDescription: string;
 	backlogTaskStartReadinessConditionsText: string;
 	prompt: string;
@@ -86,6 +87,7 @@ export interface TaskEditorSubmitOptions {
 	keepDialogOpen?: boolean;
 	promptOverride?: string;
 	taskNameOverride?: string;
+	taskSubtitleOverride?: string;
 	taskDescriptionOverride?: string;
 	backlogTaskStartReadinessConditionsTextOverride?: string;
 }
@@ -95,6 +97,7 @@ export interface BoardCard {
 	backlogTaskStartReadinessReview?: RuntimeBoardCard["backlogTaskStartReadinessReview"];
 	backlogTaskStartReadinessExecutionRevision?: RuntimeBoardCard["backlogTaskStartReadinessExecutionRevision"];
 	externalWorkflowRunBinding?: RuntimeExternalWorkflowRunBinding;
+	taskSubtitle?: string;
 	taskDescription?: string;
 	taskDeliveryObjectivePhases?: RuntimeBoardCard["taskDeliveryObjectivePhases"];
 	backlogTaskStartReadinessConditionsText?: string;

@@ -108,6 +108,7 @@ it("真实持久化漏斗同时保存任务概况与进展，跨 manager 重建�
 		implementationStarted: true,
 		expectedTaskCardUpdatedAt: 1,
 		taskTitle: "压缩查卡输入",
+		taskSubtitle: "全范围召回",
 		taskDescription: "保留全范围召回，候选按需读取原文。",
 	});
 	await api.recordCurrentTaskProgress(scope, first, evidence());
@@ -115,6 +116,7 @@ it("真实持久化漏斗同时保存任务概况与进展，跨 manager 重建�
 	const card = () => persisted.board.columns.flatMap((column) => column.cards).find((entry) => entry.id === "abc12");
 	expect(card()).toMatchObject({
 		title: "压缩查卡输入",
+		taskSubtitle: first.taskSubtitle,
 		taskDescription: first.taskDescription,
 		prompt: "用户原始需求保持原样",
 	});
@@ -170,7 +172,7 @@ it("真实持久化漏斗同时保存任务概况与进展，跨 manager 重建�
 			...persisted.board,
 			columns: persisted.board.columns.map((column) => ({
 				...column,
-				cards: column.cards.map((task) => ({ ...task, taskDescription: undefined })),
+				cards: column.cards.map((task) => ({ ...task, taskSubtitle: undefined, taskDescription: undefined })),
 			})),
 		},
 		sessions: { abc12: initialSummary },
@@ -182,6 +184,7 @@ it("真实持久化漏斗同时保存任务概况与进展，跨 manager 重建�
 		"completed",
 		"in_progress",
 	]);
+	expect(card()?.taskSubtitle).toBe("全范围召回");
 	expect(card()?.taskDescription).toBe("方案修正后按字节预算分批核验原文。");
 	const boardBeforeDescriptionWasCleared = persisted.board;
 	await api.recordCurrentTaskProgress(
@@ -192,6 +195,7 @@ it("真实持久化漏斗同时保存任务概况与进展，跨 manager 重建�
 			progressEntryOutcome: "completed",
 			previousProgressEntryId: "verification",
 			previousProgressEntryOutcome: "completed",
+			taskSubtitle: "",
 			taskDescription: "",
 			expectedTaskCardUpdatedAt: card()?.updatedAt,
 		},
@@ -202,6 +206,7 @@ it("真实持久化漏斗同时保存任务概况与进展，跨 manager 重建�
 		sessions: { abc12: initialSummary },
 	});
 	persisted = await loadPersistedWorkspaceStateById(scope.workspaceId);
+	expect(card()?.taskSubtitle).toBeUndefined();
 	expect(card()?.taskDescription).toBeUndefined();
 	expect(persisted.sessions.abc12.agentWorkProgressEntries).toHaveLength(3);
 });

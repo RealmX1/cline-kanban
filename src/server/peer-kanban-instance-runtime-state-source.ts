@@ -188,6 +188,7 @@ function toProjectSummaries(
 		supportsTaskWorkspaceFiles: catalog.owningInstanceAdvertisedAccess?.supportsTaskWorkspaceFiles,
 		supportsTaskInterruptionDetails: catalog.owningInstanceAdvertisedAccess?.supportsTaskInterruptionDetails,
 		supportsTaskEvidenceSearch: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceSearch,
+		supportsTaskSubtitle: catalog.owningInstanceAdvertisedAccess?.supportsTaskSubtitle,
 		supportsTaskEvidenceFilter: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceFilter,
 		supportsTaskDeployment: catalog.owningInstanceAdvertisedAccess?.supportsTaskDeployment,
 		defaultAgentId: catalog.owningInstanceAdvertisedAccess?.defaultAgentId ?? null,

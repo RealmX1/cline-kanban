@@ -144,6 +144,8 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		(editing ? controller.setEditTaskAgentSessionInitialization : controller.setNewTaskAgentSessionInitialization)?.(
 			props.taskAgentSessionInitialization,
 		);
+		if (props.taskSubtitle !== undefined)
+			(editing ? controller.setEditTaskSubtitle : controller.setNewTaskSubtitle)?.(props.taskSubtitle);
 		if (props.backlogTaskStartReadinessConditionsText !== undefined)
 			(editing
 				? controller.setEditBacklogTaskStartReadinessConditionsText
@@ -236,6 +238,7 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 			onAdoptPromotedTaskEditDraft={controller.handleAdoptPromotedTaskEditDraft}
 			prompt={editing ? controller.editTaskPrompt : controller.newTaskPrompt}
 			onPromptChange={editing ? controller.setEditTaskPrompt : controller.setNewTaskPrompt}
+			taskSubtitle={editing ? controller.editTaskSubtitle : controller.newTaskSubtitle}
 			taskDescription={editing ? controller.editTaskDescription : controller.newTaskDescription}
 			backlogTaskStartReadinessConditionsText={
 				editing
@@ -247,6 +250,7 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 					? controller.setEditBacklogTaskStartReadinessConditionsText
 					: controller.setNewBacklogTaskStartReadinessConditionsText
 			}
+			onTaskSubtitleChange={editing ? controller.setEditTaskSubtitle : controller.setNewTaskSubtitle}
 			onTaskDescriptionChange={editing ? controller.setEditTaskDescription : controller.setNewTaskDescription}
 			images={editing ? controller.editTaskImages : controller.newTaskImages}
 			onImagesChange={editing ? controller.setEditTaskImages : controller.setNewTaskImages}
@@ -386,6 +390,7 @@ const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, 
 							branchOptions: [],
 							prompt: "",
 							creatingTaskName: "",
+							taskSubtitle: "",
 							images: [],
 						}
 					: {}),

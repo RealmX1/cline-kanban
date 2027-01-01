@@ -495,6 +495,32 @@ describe("热索引单问", () => {
 		]);
 		expect([...hotLookupRows([a, { ...b, lastActivityAt: 2 }], 1).cards.values()][0].projectName).toBe("other");
 	});
+	it("主副标题同列展示，引用副标题与正文仍按各自的原文计算偏移", async () => {
+		const card = { ...material("aaa11"), title: "哪里慢", taskSubtitle: "加缓存", prompt: "记录页面延迟" };
+		const rows = hotLookupRows([card]);
+		const key = Array.from(rows.cards.keys())[0];
+		expect(rows.lines.get(key)).toContain("加缓存");
+		let quote = "加缓存";
+		const hot = createHotTaskLookup(async () => ({
+			inject: async () => {},
+			ask: async () => ({ verdict: "direct" as const, matches: [{ key, quote, reason: "核对内容" }] }),
+			close: async () => {},
+		}));
+		const query = () =>
+			hot.query(
+				async () => [card],
+				"性能",
+				new AbortController().signal,
+				async () => ({ materials: [card], missingContextParts: [] }),
+			);
+		try {
+			expect((await query()).result.candidates[0]?.evidence[0]).toContain("副标题 · 偏移 0");
+			quote = "页面延迟";
+			expect((await query()).result.candidates[0]?.evidence[0]).toContain("题面（作者未核） · 偏移 2");
+		} finally {
+			await hot.close();
+		}
+	});
 	it("连续查卡只注入底稿，变化随单问传入，未知或过期引用失败", async () => {
 		const materials = Array.from({ length: 30 }, (_, n) => material(String(n)));
 		const key = hotLookupRows(materials).cards.keys().next().value as string;

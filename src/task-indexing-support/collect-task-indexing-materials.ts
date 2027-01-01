@@ -185,6 +185,7 @@ export async function collectTaskIndexingMaterials(input: {
 							nativeSessionId: summary?.agentNativeConversationSessionIdentity?.nativeSessionId ?? null,
 							movedOut: isTaskCardMovedOutToPeerInstance(card),
 							...(intent ? { sessionIntent: intent.sessionIntent } : {}),
+							taskSubtitle: card.taskSubtitle,
 							taskDescription: card.taskDescription,
 							latestTaskProgressSummaryText: progress
 								? `${progress.isHistorical ? "上次进展：" : ""}${progress.outcome === "completed" ? "已完成" : progress.outcome === "abandoned" ? "已放弃" : progress.outcome === "outcome_unknown" ? "结果未记录" : "进行中"}：${progress.progressText}`

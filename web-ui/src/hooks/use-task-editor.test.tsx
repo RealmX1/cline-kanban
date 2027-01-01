@@ -386,6 +386,7 @@ interface HookSnapshot {
 	handleSaveTaskTitle: (taskId: string, title: string) => void;
 	handleCreateTasks: (prompts: string[], options?: { keepDialogOpen?: boolean }) => string[];
 	setNewTaskPrompt: (value: string) => void;
+	setNewTaskSubtitle: (value: string) => void;
 	setNewTaskDescription: (value: string) => void;
 	setNewTaskImages: (value: TaskImage[]) => void;
 	setNewTaskBranchRef: (value: string) => void;
@@ -513,6 +514,7 @@ function HookHarness({
 			handleSaveTaskTitle: editor.handleSaveTaskTitle,
 			handleCreateTasks: editor.handleCreateTasks,
 			setNewTaskPrompt: editor.setNewTaskPrompt,
+			setNewTaskSubtitle: editor.setNewTaskSubtitle,
 			setNewTaskDescription: editor.setNewTaskDescription,
 			setNewTaskImages: editor.setNewTaskImages,
 			setNewTaskBranchRef: editor.setNewTaskBranchRef,
@@ -735,6 +737,7 @@ describe("useTaskEditor", () => {
 			const captured = await renderCreateHarness();
 			await act(async () => {
 				requireSnapshot(captured.current).setNewTaskPrompt("Created with a runtime id");
+				requireSnapshot(captured.current).setNewTaskSubtitle("方案摘要");
 				requireSnapshot(captured.current).setNewTaskDescription("独立简介应随真实创建提交保存");
 			});
 			let createdTaskId: string | null = null;
@@ -755,6 +758,7 @@ describe("useTaskEditor", () => {
 					expect.objectContaining({
 						id: createdTaskId,
 						title: "Named",
+						taskSubtitle: "方案摘要",
 						taskDescription: "独立简介应随真实创建提交保存",
 						prompt: "Created with a runtime id",
 					}),
