@@ -43,4 +43,5 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 - **派审时与结束时各记一条 Kanban progress**。同步 `main` 按真实授权执行。
 - 已追加的轮次在最终裁量时用 `node "$L" supplement-summary --round-dir "$R" --close` 读已有意见。按当前候选逐项核实，缺证不投票，确证严重问题及时处理。普通首报统计单列。
 - 汇报首段固定：派出/交付席数与模型；发现/成立/修复数；审核区间（`fromCommit..snapshotCommit`）；修复复审席位、结果及之后是否有未审核改动；随后写修复、未修理由、待定项与归档路径。
+- 主 Agent 在报告末尾另写 TL;DR。对照最新确认的完整实施计划，点名已实现的功能，简述验证结果、本阶段未完事项及后续阶段目标，标明按需扩展。确认无余项时明说，缺少依据时标明未知。审核轮次结束不能推断整份计划完成。
 - 归档至 `~/.local/share/cline-kanban/task-archives/<taskId>-<简述>/rvf-<日期>/`（stdout 先 gzip，必含 `report-to-user.md`，详则见 [testing-and-archive-rules.md](references/testing-and-archive-rules.md)）。
