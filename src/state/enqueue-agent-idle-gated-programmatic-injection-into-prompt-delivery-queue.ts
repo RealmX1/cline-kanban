@@ -12,7 +12,6 @@ import type {
 	WorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../core/api-contract";
 import { messageContextPrefix } from "../core/managed-task-prompt-delivery";
-import { runtimeRevisionNoticeId } from "../core/queued-task-prompt-delivery-merge";
 import {
 	getTaskEntries,
 	isQueuedTaskPromptDeliveryQueueCapacityExhaustedForTask,
@@ -63,16 +62,10 @@ export function applyAgentIdleGatedProgrammaticInjectionEnqueue(
 	if (isQueuedTaskPromptDeliveryQueueCapacityExhaustedForTask(snapshot, input.taskId)) {
 		return { next: snapshot, outcome: "refused_queue_capacity_exhausted" };
 	}
-	// 主持端签发的改口通知按首行通知号和完整原文摘要回读。普通委托仍应标注来源。
-	const noticeId = runtimeRevisionNoticeId(input.text, input.provenance);
-	const chairRevision =
-		noticeId !== undefined &&
-		(input.injectionSource === "chief_of_staff" || input.injectionSource === "user-intent") &&
-		input.injectionLedgerIdempotencyKey.startsWith(`user-intent-${noticeId}-`);
 	const enqueued: QueuedTaskPromptDeliveryEntry = {
 		provenance: input.provenance,
 		contextPrefix:
-			input.provenance && !chairRevision ? messageContextPrefix(input.text, input.provenance) : undefined,
+			input.provenance && messageContextPrefix(input.text, input.provenance, input.injectionLedgerIdempotencyKey),
 		targetTaskCreatedAt: input.waitTarget?.taskCreatedAt,
 		taskConversationSessionReportOrigin: input.taskConversationSessionReportOrigin,
 		queueEntryId: input.queueEntryId,

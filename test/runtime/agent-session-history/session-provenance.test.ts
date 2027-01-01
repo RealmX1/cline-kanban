@@ -610,15 +610,16 @@ describe("受管投递来源与独立轨迹", () => {
 	});
 	it("主持改口仅在通知号吻合时保留原文，人工重排合并仍区分作者", () => {
 		const text = "【改口通知 N-1234567890】\n这是程序发的通知，不是用户亲手输入。";
-		const enqueue = (body: string, origin = system) =>
+		const key = "user-intent-N-1234567890-1";
+		const enqueue = (body: string, source = "chief_of_staff", ledgerKey = key, origin = system) =>
 			applyAgentIdleGatedProgrammaticInjectionEnqueue(
 				{ entriesByTaskId: {} },
 				{
 					taskId: "main",
 					queueEntryId: "notice",
 					text: body,
-					injectionSource: "chief_of_staff",
-					injectionLedgerIdempotencyKey: "user-intent-N-1234567890-1",
+					injectionSource: source,
+					injectionLedgerIdempotencyKey: ledgerKey,
 					provenance: { ...origin, method: "after_agent_turn" },
 					agentIdleWaitDeadlineAtEpochMs: timestamp + 60_000,
 				},
@@ -645,8 +646,16 @@ describe("受管投递来源与独立轨迹", () => {
 		expect(buildMergedQueuedTaskPromptDeliveryText([retried, user])).toBe(`${text}\n\n[Human]\n我的补充`);
 		expect(buildMergedQueuedTaskPromptDeliveryText([local, retried])).toBe(`[Agent · abc12]\n开始\n\n${text}`);
 		expect(enqueue("普通委托").contextPrefix).toBe("[Programmatic]\n");
-		expect(enqueue(text.replace("1234567890", "123456789a")).contextPrefix).toBe("[Programmatic]\n");
-		expect(enqueue(text, agent).contextPrefix).toBe("[Agent · abc12]\n");
+		expect(enqueue(text, "chief_of_staff", "chair-ordinary").contextPrefix).toBe("[Programmatic]\n");
+		expect(enqueue(text, "chief_of_staff", "user-intent-N-1234567890-trial-retry").contextPrefix).toBeUndefined();
+		expect(enqueue("【改口通知 N-1234567890】\n其他正文").contextPrefix).toBe("[Programmatic]\n");
+		for (const source of ["chief_of_staff", "user-intent", "user-intent-records"]) {
+			expect(enqueue(text, source).contextPrefix).toBeUndefined();
+			expect(enqueue(text.replace("1234567890", "123456789a"), source).contextPrefix).toBe("[Programmatic]\n");
+		}
+		expect(enqueue(text, "other", "ordinary").contextPrefix).toBe("[Programmatic]\n");
+		expect(enqueue(text, "chief_of_staff", key, agent).contextPrefix).toBe("[Agent · abc12]\n");
+		expect(messageContextPrefix(text, system, "ordinary")).toBe("[Programmatic]\n");
 	});
 	it("跨实例转述的真人身份没有本地确证时不能靠用户角色或标签补认", () => {
 		const provenance = indexSessionProvenance(scope, [delivery("earlier", "较早的发送", human)]);
