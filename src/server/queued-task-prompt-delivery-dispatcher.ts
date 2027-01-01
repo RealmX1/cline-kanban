@@ -63,6 +63,7 @@ import {
 	NativeIndependentUserTurnDeliveryError,
 	readCurrentTuiNativeConversationTurns,
 } from "../codex-native-session-protocol/native-independent-user-turn-delivery-gate";
+import { isStructuredConversationSession } from "../core/agent-catalog";
 import { classifyAgentTurnFailureType } from "../core/agent-turn-failure-reported-by-harness";
 import type {
 	MessageProvenance,
@@ -1698,8 +1699,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					validate,
 					programmaticInjectionLink ? undefined : claimedHead.enqueuedAt,
 					...(claimed.claimedEntries.some((entry) => entry.provenance) ||
-					summaryAtSend.sessionTransport === "acp_stdio_subprocess" ||
-					summaryAtSend.sessionTransport === "codex_app_server_subprocess"
+					isStructuredConversationSession(summaryAtSend)
 						? [
 								{
 									contextPrefix,

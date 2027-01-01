@@ -60,13 +60,19 @@ function stoppedSummary(): RuntimeTaskSessionSummary {
 
 function createHarness(
 	match: { eventId: string; observedAtMs: number; matchKind: "approximate_substring" } | null,
-	acp = false,
+	structured?: "omp" | "claude",
 ) {
 	const sends: RuntimeTaskChatSendRequest[] = [];
 	const findHumanDelivery = vi.fn(() => match);
 	const dispatcher = createQueuedTaskPromptDeliveryDispatcher({
 		getTaskSessionSummary: () =>
-			acp ? { ...stoppedSummary(), agentId: "omp", sessionTransport: "acp_stdio_subprocess" } : stoppedSummary(),
+			structured
+				? {
+						...stoppedSummary(),
+						agentId: structured,
+						sessionTransport: structured === "omp" ? "acp_stdio_subprocess" : "claude_agent_sdk_subprocess",
+					}
+				: stoppedSummary(),
 		hasPendingProgrammaticTaskChatInputDelivery: () => false,
 		findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt: findHumanDelivery,
 		resolveWorkspaceScope: (workspaceId) => ({ workspaceId, workspacePath: "/repo" }),
@@ -114,8 +120,8 @@ afterEach(async () => {
 });
 
 describe("排队程序化长消息的人工补投去重", () => {
-	it("无来源字段的存量队列也能保留首条 ACP 实发摘要", async () => {
-		const harness = createHarness(null, true);
+	it.each(["omp", "claude"] as const)("无来源字段的存量队列也能保留 %s 首条实发摘要", async (agent) => {
+		const harness = createHarness(null, agent);
 		try {
 			const snapshot = await enqueueProgrammatic(LONG_TEXT);
 			await harness.dispatcher.notifyQueueMutated(WORKSPACE_ID, TASK_ID, snapshot);

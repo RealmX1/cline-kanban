@@ -155,7 +155,9 @@ describe("Claude Code SDK 原生对话", () => {
 		await expect(c.prompt(text("one"), { eventId: "event", accepted, assertCurrent: vi.fn() })).resolves.toEqual({
 			stopReason: "end_turn",
 		});
-		expect(accepted).toHaveBeenCalledOnce();
+		const firstInput = JSON.parse(await readFile(join(cwd, "inputs"), "utf8"));
+		expect(firstInput.uuid).toBeTruthy();
+		expect(accepted).toHaveBeenCalledExactlyOnceWith(firstInput.uuid);
 		expect(updates.filter((u) => u.sessionUpdate === "agent_message_chunk")).toHaveLength(1);
 		expect(updates).toContainEqual(
 			expect.objectContaining({

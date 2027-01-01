@@ -47,6 +47,7 @@ const transports = {
 	pty_terminal: "PTY",
 	acp_stdio_subprocess: "ACP",
 	codex_app_server_subprocess: "Codex App Server",
+	claude_agent_sdk_subprocess: "Claude Agent SDK",
 	in_process_cline_sdk: "Cline SDK",
 };
 

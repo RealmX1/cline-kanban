@@ -476,7 +476,7 @@ class ClaudeConversation {
 				if (turn.cancelled) {
 					state.input.confirmed = false;
 					await owner.save();
-				} else turn.evidence?.accepted();
+				} else turn.evidence?.accepted(message.uuid);
 			}
 			if (message.type === "result") {
 				// 仅有成功工具回执、没有状态帧的旧 CLI 在本轮结束时补一次。
