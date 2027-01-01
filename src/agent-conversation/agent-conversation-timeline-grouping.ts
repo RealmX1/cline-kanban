@@ -339,6 +339,11 @@ function doesMessageMatchSearch(message: RuntimeTaskChatMessage, normalizedSearc
 		return false;
 	}
 	const parts: string[] = [message.meta?.toolName ?? "", message.meta?.contentSummary ?? "", message.content];
+	const native = message.meta?.userDecision;
+	for (const q of native?.questions ?? []) {
+		parts.push(q.header ?? "", q.question, ...(native?.resolvedAnswers?.[q.id] ?? []));
+		for (const option of q.options) parts.push(option.label, option.description ?? "");
+	}
 	const decision = message.meta?.structuredDecisionDisplay;
 	if (decision) {
 		parts.push(decision.decisionToolName);

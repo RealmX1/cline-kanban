@@ -1,3 +1,4 @@
+import { orderedCodexQuestions } from "../agent-conversation/codex-native-question-history";
 import { identity } from "./records";
 
 export { identity } from "./records";
@@ -315,6 +316,40 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 			{ partId: "asked", label: "提问时间", text: new Date(askedAt).toISOString() },
 			{ partId: "type", label: "类型", text: decisionKind === "ordinary_user_question" ? "原生提问" : "工具许可" },
 		],
+	};
+}
+
+export function codexQuestionItem(
+	workspaceId: string,
+	card: RuntimeBoardCard,
+	sessionId: string,
+	instanceId: string | null,
+	now: number,
+	askedAt: number,
+	decisionId: string,
+	questions: Parameters<typeof orderedCodexQuestions>[0],
+): CockpitItem {
+	const item = base(
+		"native",
+		instanceId,
+		identity(workspaceId, card.id, card.createdAt, sessionId, decisionId),
+		decisionId,
+		identity(decisionId, questions),
+		now,
+	);
+	return {
+		...item,
+		workspaceId,
+		taskId: card.id,
+		taskCreatedAt: card.createdAt,
+		conversationSessionId: sessionId,
+		askedAt,
+		section: "pending",
+		sourceStatus: "等待会话作答",
+		waitingOn: "你",
+		headline: questions[0]?.question ?? "Codex 提问",
+		orderedQuestions: orderedCodexQuestions(questions),
+		risk: "请回到任务中的 Codex 会话回答。此处仅供查看。",
 	};
 }
 

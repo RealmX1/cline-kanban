@@ -237,9 +237,10 @@ export async function resolveCodexUserQuestionTranscriptRecoveryStorageBinding(
 	return { ...input, homeDirectoryPath, transcriptPath };
 }
 
-export async function recoverCodexUserQuestionsFromKnownConversation(
+export async function readCodexQuestionTranscriptRecords(
 	input: CodexUserQuestionTranscriptRecoveryInput,
-): Promise<RecoveredCodexUserQuestions> {
+	includeNested: boolean,
+): Promise<{ records: Record<string, unknown>[]; coverage: RecoveredCodexUserQuestions["coverage"] }> {
 	const storageBinding = await resolveCodexUserQuestionTranscriptRecoveryStorageBinding(input);
 	input = storageBinding;
 	let root = join(storageBinding.homeDirectoryPath, "sessions");
@@ -249,7 +250,7 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 			input = { ...input, transcriptPath: source.nativePath };
 			await source.close();
 		} catch {
-			return { exchanges: [], coverage: "unavailable" };
+			return { records: [], coverage: "unavailable" };
 		}
 		const selectedStorageRoot = [root, join(storageBinding.homeDirectoryPath, "archived_sessions")].find(
 			(candidateRoot) => {
@@ -257,7 +258,7 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 				return !isAbsolute(location) && location !== ".." && !location.startsWith(`..${sep}`);
 			},
 		);
-		if (!selectedStorageRoot) return { exchanges: [], coverage: "unavailable" };
+		if (!selectedStorageRoot) return { records: [], coverage: "unavailable" };
 		root = selectedStorageRoot;
 	}
 	const paths = new Map(
@@ -323,7 +324,7 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 					codexTranscriptJsonlPath(resolve(input.transcriptPath as string)),
 			)
 		: segments.at(-1);
-	if (!current) return { exchanges: [], coverage: "unavailable" };
+	if (!current) return { records: [], coverage: "unavailable" };
 	// EXPERIMENT_NODE: 32 MiB 按需恢复预算需结合真实长会话体量和查询耗时校准；超预算必须如实返回覆盖不足。
 	let remainingBytes = input.maximumTranscriptBytesToRead ?? 32 * 1024 * 1024;
 	const visited = new Set<string>();
@@ -404,14 +405,18 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 			}
 			// 仅保留 session_meta、retained_context(verified_answer)、request_user_input 及其对应 call_id 的工具结果，
 			// 避免把大量普通工具调用的 function_call / function_call_output 解析对象滞留在 V8 堆中。
-			if (parsedRecord.type === "session_meta" || parsedRecord.type === "retained_context") {
+			if (
+				parsedRecord.type === "session_meta" ||
+				parsedRecord.type === "retained_context" ||
+				(includeNested && !input.questionHooks && parsedRecord.type === "turn_context")
+			) {
 				relevantRecords.push(parsedRecord);
 				continue;
 			}
 			const payload = readTranscriptRecord(parsedRecord.payload);
 			if (!payload) continue;
 			if (
-				input.questionHooks &&
+				includeNested &&
 				parsedRecord.type === "response_item" &&
 				payload.type === "custom_tool_call" &&
 				payload.name === "exec" &&
@@ -451,8 +456,25 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 	};
 	try {
 		const recoveredCurrentSegment = await readSegment(current, current.byteLength);
-		const relevantRecords = recoveredCurrentSegment.relevantRecords;
-		let complete = recoveredCurrentSegment.complete;
+		return {
+			records: recoveredCurrentSegment.relevantRecords,
+			coverage: recoveredCurrentSegment.complete ? "complete" : "incomplete",
+		};
+	} catch {
+		return { records: [], coverage: "incomplete" };
+	}
+}
+
+export async function recoverCodexUserQuestionsFromKnownConversation(
+	input: CodexUserQuestionTranscriptRecoveryInput,
+): Promise<RecoveredCodexUserQuestions> {
+	const { records: relevantRecords, coverage } = await readCodexQuestionTranscriptRecords(
+		input,
+		!!input.questionHooks,
+	);
+	if (coverage === "unavailable") return { exchanges: [], coverage };
+	try {
+		let complete = coverage === "complete";
 		const exchanges = projectCodexUserQuestionTranscriptRecords(relevantRecords, input.sessionId);
 		if (input.questionHooks) {
 			const nested = matchLatestCodexExecQuestion(relevantRecords, input.sessionId, input.questionHooks);

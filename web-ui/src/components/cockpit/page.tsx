@@ -595,10 +595,10 @@ function sectionCount(page: CockpitList, section: CockpitList["section"], worksp
 		decisions: ["决定"],
 		materials: ["交回与部署材料", "部署核验"],
 		conflicts: ["已知矛盾", "处理记录"],
-		pending: ["任务提问", "原生提问", "监控", "处理记录", "停止状态"],
+		pending: ["任务提问", "原生提问", "Codex 会话", "监控", "处理记录", "停止状态"],
 		notice: ["巡查", "监控"],
-		review: ["巡查", "Review", "任务提问", "原生提问", "监控", "处理记录", "停止状态"],
-		held: ["监控", "任务提问", "停止状态", "原生提问", "处理记录"],
+		review: ["巡查", "Review", "任务提问", "原生提问", "Codex 会话", "监控", "处理记录", "停止状态"],
+		held: ["监控", "任务提问", "停止状态", "原生提问", "Codex 会话", "处理记录"],
 		handled: ["处理记录", "任务提问", "原生提问", "监控", "巡查"],
 	};
 	const sources = page.sources.filter(

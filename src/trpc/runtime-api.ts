@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import {
+	buildCodexQuestionHistoryEntries,
+	readCodexQuestionHistory,
+} from "../agent-conversation/codex-native-question-history";
 import { disabledNativeChatReason } from "../agent-conversation/native-chat-availability";
 import { currentNativeChatSwitch, runWhileTransportStable } from "../agent-conversation/native-chat-switch-guard";
 import { resolveVerifiedAntigravityNativeTranscriptPath } from "../agent-session-history/antigravity-native-transcript";
@@ -31,6 +35,7 @@ import {
 import {
 	type RuntimeMutateTaskDeliveryObjectivesRequest,
 	type RuntimeMutateTaskDeliveryObjectivesResponse,
+	type RuntimeTaskChatMessage,
 	type RuntimeTaskDeliveryObjectivePhase,
 	type RuntimeTaskLongRunningProgressSnapshotRequest,
 	type RuntimeTaskLongRunningProgressSnapshotResponse,
@@ -801,6 +806,44 @@ function recordUnresolvableAgentCommand(input: {
 }
 
 export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
+	// 原生问卷由会话持有，不经终端 hook。冷启动时只读持久身份，不能把同一转录补成 PTY 待答。
+	const readQuestionContext = async (
+		scope: RuntimeTrpcWorkspaceScope,
+		taskId: string,
+		terminal: RuntimeTaskSessionSummary | null,
+	) => {
+		const [persisted, acp] = await Promise.all([
+			loadPersistedWorkspaceStateById(scope.workspaceId),
+			deps.getScopedAcpTaskSessionService?.(scope),
+		]);
+		const card = findWorkspaceBoardCard(persisted.board, taskId);
+		const active = acp?.getSummary(taskId);
+		const preferred = resolvePreferredTaskSessionSummary(active, terminal, persisted.sessions[taskId]);
+		const native =
+			(preferred?.sessionTransport ?? card?.resumeSessionTransport ?? card?.initialSessionTransport) ===
+			"codex_app_server_subprocess";
+		return {
+			card,
+			native,
+			summary: native ? (preferred ?? null) : terminal,
+			nativeMessages: async () => {
+				if (!native || preferred?.taskId !== taskId) return [];
+				if (active === preferred) {
+					const live = acp.listMessages(taskId);
+					if (
+						live.some((m) => m.meta?.userDecision?.questions) ||
+						resolveSessionFacets(active).liveness === "live"
+					)
+						return live;
+				}
+				const owner = findWorkspaceBoardCard(
+					persisted.board,
+					preferred.taskConversationSessionMetadata?.workspaceTaskId ?? taskId,
+				);
+				return owner ? readCodexQuestionHistory(scope.workspaceId, owner.createdAt, preferred) : [];
+			},
+		};
+	};
 	const sessionOperations = createTaskConversationSessionOperationStore();
 	const debugResetTargetPaths = [join(homedir(), ".cline", "kanban"), join(homedir(), ".cline", "worktrees")] as const;
 
@@ -3874,9 +3917,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				| Awaited<ReturnType<typeof loadWorkspaceBoardById>>["columns"][number]["cards"][number]
 				| undefined;
 			if (taskId) {
-				const currentSummary = terminalManager.getSummary(taskId);
-				const currentBoard = await loadWorkspaceBoardById(workspaceScope.workspaceId);
-				currentCard = currentBoard.columns.flatMap((column) => column.cards).find((card) => card.id === taskId);
+				const {
+					summary: currentSummary,
+					card,
+					native,
+				} = await readQuestionContext(workspaceScope, taskId, terminalManager.getSummary(taskId));
+				currentCard = card ?? undefined;
 				const initialization = currentCard?.taskAgentSessionInitialization;
 				const identity = currentSummary?.agentNativeConversationSessionIdentity;
 				const effectiveAgentId = currentSummary?.agentId ?? currentCard?.agentId;
@@ -3894,7 +3940,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 								initialization.sourceSessionReuseMode === "resume_existing_session"
 							? initialization.sourceSessionId
 							: null;
-				if (effectiveAgentId === "codex" && sessionId) {
+				if (effectiveAgentId === "codex" && !native && sessionId) {
 					const recovered = await reconcileCodexUserQuestionTranscriptForTask({
 						workspaceId: workspaceScope.workspaceId,
 						taskId,
@@ -3904,7 +3950,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					});
 					transcriptRecoveryNotice = recovered.transcriptRecoveryNotice;
 					decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
-				} else if (effectiveAgentId === "codex" && currentSummary) {
+				} else if (effectiveAgentId === "codex" && !native && currentSummary) {
 					transcriptRecoveryNotice = "暂时无法确认旧对话归属，旧问答记录尚未恢复。";
 				} else if (effectiveAgentId === "antigravity" && antigravitySessionId) {
 					const recovered = await reconcileAntigravityUserQuestionTranscriptForTask({
@@ -4114,7 +4160,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				if (beforeAnswerDecision?.agentId === "codex") {
 					const summary = answerManager.getSummary(beforeAnswerDecision.taskId);
 					const identity = summary?.agentNativeConversationSessionIdentity;
-					if (summary?.agentId === "codex" && identity?.sourceAgentId === "codex") {
+					if (
+						summary?.agentId === "codex" &&
+						summary.sessionTransport !== "codex_app_server_subprocess" &&
+						identity?.sourceAgentId === "codex"
+					) {
 						if (
 							beforeAnswerDecision.nativeConversationSessionId &&
 							beforeAnswerDecision.nativeConversationSessionId !== identity.nativeSessionId
@@ -4770,9 +4820,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 			let records = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
 			let ledgerEntries = buildAgentRaisedUserDecisionHistoryEntriesFromDecisionLedger(records, taskId);
 			const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
-			const summary = terminalManager.getSummary(taskId);
-			const board = await loadWorkspaceBoardById(workspaceScope.workspaceId);
-			const card = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === taskId);
+			const { summary, card, native, nativeMessages } = await readQuestionContext(
+				workspaceScope,
+				taskId,
+				terminalManager.getSummary(taskId),
+			);
 			const agentId = summary?.agentId ?? card?.agentId ?? null;
 			let transcriptRecoveryNotice: string | null = null;
 			let transcriptEntries: Awaited<
@@ -4815,7 +4867,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					transcriptFilePaths,
 				});
 			}
-			if (agentId === "codex") {
+			if (native) {
+				transcriptEntries = buildCodexQuestionHistoryEntries(taskId, await nativeMessages());
+			} else if (agentId === "codex") {
 				const identity = summary?.agentNativeConversationSessionIdentity;
 				const initialization = card?.taskAgentSessionInitialization;
 				const sessionId =
@@ -5150,23 +5204,52 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					historyRequestOrderWatermark,
 				);
 			};
-			const initial = await readSnapshot();
-			const retainedMessages =
-				initial.card &&
-				initial.summary &&
-				doesConversationSessionBelongToTask(initial.summary, input.workspaceTaskId) &&
-				isStructuredConversationSession(initial.summary)
+			const loadPage = async ({ card, sessions, summary }: Awaited<ReturnType<typeof readSnapshot>>) => {
+				const owned =
+					card &&
+					summary &&
+					summary.taskId === input.taskConversationSessionId &&
+					doesConversationSessionBelongToTask(summary, card.id) &&
+					isStructuredConversationSession(summary);
+				const retainedMessages = owned
 					? (await deps.getScopedAcpTaskSessionService(workspaceScope)).listMessages(
 							input.taskConversationSessionId,
 						)
 					: undefined;
-			const page = await loadTaskConversationHistoryPage({
-				request: input,
-				card: initial.card,
-				sessions: initial.sessions,
-				retainedMessages,
-				nativeHistoryScope: workspaceScope,
-			});
+				let questions: RuntimeTaskChatMessage[] = [];
+				if (
+					owned &&
+					summary.sessionTransport === "codex_app_server_subprocess" &&
+					!options?.skipHistoryCacheWriteThrough
+				) {
+					const saved = await readCodexQuestionHistory(workspaceScope.workspaceId, card.createdAt, summary);
+					const byId = new Map(saved.map((m) => [m.meta?.userDecision?.decisionId, m]));
+					// 内存只覆盖本请求，尤其不能把尚在等答的磁盘题面当作旧的已结束问卷。
+					for (const m of retainedMessages ?? []) {
+						const decision = m.meta?.userDecision;
+						if (
+							m.meta?.source !== "codex_app_server" ||
+							!decision?.questions ||
+							m.projection?.workspaceTaskId !== card.id ||
+							m.projection.conversationSessionId !== summary.taskId
+						)
+							continue;
+						if (decision.resolvedOutcome) byId.set(decision.decisionId, m);
+						else byId.delete(decision.decisionId);
+					}
+					questions = [...byId.values()];
+				}
+				return loadTaskConversationHistoryPage({
+					request: input,
+					card,
+					sessions,
+					retainedMessages,
+					codexQuestions: questions,
+					nativeHistoryScope: workspaceScope,
+				});
+			};
+			const initial = await readSnapshot();
+			const page = await loadPage(initial);
 			if (!page.nativeHistoryLookup) {
 				recordLocalHistoryPageToCache(initial.card, page);
 				return page;
@@ -5185,12 +5268,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				!input.cursor &&
 				current.summary?.agentNativeConversationSessionIdentity
 			) {
-				const retryPage = await loadTaskConversationHistoryPage({
-					request: input,
-					card: current.card,
-					sessions: current.sessions,
-					nativeHistoryScope: workspaceScope,
-				});
+				const retryPage = await loadPage(current);
 				recordLocalHistoryPageToCache(current.card, retryPage);
 				return retryPage;
 			}
@@ -5265,31 +5343,42 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					(!previous && findWorkspaceBoardCard(persisted.board, body.taskId)?.initialSessionTransport)
 				) {
 					if (!previous?.agentNativeConversationSessionIdentity) return { ok: true, messages: [] };
+					const workspaceTaskId = previous.taskConversationSessionMetadata?.workspaceTaskId ?? body.taskId;
 					const history = await runtimeApi.getTaskConversationHistoryPage(workspaceScope, {
-						workspaceTaskId: body.taskId,
+						workspaceTaskId,
 						taskConversationSessionId: body.taskId,
 						transcriptReadConsistency: "stable_snapshot",
 					});
+					const showNotice = history.nextCursor || history.availability === "partially_available";
 					const generation = previous.runtimeSessionIncarnationId ?? "cold";
 					const cursor = {
-						workspaceTaskId: body.taskId,
+						workspaceTaskId,
 						conversationSessionId: body.taskId,
 						generation,
-						sequence:
-							history.messages.length +
-							(history.nextCursor || history.availability === "partially_available" ? 1 : 0),
+						sequence: history.messages.length + (showNotice ? 1 : 0),
 					};
 					const current = acpTaskSessionService.getChatProjection?.(body.taskId);
 					if (current)
 						return { ok: true, messages: acpTaskSessionService.listMessages(body.taskId), projection: current };
 					if (history.availability === "unavailable")
 						return { ok: false, messages: [], error: "原生对话历史尚未核验，请稍后重新核验。" };
-					const messages = [...history.messages];
-					if (history.nextCursor || history.availability === "partially_available") {
+					// 冷读仅保留已结束的问卷。旧审批、Plan、仍待答的请求均不能成为交互入口。
+					const messages: RuntimeTaskChatMessage[] = history.messages.map((message) => {
+						const d = message.meta?.userDecision;
+						if (
+							message.meta?.source === "codex_app_server" &&
+							d?.kind === "elicitation_form" &&
+							d.resolvedOutcome &&
+							d.questions?.length
+						)
+							return message;
+						return { ...message, meta: message.meta ? { ...message.meta, userDecision: null } : undefined };
+					});
+					if (showNotice) {
 						messages.unshift({
 							id: `history-notice-${generation}`,
 							role: "system",
-							content: "当前只显示最近可用的记录，较早内容请在对话历史中查看。",
+							content: history.notice ?? "当前只显示最近可用的记录，较早内容请在对话历史中查看。",
 							createdAt: messages[0]?.createdAt ?? 0,
 						});
 					}
@@ -5299,7 +5388,6 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 						messages: messages.map((message, index) => ({
 							...message,
 							projection: { ...cursor, sequence: index + 1 },
-							meta: message.meta ? { ...message.meta, userDecision: null } : undefined,
 						})),
 					};
 				}

@@ -102,7 +102,7 @@ const stateSchema = z.object({
 });
 type NativeBinding = z.infer<typeof stateSchema>;
 
-function bindingDirectory(workspaceId: string, taskId: string, taskCreatedAt?: number) {
+export function bindingDirectory(workspaceId: string, taskId: string, taskCreatedAt?: number) {
 	return join(getRuntimeHomePath(), "codex-native-chat", digest([workspaceId, taskId, taskCreatedAt ?? null]));
 }
 
