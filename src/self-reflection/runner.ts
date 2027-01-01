@@ -25,6 +25,7 @@ export interface HotBranch {
 		generation: number;
 		config: unknown;
 		waitMs: number;
+		publicUpper?: number;
 		readOnly?: boolean;
 		// 两次派生均有可复核的模型输入证据时才允许严格配对。
 		historyFingerprint?: string;
@@ -41,7 +42,7 @@ export interface HotBranch {
 		first: boolean;
 		usageComplete?: boolean;
 		requests: { inputTokens: number; cachedInputTokens: number; outputTokens: number }[];
-		read: { coverage: number } | null;
+		read: { coverage: number; publicUpper?: number; targetInput?: number } | null;
 	}>;
 	close(): Promise<void>;
 }
@@ -244,8 +245,7 @@ export class ReflectionRunner {
 					if (!job) return;
 					const { pair } = job;
 					let reason: string | null = null,
-						pause = false,
-						paired = false;
+						pause = false;
 					try {
 						const key = (arm: Arm) => identity(event, job.lease, arm);
 						await route.capture(key("standard"), pair ? key("open") : null, async (main, extra) => {
@@ -314,6 +314,10 @@ export class ReflectionRunner {
 												turnId: reply.turnId,
 												usage: parsed.data,
 												coverage: reply.read?.coverage,
+												// 工具目录就绪后可能上调上界。临时分身清理前留下复算首读所需的证据。
+												capturePublicUpper: reply.first ? branch.snapshot.publicUpper : undefined,
+												publicUpper: reply.read?.publicUpper,
+												targetInput: reply.read?.targetInput,
 												generation: branch.snapshot.generation,
 												proof: branch.snapshot.historyFingerprint,
 												waitMs: branch.snapshot.waitMs,
@@ -361,7 +365,6 @@ export class ReflectionRunner {
 							if (job.supplement) await both("supplement");
 							if (comparable && extra) {
 								await send(extra, "open", "unblind", unblindPrompt(job.standard));
-								paired = true;
 							}
 						});
 					} catch (e) {
@@ -377,7 +380,7 @@ export class ReflectionRunner {
 						if (reason === "parent_not_ready") retryWhenIdle = true;
 					} finally {
 						unlock();
-						const pending = await persist(() => store.finish(job, reason, paired, pause));
+						const pending = await persist(() => store.finish(job, reason, pause));
 						if (pending && reason === "parent_not_ready" && !lifetime.aborted) request.reconsider?.();
 					}
 				});

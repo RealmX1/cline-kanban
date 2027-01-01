@@ -3,11 +3,16 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { WebSocketServer } from "ws";
+import { managedCodex } from "../../../src/hot-fork/capability";
+import { HotForkRejection } from "../../../src/hot-fork/rejection";
+import * as toolProfile from "../../../src/hot-fork/tool-profile";
 import * as analysis from "../../../src/self-reflection/analysis";
 import { codexReflectionProvider } from "../../../src/self-reflection/codex";
+import { ReflectionRunner } from "../../../src/self-reflection/runner";
 import { ReflectionService } from "../../../src/self-reflection/service";
+import { ReflectionStore } from "../../../src/self-reflection/store";
 import { getRuntimeHomePath } from "../../../src/state/runtime-home-path";
-import { pilot, prepareWorkspace, scope, summary } from "./fixture";
+import { pilot, prepareWorkspace, provider, request, scope, summary } from "./fixture";
 
 afterEach(() => {
 	vi.unstubAllEnvs();
@@ -23,6 +28,9 @@ async function setup(variation: string) {
 	const parent = summary(),
 		incarnation = parent.runtimeSessionIncarnationId;
 	if (!incarnation) throw Error("fixture");
+	if (variation === "native-chat" || variation === "stale-endpoint")
+		parent.sessionTransport = "codex_app_server_subprocess";
+	if (variation === "switch-transport") parent.sessionTransport = "pty_terminal";
 	const now = Date.now();
 	let live = parent;
 	if (variation === "advance")
@@ -98,6 +106,7 @@ async function setup(variation: string) {
 	const records = [
 		row("session_meta", {
 			id: "parent",
+			...(variation === "previous-launch" ? { timestamp: new Date(now - 9_000_000).toISOString() } : {}),
 			source: "vscode",
 			thread_source: "user",
 			originator: "codex-tui",
@@ -139,7 +148,11 @@ async function setup(variation: string) {
 					),
 				]
 			: []),
-		row("response_item", { type: "message", role: "assistant", content: [] }),
+		row("response_item", {
+			type: "message",
+			role: "assistant",
+			content: variation === "oversized" ? [{ type: "output_text", text: "x".repeat(8 * 1024 * 1024) }] : [],
+		}),
 		row("token_usage_record", { turn_id: "last", thread_id: "parent", response_id: "res", usage }),
 		row("event_msg", {
 			type: "token_count",
@@ -149,6 +162,10 @@ async function setup(variation: string) {
 		row("event_msg", { type: "task_complete", turn_id: "last", error: variation === "failed" ? "cancelled" : null }),
 	];
 	await writeFile(path, `${records.join("\n")}\n`);
+	if (variation === "native-chat") {
+		delete parent.codexNativeSessionControlEndpoint;
+		parent.agentNativeConversationSessionIdentity.transcriptPath = null;
+	}
 	let continueTools: (() => void) | undefined;
 	const calls: { method: string; params: Record<string, unknown> }[] = [];
 	const server = createServer();
@@ -187,7 +204,8 @@ async function setup(variation: string) {
 								id: "last",
 								status:
 									variation === "busy" ||
-									(variation === "changed" && calls.some((c) => c.method === "thread/fork"))
+									((variation === "changed" || variation === "changed-unclean") &&
+										calls.some((c) => c.method === "thread/fork"))
 										? "inProgress"
 										: "completed",
 							},
@@ -216,6 +234,9 @@ async function setup(variation: string) {
 				case "account/read":
 					return result({ account: { type: "chatgpt" } });
 				case "mcpServerStatus/list":
+					if (variation === "stamp-legacy") live = { ...parent, sessionTransport: "pty_terminal" };
+					if (variation === "switch-transport")
+						live = { ...parent, sessionTransport: "codex_app_server_subprocess" };
 					if (variation === "slow" && calls.filter((c) => c.method === "mcpServerStatus/list").length === 1) {
 						continueTools = () => result({ data: [], nextCursor: null });
 						return;
@@ -263,7 +284,7 @@ async function setup(variation: string) {
 					return;
 				}
 				case "thread/backgroundTerminals/clean":
-					if (variation === "unclean")
+					if (variation === "unclean" || variation === "changed-unclean")
 						return socket.send(
 							JSON.stringify({ id: r.id, error: { message: "background terminal cleanup failed" } }),
 						);
@@ -326,7 +347,87 @@ async function setup(variation: string) {
 }
 
 describe("已校准控制面联调", () => {
-	it.each(["managed", "alias", "resumed"])(
+	it.each(["native-chat", "stale-endpoint"])("%s 即使残留可用终端绑定也只记原生对话缺口", async (kind) => {
+		const { service, calls, scan } = await setup(kind);
+		await scan();
+		await scan();
+		expect(calls).toHaveLength(0);
+		expect(service.status(scope)).toMatchObject({
+			observations: 1,
+			recent: [{ status: "skipped", triggers: ["before_cold"], reason: "native_chat_unavailable" }],
+			chargedCalls: 0,
+			reports: 0,
+		});
+	});
+	it("取证中切换到原生对话，旧终端即使仍然在线也不能用于分叉", async () => {
+		const { service, calls, scan } = await setup("switch-transport");
+		await scan();
+		expect(calls.some((c) => c.method === "mcpServerStatus/list")).toBe(true);
+		expect(calls.some((c) => c.method === "thread/fork" || c.method === "turn/start")).toBe(false);
+		expect(service.status(scope)).toMatchObject({ chargedCalls: 0, chargedColdInputTokens: 0, reports: 0 });
+	});
+	it.each(["managed", "previous-launch", "other-tools"])(
+		"%s 按旧版有效配置保留暂停，创建代次不改变暂停范围",
+		async (kind) => {
+			const { service, calls, scan } = await setup(kind);
+			const store = new ReflectionStore(scope);
+			// 原有持久键按宿主序列化顺序生成，当时还没有 createdThisLaunch。
+			const { harness, version, ...rest } = managedCodex;
+			const profile = analysis.identity({
+				harness,
+				version,
+				protocol: "turn_context.model",
+				...rest,
+				tools: kind === "other-tools" ? "builtin" : rest.tools,
+			});
+			const old = provider({
+				override: { profile },
+				reply: async (_op, _text, _branch, result) => ({ ...result, read: null }),
+			});
+			const runner = new ReflectionRunner(old.driver, () => store);
+			await runner.request(request(store));
+			await runner.drain();
+			expect(store.status().paused).toMatchObject([{ profile, reason: "unverified_cache" }]);
+			await scan();
+			const allowed = kind === "other-tools";
+			expect(calls.filter((c) => c.method === "thread/fork")).toHaveLength(allowed ? 1 : 0);
+			expect(calls.filter((c) => c.method === "turn/start")).toHaveLength(allowed ? 1 : 0);
+			if (!allowed) expect(service.status(scope).recent[0]?.reason).toBe("path_paused");
+		},
+	);
+	it("子工具目录超时未提交模型请求，退还预扣并只传递稳定原因", async () => {
+		const { service, calls, scan } = await setup("managed");
+		const read = toolProfile.readNativeToolProfile;
+		vi.spyOn(toolProfile, "readNativeToolProfile").mockImplementation(async (...args) => {
+			if (args[1] === "child") throw new HotForkRejection("tool_profile_timeout", "private-tool-detail");
+			return read(...args);
+		});
+		await scan();
+		expect(calls.some((c) => c.method === "turn/start")).toBe(false);
+		expect(calls.some((c) => c.method === "thread/backgroundTerminals/clean" && c.params.threadId === "child")).toBe(
+			true,
+		);
+		expect(service.status(scope)).toMatchObject({
+			recent: [{ reason: "tool_profile_timeout" }],
+			reports: 0,
+			chargedCalls: 0,
+			chargedColdInputTokens: 0,
+			paused: [],
+		});
+		expect(JSON.stringify(service.status(scope))).not.toContain("private-tool-detail");
+	});
+	it("来源的单条记录超限只记原因，未预留调用或分叉", async () => {
+		const { service, calls, scan } = await setup("oversized");
+		await scan();
+		expect(calls.some((c) => c.method === "thread/fork" || c.method === "turn/start")).toBe(false);
+		expect(service.status(scope)).toMatchObject({
+			recent: [{ reason: "history_record_too_large" }],
+			chargedCalls: 0,
+			reports: 0,
+			paused: [],
+		});
+	});
+	it.each(["managed", "alias", "resumed", "stamp-legacy"])(
 		"%s 受管完成轮仅派一个继承工具权限的子分身，冻结且不操作父线程",
 		async (kind) => {
 			const { service, calls, scan } = await setup(kind);
@@ -389,13 +490,15 @@ describe("已校准控制面联调", () => {
 		expect(calls.filter((c) => c.method === "turn/start")).toHaveLength(1);
 		expect(service.status(scope).reports).toBe(1);
 	});
-	it("捕获后父线程变化且没有原生派发登记时退回预扣", async () => {
-		const { service, scan, calls } = await setup("changed");
+	it.each(["changed", "changed-unclean"])("%s 已捕获且确认首发未登记，退回预扣并保留原拒因", async (kind) => {
+		const { service, scan, calls } = await setup(kind);
 		await scan();
 		await scan();
 		expect(calls.filter((c) => c.method === "thread/fork")).toHaveLength(1);
+		expect(calls.some((c) => c.method === "thread/backgroundTerminals/clean")).toBe(true);
 		expect(calls.some((c) => c.method === "turn/start")).toBe(false);
 		expect(service.status(scope)).toMatchObject({
+			paused: [],
 			chargedCalls: 0,
 			chargedColdInputTokens: 0,
 			recent: [{ reason: "source_changed" }],

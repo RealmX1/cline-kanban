@@ -40,7 +40,21 @@ it("分身命令只能在展开的试点项目内单次决定，正文按纯文�
 		sampledPairs: 0,
 		completePairs: 0,
 		changedAt: 1,
-		recent: [],
+		recent: [
+			"history_record_too_large",
+			"capability_unavailable",
+			"tool_profile_timeout",
+			"native_chat_unavailable",
+		].map((reason) => ({
+			id: reason,
+			taskId: "task",
+			status: "observed",
+			reason,
+			at: 123,
+			triggers: ["handback"],
+			minimumCalls: null,
+			minimumColdInputTokens: null,
+		})),
 		paused: [{ profile: "a".repeat(64), at: 123, reason: "unverified_cache" }],
 		chargedColdInputTokens: 0,
 		measuredCalls: 0,
@@ -72,6 +86,13 @@ it("分身命令只能在展开的试点项目内单次决定，正文按纯文�
 			details.dispatchEvent(new Event("toggle"));
 		});
 		expect(host.querySelector("h1")).toBeNull();
+		expect(host.textContent).toContain("父会话转录中有单条记录超过 8 MiB");
+		expect(host.textContent).toContain("所需的分身能力尚未验证");
+		expect(host.textContent).toContain("分身工具目录查询超时");
+		expect(host.textContent).toContain("Codex 原生对话尚未接入热反思");
+		expect(host.textContent).not.toMatch(/history_record_too_large|capability_unavailable|tool_profile_timeout/u);
+		expect(host.querySelector("li time")?.getAttribute("datetime")).toBe(new Date(123).toISOString());
+		expect(host.textContent).toContain("受管 Codex 终端");
 		expect(host.textContent).toContain(cmd.command);
 		await act(async () => {
 			Array.from(host.querySelectorAll("button"))

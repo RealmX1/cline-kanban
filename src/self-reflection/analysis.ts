@@ -63,3 +63,12 @@ export function historyInfluences(text: string): ReflectionSource["influences"] 
 	// 有界历史窗口无法证明不存在影响。
 	return [...found, "unknown"];
 }
+
+// 仅在首评封存后提示首报自述。提及实验背景不等于声明自己的分组，未命中也不能证明盲态完整。
+export function groupDisclosure(text: string): "possible" | "unknown" {
+	const chinese =
+		/(?:我(?:们)?(?:是|在|属于|来自|作为|被分(?:到|入|配到))|本报告来自|我的分组是|本组为|^[ \t]*组别[：:])[ \t]*(?:标准组|开放(?:对照)?组|对照组)/mu;
+	const english =
+		/\b(?:I am|I'm|I was assigned to|my group is) (?:in )?(?:the )?(?:open|standard|control) (?:group|arm)\b/iu;
+	return chinese.test(text) || english.test(text) ? "possible" : "unknown";
+}

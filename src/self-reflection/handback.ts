@@ -49,6 +49,33 @@ export type HandbackCandidate = {
 	completedAt: number;
 };
 
+// 备用交回不用普通完成时间。只有本操作、同一候选、义务清零的独立回执能用于缺口归属。
+async function backupCompletionTime(root: string, result: HandbackCandidate["result"]) {
+	const ref = result.backupCompletionReference;
+	if (!ref || result.mode === "one-way" || result.mode === "public-absorb" || result.landedTaskTip !== result.taskTip)
+		return null;
+	const expected = join(root, "derived-backup-completions");
+	if (
+		!ref.path.startsWith(`${expected}/`) ||
+		!sha.safeParse(ref.path.slice(expected.length + 1, -5)).success ||
+		!ref.path.endsWith(".json")
+	)
+		return null;
+	try {
+		z.object({
+			operationId: z.literal(result.operationId),
+			taskId: z.literal(result.taskId),
+			sessionId: z.literal(result.sessionId),
+			recordedTaskTip: z.literal(result.taskTip),
+			effectiveCompletionStatus: z.literal("COMPLETED"),
+			pendingObligations: z.array(z.unknown()).length(0),
+		}).parse(readArtifact(ref.path, ref.sha256));
+		return (await stat(ref.path)).mtimeMs;
+	} catch {
+		return null;
+	}
+}
+
 // 只在已知工作树的持久目录里按身份查找。不从消息读取路径，不把“最近一次”当作当前回合的证据。
 export async function listHandbacks(input: {
 	taskId: string;
@@ -56,9 +83,10 @@ export async function listHandbacks(input: {
 	workspacePath: string;
 	since: number;
 	until: number;
-	onBackup?: () => void;
+	onBackup?: (verified: HandbackCandidate | null) => void;
 }) {
 	const selected: HandbackCandidate[] = [];
+	const backups: (HandbackCandidate | null)[] = [];
 	try {
 		const git = await resolveWorktreeGitDir(input.workspacePath);
 		if (!git) return selected;
@@ -82,9 +110,16 @@ export async function listHandbacks(input: {
 					result.operationId !== item.name
 				)
 					continue;
-				// 备用交回仅提示需要读取完整回合。不能用它补齐投递字段，最终仍由独立回执核验。
+				// 即使独立回执有效，备用交回也不进入补齐投递字段的普通候选集。
 				if (result.completionRoute === "independent-backup") {
-					input.onBackup?.();
+					if (input.onBackup) {
+						const completedAt = await backupCompletionTime(join(root, item.name), result);
+						backups.push(
+							completedAt !== null && completedAt >= input.since && completedAt <= input.until + 1000
+								? { result, completedAt }
+								: null,
+						);
+					}
 					continue;
 				}
 				if (
@@ -104,7 +139,10 @@ export async function listHandbacks(input: {
 		}
 	} catch {
 		/* 无持久交回的工作树仍然允许独立的临冷观察。 */
+		return [];
 	}
+	// 枚举中断或超过目录上限时，普通和备用候选均不参与归属判断。
+	for (const backup of backups) input.onBackup?.(backup);
 	return selected;
 }
 
@@ -422,25 +460,8 @@ export async function confirmHandback(input: {
 		)
 			return null;
 		if (current.completionRoute === "independent-backup") {
-			const ref = current.backupCompletionReference;
-			if (!ref || current.landedTaskTip !== result.taskTip) return null;
-			const expected = join(root, "derived-backup-completions");
-			if (
-				!ref.path.startsWith(`${expected}/`) ||
-				!sha.safeParse(ref.path.slice(expected.length + 1, -5)).success ||
-				!ref.path.endsWith(".json")
-			)
-				return null;
-			z.object({
-				operationId: z.literal(result.operationId),
-				taskId: z.literal(taskId),
-				sessionId: z.literal(nativeSessionId),
-				recordedTaskTip: z.literal(result.taskTip),
-				effectiveCompletionStatus: z.literal("COMPLETED"),
-				pendingObligations: z.array(z.unknown()).length(0),
-			}).parse(readArtifact(ref.path, ref.sha256));
-			const { mtimeMs } = await stat(ref.path);
-			if (mtimeMs < since || mtimeMs > at + 1000) return null;
+			const completedAt = await backupCompletionTime(root, current);
+			if (completedAt === null || completedAt < since || completedAt > at + 1000) return null;
 		} else {
 			const completed = Date.parse(current.completedAtUtc ?? "");
 			if (

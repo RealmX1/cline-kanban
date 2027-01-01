@@ -16,7 +16,10 @@ const modes = { off: "关闭", observe: "仅观察", pilot: "有限试点" } as 
 const labels: Record<ReflectionTrigger, string> = { pre_compact: "压缩前", handback: "交回后", before_cold: "临冷前" };
 const reasons: Record<string, string> = {
 	observe_only: "仅观察",
+	duplicate: "同一进展已在处理",
+	not_admitted: "未进入试点执行",
 	provider_unavailable: "未接入热分身",
+	native_chat_unavailable: "Codex 原生对话尚未接入热反思",
 	unverified_configuration: "配置尚未验证",
 	capture_unavailable: "尚未取得可验证分身",
 	no_native_boundary: "缺少原生截止点",
@@ -27,7 +30,7 @@ const reasons: Record<string, string> = {
 	missing_binding: "缺少会话身份",
 	pair_unavailable: "缺同源证据",
 	child_compacted: "分身发生压缩",
-	source_changed: "来源已变化",
+	source_changed: "会话来源不匹配或已变化",
 	snapshot_expired: "获取快照超时",
 	boundary_unavailable: "缺少历史边界",
 	handback_boundary_missing: "已有交回记录，缺少完整会话边界",
@@ -38,10 +41,13 @@ const reasons: Record<string, string> = {
 	unverified_cache: "缓存未达标",
 	source_unavailable: "配置未校准或无法核实来源",
 	native_result_unknown: "原生结果未确认",
-	parent_not_ready: "父回合或转录尚未就绪",
+	parent_not_ready: "父回合、转录或工具目录尚未就绪",
 	version_not_measured: "当前原生版本未经校准",
 	host_version_mismatch: "受管宿主握手与启动版本不一致或缺少证据",
 	history_too_large: "历史超过核验范围",
+	history_record_too_large: "父会话转录中有单条记录超过 8 MiB",
+	capability_unavailable: "所需的分身能力尚未验证",
+	tool_profile_timeout: "分身工具目录查询超时",
 	guidance_not_measured: "系统指导不在校准范围",
 	tools_not_measured: "工具或插件配置不在校准范围",
 	route_not_measured: "模型服务或路由未核实",
@@ -217,8 +223,9 @@ function ReflectionPanel({ workspaceId }: { workspaceId: string }) {
 			{status && draft && (
 				<>
 					<p className="my-2 text-text-secondary">
-						观察模式只记录触发与跳过原因。试点按已验证的配置继承主会话权限，额外抽取 10%
-						具备同源配对证据的事件做开放对照。报告仅存本机。新开启的压缩前 Hook 在后续启动的会话生效。
+						观察模式只记录触发与跳过原因。试点目前仅支持受管 Codex 终端的已完成回合。
+						分身继承主会话权限，报告仅存本机。压缩前 Hook 在后续启动的会话生效，当前只记录观察。
+						开放对照需先验证同源双分身的缓存复用，符合条件后额外抽取 10%。
 					</p>
 					<label htmlFor={modeId} className="flex items-center justify-between gap-2">
 						运行方式
@@ -305,6 +312,7 @@ function ReflectionPanel({ workspaceId }: { workspaceId: string }) {
 					<ul className="my-2 text-text-secondary">
 						{status.recent.slice(0, 5).map((r) => (
 							<li key={r.id} className="break-words">
+								<time dateTime={new Date(r.at).toISOString()}>{new Date(r.at).toLocaleString()}</time> ·{" "}
 								{r.taskId} · {r.triggers.map((t) => labels[t]).join(" / ")} ·{" "}
 								{reasons[r.reason ?? r.status] ?? r.reason ?? r.status}
 								{r.minimumCalls !== null && r.minimumColdInputTokens !== null && (

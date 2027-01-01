@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { digest, instructions } from "../../../src/self-reflection/analysis";
+import { digest, groupDisclosure, instructions, instructionVersion } from "../../../src/self-reflection/analysis";
 import { ReflectionRunner, Rejected } from "../../../src/self-reflection/runner";
 import { createReflectionSignalReader, ReflectionStore } from "../../../src/self-reflection/store";
 import {
@@ -24,6 +24,48 @@ afterEach(() => {
 });
 
 describe("热反思实验和冻结", () => {
+	it("只提示报告中明确的组别自述，不把实验建议视作自述", () => {
+		for (const text of ["我在开放组", "我被分到对照组", "本报告来自标准组", "I am in the open group"])
+			expect(groupDisclosure(text)).toBe("possible");
+		for (const text of ["把旧版本作为对照组", "建议保留标准组", "Compare with the control group"])
+			expect(groupDisclosure(text)).toBe("unknown");
+	});
+
+	it("解盲附录冻结后立刻切换配置，两组都能读到同一次完成结果", async () => {
+		store.configure(0, pilot);
+		const freeze = store.freeze.bind(store);
+		vi.spyOn(store, "freeze").mockImplementation((...args) => {
+			freeze(...args);
+			if (args[1].phase === "unblind") store.configure(1, { ...pilot, mode: "off" });
+		});
+		const runner = new ReflectionRunner(provider().driver, () => store);
+		await runner.request(request(store, true));
+		await runner.drain();
+		const reader = createReflectionSignalReader(scope, async () => true);
+		expect(store.status()).toMatchObject({ completePairs: 1, reports: 2, config: { mode: "off" } });
+		for (const { reportId } of reader.read({}).items) {
+			const result = await reader.reviewed(reportId);
+			expect(result?.experiment.pairCompleted).toBe(true);
+			expect(result?.appendices.some((item) => item.phase === "unblind")).toBe(result?.experiment.arm === "open");
+		}
+	});
+
+	it("解盲附录有异常时保留原文但不计入成功配对", async () => {
+		store.configure(0, pilot);
+		const fork = provider({
+			reply: async (op, _text, _i, result) => (op === "unblind" ? { ...result, compacted: true } : result),
+		});
+		const runner = new ReflectionRunner(fork.driver, () => store);
+		await runner.request(request(store, true));
+		await runner.drain();
+		const reader = createReflectionSignalReader(scope, async () => true);
+		const results = await Promise.all(reader.read({}).items.map((item) => reader.reviewed(item.reportId)));
+		expect(results.find((r) => r?.experiment.arm === "open")).toMatchObject({
+			experiment: { pairCompleted: false },
+			appendices: [{ phase: "unblind", report: { warnings: ["child_compacted"] } }],
+		});
+		expect(store.status().completePairs).toBe(0);
+	});
 	it("只够标准首报时不建第二个分身，也不为无法完成的解盲预扣", async () => {
 		store.configure(0, { ...pilot, maxCalls: 2, allowSupplement: false });
 		const fork = provider(),
@@ -136,11 +178,13 @@ describe("热反思实验和冻结", () => {
 		locked.add(page.items[0].reportId);
 		expect(await consumer.reviewed(page.items[0].reportId)).toBeNull();
 		locked.add(next.items[0].reportId);
-		expect(
-			(
-				await Promise.all(blind.items.map(async (r) => (await consumer.reviewed(r.reportId))?.appendices.length))
-			).sort(),
-		).toEqual([1, 2]);
+		const results = await Promise.all(blind.items.map((r) => consumer.reviewed(r.reportId)));
+		expect(results.map((r) => r?.appendices.length).sort()).toEqual([1, 2]);
+		expect(results.map((r) => r?.experiment.arm).sort()).toEqual(["open", "standard"]);
+		for (const r of results) {
+			expect(r?.experiment).toMatchObject({ instructionVersion, pairSampled: true, pairCompleted: true });
+			expect(r?.appendices.some((item) => item.phase === "unblind")).toBe(r?.experiment.arm === "open");
+		}
 		expect(new ReflectionStore(scope).read({})).toEqual(store.read({}));
 		expect(() => new ReflectionStore("other").read({ after: page.cursor ?? "" })).toThrow();
 		expect(store.status()).toMatchObject({
@@ -172,6 +216,92 @@ describe("热反思实验和冻结", () => {
 			eligiblePairs: 0,
 			recent: [{ triggers: ["before_cold", "pre_compact"] }],
 		});
+	});
+
+	it("按各自首报提示可能自述组别，解盲失败也要等双方按原文封存", async () => {
+		store.configure(0, pilot);
+		const fork = provider({
+			reply: async (op, _prompt, index, result) => {
+				if (op === "unblind") throw new Rejected("cache_expired");
+				return {
+					...result,
+					text: index === 1 ? "我属于开放组，以下为独立观察。" : "建议记录开放组与标准组的差异。",
+				};
+			},
+		});
+		const runner = new ReflectionRunner(fork.driver, () => store);
+		await runner.request(request(store, true));
+		await runner.drain();
+		const locks = new Map<string, string>();
+		const consumer = createReflectionSignalReader(scope, async (id, sha) => locks.get(id) === sha);
+		const { items } = consumer.read({});
+		expect(items).toHaveLength(2);
+		const open = items.find((r) => r.text.startsWith("我属于"));
+		const standard = items.find((r) => r.text.startsWith("建议"));
+		if (!open || !standard) throw Error("缺少两组独立首报");
+		locks.set(open.reportId, open.sha256);
+		locks.set(standard.reportId, open.sha256);
+		expect(await consumer.reviewed(open.reportId)).toBeNull();
+		expect(await consumer.reviewed(standard.reportId)).toBeNull();
+		const invalid = createReflectionSignalReader(scope, async () => JSON.parse('"false"'));
+		expect(await invalid.reviewed(open.reportId)).toBeNull();
+		const unavailable = createReflectionSignalReader(scope, async () => {
+			throw new Error("封存记录不可用");
+		});
+		await expect(unavailable.reviewed(open.reportId)).rejects.toThrow("封存记录不可用");
+		locks.set(standard.reportId, standard.sha256);
+		const result = await consumer.reviewed(open.reportId);
+		expect(result).toMatchObject({
+			original: open,
+			experiment: {
+				arm: "open",
+				instructionVersion,
+				pairSampled: true,
+				pairCompleted: false,
+				groupDisclosure: "possible",
+			},
+			appendices: [],
+		});
+		expect((await consumer.reviewed(standard.reportId))?.experiment).toMatchObject({
+			arm: "standard",
+			groupDisclosure: "unknown",
+			pairCompleted: false,
+		});
+		expect(await consumer.reviewed(open.reportId)).toEqual(result);
+		expect(consumer.read({}).items).toEqual(items);
+		expect(JSON.stringify(store.read({}))).not.toMatch(
+			/groupDisclosure|pairSampled|pairCompleted|instructionVersion/u,
+		);
+	});
+
+	it("首轮在私人计量回执中保留两次上界及目标输入，首评和管理读面均不携带", async () => {
+		store.configure(0, pilot);
+		const measure = vi.spyOn(store, "measure");
+		const fork = provider({
+			capture: async (b) => {
+				b.snapshot.publicUpper = 500;
+			},
+			reply: async (_op, _prompt, _index, result) => ({
+				...result,
+				read: { coverage: 0.975, publicUpper: 2000, targetInput: 10000 },
+			}),
+		});
+		const runner = new ReflectionRunner(fork.driver, () => store);
+		await runner.request(request(store));
+		await runner.drain();
+		expect(measure.mock.calls[0][3]).toMatchObject({
+			capturePublicUpper: 500,
+			publicUpper: 2000,
+			targetInput: 10000,
+			coverage: 0.975,
+		});
+		const reader = createReflectionSignalReader(scope, async () => true);
+		const blind = reader.read({});
+		const reviewed = await reader.reviewed(blind.items[0].reportId);
+		expect(reviewed?.experiment).toMatchObject({ arm: "standard", pairSampled: false, pairCompleted: false });
+		expect(JSON.stringify([blind, reviewed, store.read({}), store.status()])).not.toMatch(
+			/publicUpper|targetInput|capturePublicUpper/u,
+		);
 	});
 
 	it("异源快照不可比较，开放组不启动", async () => {
