@@ -7,6 +7,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeProjectSummary } from "@/runtime/types";
 import {
 	applyCrossProjectTaskWorktreeGitMetadataPollResults,
+	markCrossProjectTaskWorktreeGitMetadataPollFailed,
+	markCrossProjectTaskWorktreeGitMetadataPollStarted,
 	resetCrossProjectTaskWorktreeGitMetadataStore,
 } from "@/stores/cross-project-task-worktree-git-metadata-store";
 import type { BoardCard } from "@/types";
@@ -175,6 +177,16 @@ describe("其他设备的卡：整张卡用虚线外框、底色略暗", () => {
 		expect(container.querySelector('[aria-label="添加便签"]')).not.toBeNull();
 	});
 
+	it("远端完整卡区分加载中和暂不可用", async () => {
+		const tasks = [{ workspaceId: m2Kanban.id, taskId: "abcde" }];
+		markCrossProjectTaskWorktreeGitMetadataPollStarted(tasks);
+		await renderCard({ projects: [localKanban, m2Kanban], workspaceId: m2Kanban.id });
+		expect(container.textContent).toContain("Git 加载中…");
+		act(() => markCrossProjectTaskWorktreeGitMetadataPollFailed(tasks));
+		expect(container.textContent).toContain("Git 暂不可用");
+		expect(container.textContent).not.toContain("Git 加载中…");
+	});
+
 	it("远端卡经跨项目轮询 store 读取 Worktree/Git 摘要与 worktreeExists", async () => {
 		applyCrossProjectTaskWorktreeGitMetadataPollResults([
 			{
@@ -214,6 +226,8 @@ describe("其他设备的卡：整张卡用虚线外框、底色略暗", () => {
 			workspaceId: m2Kanban.id,
 			renderRole: "expanded_card_copy_in_cross_project_task_switcher_row",
 		});
+		act(() => markCrossProjectTaskWorktreeGitMetadataPollFailed([{ workspaceId: m2Kanban.id, taskId: "abcde" }]));
+		expect(container.textContent).toContain("Git 刷新失败，显示上次数据");
 		expect(container.querySelector("[data-task-card-base-branch-relation-group]")?.textContent).toContain("3");
 		expect(container.querySelector("[data-task-card-line-change-statistics-group]")?.textContent).toContain("+11");
 	});

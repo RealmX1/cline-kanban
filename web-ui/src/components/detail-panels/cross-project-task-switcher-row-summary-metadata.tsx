@@ -34,7 +34,7 @@ export function CrossProjectTaskSwitcherRowSummaryMetadata({
 	const { workspaceId, entry } = entryInProject;
 	const cacheReference = resolveLastAgentConversationPromptCacheReferenceObservation(entry);
 	const sectionPresentation = sectionId ? VIEWING_SYSTEM_SECTION_PRESENTATION[sectionId] : undefined;
-	const snapshot = useTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntry(
+	const { snapshot, pollStatus } = useTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntry(
 		workspaceId,
 		entry.taskId,
 		currentProjectId,
@@ -46,6 +46,7 @@ export function CrossProjectTaskSwitcherRowSummaryMetadata({
 			task={{ id: entry.taskId, baseRef: entry.baseRef, worktreeMode: entry.worktreeMode }}
 			snapshot={snapshot}
 			showGitMetadata={entry.columnId !== "backlog" && snapshot != null}
+			gitPollStatus={entry.columnId !== "backlog" ? pollStatus : undefined}
 			timePills={
 				<>
 					{sectionPresentation?.rowsShowStageLabel ? (
