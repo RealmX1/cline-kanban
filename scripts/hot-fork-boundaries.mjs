@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { captureCodexFork, codexSession } from "../src/hot-fork/codex.ts";
-import { declaresTool, modelPrefix } from "./hot-fork-loopback.mjs";
+import { declaresTool, modelPrefix, sameCacheKey } from "./hot-fork-loopback.mjs";
 
 const prefix = (body) =>
 	body.input.slice(0, -1).map((item) => {
@@ -72,7 +72,8 @@ export async function boundaries({ start, turns, port, mock, phase }) {
 			copies.map((b) => ({
 				tool: declaresTool(b, "fixture_read"),
 				messages: prefix(b).length,
-				cacheKey: b.prompt_cache_key === copies[0].prompt_cache_key,
+				cacheKey: sameCacheKey(b, copies[0]),
+				parentKey: sameCacheKey(b, request("BOUNDARY_SEED")),
 			})),
 		),
 	);

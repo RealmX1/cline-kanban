@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import {
 	AlreadyRegistered,
@@ -62,9 +63,12 @@ export function codexReflectionProvider(current: Current): ForkProvider {
 	return {
 		async withSource(request, signal, run) {
 			const { source: s, summary } = request;
+			const transport = resolveRuntimeAgentSessionTransportFromSummary(summary);
+			if (transport === "codex_app_server_subprocess") throw new Rejected("native_chat_unavailable");
 			const endpoint = summary.codexNativeSessionControlEndpoint;
 			if (
 				s.agent !== "codex" ||
+				transport !== "pty_terminal" ||
 				!endpoint ||
 				endpoint.workspaceId !== s.workspaceId ||
 				endpoint.conversationSessionId !== s.sessionId ||
@@ -85,7 +89,8 @@ export function codexReflectionProvider(current: Current): ForkProvider {
 				readSummary: async () => {
 					if (signal.aborted || !(await request.revalidate(captured))) return null;
 					const latest = current(s.workspaceId, s.sessionId);
-					return latest?.codexNativeSessionControlEndpoint?.socketPath === endpoint.socketPath ? latest : null;
+					if (!latest || resolveRuntimeAgentSessionTransportFromSummary(latest) !== transport) return null;
+					return latest.codexNativeSessionControlEndpoint?.socketPath === endpoint.socketPath ? latest : null;
 				},
 				handleChildRequest:
 					request.handleChildRequest ??
@@ -111,7 +116,8 @@ export function codexReflectionProvider(current: Current): ForkProvider {
 			)
 				return;
 			const capability = queryHotFork(config);
-			if (!capability.evidence) throw new Rejected("unverified_configuration");
+			if (capability.admission !== "check_parent" || !capability.evidence)
+				throw new Rejected("unverified_configuration");
 			if (caps.some((k) => capability.findings[k] !== "verified")) throw new Rejected("boundary_not_measured");
 			if (cacheExpiresAt <= Date.now()) throw new Rejected("cache_expired");
 			try {
@@ -121,15 +127,17 @@ export function codexReflectionProvider(current: Current): ForkProvider {
 				if (specific instanceof Rejected) throw specific;
 				return;
 			}
+			// 创建代次只影响来源与配对资格。同一配置的暂停须跨新建、续接及旧版记录生效。
+			const { createdThisLaunch: _origin, ...profile } = config;
 			await run({
-				profile: identity(config),
+				profile: identity(profile),
 				version: config.version,
 				model: config.model,
 				evidence: capability.evidence,
 				generation,
 				expiresAt: cacheExpiresAt,
 				limit: { requests: maximumRequestsPerTurn, coldTokens: maximumRequestsPerTurn * contextWindow },
-				// 只有单分身 API，不能把两次单开标为同源配对。
+				// 同源历史不能证明两路首读均热。生产反思暂时只用单分身。
 				pair: false,
 				canContinue: capability.findings.continue === "verified",
 				async capture(key, pairedKey, consume) {
@@ -200,7 +208,10 @@ export function codexReflectionProvider(current: Current): ForkProvider {
 							if (closed?.status === "unconfirmed") throw new DispatchFailure("unconfirmed", closed.turnId);
 							// 宿主在返回前已关闭并等待专属连接退出。断连时旧连接的 unsubscribe 可以没有回执，
 							// 只有后台终端仍需独立清理证明，不能用旧连接退订失败覆盖实际中断结果。
-							if (closed?.cleanup?.terminals !== "confirmed") throw new Rejected("cleanup_unconfirmed", true);
+							// 已捕获但首发从未登记的临时线程没有运行过工具，保留原拒因。缺少快照或回执仍须暂停核实。
+							const unused = closed?.status === "unregistered" && closed.capture === "registered";
+							if (!unused && closed?.cleanup?.terminals !== "confirmed")
+								throw new Rejected("cleanup_unconfirmed", true);
 						}
 						if (!outcome.ok) throw sourceError(outcome.error);
 					} finally {

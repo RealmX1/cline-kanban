@@ -19,11 +19,14 @@ const MAXIMUM_CACHED_DECODED_BYTES = 256 * 1024 * 1024;
 // 同时限制私有快照句柄，避免许多小转录耗尽文件描述符。
 const MAXIMUM_CACHED_SOURCE_VERSIONS = 64;
 const sharedCodexTranscriptDecoderSlots = pLimit(2);
-async function acquireCodexTranscriptDecoderSlot(signal?: AbortSignal): Promise<() => void> {
+async function acquireCodexTranscriptDecoderSlot(
+	signal?: AbortSignal,
+	slots = sharedCodexTranscriptDecoderSlots,
+): Promise<() => void> {
 	signal?.throwIfAborted();
 	let releaseAcquiredSlot: (() => void) | undefined;
 	const acquired = new Promise<() => void>((resolve) => {
-		void sharedCodexTranscriptDecoderSlots(async () => {
+		void slots(async () => {
 			if (signal?.aborted) return;
 			await new Promise<void>((release) => {
 				releaseAcquiredSlot = release;
@@ -57,6 +60,11 @@ export interface NativeTranscriptReadHandle {
 	close(): Promise<void>;
 	hashPrefix?(endByteOffset: number): Promise<string>;
 	streamingRangeReads?: boolean;
+	/** 无磁盘快照时，将整段顺序读取交给同一个解码器，回调退出即释放并发槽。 */
+	withDecodedChunks?(
+		consume: (chunks: AsyncIterable<Uint8Array>) => Promise<void>,
+		signal?: AbortSignal,
+	): Promise<void>;
 	scanPrefix?(endByteOffset: number, inspectChunk: (chunk: Uint8Array) => unknown): Promise<void>;
 }
 export interface CodexTranscriptReadSource extends NativeTranscriptReadHandle {
@@ -79,7 +87,7 @@ function physicalVersion(metadata: Stats): string {
 	return `${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeMs}:${metadata.ctimeMs}`;
 }
 
-class CodexTranscriptSourceChangedError extends Error {
+export class CodexTranscriptSourceChangedError extends Error {
 	constructor() {
 		super("Codex 转录在读取期间发生变化，等待重新核验。");
 	}
@@ -213,8 +221,15 @@ export function createCodexTranscriptReadSourceCache(options: { maximumCachedDec
 	};
 	let cachedDecodedBytes = 0;
 	let completedDecodeCount = 0;
-	async function withDecodeSlot<T>(operation: () => Promise<T>): Promise<T> {
-		return decodeLimit(operation);
+	async function withDecodeSlot<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+		if (!signal) return decodeLimit(operation);
+		const release = await acquireCodexTranscriptDecoderSlot(signal, decodeLimit);
+		try {
+			signal.throwIfAborted();
+			return await operation();
+		} finally {
+			release();
+		}
 	}
 	async function discardSnapshot(entry: DecodedTranscriptVersion) {
 		if (!entry.snapshot) return;
@@ -360,17 +375,34 @@ export function createCodexTranscriptReadSourceCache(options: { maximumCachedDec
 						)
 							throw new CodexTranscriptSourceChangedError();
 					};
-					const streamPrefix = async (end: number, onChunk: (chunk: Uint8Array, position: number) => unknown) => {
+					const withDecodedChunks = async (
+						consume: (chunks: AsyncIterable<Uint8Array>) => Promise<void>,
+						signal?: AbortSignal,
+					) => {
+						signal?.throwIfAborted();
 						await assertUnchanged();
 						await withDecodeSlot(async () => {
-							metrics.streamReadCount += 1;
-							let position = 0;
-							let stoppedEarly = false;
-							for await (const chunk of readCodexDecodedTranscriptChunks(
+							metrics.streamReadCount++;
+							const chunks = readCodexDecodedTranscriptChunks(
 								sourceHandle,
 								nativePath,
 								metadata.size,
-							)) {
+								undefined,
+								signal,
+							);
+							try {
+								await consume(chunks);
+							} finally {
+								await chunks.return();
+							}
+						}, signal);
+						await assertUnchanged();
+					};
+					const streamPrefix = (end: number, onChunk: (chunk: Uint8Array, position: number) => unknown) =>
+						withDecodedChunks(async (chunks) => {
+							let position = 0;
+							let stoppedEarly = false;
+							for await (const chunk of chunks) {
 								const keepGoing = onChunk(chunk.subarray(0, Math.max(0, end - position)), position);
 								position += chunk.length;
 								if (keepGoing === false) {
@@ -381,12 +413,11 @@ export function createCodexTranscriptReadSourceCache(options: { maximumCachedDec
 							}
 							if (!stoppedEarly && position < end) throw new CodexTranscriptSourceChangedError();
 						});
-						await assertUnchanged();
-					};
 					return {
 						nativePath,
 						physicalReadBytesReportedToCollectionCostRecorder: true,
 						streamingRangeReads: decoded.snapshot === null,
+						withDecodedChunks: decoded.snapshot === null ? withDecodedChunks : undefined,
 						async read(buffer, offset, length, position) {
 							await assertUnchanged();
 							const count = Math.min(length, Math.max(0, decoded.logicalByteLength - position));
@@ -461,10 +492,17 @@ const sharedCodexTranscriptReadSourceCache = createCodexTranscriptReadSourceCach
 export const readCumulativeCodexCompressedTranscriptCacheMetricsByReadSource =
 	sharedCodexTranscriptReadSourceCache.readCumulativeMetricsByReadSource;
 
+export class CodexTranscriptRecordTooLargeError extends Error {
+	constructor() {
+		super("Codex 转录单条记录超过读取上限。");
+	}
+}
+
 export async function openCodexTranscriptReadSource(
 	path: string,
 	nativeSessionId?: string,
 	readSource?: CodexCompressedTranscriptReadSource,
+	maximumHeaderBytes?: number,
 ): Promise<CodexTranscriptReadSource> {
 	try {
 		return await sharedCodexTranscriptReadSourceCache.open(path, readSource);
@@ -493,7 +531,7 @@ export async function openCodexTranscriptReadSource(
 			if (
 				!codexTranscriptMetadataMatchesPersistentMainConversation(
 					nativeSessionId,
-					(await readCodexTranscriptSessionMetadata(source)).record,
+					(await readCodexTranscriptSessionMetadata(source, maximumHeaderBytes)).record,
 				)
 			)
 				throw new Error("Codex 当前原生指针的会话身份不可验证。");
@@ -562,66 +600,133 @@ export async function readCodexTranscriptCompleteLinesFromSource(
 }
 
 /** 巨型 base_instructions 不进入内存对象；首行本身仍完整解析，返回原始 JSONL 字节边界。 */
-const sessionMetadataReads = new WeakMap<
-	NativeTranscriptReadHandle,
-	Promise<{ record: Record<string, unknown>; endByteOffset: number }>
->();
-export function readCodexTranscriptSessionMetadata(handle: NativeTranscriptReadHandle) {
-	let pending = sessionMetadataReads.get(handle);
-	if (!pending) {
-		pending = readCodexTranscriptSessionMetadataUncached(handle);
-		sessionMetadataReads.set(handle, pending);
+type MetadataRead = Promise<{ record: Record<string, unknown>; endByteOffset: number }>;
+type HeaderReads = {
+	complete?: { bytes: number; result: MetadataRead };
+	pending: Map<number, MetadataRead>;
+};
+const sessionMetadataReads = new WeakMap<NativeTranscriptReadHandle, HeaderReads>();
+export function readCodexTranscriptSessionMetadata(
+	handle: NativeTranscriptReadHandle,
+	maximumHeaderBytes = Infinity,
+): MetadataRead {
+	if (maximumHeaderBytes !== Infinity && (!Number.isSafeInteger(maximumHeaderBytes) || maximumHeaderBytes <= 0))
+		return Promise.reject(new RangeError("Codex 首行字节上限必须是正整数"));
+	const reads: HeaderReads = sessionMetadataReads.get(handle) ?? { pending: new Map() };
+	if (reads.complete) {
+		if (reads.complete.bytes > maximumHeaderBytes) return Promise.reject(new CodexTranscriptRecordTooLargeError());
+		return reads.complete.result;
 	}
-	return pending;
+	const pending = reads.pending.get(maximumHeaderBytes);
+	if (pending) return pending;
+	const result = readCodexTranscriptSessionMetadataUncached(handle, maximumHeaderBytes);
+	reads.pending.set(maximumHeaderBytes, result);
+	sessionMetadataReads.set(handle, reads);
+	// 不同预算不能共用在途解析器。严格读取失败不能赶走并发宽限读取的成功结果。
+	void result.then(
+		({ endByteOffset }) => {
+			reads.complete ??= { bytes: endByteOffset - 1, result };
+			reads.pending.delete(maximumHeaderBytes);
+		},
+		() => {
+			reads.pending.delete(maximumHeaderBytes);
+		},
+	);
+	return result;
 }
-async function readCodexTranscriptSessionMetadataUncached(handle: NativeTranscriptReadHandle) {
+async function readCodexTranscriptSessionMetadataUncached(
+	handle: NativeTranscriptReadHandle,
+	maximumHeaderBytes: number,
+) {
 	const sourceByteLength = (await handle.stat()).size;
 	const deadlineAt = performance.now() + 3000;
+	const decodeSignal = handle.withDecodedChunks ? AbortSignal.timeout(3000) : undefined;
 	let endByteOffset = 0;
 	let terminated = false;
 	const filteredChunks: Buffer[] = [];
 	let filteredByteLength = 0;
-	async function* firstLineChunks() {
-		while (!terminated && endByteOffset < sourceByteLength) {
-			if (performance.now() >= deadlineAt) throw new Error("Codex 身份元数据读取超时。");
+	async function* readBlocks() {
+		while (endByteOffset < sourceByteLength) {
 			const chunk = Buffer.alloc(
 				Math.min(
-					handle.streamingRangeReads ? 16 * 1024 * 1024 : TRANSCRIPT_READ_CHUNK_BYTES,
+					// 多段或自定义句柄可能只有范围读。长首行逐步增大读取块，避免每 64 KiB 都从头解压。
+					handle.streamingRangeReads && endByteOffset > 0
+						? Math.min(16 * 1024 * 1024, endByteOffset * 2)
+						: TRANSCRIPT_READ_CHUNK_BYTES,
 					sourceByteLength - endByteOffset,
+					maximumHeaderBytes - endByteOffset + 1,
 				),
 			);
 			const { bytesRead } = await handle.read(chunk, 0, chunk.length, endByteOffset);
-			if (bytesRead === 0) break;
-			const newline = chunk.subarray(0, bytesRead).indexOf(10);
-			const length = newline < 0 ? bytesRead : newline + 1;
-			endByteOffset += length;
-			terminated = newline >= 0;
-			yield chunk.subarray(0, length);
+			if (!bytesRead) break;
+			yield chunk.subarray(0, bytesRead);
 		}
 	}
-	await pipeline(
-		Readable.from(firstLineChunks()),
-		streamJson.parser({ packValues: false, packKeys: true }),
-		new Filter({
-			filter:
-				/^(type|timestamp|payload\.(id|session_id|source|thread_source|timestamp|cwd|history_mode|history_base|forked_from_id|title|thread_name|git))($|\.)/u,
-		}),
-		new Stringer(),
-		new Writable({
-			write(chunk: Buffer, _encoding, callback) {
-				filteredByteLength += chunk.length;
-				if (filteredByteLength > 256 * 1024) {
-					callback(new Error("Codex 身份元数据超出读取预算。"));
-					return;
-				}
-				filteredChunks.push(chunk);
-				callback();
-			},
-		}),
-	);
+	async function* firstLineChunks(chunks: AsyncIterable<Uint8Array>) {
+		for await (const chunk of chunks) {
+			if (performance.now() >= deadlineAt) throw new Error("Codex 身份元数据读取超时。");
+			const newline = chunk.indexOf(10);
+			const contentBytes = newline === -1 ? chunk.byteLength : newline;
+			if (endByteOffset + contentBytes > maximumHeaderBytes) throw new CodexTranscriptRecordTooLargeError();
+			terminated = newline >= 0;
+			const length = contentBytes + Number(terminated);
+			endByteOffset += length;
+			yield chunk.subarray(0, length);
+			if (terminated) return;
+		}
+	}
+	async function withHeader(consume: (input: AsyncIterable<Uint8Array>) => Promise<void>) {
+		if (handle.withDecodedChunks)
+			return handle.withDecodedChunks((chunks) => consume(firstLineChunks(chunks)), decodeSignal);
+		await consume(firstLineChunks(readBlocks()));
+	}
+	async function parse(input: AsyncIterable<Uint8Array> | Uint8Array[]) {
+		await pipeline(
+			Readable.from(input),
+			streamJson.parser({ packValues: false, packKeys: true }),
+			new Filter({
+				filter:
+					/^(type|timestamp|payload\.(id|session_id|source|thread_source|timestamp|cwd|history_mode|history_base|forked_from_id|title|thread_name|git))($|\.)/u,
+			}),
+			new Stringer(),
+			new Writable({
+				write(chunk: Buffer, _encoding, callback) {
+					filteredByteLength += chunk.length;
+					if (filteredByteLength > 256 * 1024) {
+						callback(new Error("Codex 身份元数据超出读取预算。"));
+						return;
+					}
+					filteredChunks.push(chunk);
+					callback();
+				},
+			}),
+		);
+	}
+	const incomplete = "Codex 转录缺少完整的元数据首行，无法核实原生身份。";
+	let verifiedEnd: number | undefined;
+	if (Number.isFinite(maximumHeaderBytes)) {
+		// 限长时先确认字节边界。只保存短首行，长首行最多两次顺序解压，不逐块重启。
+		const saved: Uint8Array[] = [];
+		await withHeader(async (chunks) => {
+			for await (const part of chunks) if (endByteOffset <= 256 * 1024) saved.push(Buffer.from(part));
+		});
+		if (!terminated) throw new Error(incomplete);
+		verifiedEnd = endByteOffset;
+		if (endByteOffset <= 256 * 1024) await parse(saved);
+		else {
+			endByteOffset = 0;
+			terminated = false;
+			await withHeader(parse);
+		}
+	} else await withHeader(parse);
 	const record = JSON.parse(Buffer.concat(filteredChunks).toString("utf8")) as Record<string, unknown>;
-	if (!terminated || !record || record.type !== "session_meta")
-		throw new Error("Codex 转录缺少完整的元数据首行，无法核实原生身份。");
+	if (
+		!terminated ||
+		(verifiedEnd !== undefined && endByteOffset !== verifiedEnd) ||
+		!record ||
+		record.type !== "session_meta"
+	)
+		throw new Error(incomplete);
 	return { record, endByteOffset };
 }
 
@@ -645,10 +750,14 @@ export async function scanNativeTranscriptPrefix(
 	source: NativeTranscriptReadHandle,
 	endByteOffset: number,
 	inspectChunk: (chunk: Uint8Array) => void,
+	startByteOffset = 0,
 ): Promise<void> {
-	if (source.streamingRangeReads && source.scanPrefix) return source.scanPrefix(endByteOffset, inspectChunk);
+	if (!Number.isSafeInteger(startByteOffset) || startByteOffset < 0 || startByteOffset > endByteOffset)
+		throw new RangeError("转录读取起点无效");
+	if (startByteOffset === 0 && source.streamingRangeReads && source.scanPrefix)
+		return source.scanPrefix(endByteOffset, inspectChunk);
 	const buffer = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
-	for (let position = 0; position < endByteOffset; ) {
+	for (let position = startByteOffset; position < endByteOffset; ) {
 		const length = Math.min(buffer.length, endByteOffset - position);
 		const { bytesRead } = await source.read(buffer, 0, length, position);
 		if (bytesRead !== length) throw new CodexTranscriptSourceChangedError();

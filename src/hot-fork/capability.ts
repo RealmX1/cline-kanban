@@ -21,6 +21,8 @@ export interface ForkConfiguration {
 	version: string;
 	/** 受管控制连接实测的模型计量来源，旧调用方可只查原校准配置。 */
 	protocol?: "token_usage_record.model" | "turn_context.model";
+	/** 仅用于受管配对，取自原生创建记录和本次宿主启动时间。缺失时仍可核验单分身。 */
+	createdThisLaunch?: boolean;
 	model: string;
 	effort: string;
 	route: string;
@@ -107,7 +109,7 @@ function matchConfiguration(config: ForkConfiguration) {
 	)
 		return;
 	// 请求模型可来自两种独立核验过的计量格式。目录来自远端，不能由本地转录格式推断。
-	const { version: _version, protocol: _protocol, toolDeclaration, ...actual } = config;
+	const { version: _version, protocol: _protocol, createdThisLaunch: _origin, toolDeclaration, ...actual } = config;
 	const candidates = observations.filter((row) => {
 		if (!row.managed) return false;
 		const { version: _sample, protocol: _meter, toolDeclaration: _schema, ...profile } = row.config;
@@ -133,6 +135,16 @@ const bareClaude: ForkConfiguration = {
 	policy: "default",
 	effort: "default",
 };
+const claudeRead: ForkConfiguration = {
+	...bareClaude,
+	tools: "Read/d2f5bc36d48b9df3bb93655340d1fb3a927c8621ad77f77cc05d7ed3ddd09238",
+	policy: "allowedTools:Read",
+};
+const claudePrint: ForkConfiguration = {
+	...bareClaude,
+	system: "print-hooks",
+	tools: "print-default/6e1c8c79fc289bd16e1c20fb4b95dfd90dfe762ffbc4e0063ca1573cc8533cbe",
+};
 const gemini: ForkConfiguration = {
 	harness: "antigravity",
 	version: "1.6.7",
@@ -153,19 +165,54 @@ const isolatedObservations: {
 }[] = [
 	...[
 		bareClaude,
-		{ ...bareClaude, tools: "Read", policy: "allowedTools:Read" },
-		{
-			...bareClaude,
-			tools: "Read/d2f5bc36d48b9df3bb93655340d1fb3a927c8621ad77f77cc05d7ed3ddd09238",
-			policy: "allowedTools:Read",
-		},
+		claudeRead,
+		claudePrint,
+		{ ...claudePrint, path: "sdk/forkSession" },
 		{ ...bareClaude, path: "sdk/forkSession" },
+		{ ...claudeRead, path: "sdk/forkSession" },
 	].map((config) => ({
 		config,
 		verified: config.path === "sdk/forkSession" ? { ...claudeProof, pair: "verified" as const } : claudeProof,
-		evidence: "hot-fork-claude-isolated.jsonl",
+		evidence:
+			config.system === "print-hooks"
+				? "hot-fork-claude-print-hooks.jsonl"
+				: config.path === "sdk/forkSession" && config.tools === claudeRead.tools
+					? "hot-fork-claude-read-pair.jsonl"
+					: "hot-fork-claude-isolated.jsonl",
 		reason: "回环服务不能证明订阅首请求热读",
 	})),
+	{
+		config: {
+			...claudePrint,
+			policy: "default/child:allowedTools:Read",
+			tools: `${claudePrint.tools}/Read/8ccd86a7b9128fb3dea1125c5de0736d0dc7233462c89b7de93564d246e52fc3`,
+		},
+		verified: { ...claudeProof, toolSubset: "verified" },
+		evidence: "hot-fork-claude-print-restricted.jsonl",
+		reason: "仅证实打印模式收窄到 Read 后实际拒绝 Write，工具声明已变，订阅首读缺证",
+	},
+	{
+		config: {
+			...bareClaude,
+			system: "kanban-tui/isolated",
+			path: "sdk/forkSession/tui",
+			tools: "tui-default/6b230dee980305a61fbca462aeb0b9a6a56b9c02fcf706f560b065065d39339c",
+		},
+		verified: claudeProof,
+		evidence: "hot-fork-claude-managed.jsonl",
+		reason: "受管 TUI 回环的历史缓存标记发生变化，实机订阅和有效权限缺证",
+	},
+	{
+		config: {
+			...builtInCodex,
+			version: "0.180.0",
+			route: "loopback",
+			policy: "workspaceWrite/on-request/child:readOnly/never",
+		},
+		verified: { history: "verified", tools: "verified", readOnly: "verified", continue: "verified" },
+		evidence: "hot-fork-codex-0.180.0-readonly.jsonl",
+		reason: "回环验证内置工具实际读写限制，权限切换后的订阅首读缺证",
+	},
 	{
 		config: gemini,
 		verified: { history: "verified", cache: "miss" },
@@ -182,6 +229,7 @@ const isolatedObservations: {
 
 // 60 秒是保守调用上限，不是供应商过期承诺；55 分钟未通过对照。
 export const hotForkObservationWindowMs = 60_000;
+// 原生行为有证据不一定可以热启动。只有 check_parent 可以继续核验当次父来源。
 export function queryHotFork(config: ForkConfiguration) {
 	const findings: Record<Capability, Finding> = {
 		history: "unknown",
@@ -202,17 +250,29 @@ export function queryHotFork(config: ForkConfiguration) {
 		findings.history = findings.tools = findings.cache = findings.continue = "verified";
 		findings.restart = "unsupported";
 		// 仅指两次直接 fork 在同一已闭合边界上完成。两次热读各自计量。
-		if (profile === taskCodex && config.protocol) findings.pair = "verified";
+		if (profile === taskCodex && config.protocol && config.createdThisLaunch === true) findings.pair = "verified";
 		if (profile === builtInCodex) findings.readOnly = "verified";
 		return {
+			admission: "check_parent" as const,
 			findings,
 			calibration: { upper, managed, measuredVersion: profile.version, requiresNaturalUpper: dynamic },
 			pairedCache: "unknown" as const,
 			evidence: file,
 			additionalEvidence:
-				findings.pair === "verified"
-					? [...(matched.additional ?? []), "hot-fork-codex-boundaries-compat.jsonl"]
-					: (matched.additional ?? []),
+				profile === taskCodex && config.protocol
+					? [
+							...(matched.additional ?? []),
+							"hot-fork-codex-boundaries-compat.jsonl",
+							"hot-fork-codex-managed-boundaries.jsonl",
+							"hot-fork-codex-post-compact-pairs.jsonl",
+							"hot-fork-codex-boundary-controls.jsonl",
+							"hot-fork-codex-fixed-boundary.jsonl",
+							"hot-fork-codex-parallel-results.jsonl",
+							"hot-fork-codex-tool-commit-audit.jsonl",
+						]
+					: profile === nativeTaskCodex || profile === managedApplications
+						? [...(matched.additional ?? []), "hot-fork-codex-default-pair.jsonl"]
+						: (matched.additional ?? []),
 			readOnlyEvidence: profile === builtInCodex ? "hot-fork-codex-0.172.0-readonly.jsonl" : null,
 			reason: null,
 		};
@@ -220,9 +280,15 @@ export function queryHotFork(config: ForkConfiguration) {
 	const observation = isolatedObservations.find((row) => isDeepStrictEqual(config, row.config));
 	if (observation) {
 		Object.assign(findings, observation.verified);
-		return { findings, evidence: observation.evidence, reason: observation.reason };
+		return {
+			admission: "evidence_only" as const,
+			findings,
+			evidence: observation.evidence,
+			reason: observation.reason,
+		};
 	}
 	return {
+		admission: "unmeasured" as const,
 		findings,
 		evidence: null,
 		reason:
@@ -258,39 +324,65 @@ export function assertFirstTurnRoom(parent: ParentObservation, textBytes = 0) {
 	if (tokens + textBytes >= observedTrigger)
 		throw new HotForkRejection("window_too_small", "父末请求与新增输入会触及原生自动压缩的实测安全边界");
 }
+const unavailableReasons: Partial<Record<Capability, string>> = {
+	preCompact: "未证明压缩前快照在父压缩后仍能首读命中",
+	inFlight: "未完成工具在分身中会被中止，缺少在途首读证据",
+	pair: "仅支持本次启动创建、关闭应用且有标准任务指导的已完成轮，续接或跨版本历史配对缺证",
+	restart: "临时分身无法在宿主重启后恢复",
+	readOnly: "当前配置缺少只读工具行为或首读证据",
+	toolSubset: "指定工具组合没有经过行为与首读校准",
+};
 export function requireMeasuredParent(parent: ParentObservation, requested: Capability[]) {
 	const capability = queryHotFork(parent.config);
-	if (capability.reason || !capability.calibration) throw new Error(capability.reason ?? "缺少校准数据");
+	if (capability.admission !== "check_parent")
+		throw HotForkRejection.withMessage("capability_unavailable", capability.reason);
 	const { managed, requiresNaturalUpper } = capability.calibration;
-	for (const feature of requested)
-		if (capability.findings[feature] !== "verified") throw new Error(`能力未通过验证 ${feature}`);
-	if (requested.includes("pair") && requested.includes("cache")) throw new Error("缺少两路同时首读命中的订阅对照");
+	for (const feature of requested) {
+		if (capability.findings[feature] === "verified") continue;
+		throw HotForkRejection.withMessage(
+			"capability_unavailable",
+			`能力未通过验证 ${feature}，${unavailableReasons[feature] ?? "缺少当前配置的实测证据"}`,
+		);
+	}
+	if (requested.includes("pair") && requested.includes("cache"))
+		throw HotForkRejection.withMessage("capability_unavailable", "缺少两路同时首读命中的订阅对照");
 	if (requested.includes("pair") && (!parent.responseId || !parent.transcriptDigest))
-		throw new Error("缺少可核验的同源边界");
+		throw HotForkRejection.withMessage("capability_unavailable", "缺少可核验的同源边界");
 	const s = parent.session;
+	if (!parent.turnId || !parent.hostInstance || !Number.isSafeInteger(parent.generation) || parent.generation < 0)
+		throw HotForkRejection.withMessage("source_changed", "父会话有效配置与实测配置不一致");
+	if (s.model !== parent.config.model || s.reasoningEffort !== parent.config.effort)
+		throw HotForkRejection.withMessage("source_changed", "父会话有效配置与实测配置不一致");
+	if (managed) {
+		const missingWindow =
+			!parent.contextWindow || parent.contextWindow < 1 || !Number.isSafeInteger(parent.contextWindow);
+		const missingCount =
+			!parent.lastTurnRequestCount ||
+			parent.lastTurnRequestCount < 1 ||
+			!Number.isSafeInteger(parent.lastTurnRequestCount);
+		if (missingWindow || missingCount)
+			throw new HotForkRejection(
+				"parent_usage_unavailable",
+				missingWindow ? "缺少有效的父上下文容量" : "缺少有效的父轮原生请求数",
+				"父会话有效配置与实测配置不一致",
+			);
+	}
 	if (
-		!parent.turnId ||
-		!parent.hostInstance ||
-		!Number.isSafeInteger(parent.generation) ||
-		parent.generation < 0 ||
-		s.model !== parent.config.model ||
 		s.modelProvider !== "openai" ||
-		s.reasoningEffort !== parent.config.effort ||
 		s.serviceTier !== (managed ? "default" : null) ||
 		s.approvalPolicy !== (managed ? "never" : "on-request") ||
 		s.sandbox.type !== (managed ? "dangerFullAccess" : "workspaceWrite") ||
 		s.approvalsReviewer !== "user" ||
 		s.disabledPluginIds.length !== 0 ||
-		(managed &&
-			(!parent.contextWindow ||
-				!Number.isSafeInteger(parent.contextWindow) ||
-				!Number.isSafeInteger(parent.lastTurnRequestCount) ||
-				!parent.lastTurnRequestCount ||
-				parent.lastTurnRequestCount < 1 ||
-				parent.contextWindow < parent.lastRequest.inputTokens + parent.lastRequest.outputTokens + 8192)) ||
 		s.activePermissionProfile !== null
 	)
-		throw new Error("父会话有效配置与实测配置不一致");
+		throw HotForkRejection.withMessage("capability_unavailable", "父会话有效配置与实测配置不一致");
+	if (
+		managed &&
+		parent.contextWindow !== undefined &&
+		parent.contextWindow < parent.lastRequest.inputTokens + parent.lastRequest.outputTokens + 8192
+	)
+		throw new HotForkRejection("window_too_small");
 	if (
 		!Number.isFinite(parent.cacheExpiresAt) ||
 		parent.cacheExpiresAt <= Date.now() ||
@@ -305,7 +397,7 @@ export function requireMeasuredParent(parent: ParentObservation, requested: Capa
 		(!parent.priorInputUpper || !Number.isSafeInteger(parent.priorInputUpper) || parent.priorInputUpper <= 0)
 	)
 		throw new HotForkRejection("parent_cache_unverified", "官方工具目录已变化，缺少本代同声明的独立请求上界");
-	// 任务指导是可变的。以无任务指导样本加上实际 UTF-8 字节数作保守上界，避免仅公共提示命中就认定历史热读。
+	// 以同类样本加上本次指导字节数作保守上界。默认应用的旧样本含一份指导，不扣除未经单独计量的部分。
 	const familyUpper = parent.config.toolDeclaration ? 14883 : 13376;
 	const guidanceUpper = managed && parent.guidanceBytes ? familyUpper + parent.guidanceBytes : 0;
 	const upper = Math.max(
@@ -317,5 +409,5 @@ export function requireMeasuredParent(parent: ParentObservation, requested: Capa
 	const input = parent.lastRequest.inputTokens;
 	if (input <= upper || measureFirstRead(parent.lastRequest, upper, input).coverage < 0.9)
 		throw new HotForkRejection("parent_cache_unverified");
-	return { ...capability, calibration: { ...capability.calibration, upper } };
+	return { ...capability, admission: "ready" as const, calibration: { ...capability.calibration, upper } };
 }

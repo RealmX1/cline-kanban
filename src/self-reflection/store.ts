@@ -16,7 +16,16 @@ import {
 } from "../core/self-reflection-contract";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath } from "../state/workspace-state";
-import { type Arm, boundaryKey, digest, identity, instructionVersion, ownerKey, type Phase } from "./analysis";
+import {
+	type Arm,
+	boundaryKey,
+	digest,
+	groupDisclosure,
+	identity,
+	instructionVersion,
+	ownerKey,
+	type Phase,
+} from "./analysis";
 
 export interface Policy {
 	config: ReflectionConfig;
@@ -293,7 +302,7 @@ export class ReflectionStore {
 		boundary: string,
 		trigger: ReflectionTrigger,
 		reason: string,
-		handback?: string,
+		{ handback, handoff }: { handback?: string; handoff?: string } = {},
 	) {
 		this.access(true, undefined, (db) => {
 			const policy = readPolicy(db);
@@ -305,9 +314,31 @@ export class ReflectionStore {
 					).run(reason, handback);
 				return;
 			}
+			// 未能读取原生边界时，只在同一交棒且交回候选唯一时合并触发原因。晚到的原件可补上关联。
+			const separate = identity("gap", task, revision, boundary, trigger, reason);
+			let key = separate;
+			if (handoff) {
+				key = identity("handoff-gap", task, revision, handoff, reason);
+				const prior = db
+					.prepare<[string], { triggers: string; handback: string | null }>(
+						"SELECT triggers, handback FROM events WHERE id=? AND state='skipped'",
+					)
+					.get(key);
+				if (handback && prior?.handback && handback !== prior.handback) key = separate;
+				else if (prior) {
+					const triggers = new Set<ReflectionTrigger>(JSON.parse(prior.triggers));
+					if (!triggers.has(trigger))
+						db.prepare("UPDATE events SET triggers=?,handback=coalesce(handback,?) WHERE id=?").run(
+							JSON.stringify([...triggers, trigger]),
+							handback ?? null,
+							key,
+						);
+					return;
+				}
+			}
 			db.prepare(`INSERT OR IGNORE INTO events(id,owner,task,revision,at,triggers,source,state,reason,handback)
 			VALUES(?,?,?,?,?,?,'{}','skipped',?,?)`).run(
-				identity("gap", task, revision, boundary, trigger, reason),
+				key,
 				identity(task),
 				task,
 				revision,
@@ -531,10 +562,13 @@ export class ReflectionStore {
 				op.phase,
 				JSON.stringify(report),
 			);
+			// 配置变更或进程退出可能发生在冻结与清理之间，解盲完成标志须和无异常的附录一同提交。
+			if (op.phase === "unblind" && op.arm === "open" && !warnings.length)
+				db.prepare("UPDATE events SET paired=1 WHERE id=?").run(event);
 		});
 	}
 
-	finish(input: Admission, reason: string | null, paired: boolean, pause = false) {
+	finish(input: Admission, reason: string | null, pause = false) {
 		return this.access(true, false, (db) => {
 			const event = boundaryKey(input.source);
 			if (pause) db.prepare("INSERT OR IGNORE INTO paused VALUES(?,?,?)").run(input.profile, reason, Date.now());
@@ -544,10 +578,9 @@ export class ReflectionStore {
 				: reason === null || reason === "pair_unavailable"
 					? "complete"
 					: "incomplete";
-			db.prepare(`UPDATE events SET state=?,reason=?,paired=? WHERE id=? AND state='active' AND lease=?`).run(
+			db.prepare(`UPDATE events SET state=?,reason=? WHERE id=? AND state='active' AND lease=?`).run(
 				state,
 				!submitted && reason === "native_result_unknown" ? "capture_unavailable" : reason,
-				+paired,
 				event,
 				input.lease,
 			);
@@ -586,26 +619,53 @@ export class ReflectionStore {
 	async reviewed(reportId: string, isLocked: (id: string, sha256: string) => Promise<boolean>) {
 		const first = this.access(false, [], (db) =>
 			db
-				.prepare<[number, string], { payload: string }>(`
-			SELECT f.payload FROM reports f JOIN events e ON e.id=f.event
+				.prepare<
+					[number, string],
+					{
+						id: string;
+						event: string;
+						payload: string;
+						arm: Arm;
+						instructionVersion: number;
+						sampled: number;
+						paired: number;
+					}
+				>(`
+			SELECT f.report_id id, f.event, f.payload, f.arm, e.instruction_version instructionVersion, e.sampled, e.paired
+			FROM reports f JOIN events e ON e.id=f.event
 			WHERE (e.state NOT IN ('active','observed') OR (e.state='active' AND e.expires<=?)) AND f.phase='first'
 				AND f.event=(SELECT event FROM reports WHERE report_id=? AND phase='first')`)
 				.all(Date.now(), reportId)
-				.map(reportFromRow),
+				.map((row) => {
+					const report = reportFromRow(row);
+					if (report.reportId !== row.id || report.sourceId !== row.event) throw new Error("反思首报归属不符");
+					return { report, row };
+				}),
 		);
-		const original = first.find((r) => r.reportId === reportId);
-		if (!original || !(await Promise.all(first.map((r) => isLocked(r.reportId, r.sha256)))).every(Boolean))
-			return null;
+		const target = first.find(({ report }) => report.reportId === reportId);
+		if (!target) return null;
+		const locks = await Promise.all(first.map(({ report }) => isLocked(report.reportId, report.sha256)));
+		if (!locks.every((locked) => locked === true)) return null;
+		const { report: original, row } = target;
 		const appendices = this.access(false, [], (db) =>
 			db
-				.prepare<[string], { phase: "unblind" | "supplement"; payload: string }>(`
-			SELECT appendix.phase,appendix.payload FROM reports AS first JOIN reports AS appendix
-			ON first.event=appendix.event AND first.arm=appendix.arm
-			WHERE first.report_id=? AND first.phase='first' AND appendix.phase<>'first' ORDER BY appendix.seq`)
-				.all(reportId)
-				.map((row) => ({ parentReportId: reportId, phase: row.phase, report: reportFromRow(row) })),
+				.prepare<[string, Arm], { phase: "unblind" | "supplement"; payload: string }>(`
+			SELECT phase,payload FROM reports WHERE event=? AND arm=? AND phase<>'first' ORDER BY seq`)
+				.all(original.sourceId, row.arm)
+				.map((item) => ({ parentReportId: reportId, phase: item.phase, report: reportFromRow(item) })),
 		);
-		return { original, appendices };
+		// 从持久化的实际分组取证。解盲失败、只有一份首报或两份正文相同时也不能靠顺序推断。
+		return {
+			original,
+			appendices,
+			experiment: {
+				arm: row.arm,
+				instructionVersion: row.instructionVersion,
+				pairSampled: row.sampled === 1,
+				pairCompleted: row.paired === 1,
+				groupDisclosure: groupDisclosure(original.text),
+			},
+		};
 	}
 }
 

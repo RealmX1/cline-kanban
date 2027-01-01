@@ -7,6 +7,7 @@ import {
 	splitCompleteJsonLines,
 } from "../agent-session-history/bounded-agent-transcript-reader";
 import {
+	CodexTranscriptRecordTooLargeError,
 	codexTranscriptMetadataMatchesPersistentMainConversation,
 	openCodexTranscriptReadSource,
 	readCodexTranscriptSessionMetadata,
@@ -19,6 +20,9 @@ import {
 import type { ReflectionSource, RuntimeTaskSessionSummary } from "../core/api-contract";
 import { digest, historyInfluences, identity } from "./analysis";
 import { completionFromOutput, type HandbackCandidate, type HandbackReceipt } from "./handback";
+
+// 与受管热分身的父转录核验一致。按单条原始 JSONL 字节（不含 LF）计，不限回合总长。
+const maximumRecordBytes = 8 * 1024 * 1024;
 
 interface Turn {
 	id: string;
@@ -203,9 +207,18 @@ export async function readBoundary(
 	}
 	if (!native.transcriptPath) return null;
 	// 只看当前分片的连续完整行。不能拼接截断处或遍历父分片补造一个完整回合。
-	const handle = await openCodexTranscriptReadSource(native.transcriptPath, native.nativeSessionId);
+	const expired = () => options?.deadline !== undefined && Date.now() >= options.deadline;
+	if (expired()) return null;
+	const handle = await openCodexTranscriptReadSource(
+		native.transcriptPath,
+		native.nativeSessionId,
+		undefined,
+		maximumRecordBytes,
+	);
 	try {
-		const { record } = await readCodexTranscriptSessionMetadata(handle);
+		if (expired()) return null;
+		const { record } = await readCodexTranscriptSessionMetadata(handle, maximumRecordBytes);
+		if (expired()) return null;
 		const meta = readTranscriptRecord(record.payload);
 		if (
 			!codexTranscriptMetadataMatchesPersistentMainConversation(native.nativeSessionId, record) ||
@@ -253,17 +266,17 @@ export async function readBoundary(
 		const fragments: Buffer[] = [];
 		let pending = 0;
 		const decoder = new TextDecoder("utf-8", { fatal: true });
-		const incomplete = new Error("超出反思读取期限或单行限制");
+		const incomplete = new Error("超出反思读取期限");
 		try {
 			await scanNativeTranscriptPrefix(handle, before.size, (chunk) => {
-				if (options?.deadline !== undefined && Date.now() >= options.deadline) throw incomplete;
+				if (expired()) throw incomplete;
 				const batch: string[] = [];
 				let pos = 0;
 				while (pos < chunk.length) {
 					const nl = chunk.indexOf(10, pos);
 					const part = chunk.subarray(pos, nl === -1 ? chunk.length : nl);
 					pending += part.length;
-					if (pending > 16 * 1024 * 1024) throw incomplete;
+					if (pending > maximumRecordBytes) throw new CodexTranscriptRecordTooLargeError();
 					if (nl === -1) {
 						fragments.push(Buffer.from(part));
 						break;
@@ -287,7 +300,7 @@ export async function readBoundary(
 				return null;
 			throw error;
 		}
-		if (pending || (options?.deadline !== undefined && Date.now() >= options.deadline)) return null;
+		if (pending || expired()) return null;
 		const last = await handle.stat();
 		if (last.size !== before.size || last.mtimeMs !== before.mtimeMs) return null;
 		return reader.finish();

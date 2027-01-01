@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as ownedLaunch from "../../../src/codex-native-session-control-host/prepare-codex-native-session-control-host-launch";
 import * as control from "../../../src/codex-native-session-protocol/codex-app-server-control-socket-request-connection";
@@ -14,6 +14,7 @@ import {
 	type HotForkHost,
 	openHotFork,
 	openHotForkPair,
+	ParentNotReadyError,
 	type ParentObservation,
 	queryHotFork,
 	readHotForkResult,
@@ -28,6 +29,7 @@ import {
 	requireMeasuredParent,
 	taskCodex,
 } from "../../../src/hot-fork/capability";
+import { capturePairForMeasurement } from "../../../src/hot-fork/session";
 import {
 	readBoundSource,
 	recoverDisconnectedChild,
@@ -51,6 +53,7 @@ type Row = {
 	thread: string;
 	recalled?: boolean;
 	child: string;
+	childIds: string[];
 	parent: string;
 	toolCalls?: number;
 	continued?: boolean;
@@ -162,8 +165,83 @@ describe("原生首请求逐条校准", () => {
 			expect(queryHotFork({ ...cfg, route: "subscription" }).findings.cache).toBe("unknown");
 		}
 	});
-	it("Gemini 双向父热、独立线程正确召回，首个新增请求零读即停止", () => {
-		const c = queryHotFork({
+	it("Claude Read 单工具与固定消息双分身按工具摘要查证，无法当成订阅首读", async () => {
+		const { host, source, request } = await setup();
+		const cfg = {
+			harness: "claude",
+			version: "2.1.331",
+			model: "claude-sonnet-4-6",
+			route: "loopback",
+			path: "sdk/forkSession",
+			system: "bare",
+			tools: "Read/d2f5bc36d48b9df3bb93655340d1fb3a927c8621ad77f77cc05d7ed3ddd09238",
+			policy: "allowedTools:Read",
+			effort: "default",
+		} as const;
+		const direct = queryHotFork({ ...cfg, path: "resume/fork-session" });
+		expect(direct).toMatchObject({
+			admission: "evidence_only",
+			findings: { tools: "verified", pair: "unknown", cache: "unknown" },
+		});
+		const pair = queryHotFork(cfg);
+		expect(pair).toMatchObject({
+			admission: "evidence_only",
+			findings: { history: "verified", tools: "verified", continue: "verified", pair: "verified", cache: "unknown" },
+		});
+		if (!pair.evidence) throw Error("missing");
+		const trace = rows(pair.evidence);
+		expect(trace).toHaveLength(3);
+		expect(new Set(trace.map((x) => x.parent)).size).toBe(3);
+		for (const item of trace) {
+			expect(item).toMatchObject({
+				version: "2.1.331 (Claude Code)",
+				sdk: "0.2.132",
+				mode: cfg.path,
+				model: cfg.model,
+				declaration: cfg.tools.slice(5),
+				childIds: [expect.any(String), expect.any(String)],
+				toolCount: 1,
+				independent: true,
+				distinctToolResults: true,
+				linkedToolIds: true,
+				continued: true,
+				parentIsolated: true,
+				retained: true,
+				read: true,
+				loopback: true,
+				captureRequests: 0,
+				parentTool: true,
+				prefixMessages: 4,
+				sameChildPrefix: true,
+				sameAsParentResume: true,
+				sameSystem: true,
+				sameSeedText: true,
+				literalSeed: false,
+				firstParentCacheMark: true,
+				firstChildCacheMark: false,
+				modelRequests: 9,
+			});
+			expect(new Set([item.parent, ...item.childIds]).size).toBe(3);
+		}
+		for (const mismatch of [
+			{ route: "subscription" },
+			{ tools: "Read" },
+			{ tools: `${cfg.tools}0` },
+			{ policy: "default" },
+			{ model: "claude-opus" },
+		]) {
+			expect(queryHotFork({ ...cfg, ...mismatch })).toMatchObject({
+				admission: "unmeasured",
+				findings: { cache: "unknown", pair: "unknown" },
+			});
+		}
+		source.config = cfg;
+		await expect(openHotFork(host, "claude")).rejects.toThrow("订阅首请求");
+		await expect(openHotForkPair(host, ["left", "right"])).rejects.toThrow("订阅首请求");
+		expect(request).not.toHaveBeenCalled();
+	});
+	it("Gemini 双向父热、独立线程正确召回，首个新增请求零读即停止", async () => {
+		const config = {
 			harness: "antigravity",
 			model: "gemini-4-neon-xhigh",
 			version: "1.6.7",
@@ -173,11 +251,23 @@ describe("原生首请求逐条校准", () => {
 			tools: "builtin",
 			system: "isolated-default",
 			policy: "default",
-		});
+		} as const;
+		const c = queryHotFork(config);
+		expect(c.admission).toBe("evidence_only");
+		const { host, source, request } = await setup();
+		source.config = config;
+		await expect(openHotFork(host, "gemini")).rejects.toThrow("缓存读取为零");
+		expect(request).not.toHaveBeenCalled();
 		expect(c.findings).toMatchObject({ cache: "miss", history: "verified", continue: "unknown", tools: "unknown" });
 		if (!c.evidence) throw Error("missing");
 		const trace = rows(c.evidence);
-		expect(trace.filter((x) => x.role)).toHaveLength(5);
+		expect(trace[0]).toMatchObject({ version: config.version, model: config.model, credits: false, embedded: true });
+		expect(trace.at(-1)).toMatchObject({ recalled: true, independent: true, credits: false, embedded: true });
+		const requests = trace.filter((x) => x.role);
+		expect(requests.map((x) => x.role)).toEqual(["empty", "seed", "before", "first", "after"]);
+		for (const r of requests) expect(r).toMatchObject({ model: config.model });
+		expect(requests.reduce((sum, r) => sum + r.input, 0)).toBe(191921);
+		expect(requests.reduce((sum, r) => sum + r.output, 0)).toBe(443);
 		const get = (role: string) => {
 			const row = trace.find((x) => x.role === role);
 			if (!row) throw Error(role);
@@ -185,6 +275,7 @@ describe("原生首请求逐条校准", () => {
 		};
 		const before = trace.find((x) => x.role === "before")?.thread;
 		expect(before).toBe(trace.find((x) => x.role === "after")?.thread);
+		expect(before).toBe(trace.find((x) => x.role === "seed")?.thread);
 		expect(before).not.toBe(trace.find((x) => x.role === "first")?.thread);
 		expect(
 			assessCalibration({
@@ -279,7 +370,7 @@ async function setupPair() {
 	const setupResult = await setup();
 	const { source, host, complete, turn } = setupResult;
 	Object.assign(source, {
-		config: { ...taskCodex, version: "0.180.0", protocol: "token_usage_record.model" },
+		config: { ...taskCodex, version: "0.180.0", protocol: "token_usage_record.model", createdThisLaunch: true },
 		contextWindow: 258400,
 		lastTurnRequestCount: 37,
 		responseId: "last-response",
@@ -306,6 +397,23 @@ async function setupPair() {
 	host.port = { request };
 	return { source, host, request };
 }
+it.each([false, undefined])("历史创建归属为 %s 时只拒绝配对，单分身仍可按实测条件使用", async (origin) => {
+	const { source, host, request } = await setupPair();
+	source.config.createdThisLaunch = origin;
+	expect(queryHotFork(source.config).findings).toMatchObject({
+		cache: "verified",
+		tools: "verified",
+		pair: "unknown",
+	});
+	await expect(openHotForkPair(host, ["left", "right"])).rejects.toMatchObject({
+		code: "capability_unavailable",
+		message: expect.stringContaining("续接"),
+	});
+	expect(request).not.toHaveBeenCalled();
+	const child = await openHotFork(host, "single", ["cache", "tools"]);
+	await child.close();
+	expect(request.mock.calls.filter(([m]) => m === "thread/fork")).toHaveLength(1);
+});
 it("缺少默认应用配对证据时独立拒绝；明确要求双热对照也不得静默放行", async () => {
 	const { host, source, request } = await setupPair();
 	await expect(openHotForkPair(host, ["a", "b"], ["cache"])).rejects.toThrow("两路");
@@ -370,8 +478,311 @@ it("只对有真实窗口余量的临时子线程调整过低的自动压缩阈�
 	expect(request.mock.calls.every(([m]) => !m.startsWith("config/"))).toBe(true);
 	await child.close();
 	source.contextWindow = needed - 1;
-	await expect(openHotFork(host, "does-not-fit")).rejects.toThrow();
+	await expect(openHotFork(host, "does-not-fit")).rejects.toMatchObject({ code: "window_too_small" });
 	expect(request.mock.calls.filter(([m]) => m === "thread/fork")).toHaveLength(1);
+});
+
+it("计量保存可复算的父分母与公共前缀，拒绝不一致并兼容旧记录", async () => {
+	const { host, source } = await setup();
+	const fork = await openHotFork(host, "audit");
+	try {
+		const result = await fork.send("first", "hello");
+		const read = result.read;
+		if (!read) throw new Error("missing usage");
+		expect(read).toEqual(measureFirstRead(result.requests[0], read.publicUpper, read.targetInput));
+		const load = () => readHotForkResult(host, "audit", "first");
+		const save = async (value: object) => writeFile(result.resultPath, JSON.stringify({ ...result, read: value }));
+		await save({ ...read, publicUpper: read.publicUpper + 1 });
+		await expect(load()).rejects.toThrow("计量");
+		await save({ ...read, targetInput: undefined });
+		await expect(load()).rejects.toThrow("计量");
+		const { targetInput: _input, publicUpper: _upper, ...legacy } = read;
+		await save(legacy);
+		await expect(load()).rejects.toThrow("计量");
+		await save(measureFirstRead(result.requests[0], read.publicUpper - 1, read.targetInput));
+		await expect(load()).rejects.toThrow("计量");
+		await writeFile(
+			result.resultPath,
+			JSON.stringify({
+				...result,
+				requests: [source.lastRequest],
+				read: measureFirstRead(source.lastRequest, read.publicUpper, read.targetInput),
+			}),
+		);
+		await expect(load()).rejects.toThrow("计量");
+		const { publicUpper: _old, ...oldSnapshot } = fork.snapshot;
+		await writeFile(join(dirname(dirname(result.resultPath)), "snapshot.json"), JSON.stringify(oldSnapshot));
+		// 过渡版已经写入回复的分母，但还没有在快照持久化下限。
+		await save(read);
+		expect((await load()).read).toEqual(read);
+		expect(await readHotForkStatus(host, "audit", "first")).toMatchObject({ status: "completed" });
+		await save({ ...read, publicUpper: read.publicUpper + 1 });
+		await expect(load()).rejects.toThrow("计量");
+		await save(legacy);
+		expect((await load()).read).toEqual(legacy);
+		for (const invalid of [{ usageComplete: false }, { first: false }, { compacted: true }]) {
+			await writeFile(result.resultPath, JSON.stringify({ ...result, read: legacy, ...invalid }));
+			await expect(load()).rejects.toThrow("计量");
+		}
+		await writeFile(result.resultPath, JSON.stringify({ ...result, read: legacy, usageComplete: undefined }));
+		expect((await load()).read).toBeNull();
+	} finally {
+		await fork.close();
+	}
+});
+it("动态目录在首发前丢失自然对照时不提交，变化时按较大的公共前缀计量", async () => {
+	const { host, source, request } = await setupPair();
+	source.config = { ...managedApplications, toolDeclaration: "5".repeat(64) };
+	source.priorInputUpper = 22000;
+	const mockProfile = vi
+		.spyOn(toolProfile, "readNativeToolProfile")
+		.mockResolvedValue({ tools: source.config.tools, declaration: source.config.toolDeclaration });
+	try {
+		const a = await openHotFork(host, "dynamic");
+		try {
+			source.priorInputUpper = undefined;
+			await expect(a.send("first", "hello")).rejects.toMatchObject({ code: "parent_cache_unverified" });
+			expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+			expect(await readHotForkStatus(host, "dynamic", "first")).toMatchObject({
+				status: "unregistered",
+				cleanup: { terminals: "confirmed", subscription: "confirmed" },
+			});
+			await expect(a.send("first", "hello")).rejects.toThrow();
+		} finally {
+			await a.close();
+		}
+		for (const [from, to] of [
+			[22000, 24000],
+			[24000, 22000],
+		]) {
+			source.priorInputUpper = from;
+			const key = `later-${from}`;
+			const b = await openHotFork(host, key);
+			try {
+				source.priorInputUpper = to;
+				const result = await b.send("first", "hello");
+				expect(result.read).toMatchObject({ historyRead: 22300, publicUpper: 24000, targetInput: 46400 });
+				expect(await readHotForkResult(host, key, "first")).toEqual(result);
+			} finally {
+				await b.close();
+			}
+		}
+		expect(request.mock.calls.filter(([m]) => m === "turn/start")).toHaveLength(2);
+	} finally {
+		mockProfile.mockRestore();
+	}
+});
+it.each(["expired", "source", "turn"] as const)("首发前 %s 分开分类并只回收子线程", async (reason) => {
+	const { host, source, request } = await setup();
+	const child = await openHotFork(host, "captured");
+	if (reason === "expired") source.cacheExpiresAt = Date.now() - 1;
+	if (reason === "source") source.hostInstance = "another";
+	if (reason === "turn") source.turnId = "new-turn";
+	await expect(child.send("first", "hello")).rejects.toMatchObject({
+		code: reason === "expired" ? "cache_expired" : "source_changed",
+	});
+	expect(request.mock.calls.filter(([m]) => m === "thread/unsubscribe")).toEqual([
+		["thread/unsubscribe", { threadId: child.snapshot.childId }],
+	]);
+	expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+	await child.close();
+});
+it.each(["caller", "heat"] as const)("等待子目录期间 %s 超时不可混同，未开始推理即回收", async (kind) => {
+	const { host, source, request } = await setupPair();
+	source.config = managedApplications;
+	const child = await openHotFork(host, "catalog-deadline");
+	const caller = new AbortController(),
+		heat = new AbortController();
+	const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(caller.signal).mockReturnValueOnce(heat.signal);
+	const base = host.port;
+	host.port = {
+		request: (method, params) => {
+			if (method !== "mcpServerStatus/list") return base.request(method, params);
+			(kind === "heat" ? heat : caller).abort(new DOMException("test", "TimeoutError"));
+			return new Promise<never>(() => {});
+		},
+	};
+	try {
+		await expect(child.send("first", "hello")).rejects.toMatchObject(
+			kind === "heat" ? { code: "cache_expired" } : { name: "TimeoutError" },
+		);
+		expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+		expect(request.mock.calls.filter(([m]) => m === "thread/unsubscribe")).toHaveLength(1);
+	} finally {
+		timer.mockRestore();
+		await child.close();
+	}
+});
+it.each(["hung", "delay", "socket"] as const)("子应用目录内部时限 %s 单独归因并回收", async (mode) => {
+	const { host, source, request } = await setupPair();
+	source.config = managedApplications;
+	const child = await openHotFork(host, "internal-timeout");
+	const internal = new AbortController();
+	const timers = vi
+		.spyOn(AbortSignal, "timeout")
+		.mockReturnValueOnce(new AbortController().signal)
+		.mockReturnValueOnce(new AbortController().signal)
+		.mockReturnValueOnce(internal.signal);
+	const base = host.port;
+	let pending: NodeJS.Immediate | undefined;
+	host.port = {
+		request: async (method, params) => {
+			if (method !== "mcpServerStatus/list") return base.request(method, params);
+			if (mode === "socket")
+				throw new control.CodexAppServerControlSocketRequestError("request_timeout", "upstream");
+			pending = setImmediate(() => internal.abort(new DOMException("timeout", "TimeoutError")));
+			if (mode === "hung") return new Promise<never>(() => {});
+			return {
+				data: [{ name: "codex_apps", httpOrigin: "https://chatgpt.com", runtimeStatus: "starting", tools: {} }],
+			};
+		},
+	};
+	try {
+		await expect(child.send("first", "hello")).rejects.toMatchObject({ code: "tool_profile_timeout" });
+		expect(timers).toHaveBeenNthCalledWith(3, 30000);
+		expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+		expect(request.mock.calls.filter(([m]) => m === "thread/unsubscribe")).toHaveLength(1);
+	} finally {
+		if (pending) clearImmediate(pending);
+		timers.mockRestore();
+		await child.close();
+	}
+});
+it("首发前受管端丢失归属或底层请求失败，不依赖消费端回收", async () => {
+	const { host, source, request } = await setup();
+	const missing = {
+		workspaceId: "test",
+		conversationSessionId: "task",
+		signal: host.signal,
+		directory: host.directory,
+		read: async () => null,
+		handleChildRequest: async () => null,
+	};
+	await expect(readBoundSource(missing)).rejects.toMatchObject({ code: "source_changed" });
+	for (const key of ["missing", "socket"]) {
+		host.observe = async () => source;
+		const child = await openHotFork(host, key);
+		host.observe = async () => {
+			if (key === "missing") return (await readBoundSource(missing)).source;
+			throw Error("socket closed");
+		};
+		await expect(child.send("first", "hello")).rejects.toThrow();
+		expect((await readHotForkStatus(host, key, "first")).cleanup).toMatchObject({ subscription: "confirmed" });
+	}
+	expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
+});
+it("同源捕获交付前拒绝任一子工具声明漂移，不发送请求且只回收两侧", async () => {
+	const { host, source, request } = await setupPair();
+	const catalog = (description: string) => ({
+		data: [
+			{
+				name: "codex_apps",
+				httpOrigin: "https://chatgpt.com",
+				runtimeStatus: "connected",
+				tools: { synthetic: { description } },
+			},
+		],
+	});
+	const profile = await toolProfile.readNativeToolProfile({ request: async () => catalog("parent") }, "source", true);
+	source.config = { ...managedApplications, tools: profile.tools, toolDeclaration: profile.declaration };
+	const reads: string[] = [];
+	host.port = {
+		request: async (method, params) => {
+			if (method !== "mcpServerStatus/list") return request(method, params);
+			reads.push(String(params.threadId));
+			return catalog(params.threadId === "child-2" ? "changed" : "parent");
+		},
+	};
+	await expect(capturePairForMeasurement(host, ["one", "two"], source, 20000)).rejects.toMatchObject({
+		code: "tool_profile_changed",
+	});
+	expect(reads.sort()).toEqual(["child-1", "child-2"]);
+	expect(request.mock.calls.some(([method]) => method === "turn/start")).toBe(false);
+	for (const method of ["thread/unsubscribe", "thread/backgroundTerminals/clean"]) {
+		expect(
+			request.mock.calls
+				.filter(([m]) => m === method)
+				.map(([, p]) => p.threadId)
+				.sort(),
+		).toEqual(["child-1", "child-2"]);
+	}
+});
+it.each(["drift", "cancel"])("隔离目录联调，分身一侧 %s 不影响另一侧的首发和回收", async (fault) => {
+	const { host, source, request } = await setupPair();
+	const catalog = {
+		name: "codex_apps",
+		httpOrigin: "https://chatgpt.com",
+		runtimeStatus: "connected",
+		tools: { synthetic: { description: "parent" } },
+	};
+	const ready = { data: [catalog] };
+	const profile = await toolProfile.readNativeToolProfile({ request: async () => ready }, "source", true);
+	source.config = { ...managedApplications, tools: profile.tools, toolDeclaration: profile.declaration };
+	let release!: (value: unknown) => void;
+	let started!: () => void;
+	const pending = new Promise<unknown>((resolve) => {
+		release = resolve;
+	});
+	const entered = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	let heldId = "";
+	host.port = {
+		request: async (method, params) => {
+			if (method !== "mcpServerStatus/list") return request(method, params);
+			if (params.threadId !== heldId) return ready;
+			started();
+			return pending;
+		},
+	};
+	// 只检查两个底层子线程，不为默认应用签发配对资格。
+	const [held, other] = await capturePairForMeasurement(host, ["a", "b"], source, 20000);
+	heldId = held.snapshot.childId;
+	try {
+		const result = held.send("first", "hello").catch((error: unknown) => error);
+		await entered;
+		expect((await other.send("first", "hello")).threadId).toBe(other.snapshot.childId);
+		if (fault === "cancel") {
+			await held.close();
+			release(ready);
+			expect(await result).toMatchObject({ name: "AbortError" });
+		} else {
+			release({ data: [{ ...catalog, tools: { synthetic: { description: "changed" } } }] });
+			expect(await result).toMatchObject({ code: "tool_profile_changed" });
+		}
+		await held.close();
+		expect((await other.send("next", "hello")).first).toBe(false);
+		const dispatched = request.mock.calls
+			.filter(([method]) => method === "turn/start")
+			.map(([, params]) => params.threadId);
+		expect(dispatched).toEqual([other.snapshot.childId, other.snapshot.childId]);
+	} finally {
+		release(ready);
+		await Promise.all([held.close(), other.close()]);
+	}
+	for (const method of ["thread/unsubscribe", "thread/backgroundTerminals/clean"]) {
+		expect(
+			request.mock.calls
+				.filter(([name]) => name === method)
+				.map(([, p]) => p.threadId)
+				.sort(),
+		).toEqual([heldId, other.snapshot.childId].sort());
+	}
+});
+it("闭合轮可用也不会开放预压缩、在途、任意工具集或重启恢复", async () => {
+	const { host, source, request } = await setupPair();
+	const report = queryHotFork(source.config);
+	expect(report.admission).toBe("check_parent");
+	expect(report.pairedCache).toBe("unknown");
+	expect(requireMeasuredParent(source, ["cache", "tools"]).admission).toBe("ready");
+	for (const option of ["preCompact", "inFlight", "toolSubset", "restart"] as const) {
+		await expect(openHotFork(host, "refused", [option])).rejects.toMatchObject({
+			code: "capability_unavailable",
+			message: expect.stringContaining(option),
+		});
+		await expect(openHotForkPair(host, ["refused", "also-refused"], [option])).rejects.toThrow(option);
+	}
+	expect(request).not.toHaveBeenCalled();
 });
 
 describe("双分身在同一个闭合边界创建", () => {
@@ -672,6 +1083,31 @@ async function prepareBinding() {
 	};
 	return { binding, source, host, summary };
 }
+it("原生先空闲时允许稍后复查，换代与实际档位不符仍独立拒绝", async () => {
+	const { binding, summary, source } = await prepareBinding();
+	const waiting = { liveness: "live", turnOwner: "agent", userTurnKind: null } as const;
+	Object.assign(summary, waiting, { state: projectLegacyState(waiting) });
+	await expect(readBoundSource(binding)).rejects.toBeInstanceOf(ParentNotReadyError);
+	await expect(readBoundSource({ ...binding, workspaceId: "wrong" })).rejects.toMatchObject({
+		code: "source_changed",
+	});
+	const ready = { liveness: "live", turnOwner: "user", userTurnKind: "review" } as const;
+	Object.assign(summary, ready, { state: projectLegacyState(ready) });
+	expect((await readBoundSource(binding)).source.turnId).toBe(source.turnId);
+	expect(() => requireMeasuredParent({ ...source, session: { ...source.session, model: "other" } }, [])).toThrow(
+		expect.objectContaining({ code: "source_changed" }),
+	);
+	const managed = await setupPair();
+	expect(() => requireMeasuredParent({ ...managed.source, contextWindow: -1 }, [])).toThrow(
+		expect.objectContaining({ code: "parent_usage_unavailable", detail: "缺少有效的父上下文容量" }),
+	);
+	expect(() => requireMeasuredParent({ ...managed.source, lastTurnRequestCount: 0 }, [])).toThrow(
+		expect.objectContaining({ code: "parent_usage_unavailable", detail: "缺少有效的父轮原生请求数" }),
+	);
+	expect(() => requireMeasuredParent({ ...source, session: { ...source.session, serviceTier: "fast" } }, [])).toThrow(
+		expect.objectContaining({ code: "capability_unavailable" }),
+	);
+});
 it("任务接入检查归属、自然锚点及首发之前的原生末轮", async () => {
 	const { binding, host } = await prepareBinding();
 	await expect(readBoundSource({ ...binding, workspaceId: "wrong" })).rejects.toThrow("归属");

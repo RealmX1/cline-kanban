@@ -1,4 +1,6 @@
 import { lstat } from "node:fs/promises";
+import { CodexTranscriptRecordTooLargeError } from "../agent-session-history/codex-transcript-read-source";
+import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
 import {
 	resolveLastAgentConversationPromptCacheReferenceObservation,
 	resolveLastAgentConversationUserHandoffObservation,
@@ -18,8 +20,8 @@ import type {
 import { isParkedAwaitingDispatchedBackgroundWork, resolveSessionFacets } from "../core/session-activity";
 import { identity } from "./analysis";
 import { ReflectionApprovals } from "./approvals";
-import { readBoundary } from "./boundary";
-import { confirmHandback, listHandbacks } from "./handback";
+import { type Boundary, readBoundary } from "./boundary";
+import { confirmHandback, type HandbackCandidate, listHandbacks } from "./handback";
 import { type ForkProvider, ReflectionRunner } from "./runner";
 import { type Policy, ReflectionStore } from "./store";
 
@@ -71,11 +73,17 @@ function timing(summary: RuntimeTaskSessionSummary, deadline: number | null) {
 	});
 }
 
+interface SweepCheck {
+	signature: string;
+	next: number;
+	oversized: boolean;
+}
+
 export class ReflectionService {
 	readonly approvals = new ReflectionApprovals();
 	private readonly runner: ReflectionRunner;
 	private readonly storeFor: (id: string) => ReflectionStore;
-	private readonly checked = new Map<string, { signature: string; next: number }>();
+	private readonly checked = new Map<string, SweepCheck>();
 	private scanning = false;
 	private stopped = false;
 	constructor(private readonly host: Host) {
@@ -142,8 +150,12 @@ export class ReflectionService {
 						const time = timing(summary, expires);
 						// 交棒先到时，转录可能仍以旧的完整回合结束。只在最初一分钟检查文件进度。
 						const path = summary.agentNativeConversationSessionIdentity?.transcriptPath;
+						const transport = resolveRuntimeAgentSessionTransportFromSummary(summary);
 						const stamp =
-							summary.agentId === "codex" && path && Date.now() - handoff.observedAtMs < 60000
+							summary.agentId === "codex" &&
+							transport === "pty_terminal" &&
+							path &&
+							Date.now() - handoff.observedAtMs < 60000
 								? await lstat(path)
 										.then((info) => [info.ino, info.size, info.mtimeMs])
 										.catch(() => null)
@@ -151,6 +163,7 @@ export class ReflectionService {
 						const signature = identity(
 							stamp,
 							policy.revision,
+							transport,
 							summary.runtimeSessionIncarnationId,
 							summary.agentNativeConversationSessionIdentity?.nativeSessionId,
 							handoff,
@@ -161,11 +174,13 @@ export class ReflectionService {
 						const prior = this.checked.get(key);
 						if (deadlines !== null && prior?.signature === signature && Date.now() < prior.next) continue;
 						try {
-							let next = Number.POSITIVE_INFINITY;
-							const examined = await this.consider(workspaceId, summary, policy, store, undefined, (target) => {
-								next = target;
-							});
-							if (examined) this.checked.set(key, { signature, next });
+							const check = {
+								signature,
+								next: Number.POSITIVE_INFINITY,
+								oversized: prior?.signature === signature && prior.oversized,
+							};
+							if (await this.consider(workspaceId, summary, policy, store, undefined, check))
+								this.checked.set(key, check);
 						} catch {
 							/* 有效证据可能仍在落盘。下一次唤醒重新核实。 */
 						}
@@ -248,22 +263,24 @@ export class ReflectionService {
 		policy: Policy,
 		store: ReflectionStore,
 		pre?: BeforeCompression,
-		schedule?: (target: number) => void,
+		check?: SweepCheck,
 	) {
 		const id = summary.agentNativeConversationSessionIdentity;
+		const transport = resolveRuntimeAgentSessionTransportFromSummary(summary);
 		if (!id || !summary.runtimeSessionIncarnationId || !summary.workspacePath || this.stopped) return false;
 		const context = await this.host.inspect(workspaceId, summary);
 		const { cardId, createdAt } = context;
 		if (!cardId || !createdAt || sessionMaintenanceCardBlock(context.cardContext)) return false;
 		const deadline = pre ? pre.at + 500 : undefined;
 		const timingNow = timing(summary, context.reclamationEligibleAtEpochMs);
-		if (timingNow.status === "scheduled" && !timingNow.isDue) schedule?.(timingNow.targetAtEpochMs);
+		if (check && timingNow.status === "scheduled" && !timingNow.isDue) check.next = timingNow.targetAtEpochMs;
 		const cold = !pre && timingNow.status === "scheduled" && timingNow.isDue;
 		if (!pre && context.reclamationEligibleAtEpochMs !== null && Date.now() >= context.reclamationEligibleAtEpochMs)
 			return true;
 		const handoff = resolveLastAgentConversationUserHandoffObservation(summary);
 		const since = Math.max(createdAt, policy.changedAt);
 		let backup = false;
+		const verifiedBackups: HandbackCandidate[] = [];
 		const candidates =
 			pre || !handoff
 				? []
@@ -273,19 +290,52 @@ export class ReflectionService {
 						workspacePath: summary.workspacePath,
 						since,
 						until: handoff.observedAtMs,
-						onBackup: () => {
+						onBackup: (verified) => {
 							backup = true;
+							if (verified) verifiedBackups.push(verified);
 						},
 					});
-		if (!pre && !cold && summary.agentId !== "codex" && !candidates.length) return true;
-		const gap = (reason: string, confirmed?: string) => {
-			for (const { result } of candidates) {
+		const records = [...candidates, ...verifiedBackups];
+		if (!pre && !cold && summary.agentId !== "codex" && !records.length) return true;
+		const gap = (reason: string, confirmed?: string, handoffKey?: string) => {
+			for (const { result } of records) {
 				if (result.operationId === confirmed) continue;
 				const key = identity(workspaceId, cardId, createdAt, result.baseRef, result.taskTip);
-				store.gap(cardId, policy.revision, key, "handback", reason, key);
+				store.gap(cardId, policy.revision, key, "handback", reason, {
+					handback: key,
+					handoff: records.length === 1 ? handoffKey : undefined,
+				});
 			}
 		};
-		const boundary = await readBoundary(summary, pre?.turn, candidates, { deadline, cold, backup });
+		const unavailable = (reason: string) => {
+			if (pre) {
+				if (deadline !== undefined && deadline <= Date.now()) return false;
+				store.gap(cardId, policy.revision, pre.turn ?? String(pre.at), "pre_compact", reason);
+				return true;
+			}
+			const key = identity(createdAt, id.nativeSessionId, handoff);
+			gap(reason, undefined, key);
+			if (cold)
+				store.gap(cardId, policy.revision, key, "before_cold", reason, {
+					handoff: records.length <= 1 ? key : undefined,
+				});
+			// 交回原件可能迟到，短窗内继续核验原件。同一转录已确认超限时不重复解码。
+			if (check && handoff && Date.now() - handoff.observedAtMs < 45_000) check.next = 0;
+			return true;
+		};
+		// 原生对话另有连接归属，不能沿用终端转录或残留的 TUI 端点。只对实际触发记录缺口。
+		if (transport === "codex_app_server_subprocess") return unavailable("native_chat_unavailable");
+		if (check?.oversized) return unavailable("history_record_too_large");
+		let boundary: Boundary | null;
+		try {
+			boundary = await readBoundary(summary, pre?.turn, candidates, { deadline, cold, backup });
+		} catch (error) {
+			if (error instanceof CodexTranscriptRecordTooLargeError) {
+				if (check) check.oversized = true;
+				return unavailable("history_record_too_large");
+			}
+			throw error;
+		}
 		if (!boundary) {
 			if (pre) return false;
 			// 刚刚交还时原生落盘可能尚未完成；超过时间窗不再反复扫描相同历史。
@@ -347,6 +397,7 @@ export class ReflectionService {
 				if (
 					!current ||
 					this.stopped ||
+					resolveRuntimeAgentSessionTransportFromSummary(current) !== transport ||
 					current.pid !== summary.pid ||
 					current.runtimeSessionIncarnationId !== source.incarnation ||
 					current.agentNativeConversationSessionIdentity?.nativeSessionId !== source.nativeSessionId ||
