@@ -7,6 +7,7 @@ import { createAcpTaskSessionService } from "../../../src/acp-client-session/acp
 import { CodexNativeConversationConnectionRuntime } from "../../../src/agent-conversation/codex-native-conversation-connection-runtime";
 import type { RuntimeTaskAgentUserDecision } from "../../../src/core/api-contract";
 import { createPriorAgentConversationResumption } from "../../../src/core/prior-agent-conversation-resumption";
+import { createRuntimeApi } from "../../../src/trpc/runtime-api";
 
 vi.mock("../../../src/codex-conversation-storage/resolve-preferred-codex-binary", () => ({
 	resolveNativeChatBinary: async () =>
@@ -137,6 +138,60 @@ describe("本机 Codex 对话", () => {
 		await expect(done).resolves.toMatchObject({ stopReason: "end_turn" });
 		expect(updates).toEqual(["答案匹配"]);
 	});
+	it("GUI 问卷经运行时送到 Codex，只有完整提交才结算并回显答案", async () => {
+		vi.stubEnv("CODEX_HOME", join(cwd, ".codex"));
+		vi.stubEnv("KANBAN_COMPARISON_TEST_WS_MODULE_PATH", require.resolve("ws"));
+		for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"])
+			vi.stubEnv(k, undefined);
+		const scope = { workspaceId: "native-test", workspacePath: cwd };
+		const service = createAcpTaskSessionService({ workspaceId: scope.workspaceId, workspaceRepositoryPath: cwd });
+		const api = createRuntimeApi({
+			getActiveWorkspaceId: () => scope.workspaceId,
+			getScopedAcpTaskSessionService: async () => service,
+			getScopedTerminalManager: vi.fn(),
+			loadScopedRuntimeConfig: vi.fn(),
+			setActiveRuntimeConfig: vi.fn(),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+			getUpdateStatus: vi.fn(),
+			runUpdateNow: vi.fn(),
+		});
+		const taskId = "task1";
+		const decision = () => service.listMessages(taskId).find((m) => m.meta?.userDecision)?.meta?.userDecision;
+		try {
+			await service.startTaskSession({
+				...launch(),
+				prompt: "",
+				workspaceTaskId: taskId,
+				beforeAgentProcessLaunch: async () => {},
+			});
+			await service.sendTaskSessionInput(taskId, "native_questions", undefined, vi.fn(), "native_questions");
+			await vi.waitFor(() => expect(decision()?.questions).toHaveLength(2), { timeout: 5000 });
+			const decisionId = decision()?.decisionId;
+			if (!decisionId) throw new Error("缺少问卷");
+			const request = { taskId, decisionId, outcome: "selected" } as const;
+			const answers = { target: ["测试项目"], actions: ["编译", "测试"] };
+			const submit = api.resolveTaskAgentUserDecision;
+			expect((await submit(scope, { ...request, outcome: "cancelled" })).ok).toBe(false);
+			expect((await submit(scope, { ...request, answers: { target: ["测试项目"] } })).ok).toBe(false);
+			expect(decision()?.resolvedOutcome).toBeNull();
+			await expect(submit(scope, { ...request, answers })).resolves.toEqual({ ok: true });
+			expect(decision()).toMatchObject({
+				resolvedOutcome: "selected",
+				resolvedOptionId: null,
+				resolvedAnswers: answers,
+			});
+			await vi.waitFor(
+				() => expect(service.listMessages(taskId).some((m) => m.content.includes("答案匹配"))).toBe(true),
+				{
+					timeout: 5000,
+				},
+			);
+			expect((await submit(scope, { ...request, answers })).ok).toBe(false);
+		} finally {
+			await service.stopTaskSession(taskId);
+		}
+	});
 	it("认证失效时不向原生宿主回写拒绝，恢复后仅允许一次明确答复", async () => {
 		const { runtime, broker, decisions, updates } = fixture();
 		const connection = await runtime.startTaskConnection(launch());
@@ -188,10 +243,10 @@ describe("本机 Codex 对话", () => {
 		broker.resolvePendingDecision("task1", id, answer);
 		await expect(done).resolves.toEqual({ stopReason: "end_turn" });
 	});
-	it("敏感请求中断本轮并报告具体原因，原宿主可以继续使用", async () => {
+	it.each(["native_unsupported", "ambiguous_labels"])("敏感或歧义问题只中断本轮，原宿主仍可用 · %s", async (text) => {
 		const { runtime, decisions, requests } = fixture();
 		const connection = await runtime.startTaskConnection(launch());
-		await expect(connection.prompt([{ type: "text", text: "native_unsupported" }])).rejects.toThrow(/敏感/);
+		await expect(connection.prompt([{ type: "text", text }])).rejects.toThrow(/敏感或格式不明/);
 		expect(decisions).toEqual([]);
 		expect(requests).toContain("turn/interrupt");
 		expect(runtime.getConnection("task1")).toBe(connection);
@@ -396,6 +451,9 @@ describe("本机 Codex 对话", () => {
 			// 未确认送达需要人工核对，不会触发执行计划。
 			expect(service.getSummary("task1")?.userTurnKind).toBe("needs_input");
 			expect(recovery.options.map((option) => option.optionId)).toEqual(["check", "abandon"]);
+			expect(
+				await service.answerUserDecision("task1", recovery.decisionId, { outcome: "declined", optionId: null }),
+			).toBe(false);
 			expect(
 				await service.answerUserDecision("task1", recovery.decisionId, {
 					outcome: "selected",

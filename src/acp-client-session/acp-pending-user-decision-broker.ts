@@ -52,7 +52,7 @@ interface PendingDecisionRecord {
 	claiming?: boolean;
 	replySubmitted?: boolean;
 	taskId: string;
-	kind: RuntimeTaskAgentUserDecision["kind"];
+	options: RuntimeTaskAgentUserDecisionOption[];
 	resolve(resolution: AcpUserDecisionResolution): void;
 }
 
@@ -99,11 +99,10 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 		const pending = this.pendingByDecisionId.get(decisionId);
 		if (!pending || pending.taskId !== taskId || pending.claiming) return false;
 		const native = pending.native;
-		if (!native) return true;
 		if (resolution.outcome === "selected") {
 			const answers = resolution.answers;
-			if (native.questions) {
-				if (!answers || resolution.optionId || Object.keys(answers).length !== native.questions.length)
+			if (native?.questions) {
+				if (!answers || resolution.optionId !== null || Object.keys(answers).length !== native.questions.length)
 					return false;
 				for (const q of native.questions) {
 					const list = answers[q.id];
@@ -116,8 +115,9 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 					)
 						return false;
 				}
-			} else if (answers || !native.options.some((option) => option.optionId === resolution.optionId)) return false;
-		} else if (resolution.answers || resolution.optionId) return false;
+			} else if (answers || !pending.options.some((option) => option.optionId === resolution.optionId)) return false;
+		} else if (native?.local || resolution.answers || resolution.optionId !== null) return false;
+		if (!native) return true;
 		pending.claiming = true;
 		try {
 			await native.claim(resolution);
@@ -214,7 +214,7 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 		return new Promise<AcpUserDecisionResolution>((resolve) => {
 			this.pendingByDecisionId.set(decisionId, {
 				taskId: input.taskId,
-				kind: input.kind,
+				options: input.options,
 				native: input.native,
 				resolve,
 			});

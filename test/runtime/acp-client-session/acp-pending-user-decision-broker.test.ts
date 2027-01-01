@@ -42,6 +42,23 @@ const PLAN_ELICITATION_REQUEST = {
 } as unknown as AcpCreateElicitationRequest;
 
 describe("AcpPendingUserDecisionBroker", () => {
+	it("误投问卷答案不会消费 ACP 授权请求，仍能按原选项回答", async () => {
+		const { broker, presented, settled } = createBroker();
+		const pending = broker.requestToolPermission("task-1", PERMISSION_REQUEST);
+		const id = presented[0].decision.decisionId;
+		const form = { outcome: "selected" as const, optionId: null, answers: { target: ["测试项目"] } };
+		expect(await broker.claimNative("task-1", id, form)).toBe(false);
+		expect(await broker.claimNative("task-1", id, { outcome: "selected", optionId: " allow_once " })).toBe(false);
+		expect(await broker.claimNative("task-1", id, { outcome: "selected", optionId: "choice:approve" })).toBe(false);
+		expect(broker.hasPending("task-1")).toBe(true);
+		expect(settled).not.toHaveBeenCalled();
+
+		const option = { outcome: "selected" as const, optionId: "allow_once" };
+		expect(await broker.claimNative("task-1", id, option)).toBe(true);
+		expect(broker.resolvePendingDecision("task-1", id, option)).toBe(true);
+		await expect(pending).resolves.toEqual({ outcome: option });
+	});
+
 	it("presents a permission request and resolves with the option the user picked", async () => {
 		const { broker, presented } = createBroker();
 		const pending = broker.requestToolPermission("task-1", PERMISSION_REQUEST);
@@ -108,10 +125,13 @@ describe("AcpPendingUserDecisionBroker", () => {
 			"Refine plan",
 		]);
 
-		broker.resolvePendingDecision("task-1", presented[0].decision.decisionId, {
-			outcome: "selected",
-			optionId: "choice:approve",
-		});
+		const id = presented[0].decision.decisionId;
+		const form = { outcome: "selected" as const, optionId: null, answers: { choice: ["approve"] } };
+		expect(await broker.claimNative("task-1", id, form)).toBe(false);
+		expect(await broker.claimNative("task-1", id, { outcome: "selected", optionId: "choice:other" })).toBe(false);
+		const option = { outcome: "selected" as const, optionId: "choice:approve" };
+		expect(await broker.claimNative("task-1", id, option)).toBe(true);
+		broker.resolvePendingDecision("task-1", id, option);
 
 		await expect(pending).resolves.toEqual({ action: "accept", content: { choice: "approve" } });
 	});

@@ -16,6 +16,7 @@ import { advanceAgentWorkProgress } from "../../../src/core/agent-work-progress"
 import type {
 	RuntimeBoardCard,
 	RuntimeBoardData,
+	RuntimeTaskAgentUserDecisionResolveRequest,
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 	TerminalInputBoxStashOutcome,
@@ -285,6 +286,61 @@ function createCollaborationSummary(overrides: Partial<RuntimeTaskSessionSummary
 		...overrides,
 	});
 }
+
+describe("resolveTaskAgentUserDecision", () => {
+	const scope = { workspaceId: "workspace-1", workspacePath: "/isolated" };
+	const request = { taskId: "task-1", decisionId: "decision-1", outcome: "selected" } as const;
+	const answers = { target: ["测试项目"], actions: ["编译", "测试"] };
+
+	function fixture() {
+		const acp = createAcpTaskSessionService();
+		const answer = vi.spyOn(acp, "answerUserDecision").mockResolvedValue(true);
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: () => scope.workspaceId,
+			loadScopedRuntimeConfig: async () => createRuntimeConfigState(),
+			getScopedTerminalManager: vi.fn(),
+			getScopedAcpTaskSessionService: async () => acp,
+			setActiveRuntimeConfig: vi.fn(),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		return { api, answer };
+	}
+
+	it("GUI 按题号提交答案时无需 optionId，审批按钮仍按选项提交", async () => {
+		const { api, answer } = fixture();
+		await expect(api.resolveTaskAgentUserDecision(scope, { ...request, answers })).resolves.toEqual({ ok: true });
+		expect(answer).toHaveBeenCalledWith("task-1", "decision-1", { outcome: "selected", optionId: null, answers });
+
+		const approval = { ...request, decisionId: "decision-2", optionId: "accept" };
+		await expect(api.resolveTaskAgentUserDecision(scope, approval)).resolves.toEqual({ ok: true });
+		expect(answer).toHaveBeenCalledWith("task-1", "decision-2", { outcome: "selected", optionId: "accept" });
+	});
+
+	it("空回答、混填和取消时附带答案均不能送达会话", async () => {
+		const { api, answer } = fixture();
+		const invalid: RuntimeTaskAgentUserDecisionResolveRequest[] = [
+			request,
+			{ ...request, optionId: " " },
+			{ ...request, answers: {} },
+			{ ...request, answers: { target: [" "] } },
+			{ ...request, optionId: "", answers },
+			{ ...request, optionId: "accept", answers },
+			{ ...request, outcome: "cancelled", answers },
+			{ ...request, outcome: "declined", optionId: "accept" },
+		];
+		for (const input of invalid) {
+			await expect(api.resolveTaskAgentUserDecision(scope, input)).resolves.toMatchObject({ ok: false });
+		}
+		expect(answer).not.toHaveBeenCalled();
+	});
+
+	it.each(["cancelled", "declined"] as const)("允许不附带答案的 %s", async (outcome) => {
+		const { api, answer } = fixture();
+		await expect(api.resolveTaskAgentUserDecision(scope, { ...request, outcome })).resolves.toEqual({ ok: true });
+		expect(answer).toHaveBeenCalledWith("task-1", "decision-1", { outcome, optionId: null });
+	});
+});
 
 // 从退役前基线迁回仍适用于 PTY/ACP 的安全与恢复回归，移除 SDK 专属夹具。
 describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
