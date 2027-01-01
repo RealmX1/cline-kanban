@@ -23,6 +23,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	TaskVisualizationPreviewRequestedMessage,
 } from "@/runtime/types";
+import * as sideSessionCreation from "@/state/side-session-creation-workbench-store";
 import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import {
@@ -592,7 +593,7 @@ describe("CardDetailView", () => {
 		);
 	});
 
-	it("跨项目打开同号 Done 卡时回到新项目的主会话", async () => {
+	it("Done 卡首帧按会话链接定位，任务归属或主会话变更后不读取之前的会话", async () => {
 		const selection = createSelectionInColumn("trash");
 		const sideSessionId = "side-session-from-old-project";
 		const sideSession = createSessionSummary(sideSessionId, {
@@ -607,11 +608,12 @@ describe("CardDetailView", () => {
 			},
 		});
 		const originalUrl = window.location.href;
-		const renderProject = async (projectId: string) =>
-			act(async () =>
+		const renderProject = async (projectId: string, expectedSessionId: string, card = selection.card) => {
+			mockReadOnlyTaskConversationHistoryPanel.mockClear();
+			await act(async () =>
 				root.render(
 					<CardDetailView
-						selection={selection}
+						selection={{ ...selection, card }}
 						currentProjectId={projectId}
 						sessionSummary={createSessionSummary(selection.card.id)}
 						taskSessions={projectId === "old-project" ? { [sideSessionId]: sideSession } : {}}
@@ -624,19 +626,20 @@ describe("CardDetailView", () => {
 					/>,
 				),
 			);
+			expect(mockReadOnlyTaskConversationHistoryPanel).toHaveBeenCalled();
+			for (const [props] of mockReadOnlyTaskConversationHistoryPanel.mock.calls) {
+				expect(props).toMatchObject({ workspaceId: projectId, taskConversationSessionId: expectedSessionId });
+			}
+		};
 		try {
 			window.history.replaceState(null, "", `?conversationSession=${sideSessionId}`);
-			await renderProject("old-project");
-			expect(
-				getLastMockFirstArg<{ taskConversationSessionId: string }>(mockReadOnlyTaskConversationHistoryPanel)
-					.taskConversationSessionId,
-			).toBe(sideSessionId);
+			await renderProject("old-project", sideSessionId);
 			window.history.replaceState(null, "", window.location.pathname);
-			await renderProject("new-project");
-			expect(
-				getLastMockFirstArg<{ taskConversationSessionId: string }>(mockReadOnlyTaskConversationHistoryPanel)
-					.taskConversationSessionId,
-			).toBe(selection.card.id);
+			await renderProject("new-project", selection.card.id);
+			await renderProject("new-project", "new-main", {
+				...selection.card,
+				mainTaskConversationSessionId: "new-main",
+			});
 		} finally {
 			window.history.replaceState(null, "", originalUrl);
 		}
@@ -1452,6 +1455,121 @@ describe("CardDetailView", () => {
 				sendBlockedReason: expectedReason === null ? null : expect.stringContaining(expectedReason),
 			}),
 		);
+	});
+
+	function renderSessionCard(
+		selection: CardSelection,
+		workspaceId: string,
+		sessions: Record<string, RuntimeTaskSessionSummary>,
+	) {
+		const { card } = selection;
+		return act(async () =>
+			root.render(
+				<CardDetailView
+					selection={selection}
+					currentProjectId={workspaceId}
+					sessionSummary={sessions[card.mainTaskConversationSessionId ?? card.id] ?? null}
+					taskSessions={sessions}
+					onCreateTaskConversationSession={async () => ({ ok: true })}
+					onSessionSummary={() => {}}
+					onMoveToTrash={() => {}}
+					bottomTerminalOpen={false}
+					bottomTerminalTaskId={null}
+					bottomTerminalSummary={null}
+					onBottomTerminalClose={() => {}}
+				/>,
+			),
+		);
+	}
+
+	it.each([
+		{ workspaceId: "local", mobile: false, readOnly: false },
+		{ workspaceId: "local", mobile: true, readOnly: true },
+		{ workspaceId: "kimqcvgglqm5~remote", mobile: false, readOnly: true },
+	])(
+		"原生对话连续切卡只保留当前面板，首帧就绑定新卡（$workspaceId，mobile=$mobile）",
+		async ({ workspaceId, mobile, readOnly }) => {
+			mockUseIsMobile.mockReturnValue(mobile);
+			const selection = createSelectionWithSiblingCards();
+			const cards = selection.column.cards;
+			const sessions = Object.fromEntries(
+				cards.map(({ id }) => [
+					id,
+					createSessionSummary(id, {
+						sessionTransport: "codex_app_server_subprocess",
+						runtimeSessionIncarnationId: id,
+					}),
+				]),
+			);
+			const errors = vi.spyOn(console, "error");
+			for (const card of [...cards, cards[0]!, cards[0]!]) {
+				mockAgentConversationChatPanel.mockClear();
+				await renderSessionCard({ ...selection, card }, workspaceId, sessions);
+				expect(container.querySelectorAll('[data-testid="agent-conversation-chat-panel"]')).toHaveLength(1);
+				expect(mockAgentConversationChatPanel).toHaveBeenCalled();
+				for (const [props] of mockAgentConversationChatPanel.mock.calls) {
+					expect(props).toMatchObject({
+						taskId: card.id,
+						isReadOnly: readOnly,
+						messageDraftTarget: { workspaceId, taskId: card.id, conversationSessionId: card.id },
+					});
+				}
+			}
+			expect(errors.mock.calls.filter(([message]) => String(message).includes("same key"))).toHaveLength(0);
+		},
+	);
+
+	it("同卡交接主会话后仍能选中浮窗创建的侧会话，切到终端卡再返回时回到新主会话", async () => {
+		mockUseIsMobile.mockReturnValue(true);
+		const open = vi.spyOn(sideSessionCreation, "openSideSessionCreationWorkbench").mockImplementation(() => {});
+		const selection = createSelectionWithSiblingCards();
+		const owner = selection.card;
+		const terminal = selection.column.cards[0]!;
+		const sessionTransport = "codex_app_server_subprocess";
+		const metadata = {
+			workspaceTaskId: owner.id,
+			taskConversationSessionContextSource: "started_from_scratch" as const,
+			parentTaskConversationSessionId: owner.id,
+			mainSessionOriginTurnNumber: 1,
+			mainSessionOriginUserMessagePreview: owner.prompt,
+			latestUserMessagePreview: "侧会话",
+		};
+		const sessions = {
+			[owner.id]: createSessionSummary(owner.id, { sessionTransport }),
+			[terminal.id]: createSessionSummary(terminal.id, { sessionTransport: "pty_terminal" }),
+		};
+		const activeSession = () => getLastMockFirstArg<{ taskId: string }>(mockAgentConversationChatPanel).taskId;
+		const workspaceId = "workspace-handover";
+		await renderSessionCard(selection, workspaceId, sessions);
+		const create = Array.from(container.querySelectorAll("button")).find(
+			(button) => button.textContent === "新建会话",
+		);
+		await act(async () => create!.click());
+		const onCreated = open.mock.calls[0]![0].onCreated!;
+
+		const handedOver = { ...owner, mainTaskConversationSessionId: "successor" };
+		const updatedSessions = {
+			...sessions,
+			successor: createSessionSummary("successor", {
+				sessionTransport,
+				taskConversationSessionMetadata: { ...metadata, taskConversationSessionRole: "main" },
+			}),
+			side: createSessionSummary("side", {
+				sessionTransport,
+				taskConversationSessionMetadata: { ...metadata, taskConversationSessionRole: "by_the_way" },
+			}),
+		};
+		const render = (card: BoardCard) => renderSessionCard({ ...selection, card }, workspaceId, updatedSessions);
+		await render(handedOver);
+		expect(activeSession()).toBe("successor");
+		await act(async () => onCreated("side"));
+		expect(activeSession()).toBe("side");
+		await render(terminal);
+		expect(mockAgentTerminalPanel).toHaveBeenCalled();
+		expect(container.querySelector('[data-testid="agent-conversation-chat-panel"]')).toBeNull();
+		await render(handedOver);
+		expect(activeSession()).toBe("successor");
+		expect(container.querySelectorAll('[data-testid="agent-conversation-chat-panel"]')).toHaveLength(1);
 	});
 
 	it.each(["start", "restart", "stop", "fresh"] as const)(
