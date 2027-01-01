@@ -5276,6 +5276,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 				) &&
 				!this.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, accepted.eventId)
 			) {
+				confirmationReceipt.nativeInputAcceptance = {
+					nativeSessionId: result.nativeSessionId,
+					eventId: accepted.eventId,
+				};
 				this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, accepted.eventId);
 				active.submitConfirmGeneration += 1;
 				settleOwnedProgrammaticDeliveryReceipt(active, confirmationReceipt, "delivered_and_submit_confirmed", null);

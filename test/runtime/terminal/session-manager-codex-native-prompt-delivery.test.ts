@@ -1244,6 +1244,7 @@ describe("session manager 的 Codex 原生投递", () => {
 				expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
 					status: "delivered_and_submit_confirmed",
 					reason: null,
+					nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "codex:thread-1:turn:input" },
 				});
 				expect(write.mock.calls.filter(([text]) => text === "\r")).toHaveLength(1);
 				expect(entry.summary.agentConversationPromptSubmissionAcceptance).toMatchObject({
@@ -1271,6 +1272,7 @@ describe("session manager 的 Codex 原生投递", () => {
 			expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
 				status: "delivered_and_submit_confirmed",
 				reason: null,
+				nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "new-input" },
 			});
 		},
 	);
@@ -2078,6 +2080,7 @@ describe("session manager 的启动首发与基线补证", () => {
 		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
 			status: "delivered_and_submit_confirmed",
 			reason: null,
+			nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "codex:thread-1:turn:input" },
 		});
 		expect(write).not.toHaveBeenCalled();
 	});
