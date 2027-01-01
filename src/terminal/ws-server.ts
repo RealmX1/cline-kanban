@@ -17,6 +17,7 @@ import {
 	WEBSOCKET_CLOSE_CODE_SERVICE_RESTART,
 	WEBSOCKET_CLOSE_REASON_KANBAN_RUNTIME_HANDOVER_RESTART,
 } from "../core/kanban-runtime-handover-restart-websocket-close";
+import { projectSessionSummaryForPeerV1 } from "../core/peer-kanban-instance-ingress-request-and-response-safeguards";
 import { getKanbanRuntimeOrigin } from "../core/runtime-endpoint";
 import { markNetworkUpgrade, recordNetworkMessage } from "../diagnostics/network-usage";
 import { logTuiFreezeInfo, logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
@@ -908,9 +909,10 @@ export function createTerminalWebSocketBridge({
 		viewerState.detachControlListener?.();
 		viewerState.detachControlListener = terminalManager.attach(taskId, {
 			onState: (summary) => {
+				const projected = projectTaskSessionSummaryForBrowser(summary);
 				sendControlMessage(ws, {
 					type: "state",
-					summary: projectTaskSessionSummaryForBrowser(summary),
+					summary: peerByTerminalSocket.has(ws) ? projectSessionSummaryForPeerV1(projected) : projected,
 				});
 			},
 			onExit: (code, details) => {

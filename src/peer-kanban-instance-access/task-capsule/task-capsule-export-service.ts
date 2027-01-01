@@ -13,6 +13,7 @@ import type {
 	RuntimeLastEffectiveAgentConversationActivityObservation,
 	RuntimeTaskSessionSummary,
 } from "../../core/api-contract";
+import { projectSessionSummaryForPeerV1 } from "../../core/peer-kanban-instance-ingress-request-and-response-safeguards";
 import type {
 	PeerTaskReleaseGitMaterial,
 	PeerTaskReleaseNotice,
@@ -619,7 +620,7 @@ export async function exportTaskCapsuleV1(input: ExportTaskCapsuleV1Input): Prom
 			kind: "task_card_snapshot",
 		});
 		await recordBufferBlob({
-			buffer: Buffer.from(JSON.stringify(sessionSummaries), "utf8"),
+			buffer: Buffer.from(JSON.stringify(sessionSummaries.map(projectSessionSummaryForPeerV1)), "utf8"),
 			kind: "task_session_summaries",
 		});
 

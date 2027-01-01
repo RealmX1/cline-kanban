@@ -1309,6 +1309,8 @@ export const runtimeTaskInterruptionKindSchema = z.enum([
 export type RuntimeTaskInterruptionKind = z.infer<typeof runtimeTaskInterruptionKindSchema>;
 export const runtimeTaskInterruptionEvidenceSchema = z.object({
 	kind: runtimeTaskInterruptionKindSchema,
+	// 对端 v1 的旧枚举只接受 unknown，新端仅用这个可选字段还原展示原因。
+	peerReportedKind: z.literal("routing_failed").optional(),
 	observedAtMs: z.number(),
 	runtimeSessionIncarnationId: z.string().nullable(),
 	turnSequence: z.number().int().nonnegative(),

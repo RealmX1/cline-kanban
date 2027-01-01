@@ -780,6 +780,12 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 							startedAt: 1,
 							updatedAt: 2,
 							lastOutputAt: 2,
+							interruptionEvidence: {
+								kind: "routing_failed",
+								observedAtMs: 2,
+								runtimeSessionIncarnationId: null,
+								turnSequence: 0,
+							},
 							reviewReason: "exit",
 							exitCode: 0,
 							lastHookAt: 2,
@@ -813,6 +819,19 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 			});
 			const frozen = await s.waitForPhase("grant-1", claimId, "frozen");
 			expect(frozen.manifest?.blobs.some((b) => b.label === "task_plans_and_claude_plans")).toBe(true);
+			const blob = frozen.manifest?.blobs.find((item) => item.kind === "task_session_summaries");
+			if (!blob) throw new Error("缺少会话材料");
+			const chunk = await s.service.readMaterialBlob(s.scope, originOf("grant-1"), {
+				claimId,
+				blobSha256: blob.sha256,
+				offset: 0,
+				length: blob.byteLength,
+			});
+			expect(JSON.parse(Buffer.from(chunk.dataBase64, "base64").toString("utf8"))).toContainEqual(
+				expect.objectContaining({
+					interruptionEvidence: expect.objectContaining({ kind: "unknown", observedAtMs: 2 }),
+				}),
+			);
 
 			// 冻结后修改外部 ~/.claude/plans 文件 → commit 必须识别并中止，不能拿旧版本落定迁出
 			await writeFile(externalPlanPath, "# Plan Modified After Freeze!\n");

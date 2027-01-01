@@ -2,6 +2,8 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
+import { createDefaultAcpSummary } from "../../../src/acp-client-session/acp-session-state";
+import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import {
 	PEER_TERMINAL_WS_CLOSE_CODE_FORBIDDEN,
 	PEER_TERMINAL_WS_CLOSE_CODE_NOT_FOUND,
@@ -148,18 +150,31 @@ describe("跨实例终端 WebSocket 转发器与懒加载", () => {
 		expect(echoed).toBe("echo:hello");
 	});
 
-	it("终端桥支持异步懒加载 TerminalSessionManager 完成升级", async () => {
+	it("终端桥支持异步懒加载，发给旧端的控制帧降级路由失败分类", async () => {
 		const dummyMainServer = createServer();
 		const ingressServer = createServer();
 		servers.push(dummyMainServer, ingressServer);
 		let resolvedCount = 0;
+		const summary: RuntimeTaskSessionSummary = {
+			...createDefaultAcpSummary("t1", "omp"),
+			interruptionEvidence: {
+				kind: "routing_failed",
+				observedAtMs: 71,
+				runtimeSessionIncarnationId: null,
+				turnSequence: 0,
+			},
+		};
 		const fakeManager = {
+			attach: (_id: string, listener: { onState?: (value: RuntimeTaskSessionSummary) => void }) => {
+				listener.onState?.(summary);
+				return () => undefined;
+			},
 			recoverStaleSession: () => undefined,
 			onOutput: () => () => undefined,
 			onSummary: () => () => undefined,
 			onExit: () => () => undefined,
 			getSummary: () => null,
-			getRestoreSnapshot: () => ({ snapshot: "", cols: 80, rows: 24 }),
+			getRestoreSnapshot: async () => ({ snapshot: null, isMirrorCurrent: () => true }),
 			writeInput: () => true,
 			resize: () => true,
 			pauseOutput: () => undefined,
@@ -190,11 +205,13 @@ describe("跨实例终端 WebSocket 转发器与懒加载", () => {
 		);
 		sockets.push(ws);
 		try {
-			await new Promise<void>((resolve, reject) => {
-				ws.once("open", () => resolve());
+			const frame = await new Promise<unknown>((resolve, reject) => {
+				ws.once("message", (data) => resolve(JSON.parse(data.toString())));
 				ws.once("error", reject);
 			});
 			expect(resolvedCount).toBe(1);
+			expect(frame).toMatchObject({ type: "state", summary: { interruptionEvidence: { kind: "unknown" } } });
+			expect(summary.interruptionEvidence?.kind).toBe("routing_failed");
 		} finally {
 			ws.close();
 			await bridge.close();
