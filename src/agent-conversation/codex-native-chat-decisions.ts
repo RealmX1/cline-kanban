@@ -11,7 +11,11 @@ const questions = z
 			id: z.string().min(1),
 			question: z.string().min(1),
 			isSecret: z.literal(false).optional(),
-			options: z.array(z.object({ label: z.string().min(1), description: z.string().optional() })).nullish(),
+			// GUI 以去掉首尾空白的标签提交答案，归一后仍须能唯一识别选项。
+			options: z
+				.array(z.object({ label: z.string().trim().min(1), description: z.string().optional() }))
+				.refine((options) => new Set(options.map((option) => option.label)).size === options.length)
+				.nullish(),
 			isOther: z.boolean().optional(),
 			multiSelect: z.boolean().optional(),
 		}),
@@ -49,6 +53,8 @@ export async function handleNativeRequest(input: {
 		options: choices,
 		promptMarkdown: "",
 		claim: async (resolution) => {
+			// Codex 只接收明确选择或问卷答案。中断走 turn/interrupt，不能把取消写成已认领。
+			if (resolution.outcome !== "selected") throw new Error("请明确回答 Codex 的请求，或中断当前回合。");
 			input.assertCurrent();
 			await binding.verify(input.port);
 			input.assertCurrent();

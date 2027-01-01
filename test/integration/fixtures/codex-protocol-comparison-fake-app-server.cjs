@@ -67,10 +67,13 @@ if(request.params.input[0]?.text==="early"){
 			if (request.params.input[0]?.text?.endsWith("invalid_turn_start_response")) { reply({ turn: { id: 3 } }); return; }
 			reply({ turn: { id: currentTurnId } });
 			const text = request.params.input[0]?.text;
-			if (text?.endsWith("native_unsupported")) {
+			if (text?.endsWith("native_unsupported") || text === "ambiguous_labels") {
+				const question = text === "ambiguous_labels"
+					? { id: "q", question: "选择", options: [{label: " A "}, {label: "A"}] }
+					: { id: "q", question: "secret", isSecret: true };
 				socket.send(JSON.stringify({
 					id: "secret", method: "item/tool/requestUserInput",
-					params: { threadId: nativeSessionId, turnId: currentTurnId, questions: [{ id: "q", question: "secret", isSecret: true }] },
+					params: { threadId: nativeSessionId, turnId: currentTurnId, questions: [question] },
 				}));
 				return;
 			}
@@ -104,8 +107,8 @@ if(text==="plan"){
  return;
 }
 			notify("item/started", { item: { id: "native-user-item", type: "userMessage", content: [{ type: "text", text }] } });
-			if (text==="native_questions"){
- socket.send(JSON.stringify({id:"q1",method:"item/tool/requestUserInput",params:{threadId:nativeSessionId,turnId:currentTurnId,questions:[{id:"target",question:"目标",options:null},{id:"actions",question:"选择",multiSelect:true,options:[{label:"编译"},{label:"测试"}]}]}}));
+			if (text?.endsWith("native_questions")){
+ socket.send(JSON.stringify({id:"q1",method:"item/tool/requestUserInput",params:{threadId:nativeSessionId,turnId:currentTurnId,questions:[{id:"target",question:"目标",options:null},{id:"actions",question:"选择",multiSelect:true,options:[{label:" 编译 "},{label:"测试"}]}]}}));
  return;
 }
 if (text !== "wait_for_interrupt") {

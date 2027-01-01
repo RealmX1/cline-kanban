@@ -492,8 +492,15 @@ export function parseTaskAgentUserDecisionResolveRequest(value: unknown): Runtim
 	if (!decisionId) {
 		throw new Error("Task agent user decision decisionId cannot be empty.");
 	}
-	if (parsed.outcome === "selected" && !parsed.optionId?.trim()) {
-		throw new Error("Selecting a task agent user decision option requires an optionId.");
+	const { outcome, optionId, answers } = parsed;
+	if (outcome === "selected") {
+		const hasOption = Boolean(optionId?.trim()) && answers === undefined;
+		const hasAnswers = answers !== undefined && Object.keys(answers).length > 0 && optionId === undefined;
+		if (!hasOption && !hasAnswers) {
+			throw new Error("请提交一个选项或按题号填写答案，不能同时提交两者。");
+		}
+	} else if (optionId !== undefined || answers !== undefined) {
+		throw new Error("取消或拒绝请求时不能附带选项或答案。");
 	}
 	return { ...parsed, taskId, decisionId };
 }
