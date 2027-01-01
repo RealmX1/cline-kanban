@@ -228,6 +228,7 @@ const byTaskId = new Set([
 	"runtime.sendTaskSessionInput",
 	"runtime.cancelTaskChatDelivery",
 	"runtime.releaseDeferredRestorationHarnessNotificationsIntoTaskSession",
+	"runtime.setNativeChatMode",
 	"runtime.resolveTaskAgentUserDecision",
 	"runtime.abortTaskChatTurn",
 	"runtime.cancelTaskChatTurn",

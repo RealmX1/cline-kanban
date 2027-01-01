@@ -83,6 +83,23 @@ function collect(
 }
 
 describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
+	it("跨项目精简行只投影原生会话状态和当前决定标识", () => {
+		const board = makeBoard({ in_progress: [makeCard("owner", { createdAt: NOW_MS - 1 })] });
+		const project = (overrides: Partial<TaskSessionFactsForCrossProjectTaskViews>) =>
+			collectCrossProjectTaskSwitcherEntriesFromBoard({
+				board,
+				sessionFactsByTaskId: new Map([["owner", makeFacts(overrides)]]),
+				lastOpenedByUserAtByTaskId: new Map(),
+				nowMs: NOW_MS,
+				activityHorizonMs: null,
+			})[0];
+		expect(project({ nativeChatInactive: "reclaimed", liveness: "exited" })).toMatchObject({
+			nativeChatInactive: "reclaimed",
+		});
+		expect(project({ nativePlanDecisionId: "latest", userTurnKind: "plan_review" })).toMatchObject({
+			nativePlanDecisionId: "latest",
+		});
+	});
 	it("跨项目保留主会话用量，移交后不借用原主会话的数据", () => {
 		const usage = {
 			usedTokens: 250123,

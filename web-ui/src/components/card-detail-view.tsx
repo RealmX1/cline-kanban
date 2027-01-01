@@ -2258,6 +2258,14 @@ export function CardDetailView({
 					: "act"
 			}
 			showComposerModeToggle={false}
+			onNativeSummary={
+				isNativeChat &&
+				(!nativeChatNeedsFirstStart ||
+					(activeTaskConversationSessionSummary &&
+						resolveSessionFacets(activeTaskConversationSessionSummary).liveness === "failed"))
+					? onSessionSummary
+					: undefined
+			}
 			workspaceId={currentProjectId}
 			onSendMessage={sessionInputDisabled ? undefined : onSendAgentConversationChatMessage}
 			onCancelTurn={sessionInputDisabled ? undefined : onCancelAgentConversationChatTurn}
@@ -2296,8 +2304,7 @@ export function CardDetailView({
 			exploratoryFindings={exploratoryFindings}
 			turnProjection={conversationSessionTurnProjection.projection}
 			sendBlockedReason={
-				messageSendBlockedReason ??
-				(isNativeChat && !isSelectedConversationSessionLive ? "请先启动对话，草稿会保留。" : null)
+				messageSendBlockedReason ?? (nativeChatNeedsFirstStart ? "请先启动对话，草稿会保留。" : null)
 			}
 			isReadOnly={sessionInputDisabled}
 			readOnlyNotice={

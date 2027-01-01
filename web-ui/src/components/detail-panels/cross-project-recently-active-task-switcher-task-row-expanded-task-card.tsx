@@ -361,7 +361,8 @@ function OtherProjectExpandedTaskCard({
 			// 进行中的活动更新不妨碍显示卡片，但过期快照不能恢复已失效的操作。
 			if (
 				!isCurrentForEntryRefreshKey &&
-				(taskCardSnapshot.boardColumnIdContainingTaskCard !== entry.columnId ||
+				((snapshotMainSessionSummary?.nativePlanDecisionId ?? undefined) !== entry.nativePlanDecisionId ||
+					taskCardSnapshot.boardColumnIdContainingTaskCard !== entry.columnId ||
 					Boolean(taskCardSnapshot.taskCard.taskShelvingState?.isShelved) !==
 						Boolean(entry.taskShelvingState?.isShelved) ||
 					taskCard.taskPeerInstanceOwnershipTransfer?.role !== entry.taskPeerInstanceOwnershipTransfer?.role ||

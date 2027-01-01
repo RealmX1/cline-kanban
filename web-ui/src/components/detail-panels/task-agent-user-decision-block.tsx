@@ -70,24 +70,39 @@ export function TaskAgentUserDecisionBlock({
 	};
 
 	return (
-		<div className="w-full rounded-md border border-status-orange/40 bg-surface-3/70 px-3 py-2 text-sm text-text-primary">
+		<div
+			data-pending-decision={!isResolved ? decision.decisionId : undefined}
+			className="w-full rounded-md border border-status-orange/40 bg-surface-3/70 px-3 py-2 text-sm text-text-primary"
+		>
 			<div className="mb-1 flex items-center gap-1.5 text-xs uppercase tracking-wide text-status-orange">
 				<ShieldQuestion size={12} />
-				{decision.questions
-					? "回答问题"
-					: decision.kind === "tool_permission"
-						? "Permission requested"
-						: "Approval requested"}
+				{decision.nativePlan
+					? isResolved
+						? "计划"
+						: decision.nativePlan.approved
+							? "已批准并切换，未开始执行"
+							: "待审批计划"
+					: decision.questions
+						? "回答问题"
+						: decision.kind === "tool_permission"
+							? "Permission requested"
+							: "Approval requested"}
 			</div>
 			<AgentConversationMarkdownContent content={promptMarkdown} />
 			{isResolved ? (
 				<div className="mt-2 flex items-center gap-1.5 text-xs text-text-secondary">
 					{decision.resolvedOutcome === "selected" ? <Check size={12} /> : <X size={12} />}
-					{decision.resolvedAnswers
-						? Object.values(decision.resolvedAnswers).flat().join(" · ")
-						: decision.resolvedOutcome === "selected"
-							? `You chose "${resolveOptionLabel(decision, decision.resolvedOptionId)}"`
-							: "Cancelled"}
+					{decision.nativePlan
+						? decision.resolvedOutcome !== "selected"
+							? "计划已失效"
+							: decision.resolvedOptionId === "act"
+								? "已批准 · 已切换到 Act"
+								: "继续修改 · Plan"
+						: decision.resolvedAnswers
+							? Object.values(decision.resolvedAnswers).flat().join(" · ")
+							: decision.resolvedOutcome === "selected"
+								? `You chose "${resolveOptionLabel(decision, decision.resolvedOptionId)}"`
+								: "Cancelled"}
 				</div>
 			) : (
 				<div className="mt-2 flex flex-wrap gap-1.5">

@@ -76,6 +76,7 @@ export function AgentConversationChatComposer({
 	mode,
 	onModeChange,
 	showModeToggle = true,
+	modeDisabledReason,
 	canSend,
 	canCancel,
 	onSend,
@@ -107,6 +108,7 @@ export function AgentConversationChatComposer({
 	mode: RuntimeTaskSessionMode;
 	onModeChange: (mode: RuntimeTaskSessionMode) => void;
 	showModeToggle?: boolean;
+	modeDisabledReason?: string | null;
 	canSend: boolean;
 	canCancel: boolean;
 	onSend: () => void | Promise<void>;
@@ -395,6 +397,7 @@ export function AgentConversationChatComposer({
 			}
 			if (
 				showModeToggle &&
+				!modeDisabledReason &&
 				(event.metaKey || event.ctrlKey) &&
 				event.shiftKey &&
 				!event.altKey &&
@@ -434,6 +437,7 @@ export function AgentConversationChatComposer({
 			selectedCompletionIndex,
 			showCompletionPicker,
 			showModeToggle,
+			modeDisabledReason,
 		],
 	);
 
@@ -602,6 +606,8 @@ export function AgentConversationChatComposer({
 								<button
 									type="button"
 									role="tab"
+									disabled={!!modeDisabledReason}
+									title={modeDisabledReason ?? undefined}
 									aria-selected={mode === "plan"}
 									className={cn(
 										"h-5 rounded-sm px-2 text-[11px] font-medium hover:cursor-pointer",
@@ -616,6 +622,8 @@ export function AgentConversationChatComposer({
 								<button
 									type="button"
 									role="tab"
+									disabled={!!modeDisabledReason}
+									title={modeDisabledReason ?? undefined}
 									aria-selected={mode === "act"}
 									className={cn(
 										"h-5 rounded-sm px-2 text-[11px] font-medium hover:cursor-pointer",
