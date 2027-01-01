@@ -2443,7 +2443,10 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						idempotencyKey: reportDeliveryKey(record),
 						promptSha256: hash,
 					},
-					{ decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" } },
+					{
+						decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+						messageInitiator: "runtime",
+					},
 				);
 				if (sent.terminalDelivery)
 					await recordTaskMessageTerminalDeliveryOutcome({

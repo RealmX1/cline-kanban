@@ -58,6 +58,7 @@ export interface SendTaskChatMessageAcrossSessionTransportsDependencies {
 	onStartupWireSha256?: (digest: string) => void;
 	provenance?: MessageProvenance;
 	contextPrefix?: string;
+	displayText?: string;
 	targetTaskCreatedAt?: number;
 	managedTerminalDeliveryCancellationKey?: string;
 	getScopedTerminalManager: (scope: RuntimeTrpcWorkspaceScope) => Promise<TerminalSessionManager>;
@@ -262,6 +263,7 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 				...deps,
 				managedTerminalDeliveryCancellationKey: input.idempotencyKey ?? handle.deliveryId,
 				contextPrefix: entry.contextPrefix,
+				displayText: entry.contextPrefix ? entry.text : undefined,
 				onStartupWireSha256: handle.onStartupWireSha256,
 				provenance: entry.provenance && {
 					...entry.provenance,
@@ -384,6 +386,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 						? [
 								{
 									...(deps.provenance ? { provenance: deps.provenance } : {}),
+									...(deps.displayText !== undefined ? { displayText: deps.displayText } : {}),
 									...(deps.onStartupWireSha256 ? { onStartupWireSha256: deps.onStartupWireSha256 } : {}),
 									humanQueuedAt: deps.humanQueuedAt,
 									programmatic: body.source != null && deps.humanQueuedAt == null,
@@ -483,7 +486,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 				return {
 					ok: true,
 					summary: terminalManager.getSummary(body.taskId),
-					message: buildTerminalTaskChatDeliveryMessage(body),
+					message: buildTerminalTaskChatDeliveryMessage({ ...body, text: deps.displayText ?? body.text }),
 					terminalDelivery: { status: "delivered_and_submit_confirmed", reason: null },
 				};
 			const failureNote = error instanceof Error ? error.message : String(error);
@@ -504,6 +507,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 			? body.source != null
 			: deps.programmaticInjectionLedgerTaskId != null;
 		const terminalSummary = terminalManager.submitTaskChatInputWhenReady(body.taskId, body.text, {
+			...(deps.displayText !== undefined ? { displayText: deps.displayText } : {}),
 			deferWhileUserTurn: body.source != null && body.source !== "task_main_session_handover",
 			...(CLAUDE_INBOX_DELIVERY_ENABLED &&
 			terminalAgentId === "claude" &&
@@ -607,7 +611,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 				},
 				message: buildTerminalTaskChatDeliveryMessage({
 					taskId: body.taskId,
-					text: body.text,
+					text: deps.displayText ?? body.text,
 					source: body.source,
 					idempotencyKey: body.idempotencyKey,
 					promptSha256: body.promptSha256,

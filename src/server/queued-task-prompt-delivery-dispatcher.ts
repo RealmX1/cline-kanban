@@ -77,7 +77,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	WorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../core/api-contract";
-import { deliveredMessageText, projectDeliveryOrigin } from "../core/managed-task-prompt-delivery";
+import { deliveredMessageText, queuedMessagePresentation } from "../core/managed-task-prompt-delivery";
 import { normalizePromptTextForUsageMatching } from "../core/prompt-draft-user-prompt-matching";
 import {
 	buildAgentResponseGenerationStopEdgeDedupeKey,
@@ -286,6 +286,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		humanQueuedAt?: number,
 		metadata?: {
 			contextPrefix?: string;
+			displayText?: string;
 			provenance: MessageProvenance;
 			onStartupWireSha256?: (digest: string) => void;
 		},
@@ -1703,7 +1704,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 						? [
 								{
 									contextPrefix,
-									provenance: projectDeliveryOrigin(handedOffEntries, dispatchedText),
+									...queuedMessagePresentation(handedOffEntries, dispatchedText),
 									onStartupWireSha256: (digest: string) => {
 										startupWireSha256 = digest;
 									},

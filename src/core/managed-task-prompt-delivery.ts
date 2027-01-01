@@ -1,3 +1,4 @@
+import { hasProgramNotificationHeader } from "../user-intent-records/program-notification-header";
 import type {
 	ManagedTaskPromptDeliveryMessageType,
 	ManagedTaskPromptDeliveryMetadata,
@@ -83,6 +84,7 @@ export function messageContextPrefix(text: string, origin: MessageProvenance): s
 		(policy === "when_delegated" && origin.author !== "agent") ||
 		!text.trim() ||
 		/^\s*\//u.test(text) ||
+		(origin.author === "programmatic" && hasProgramNotificationHeader(text)) ||
 		origin.evidence === "forwarded" ||
 		(origin.author === "agent" && origin.initiator === "programmatic") ||
 		origin.method === "session_startup"
@@ -207,4 +209,13 @@ export function humanMessageContent(text: string, origin: MessageProvenance): st
 		.filter((segment) => segment.author === "human" && segment.end <= text.length && segment.start < segment.end)
 		.map((segment) => text.slice(segment.start, segment.end))
 		.join("\n\n");
+}
+
+/** 实时消息和预览只移除本次投递生成的来源行。合并后的展示区间与原生转录各算一次。 */
+export function queuedMessagePresentation(parts: readonly QueuedTaskPromptDeliveryEntry[], wireText: string) {
+	const chunks = queuedDeliveryTextParts(parts);
+	if (!chunks.some((part) => part.prefix)) return { provenance: projectDeliveryOrigin(parts, wireText) };
+	const displayText = chunks.map((part) => part.text).join("\n\n");
+	const untagged = parts.map((part) => ({ ...part, contextPrefix: "" }));
+	return { displayText, provenance: projectDeliveryOrigin(untagged, displayText) };
 }

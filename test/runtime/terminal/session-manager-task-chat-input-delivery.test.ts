@@ -972,7 +972,13 @@ describe("session-manager · 原生提交接受与前置 hook 的时序", () => 
 		expect(entry.summary.currentAgentProcessUserTurnIdleRetentionStarted).toBe(
 			stopped.currentAgentProcessUserTurnIdleRetentionStarted,
 		);
-		expect(outcomes).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: { nativeSessionId: `${taskId}-native`, eventId: "accepted-before-stop" },
+			},
+		]);
 		await vi.advanceTimersByTimeAsync(20_000);
 		expect(entry.summary.turnOwner).toBe("user");
 		expect(write.mock.calls.filter(([bytes]) => bytes === "\r")).toHaveLength(1);
@@ -1113,7 +1119,13 @@ describe("session-manager · 原生提交接受与前置 hook 的时序", () => 
 				acceptedNativeAgentTurnIsInProgress,
 			);
 			expect(entry.summary.agentConversationPromptSubmissionAcceptance?.status).toBe("accepted");
-			expect(outcomes).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+			expect(outcomes).toEqual([
+				{
+					status: "delivered_and_submit_confirmed",
+					reason: null,
+					nativeInputAcceptance: { nativeSessionId: `${taskId}-native`, eventId: "codex-late-native-acceptance" },
+				},
+			]);
 			expect(entry.summary.agentConversationPromptSubmissionAcceptance).not.toHaveProperty(
 				"acceptedNativeAgentTurnIsInProgress",
 			);
@@ -1416,6 +1428,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 				expect(onDeliveryOutcome).toHaveBeenCalledExactlyOnceWith({
 					status: "delivered_and_submit_confirmed",
 					reason: null,
+					nativeInputAcceptance: { nativeSessionId, eventId: event.eventId },
 				});
 			else expect(onDeliveryOutcome).not.toHaveBeenCalled();
 		} finally {
@@ -2377,7 +2390,13 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 			subject.confirmNativeInput();
 			await vi.advanceTimersByTimeAsync(DEADLINE_PLUS_MAX_YIELD_MS);
 			expect(subject.programmaticPastes()).toBe(1);
-			expect(subject.outcomes).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+			expect(subject.outcomes).toEqual([
+				{
+					status: "delivered_and_submit_confirmed",
+					reason: null,
+					nativeInputAcceptance: { nativeSessionId: `${taskId}-native`, eventId: "new-native-message" },
+				},
+			]);
 		});
 
 		it.each<[string, (subject: ReturnType<typeof setUp>) => void | Promise<void>]>([
@@ -2806,6 +2825,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		expect(onDeliveryOutcome).toHaveBeenCalledExactlyOnceWith({
 			status: "delivered_and_submit_confirmed",
 			reason: null,
+			nativeInputAcceptance: { nativeSessionId: `${taskId}-native`, eventId: "new-native-message" },
 		});
 	});
 
@@ -3315,7 +3335,13 @@ describe("session-manager · 程序化投递的诚实回执与取消", () => {
 			await vi.advanceTimersByTimeAsync(250);
 			expect(entry.summary.turnOwner).toBe("agent");
 			expect(entry.summary.agentConversationPromptSubmissionAcceptance?.status).toBe("accepted");
-			expect(outcomes).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+			expect(outcomes).toEqual([
+				{
+					status: "delivered_and_submit_confirmed",
+					reason: null,
+					nativeInputAcceptance: { nativeSessionId: `${taskId}-native`, eventId: "accepted-programmatic-input" },
+				},
+			]);
 			await observe();
 			expect(outcomes).toHaveLength(1);
 			expect(write.mock.calls).toEqual([["SUBMIT[对应的 Queue 正文]"], ["\r"]]);
@@ -3385,6 +3411,9 @@ describe("session-manager · 程序化投递的诚实回执与取消", () => {
 			{
 				status: scenario.confirmed ? "delivered_and_submit_confirmed" : "delivery_failed",
 				reason: scenario.confirmed ? null : "submit_confirmation_budget_exhausted",
+				...(scenario.confirmed
+					? { nativeInputAcceptance: { nativeSessionId: `${taskId}-native`, eventId: "new-native-message" } }
+					: {}),
 			},
 		]);
 		// 超过旧的 8 秒击键抑制窗和确认预算，也不能恢复补发、替人提交编辑或替模态选答案。
@@ -3460,6 +3489,33 @@ describe("session-manager · 程序化投递的诚实回执与取消", () => {
 		expect(manager.cancelTaskChatInputDelivery(taskId, "later")).toBe("cancelled_before_delivery");
 	});
 
+	it("原生输入匹配投递后才用登记原文作预览，真人手写同形前缀原样保留", async () => {
+		const manager = new TerminalSessionManager();
+		const taskId = "task-receipt-preview";
+		const { entry } = installFakeClaudeEntry(manager, taskId, {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "awaiting_review",
+			reviewReason: "hook",
+		});
+		entry.summary.taskConversationSessionMetadata = {
+			workspaceTaskId: "host-task",
+			taskConversationSessionRole: "task_collaborator",
+			taskConversationSessionContextSource: "started_from_scratch",
+			parentTaskConversationSessionId: null,
+			mainSessionOriginTurnNumber: 1,
+			mainSessionOriginUserMessagePreview: null,
+			latestUserMessagePreview: null,
+		};
+		const text = "[Programmatic]\n待检查";
+		manager.submitTaskChatInputWhenReady(taskId, text, { displayText: "待检查", onDeliveryOutcome: vi.fn() });
+		await vi.advanceTimersByTimeAsync(SETTLE_MS + PASTE_INGESTION_MAX_WAIT_MS);
+		confirmCorrespondingNativeInput(manager, taskId, text, "managed");
+		expect(entry.summary.taskConversationSessionMetadata?.latestUserMessagePreview).toBe("待检查");
+		await vi.advanceTimersByTimeAsync(20);
+		confirmCorrespondingNativeInput(manager, taskId, text, "manual");
+		expect(entry.summary.taskConversationSessionMetadata?.latestUserMessagePreview).toBe(text);
+	});
+
 	it("写入后确认到提交 → delivered_and_submit_confirmed", async () => {
 		const manager = new TerminalSessionManager();
 		const { entry } = installFakeClaudeEntry(manager, "task-receipt-confirmed", {
@@ -3491,7 +3547,13 @@ describe("session-manager · 程序化投递的诚实回执与取消", () => {
 		// 对应正文的新原生消息位于已捕获前驱之后，才能结算本条回执。
 		confirmCorrespondingNativeInput(manager, "task-receipt-confirmed");
 		await vi.advanceTimersByTimeAsync(SUBMIT_CONFIRM_DELAY_MS);
-		expect(outcomes).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: { nativeSessionId: "task-receipt-confirmed-native", eventId: "new-native-message" },
+			},
+		]);
 		expect(manager.getSummary("task-receipt-confirmed")?.agentCurrentWorkPhaseGoalInvalidatedAt).toBeGreaterThan(
 			entry.summary.agentCurrentWorkPhaseGoal.updatedAt,
 		);
@@ -3514,7 +3576,13 @@ describe("session-manager · 程序化投递的诚实回执与取消", () => {
 		await vi.advanceTimersByTimeAsync(PASTE_INGESTION_MAX_WAIT_MS); // 提交 CR
 		confirmCorrespondingNativeInput(manager, "task-receipt-queued");
 		await vi.advanceTimersByTimeAsync(SUBMIT_CONFIRM_DELAY_MS);
-		expect(outcomes).toEqual([{ status: "delivered_queued_behind_active_agent_turn", reason: null }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivered_queued_behind_active_agent_turn",
+				reason: null,
+				nativeInputAcceptance: { nativeSessionId: "task-receipt-queued-native", eventId: "new-native-message" },
+			},
+		]);
 	});
 
 	it("补发预算耗尽仍确认不到提交 → delivery_failed{submit_confirmation_budget_exhausted}（旧实现只打日志、回执仍是成功）", async () => {
@@ -3722,7 +3790,16 @@ describe("session-manager · 程序化投递的诚实回执与取消", () => {
 		await vi.advanceTimersByTimeAsync(PASTE_INGESTION_MAX_WAIT_MS);
 		confirmCorrespondingNativeInput(manager, "task-receipt-continuation-race");
 		await vi.advanceTimersByTimeAsync(SUBMIT_CONFIRM_DELAY_MS);
-		expect(outcomes).toEqual([{ status: "delivered_queued_behind_active_agent_turn", reason: null }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivered_queued_behind_active_agent_turn",
+				reason: null,
+				nativeInputAcceptance: {
+					nativeSessionId: "task-receipt-continuation-race-native",
+					eventId: "new-native-message",
+				},
+			},
+		]);
 	});
 
 	it("续跑注入的确认链确认到提交 → 不得替尚未写入的投递判成功（最危险的反向谎）", async () => {
@@ -4002,7 +4079,13 @@ describe("session-manager · Claude 中断后唤醒转录读取与回合中途�
 		await vi.advanceTimersByTimeAsync(SETTLE_MS + PASTE_INGESTION_MAX_WAIT_MS);
 		confirmCorrespondingNativeInput(manager, taskId, "回合中途投递", "queued-command-event", Date.now(), true);
 		await vi.advanceTimersByTimeAsync(SUBMIT_CONFIRM_DELAY_MS);
-		expect(outcomes).toEqual([{ status: "delivered_queued_behind_active_agent_turn", reason: null }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivered_queued_behind_active_agent_turn",
+				reason: null,
+				nativeInputAcceptance: { nativeSessionId: `${taskId}-native`, eventId: "queued-command-event" },
+			},
+		]);
 	});
 
 	it("人工补投去重排除与其他 Kanban 投递全文相同的原生输入", () => {

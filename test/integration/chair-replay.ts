@@ -245,7 +245,11 @@ export async function replay(
 		).toBe(true);
 		const queue = async () =>
 			(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[task.taskId] ?? [];
-		expect((await queue()).filter((e) => e.deliveryState === "queued")).toHaveLength(1);
+		const queued = (await queue()).filter((e) => e.deliveryState === "queued");
+		expect(queued).toHaveLength(1);
+		expect(queued[0].text).toMatch(/^【改口通知 N-[a-f0-9]{10}】\n/u);
+		expect(queued[0].provenance?.author).toBe("programmatic");
+		expect(queued[0].contextPrefix).toBeUndefined();
 		await control.patrol();
 		expect(await queue()).toHaveLength(1);
 		const kinds = ["commit", "push", "publish", "deploy"] as const;

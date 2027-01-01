@@ -414,7 +414,13 @@ describe("程序化终端投递的实际写入前核验", () => {
 			});
 			expect(entry.active).toBe(originalActive);
 			if (change === "unchanged")
-				expect(outcomes).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+				expect(outcomes).toEqual([
+					{
+						status: "delivered_and_submit_confirmed",
+						reason: null,
+						nativeInputAcceptance: { nativeSessionId: "native", eventId: "new-message-with-same-text" },
+					},
+				]);
 			else {
 				expect(outcomes).toEqual([]);
 				await vi.advanceTimersByTimeAsync(2500);

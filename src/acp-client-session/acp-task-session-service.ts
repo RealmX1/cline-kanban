@@ -196,6 +196,7 @@ const ACP_USER_ACTIVITY_IDLE_RETENTION_REANCHOR_THROTTLE_MS = 60_000;
 type AcceptanceListener = (accepted: boolean, nativeInput?: NativeInputAcceptance) => void;
 
 type PromptDelivery = {
+	displayText?: string;
 	humanQueuedAt?: number;
 	programmatic: boolean;
 	provenance?: MessageProvenance;
@@ -208,6 +209,7 @@ interface AcpPromptTurnAwaitingProtocolEvidence {
 	eventId: string;
 	attemptedAtMs: number;
 	originalSubmittedPromptText: string;
+	displayText?: string;
 	owningCommandExecutionId?: string;
 	protocolRequestStarted: boolean;
 	accepted: boolean;
@@ -1163,7 +1165,7 @@ export class AcpTaskSessionService {
 				createAcpMessage(
 					taskId,
 					"user",
-					text,
+					delivery?.displayText ?? text,
 					{ source: "acp", ...(delivery?.provenance ? { provenance: delivery.provenance } : {}) },
 					images,
 				),
@@ -1748,6 +1750,7 @@ export class AcpTaskSessionService {
 			eventId: programmaticPromptSubmissionIdempotencyKey ?? `acp-prompt:${randomUUID()}`,
 			attemptedAtMs: now(),
 			originalSubmittedPromptText,
+			displayText: delivery?.displayText,
 			owningCommandExecutionId,
 			protocolRequestStarted: false,
 			accepted: false,
@@ -2015,7 +2018,8 @@ export class AcpTaskSessionService {
 					? {
 							taskConversationSessionMetadata: {
 								...pending.entry.summary.taskConversationSessionMetadata,
-								latestUserMessagePreview: pending.originalSubmittedPromptText.trim() || null,
+								latestUserMessagePreview:
+									(pending.displayText ?? pending.originalSubmittedPromptText).trim() || null,
 							},
 						}
 					: {}),
