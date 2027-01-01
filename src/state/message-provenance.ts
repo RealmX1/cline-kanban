@@ -136,6 +136,9 @@ export async function resolveDeliveryProvenance(
 	purpose: Purpose,
 	composed = false,
 ): Promise<MessageProvenance> {
+	// 驾驶舱回包可能含原题、推荐、选择、标注或自由输入，不能把整段模板认作真人原话。
+	if (evidence.messageInitiator === "cockpit_reply")
+		return { ...runtimeMessageProvenance("user_decision_answer", method), author: "unknown" };
 	if (evidence.messageInitiator === "runtime") return runtimeMessageProvenance(purpose, method);
 	const intent = await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
 		taskMutationIntentKind: "task_message_delivery_requested_into_task_conversation_session",

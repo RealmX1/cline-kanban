@@ -1976,9 +1976,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 	>();
 	// 已被 Kanban 投递回执（实时回执、启动首发或迟到改判）认领的原生接受事件。迟到改判与人工补投去重都必须
 	// 排除它们：同一条原生输入只能证明一次投递，也不能被当作「人手动送过同样的话」。
+	// Codex 原生确认可能早于转录回读。展示原文只暂存到同一事件被观察，随后仅保留认领标记。
 	private readonly acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess = new WeakMap<
 		ActiveProcessState,
-		Set<string>
+		Map<string, string | undefined>
 	>();
 	// 接受事件去重独立于最新提交 marker；弱引用随活体释放，完整身份隔离原生会话与进程代际。
 	private readonly recentlyAcceptedAgentConversationInputEventIdentitiesByActiveProcess = new WeakMap<
@@ -3634,6 +3635,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			idempotencyKey?: string | null;
 			allowClaudeInbox?: boolean;
 			codexNativeDeliveryLedgerBinding?: CodexNativePromptDeliveryLedgerBinding;
+			displayText?: string;
 			onDeliveryOutcome?: TaskChatInputDeliveryOutcomeObserver;
 			// 争用策略与抢占执行者，见 TaskChatInputDeliveryAttemptPlan。默认不抢占：
 			// 缺省即最保守的一档，调用方必须显式把能力交进来才可能动人类的框。
@@ -3686,6 +3688,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				idempotencyKey: options.idempotencyKey ?? null,
 				phase: "awaiting_readiness",
 				promptText: text,
+				displayText: options.displayText,
 				outputChunkArrivalSequenceNumberAtSubmitCarriageReturn: null,
 				queuedBehindActiveAgentTurn: false,
 				settled: false,
@@ -4400,10 +4403,26 @@ export class TerminalSessionManager implements TerminalSessionService {
 			clearResumeSubstantiveGuard(active);
 			this.disarmRestorationContinuationGuard(plan.taskId);
 			// 协议确认的投递之后仍会以原生用户消息被观察到；记为 Kanban 回执认领，不能被当作人工补投。
+			const eventId = `codex:${result.evidence.nativeSessionId}:${result.evidence.nativeTurnId}:${result.evidence.nativeUserMessageId}`;
+			const accepted = entry.summary.agentConversationPromptSubmissionAcceptance;
+			const metadata = entry.summary.taskConversationSessionMetadata;
+			const displayText = metadata && receipt?.displayText;
+			const observed =
+				accepted?.status === "accepted" &&
+				accepted.eventId === eventId &&
+				accepted.nativeSessionId === result.evidence.nativeSessionId &&
+				accepted.runtimeSessionIncarnationId === entry.summary.runtimeSessionIncarnationId;
 			this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(
 				plan.taskId,
-				`codex:${result.evidence.nativeSessionId}:${result.evidence.nativeTurnId}:${result.evidence.nativeUserMessageId}`,
+				eventId,
+				observed ? undefined : displayText,
 			);
+			if (observed && displayText && metadata && metadata.latestUserMessagePreview === plan.text.trim())
+				this.emitSummary(
+					updateSummary(entry, {
+						taskConversationSessionMetadata: { ...metadata, latestUserMessagePreview: displayText.trim() },
+					}),
+				);
 			settleActiveProgrammaticDelivery(active, "delivered_and_submit_confirmed", null, result.evidence);
 			this.publishTaskChatInputDeliveryContentionVisibility(plan.taskId, null);
 			logTuiFreezeWarning(
@@ -13668,17 +13687,21 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	// 由投递回执认领的原生接受事件（见 acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess）。
-	rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId: string, eventId: string): void {
+	rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(
+		taskId: string,
+		eventId: string,
+		displayText?: string,
+	): void {
 		const active = this.entries.get(taskId)?.active;
 		if (!active) return;
 		let attributed = this.acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess.get(active);
 		if (!attributed) {
-			attributed = new Set<string>();
+			attributed = new Map();
 			this.acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess.set(active, attributed);
 		}
-		attributed.add(eventId);
+		attributed.set(eventId, displayText ?? attributed.get(eventId));
 		if (attributed.size > MAX_RECENTLY_ACCEPTED_AGENT_CONVERSATION_INPUT_EVENT_IDENTITIES_PER_ACTIVE_PROCESS) {
-			const oldest = attributed.values().next().value;
+			const oldest = attributed.keys().next().value;
 			if (oldest !== undefined) attributed.delete(oldest);
 		}
 	}
@@ -13946,7 +13969,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 			(entry.summary.awaitingDispatchedBackgroundWork.owningCommandExecutionIds?.length ?? 0) === 0
 		)
 			this.unparkTaskSession(taskId);
-		const submittedUserMessagePreview = input.submittedPromptText?.trim();
+		const attributed = this.acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess.get(entry.active);
+		const confirmedDisplayText = attributed?.get(input.eventId);
+		if (confirmedDisplayText !== undefined) attributed?.set(input.eventId, undefined);
+		const submittedUserMessagePreview = (
+			confirmedDisplayText ??
+			(inputMatchesPendingProgrammaticReceipt ? receipt.displayText : undefined) ??
+			input.submittedPromptText
+		)?.trim();
 		const summary = updateSummary(
 			entry,
 			{

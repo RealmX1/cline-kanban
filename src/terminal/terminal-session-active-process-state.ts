@@ -235,6 +235,7 @@ export interface PendingProgrammaticDeliveryReceipt {
 		| "awaiting_codex_native_acceptance_confirmation"
 		| "awaiting_claude_inbox_confirmation";
 	promptText: string;
+	displayText?: string;
 	// null 表示只粘贴、还没写提交 CR；计数器区分 CR 前的回显与提交后的新输出。
 	outputChunkArrivalSequenceNumberAtSubmitCarriageReturn: number | null;
 	// 写入 PTY 那一刻 agent 是否正在自己的回合中——决定确认后报 delivered_and_submit_confirmed

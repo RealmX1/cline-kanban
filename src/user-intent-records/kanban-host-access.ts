@@ -16,7 +16,10 @@ import {
 	statCodexTranscriptReadSource,
 } from "../agent-session-history/codex-transcript-read-source";
 import { isClaudeCodeUserInterruptionMarkerRecord } from "../agent-session-history/native-agent-conversation-transcript-activity";
-import { parseTranscriptToSessionExtractionTrace } from "../agent-session-history/session-context-core-transcript-bridge";
+import {
+	parseTranscriptToSessionExtractionTrace,
+	verifiedHumanSpans,
+} from "../agent-session-history/session-context-core-transcript-bridge";
 import { indexSessionProvenance, type SessionProvenance } from "../agent-session-history/session-provenance";
 import {
 	handlingDirectory,
@@ -182,6 +185,7 @@ function toHostDeliveryRecord(entry: QueuedTaskPromptDeliveryEntry): HostDeliver
 			metadata.messageType !== "session_startup" &&
 			(entry.provenance.author === "programmatic" ||
 				entry.provenance.author === "agent" ||
+				(entry.provenance.purpose === "user_decision_answer" && entry.provenance.evidence === "runtime") ||
 				entry.provenance.evidence === "forwarded" ||
 				entry.provenance.evidence === "missing" ||
 				(metadata.messageType === "human_message" &&
@@ -203,13 +207,13 @@ export function parseUserInputsWithSessionContextCore(
 	provenance?: SessionProvenance,
 ): HostParsedTranscript | null {
 	if (!AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES.includes(agent)) return null;
-	const origins = new Map<number, MessageProvenance>();
+	const origins = new Map<number, { origin: MessageProvenance; text: string }>();
 	const trace = parseTranscriptToSessionExtractionTrace({
 		jsonlText,
 		agentId: agent,
 		provenance,
 		observeProvenanceOnly: true,
-		onPromptProvenance: (line, origin) => origins.set(line, origin),
+		onPromptProvenance: (line, origin, prompt) => origins.set(line, { origin, text: prompt.text }),
 		sourceFile: transcriptPath,
 		// 回合中途的排队消息只有这里要：下面每一条都会对着投递登记比对。
 		sanitizationOptions: { keepClaudeMidTurnQueuedCommands: true },
@@ -223,7 +227,8 @@ export function parseUserInputsWithSessionContextCore(
 	for (const item of trace.canonicalItems) {
 		if (item.kind === "user_prompt") {
 			const { startLine, endLine } = item.sourceSpan;
-			const origin = origins.get(startLine);
+			const bound = origins.get(startLine);
+			const origin = bound?.origin;
 			const systemInput = agent === "antigravity" && recordAt(startLine)?.source === "SYSTEM_SDK";
 			const sourceUnknown =
 				origin?.evidence === "ambiguous" ||
@@ -234,7 +239,10 @@ export function parseUserInputsWithSessionContextCore(
 					!systemInput &&
 					!verifiedAntigravityInput(recordAt, startLine, endLine, "prompt"));
 			const managedContext =
-				origin?.author === "agent" || origin?.author === "programmatic" || origin?.evidence === "forwarded";
+				origin?.author === "agent" ||
+				origin?.author === "programmatic" ||
+				origin?.evidence === "forwarded" ||
+				(origin?.purpose === "user_decision_answer" && origin.evidence === "runtime");
 			// Codex 的异步提问：作答是一条用户消息，正文是程序包的；拆成逐题的回答，与同步提问一个样子。
 			if (item.asyncQuestionReplies) {
 				item.asyncQuestionReplies.forEach((reply, index) => {
@@ -266,16 +274,11 @@ export function parseUserInputsWithSessionContextCore(
 				});
 				continue;
 			}
-			const humanParts =
-				origin?.author === "mixed" && !systemInput && !item.redactionHits.length
-					? (origin.segments?.filter(
-							(part) =>
-								part.author === "human" &&
-								part.start >= 0 &&
-								part.end > part.start &&
-								part.end <= item.text.length,
-						) ?? [])
+			const spans =
+				bound && origin?.author === "mixed" && !systemInput
+					? verifiedHumanSpans(origin, bound.text, item.text)
 					: [];
+			const humanParts = spans ?? [];
 			const onlyDeliveryId = origin?.deliveryIds?.length === 1 ? origin.deliveryIds[0] : undefined;
 			const voice =
 				humanParts.length > 0 &&
@@ -296,7 +299,7 @@ export function parseUserInputsWithSessionContextCore(
 						}
 					: {}),
 				messageId: promptLocator(agent, item.nativeMessageId ?? item.sourceSpan.sourceLocator, startLine),
-				...(sourceUnknown ? { sourceUnknown: true } : {}),
+				...(sourceUnknown || !spans ? { sourceUnknown: true } : {}),
 				...(agent === "codex" && item.text === "Implement the plan."
 					? { planApproval: hasCodexPlanApprovalEvidence(recordAt, startLine, inputs.at(-1)?.startLine ?? 0) }
 					: {}),

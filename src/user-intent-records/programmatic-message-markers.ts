@@ -1,6 +1,8 @@
 import { splitKanbanWorkspacePreamble } from "deterministic-session-context-core/adapters";
 import { legacyProgrammaticInjectionMarkerIn } from "deterministic-session-context-core/core";
 
+import { hasProgramNotificationHeader } from "./program-notification-header";
+
 const SESSION_REPORT_HEADER = /^\s*来自会话 [a-zA-Z0-9_-]+ 的 Agent 回报（程序化消息，不代表真人批准）：\r?\n\r?\n/u;
 
 // 旧转录可能早于投递登记。只认发送方生成的固定开头，不用正文里的“跟进”“继续”等词推断。
@@ -12,8 +14,7 @@ export function isKanbanProgramMessage(body: string): boolean {
 		/^\[(?:Agent(?: · [a-zA-Z0-9_-]{1,40})?|Programmatic)\]\r?\n/u.test(body) ||
 		legacyProgrammaticInjectionMarkerIn(firstLine) !== null ||
 		/^【所属执行后台事件：[^\n]+】\n/u.test(body) ||
-		body.startsWith("【Kanban 工作监控】以下是生成摘要时的情况") ||
-		/^【改口通知 N-[a-f0-9]{10}】\n这是程序发的通知，不是用户亲手输入。/u.test(body) ||
+		hasProgramNotificationHeader(body) ||
 		/^【跨实例消息｜来自 [^\n]+】\r?\n/u.test(body) ||
 		/^<kanban-(?:user-released-harness|restoration-deferred-harness)-notifications>\n/u.test(body) ||
 		body.startsWith("请先核对这张卡已有的进展，按当前已确认的要求继续。不要重复已完成的工作。\n") ||
