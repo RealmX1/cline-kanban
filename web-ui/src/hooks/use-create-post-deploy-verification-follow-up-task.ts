@@ -14,7 +14,6 @@ export function useCreatePostDeployVerificationFollowUpTask(input: {
 	historyGroups: readonly RuntimePostDeployVerificationDeploymentGroup[];
 	board: BoardData | null;
 	projects: readonly RuntimeProjectSummary[];
-	isTaskEditorOpen: boolean | (() => boolean);
 	canOpenTaskEditor: boolean;
 	openTaskEditor: (workspaceId: string) => void;
 	initializeFollowUpDraft: (seed: PostDeployVerificationFollowUpTaskCreationDraftSeed) => void;
@@ -22,15 +21,9 @@ export function useCreatePostDeployVerificationFollowUpTask(input: {
 	const latest = useRef(input);
 	latest.current = input;
 	const inFlight = useRef(false);
-	const isEditorCurrentlyOpen = (state: typeof input) =>
-		typeof state.isTaskEditorOpen === "function" ? state.isTaskEditorOpen() : state.isTaskEditorOpen;
 	return useCallback(async (deploymentId: string, taskId: string, selectedChecklistItemIds: string[]) => {
 		if (inFlight.current) return;
 		const initial = latest.current;
-		if (isEditorCurrentlyOpen(initial)) {
-			showAppToast({ intent: "warning", message: "请先完成或关闭当前任务编辑，再创建关联续接任务。" });
-			return;
-		}
 		inFlight.current = true;
 		try {
 			const group = [initial.activeGroup, ...initial.historyGroups].find(
@@ -50,11 +43,11 @@ export function useCreatePostDeployVerificationFollowUpTask(input: {
 			);
 			const currentTask = currentGroup?.tasks.find((candidate) => candidate.taskId === taskId);
 			if (
-				isEditorCurrentlyOpen(current) ||
+				!current.canOpenTaskEditor ||
 				!currentTask ||
 				current.projects.find((project) => project.id === group.workspaceId)?.availability.status !== "available"
 			)
-				throw new Error("来源状态或任务编辑已变化，请重新发起续接。");
+				throw new Error("来源状态或项目配置已变化，请重新发起续接。");
 			const seed = buildPostDeployVerificationFollowUpTaskCreationDraftSeed({
 				workspaceId: group.workspaceId,
 				projectName: project.name,

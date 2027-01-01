@@ -40,8 +40,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "8571ee5e2edaf331021308a780cb512b057b40f2d0d54ff08b8200352002173d",
-		"compatibleChangeReason": "保留任务副标题与旧端能力检查；来源、投递通道和原生接受证据仅为可选响应字段，旧端可忽略，新端兼容缺省。不改变跨机请求权限。"
+		"shapeSha256": "d974cbe459c977f8beb02b851a8c81d62bb970b637e40fb1e3a0c9c0bbf4f8c7",
+		"compatibleChangeReason": "握手只新增可选能力 supportsGitRepositoryInfo，旧来访端忽略该字段。新来访端仅在所属设备明确通告支持时请求只读 workspace.getGitRepositoryInfo，否则沿用原有 workspace.getGitRefs 并让用户选择分支。原请求格式、授权档位和建卡契约不变。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,

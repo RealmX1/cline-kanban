@@ -18,7 +18,7 @@ import type { WebUiUserDecisionClientCharacteristics } from "@runtime-work-unit-
 import type { ReferenceRelationModelingDraft } from "@runtime-work-unit-relation-modeling-api-contract";
 import { ArrowBigUp, ArrowLeft, ChevronDown, Command, CornerDownLeft, List, Option, Plus, X } from "lucide-react";
 import type { Dispatch, ReactElement, SetStateAction } from "react";
-import { useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import { BacklogStartupAgentPicker } from "@/components/backlog-startup-agent-picker";
 import type { BranchSelectOption } from "@/components/branch-select-dropdown";
@@ -708,6 +708,16 @@ export function TaskEditorDialogForm({
 			targetWorkspaceId !== workspaceId ? targetWorkspaceId : null,
 		);
 	const activeBranchLoad = selectedTargetBranchLoad ?? branchLoad;
+	const [defaultBranchTarget, setDefaultBranchTarget] = useState<string | null>(null);
+	const canChoosePeerDefault =
+		taskEditorMode === "create" &&
+		targetIsProjectOfAnotherKanbanInstance &&
+		(activeBranchLoad?.status === "failed" || (activeBranchLoad?.defaultUnknown === true && !branchRef));
+	const usePeerDefaultBaseRef = canChoosePeerDefault && defaultBranchTarget === targetWorkspaceId;
+	const cannotSubmitBranch = activeBranchLoad?.status === "denied" || (!branchRef && !usePeerDefaultBaseRef);
+	useEffect(() => {
+		if (!canChoosePeerDefault || defaultBranchTarget !== targetWorkspaceId) setDefaultBranchTarget(null);
+	}, [targetWorkspaceId, canChoosePeerDefault, defaultBranchTarget]);
 	const effectiveBranchOptions = useMemo(
 		() => (targetWorkspaceId !== workspaceId ? buildTaskBranchOptions(selectedTargetGit) : branchOptions),
 		[targetWorkspaceId, workspaceId, selectedTargetGit, branchOptions],
@@ -914,22 +924,21 @@ export function TaskEditorDialogForm({
 	}, [selectedTaskCreationTargetUnavailableReason]);
 	useEffect(() => {
 		if (!selectedTargetGit || effectiveBranchOptions.some((option) => option.value === branchRef)) return;
-		const next = resolveDefaultTaskBranchRef(selectedTargetGit, effectiveBranchOptions);
+		const next = selectedTargetBranchLoad?.defaultUnknown
+			? ""
+			: resolveDefaultTaskBranchRef(selectedTargetGit, effectiveBranchOptions);
 		if (next !== branchRef) onBranchRefChange(next);
-	}, [selectedTargetGit, effectiveBranchOptions, branchRef, onBranchRefChange]);
+	}, [
+		selectedTargetGit,
+		selectedTargetBranchLoad?.defaultUnknown,
+		effectiveBranchOptions,
+		branchRef,
+		onBranchRefChange,
+	]);
 
 	const creationSessionId = taskCreationSession?.id;
 	const submissionInFlightRef = useRef(false);
 	const batchSubmissionInFlightRef = useRef(false);
-	const recoveringCardSaveRef = useRef(taskCreationSession?.isSubmitting() ?? false);
-	// 入口直接读取本窗重入锁，批量的两项之间也不复用窗口。
-	useLayoutEffect(() => {
-		if (taskCreationSession)
-			taskCreationSession.isSubmitting = () =>
-				submissionInFlightRef.current ||
-				batchSubmissionInFlightRef.current ||
-				(!targetIsProjectOfAnotherKanbanInstance && recoveringCardSaveRef.current);
-	}, [taskCreationSession, targetIsProjectOfAnotherKanbanInstance]);
 	const editorDialogGenerationRef = useRef(Symbol("task-editor-generation"));
 	const submissionOperationTokenRef = useRef<symbol | null>(null);
 	const [isTaskEditorPersisting, setIsTaskEditorPersisting] = useState(false);
@@ -991,6 +1000,7 @@ export function TaskEditorDialogForm({
 		backlogTaskStartReadinessConditionsText,
 		title: taskName,
 		branchRef,
+		...(usePeerDefaultBaseRef ? { usePeerDefaultBaseRef } : {}),
 		images,
 		startInPlanMode,
 		taskAgentPermissionMode,
@@ -1278,6 +1288,7 @@ export function TaskEditorDialogForm({
 			backlogTaskStartReadinessConditionsTextOverride: backlogTaskStartReadinessConditionsText,
 			targetWorkspaceIdOverride: qualifiedWorkspaceId,
 			baseRefOverride: branchRef,
+			usePeerDefaultBaseRef,
 			peerOwningInstanceDefaultAgentId: normalizedPeerDefaultAgentId,
 			onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation: (preparedFields) => {
 				fields = preparedFields;
@@ -1306,7 +1317,7 @@ export function TaskEditorDialogForm({
 			taskDescription: collected.taskDescription,
 			backlogTaskStartReadinessConditionsText: collected.backlogTaskStartReadinessConditionsText,
 			prompt: collected.prompt,
-			baseRef: collected.baseRef,
+			...(collected.baseRef ? { baseRef: collected.baseRef } : {}),
 			startInPlanMode: collected.startInPlanMode,
 			taskAgentPermissionMode: collected.taskAgentPermissionMode,
 			agentId: collected.agentId,
@@ -1425,7 +1436,7 @@ export function TaskEditorDialogForm({
 			(batchSubmissionInFlightRef.current && !promptOverride) ||
 			isTaskCreationWaitingForRelationDraftHydration ||
 			!targetWorkspaceId ||
-			!branchRef ||
+			cannotSubmitBranch ||
 			selectedTaskCreationTargetUnavailableReason
 		)
 			return false;
@@ -1488,7 +1499,6 @@ export function TaskEditorDialogForm({
 		const automaticProjectAssignmentAnalysisEnabledForThisSubmission =
 			readEffectiveUserInterfacePreferenceValue("taskProjectAssignmentAutomaticAnalysisEnabled") === true;
 		submissionOperationTokenRef.current = operationToken;
-		recoveringCardSaveRef.current = false;
 		submissionInFlightRef.current = true;
 		setIsRelationAwareCreationInFlight(true);
 		setRelationAwareCreationError(null);
@@ -2131,7 +2141,6 @@ export function TaskEditorDialogForm({
 			try {
 				const pending = readPendingTaskEditorCreationSubmission(key);
 				if (!pending) {
-					recoveringCardSaveRef.current = false;
 					return;
 				}
 				const inputAtRead = latestSubmissionInputRef.current;
@@ -2139,13 +2148,10 @@ export function TaskEditorDialogForm({
 				try {
 					status = await readTaskEditorCreationSubmissionStatus(pending.workspaceId, pending.request.submissionId);
 				} catch (error) {
-					recoveringCardSaveRef.current = false;
 					pendingSubmissionConnectionWasUnavailableRef.current = true;
 					throw error;
 				}
 				if (cancelled || editorDialogGenerationRef.current !== generation || submissionInFlightRef.current) return;
-				// 刷新后运行时仍在写卡时，固定轮询只查询；此窗也不能被当成下一张草稿。
-				recoveringCardSaveRef.current = status?.phase === "saving_card" && !status.cardPersisted;
 				if (pendingSubmissionConnectionWasUnavailableRef.current) {
 					pendingSubmissionConnectionWasUnavailableRef.current = false;
 					pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef.current.delete(pending.request.submissionId);
@@ -2285,7 +2291,6 @@ export function TaskEditorDialogForm({
 					);
 			} catch (error) {
 				if (!cancelled) {
-					recoveringCardSaveRef.current = false;
 					const message = `正在核验原创建请求，输入已保留：${error instanceof Error ? error.message : String(error)}`;
 					setRelationAwareCreationError(message);
 					if (reconcileProgressStarted) {
@@ -2320,7 +2325,6 @@ export function TaskEditorDialogForm({
 		document.addEventListener("visibilitychange", resumeWhenVisible);
 		return () => {
 			cancelled = true;
-			recoveringCardSaveRef.current = false;
 			clearInterval(interval);
 			unsubscribe();
 			window.removeEventListener("online", resumeAfterDependencyRecovery);
@@ -2467,7 +2471,6 @@ export function TaskEditorDialogForm({
 		const snapshot = latestSubmissionInputRef.current;
 		const operationToken = Symbol("manual-task-project-analysis");
 		submissionOperationTokenRef.current = operationToken;
-		recoveringCardSaveRef.current = false;
 		submissionInFlightRef.current = true;
 		setIsRelationAwareCreationInFlight(true);
 		setTaskEditorOperationStatusText("正在分析项目归属…");
@@ -2526,7 +2529,10 @@ export function TaskEditorDialogForm({
 	const showBranchStatus =
 		taskEditorMode === "create" &&
 		!selectedTaskCreationTargetUnavailableReason &&
-		(!branchRef || activeBranchLoad?.status === "failed" || activeBranchLoad?.status === "loading");
+		(!branchRef ||
+			activeBranchLoad?.status === "failed" ||
+			activeBranchLoad?.status === "denied" ||
+			activeBranchLoad?.status === "loading");
 	const needsBranchSelection = !branchRef && effectiveBranchOptions.length > 0;
 	const branchTarget = selectedTargetProjectDisplayName ?? "目标项目";
 	const primaryActionDisabled =
@@ -2535,7 +2541,7 @@ export function TaskEditorDialogForm({
 		Boolean(editingUnavailable) ||
 		Boolean(selectedTaskCreationTargetUnavailableReason) ||
 		isPreparingAttachments ||
-		!branchRef ||
+		cannotSubmitBranch ||
 		(mode === "multi" ? validTaskCount === 0 : !hasPromptDraftContent && !allowsEmptyPrompt) ||
 		Boolean(codexReasoningEffortValidationError) ||
 		isSessionInitializationBlocked ||
@@ -2728,7 +2734,7 @@ export function TaskEditorDialogForm({
 		{
 			key: "base_ref",
 			label: "基础分支",
-			summary: branchRef,
+			summary: usePeerDefaultBaseRef ? "由所属设备选择" : branchRef,
 			content: (
 				<>
 					<div>
@@ -2967,7 +2973,9 @@ export function TaskEditorDialogForm({
 				ownershipLabel={
 					taskEditorMode === "edit"
 						? [selectedTargetProjectDisplayName, editingTaskId].filter(Boolean).join(" / ") || undefined
-						: (selectedTargetProjectDisplayName ?? undefined)
+						: [selectedTargetProjectDisplayName, (taskName.trim() || promptDraft.trim()).slice(0, 28)]
+								.filter(Boolean)
+								.join(" / ") || undefined
 				}
 				submissionProgress={submissionProgress.progress}
 				open={open}
@@ -3401,16 +3409,35 @@ export function TaskEditorDialogForm({
 									正在获取{branchTarget}的基础分支…{branchRef && `当前保留 ${branchRef}，尚未核实。`}
 								</p>
 							) : (
-								<div role="alert" className="flex items-center gap-2 px-4 py-2 text-xs text-status-orange">
-									{activeBranchLoad?.status === "failed"
-										? `读取${branchTarget}的基础分支失败。${branchRef ? `已保留 ${branchRef}，请确认分支仍可用。` : ""}`
-										: needsBranchSelection
-											? "请选择基础分支。"
-											: `${branchTarget}没有可用的基础分支。`}
+								<div
+									role="alert"
+									className="flex flex-wrap items-center gap-2 break-words px-4 py-2 text-xs text-status-orange"
+								>
+									{activeBranchLoad?.status === "failed" || activeBranchLoad?.status === "denied"
+										? `读取${branchTarget}的基础分支失败。${activeBranchLoad.failureReason ?? ""}${activeBranchLoad.status === "failed" && branchRef && !usePeerDefaultBaseRef ? `已保留 ${branchRef}，请确认分支仍可用。` : ""}`
+										: activeBranchLoad?.defaultUnknown
+											? "所属设备未报告默认分支，请选择基础分支或交由该设备决定。"
+											: needsBranchSelection
+												? "请选择基础分支。"
+												: `${branchTarget}没有可用的基础分支。`}
+									{canChoosePeerDefault && (
+										<label className="flex cursor-pointer items-center gap-1">
+											<input
+												type="checkbox"
+												checked={usePeerDefaultBaseRef}
+												disabled={isRelationAwareCreationInFlight}
+												onChange={(event) =>
+													setDefaultBranchTarget(event.target.checked ? targetWorkspaceId : null)
+												}
+											/>
+											按所属设备的建卡设置选择分支
+										</label>
+									)}
 									{activeBranchLoad && !needsBranchSelection && (
 										<button
 											type="button"
 											className="cursor-pointer underline underline-offset-2"
+											disabled={isRelationAwareCreationInFlight}
 											onClick={activeBranchLoad.retry}
 										>
 											重试

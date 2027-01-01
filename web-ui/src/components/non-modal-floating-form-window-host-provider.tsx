@@ -2,7 +2,7 @@ import { createContext, type ReactNode, useCallback, useContext, useMemo, useRef
 
 export interface NonModalFloatingFormOwnershipSnapshot {
 	workspaceId?: string | null;
-	taskCreationSession?: { id: string; workspaceId?: string | null; isSubmitting: () => boolean };
+	taskCreationSession?: { id: string; workspaceId?: string | null };
 	taskId?: string | null;
 	taskIncarnationCreatedAtEpochMs?: number;
 	/** 同一世任务迁移过的项目。只用于收起/复用匹配，不写入窗口身份。 */
@@ -62,6 +62,8 @@ interface HostedNonModalFloatingFormWindow extends NonModalFloatingFormOpenReque
 export interface NonModalFloatingFormWindowHost {
 	openWindow: (request: NonModalFloatingFormOpenRequest) => symbol;
 	hasOpenWindows: boolean;
+	hasTaskCreationWindow?: boolean;
+	acceptTaskCreationRequest?: (request: symbol) => boolean;
 	getTaskCreationSessions?: () => NonNullable<NonModalFloatingFormOwnershipSnapshot["taskCreationSession"]>[];
 	hasOpenWindow: (formKind: string, instanceIdentity: string) => boolean;
 	closeWindow: (instanceId: symbol) => void;
@@ -211,16 +213,26 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 			windowsRef.current.some((entry) => entry.formKind === formKind && entry.instanceIdentity === instanceIdentity),
 		[],
 	);
+	// 入口可能在断线期间卸载，关窗也不能让同一个打开请求再次生效。只保留最近一次显式请求。
+	const lastTaskCreationRequest = useRef<symbol | null>(null);
+	const acceptTaskCreationRequest = useCallback((request: symbol) => {
+		if (lastTaskCreationRequest.current === request) return false;
+		lastTaskCreationRequest.current = request;
+		return true;
+	}, []);
 	const getTaskCreationSessions = useCallback(
 		() => windowsRef.current.flatMap(({ ownership }) => ownership.taskCreationSession ?? []),
 		[],
 	);
 	const hasOpenWindows = windows.length > 0;
+	const hasTaskCreationWindow = windows.some((entry) => !!entry.ownership.taskCreationSession);
 	const host = useMemo(
 		() => ({
 			openWindow,
 			closeWindow,
 			hasOpenWindows,
+			hasTaskCreationWindow,
+			acceptTaskCreationRequest,
 			getTaskCreationSessions,
 			hasOpenWindow,
 			collapseTaskEditorWindowsExcept,
@@ -231,6 +243,8 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 			openWindow,
 			closeWindow,
 			hasOpenWindows,
+			hasTaskCreationWindow,
+			acceptTaskCreationRequest,
 			getTaskCreationSessions,
 			hasOpenWindow,
 			collapseTaskEditorWindowsExcept,

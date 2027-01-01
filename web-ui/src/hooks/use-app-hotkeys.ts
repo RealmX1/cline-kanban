@@ -157,13 +157,16 @@ export function useAppHotkeys({
 
 	useHotkeys(
 		"c",
-		() => {
-			if (!canUseCreateTaskShortcut) {
-				return;
-			}
+		(event) => {
+			if (!canUseCreateTaskShortcut || event.repeat) return;
+			const collapsedEditor =
+				event.target instanceof Element &&
+				event.target.closest('[data-verification-anchor="task-editor-floating-window"][data-collapsed="true"]');
+			if (isEventInsideDialog(event.target) && !collapsedEditor) return;
+			event.preventDefault();
 			handleOpenCreateTask();
 		},
-		{ enabled: pageActive, preventDefault: true },
+		{ enabled: pageActive },
 		[canUseCreateTaskShortcut, handleOpenCreateTask],
 	);
 

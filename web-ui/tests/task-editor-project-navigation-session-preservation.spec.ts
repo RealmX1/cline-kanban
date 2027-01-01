@@ -293,6 +293,8 @@ async function openRealApp(page: Page, includesFocusedTask = false, suggestAnoth
 						},
 					],
 				};
+			else if (procedure === "workspace.getGitRepositoryInfo")
+				value = workspaceState(workspaceId, includesFocusedTask).git;
 			else if (procedure === "runtime.issueKanbanWebUiPageLoadRequestOriginNonce")
 				value = { kanbanWebUiPageLoadIssuedRequestOriginNonce: "isolated-page-nonce" };
 			else if (procedure === "runtime.getCodexConfigurationSyncOverview")
@@ -313,6 +315,11 @@ async function openRealApp(page: Page, includesFocusedTask = false, suggestAnoth
 			else if (procedure === "runtime.getTaskPromptDeliveryQueue")
 				value = { entries: [], projectedEntriesByTaskId: {} };
 			else if (procedure === "notificationIntelligence.listPanelTaskGroups") value = { groups: [] };
+			else if (
+				procedure === "runtime.getCodexNativeChatAvailability" ||
+				procedure === "runtime.getNativeChatAvailability"
+			)
+				value = null;
 			else if (procedure === "runtime.getTerminalAgentModelSelectionOptions")
 				value = {
 					agentId: input.agentId,
@@ -553,6 +560,34 @@ for (const action of ["创建任务", "创建并启动"] as const) {
 	});
 }
 
+test("同项目未提交的创建窗可同时填写，提交新窗保留旧草稿", async ({ page }) => {
+	const fixture = await openRealApp(page);
+	const create = page.getByRole("button", { name: "新任务", exact: true }).first();
+	const dialogs = page
+		.getByRole("dialog")
+		.filter({ has: page.getByRole("button", { name: "关闭任务编辑器", exact: true }) });
+	const prompt = page.getByRole("textbox", { name: "任务正文", exact: true });
+	await create.click();
+	await prompt.fill("仍在构思的任务");
+	await dialogs.getByRole("button", { name: "关闭任务编辑器", exact: true }).focus();
+	await page.keyboard.press("c");
+	await expect(dialogs).toHaveCount(1);
+	await create.click();
+	await expect(dialogs).toHaveCount(2);
+	await expect(prompt.nth(0)).toHaveValue("仍在构思的任务");
+	await expect(prompt.nth(1)).toHaveValue("");
+	await prompt.nth(1).fill("先保存这张");
+	await dialogs.nth(1).getByRole("button", { name: "创建任务", exact: true }).click();
+	await expect(dialogs).toHaveCount(1);
+	await expect(prompt).toHaveValue("仍在构思的任务");
+	await dialogs.getByRole("button", { name: "收起任务编辑器", exact: true }).click();
+	await expect(dialogs.getByRole("button", { name: "展开任务编辑器", exact: true })).toBeFocused();
+	await page.keyboard.press("c");
+	await expect(dialogs).toHaveCount(2);
+	await expect(prompt).toHaveValue("");
+	expect(fixture.errors).toEqual([]);
+});
+
 for (const firstFinishesFirst of [false, true]) {
 	test(`提交期间可另建同项目任务，${firstFinishesFirst ? "原窗先完成" : "新窗先完成"}互不干扰`, async ({ page }) => {
 		const fixture = await openRealApp(page);
@@ -585,9 +620,6 @@ for (const firstFinishesFirst of [false, true]) {
 			await expect(dialogs).toHaveCount(2);
 			await expect(prompt).toHaveValue("");
 			await prompt.fill("相同的任务正文");
-			await create.click();
-			await expect(dialogs).toHaveCount(2);
-			await expect(prompt).toHaveValue("相同的任务正文");
 			await submit.click();
 			await expect.poll(() => submissions).toBe(2);
 			const requests = await pending();

@@ -483,7 +483,7 @@ export function useTaskEditor({
 	const handleSelectEditTaskTargetProject = useCallback((workspaceId: string) => {
 		setSelectedEditTaskTargetWorkspaceId(workspaceId);
 	}, []);
-	// 编辑其他项目的卡：分支列表与默认 base ref 按那个项目取（只读 workspace.getState，打开时读一次）。
+	// 编辑其他项目的卡：分支列表与默认 base ref 按那个项目取（按项目读取 Git 信息）。
 	const { gitRepositoryInfoOfOtherProject: gitRepositoryInfoOfOtherProjectBeingEdited } =
 		useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(
 			editTaskTargetWorkspaceId !== currentProjectId ? editTaskTargetWorkspaceId : null,
@@ -544,7 +544,9 @@ export function useTaskEditor({
 	const {
 		gitRepositoryInfoOfOtherProject: gitRepositoryInfoOfTaskCreationTargetOtherProject,
 		branchLoad: creationTargetBranchLoad,
-	} = useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(taskCreationTargetOtherProjectWorkspaceId);
+	} = useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(
+		isTaskEditorOpeningRequestOnlyController ? null : taskCreationTargetOtherProjectWorkspaceId,
+	);
 	const createTaskBranchOptionsForCreationTarget = useMemo(
 		() =>
 			taskCreationTargetOtherProjectWorkspaceId
@@ -560,11 +562,15 @@ export function useTaskEditor({
 		? readMostRecentlyUsedTaskCreateBaseRefForProject(taskCreationTargetOtherProjectWorkspaceId)
 		: null;
 	const resolvedDefaultCreateTaskBranchRefForCreationTarget = taskCreationTargetOtherProjectWorkspaceId
-		? resolveDefaultTaskBranchRef(
-				gitRepositoryInfoOfTaskCreationTargetOtherProject,
-				createTaskBranchOptionsForCreationTarget,
-				rememberedTaskCreateBaseRefForCreationTargetOtherProject,
-			)
+		? creationTargetBranchLoad?.defaultUnknown
+			? (createTaskBranchOptionsForCreationTarget.find(
+					(option) => option.value === rememberedTaskCreateBaseRefForCreationTargetOtherProject,
+				)?.value ?? "")
+			: resolveDefaultTaskBranchRef(
+					gitRepositoryInfoOfTaskCreationTargetOtherProject,
+					createTaskBranchOptionsForCreationTarget,
+					rememberedTaskCreateBaseRefForCreationTargetOtherProject,
+				)
 		: resolvedDefaultCreateTaskBranchRef;
 
 	// 进入（或切换到）一个项目就先把建卡 id 池备上，让第一次建卡不必等 runtime 分配。
@@ -1873,7 +1879,9 @@ export function useTaskEditor({
 				(taskCreationTargetOtherProjectWorkspaceId
 					? resolvedDefaultCreateTaskBranchRefForCreationTarget
 					: resolvedDefaultTaskBranchRef);
-			if (!baseRef) {
+			const usePeerDefault =
+				options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation && options.usePeerDefaultBaseRef;
+			if (!baseRef && !usePeerDefault) {
 				return null;
 			}
 			// 留空与省略同义：两者都走「先推导、再异步回填 AI 名字」。
@@ -1918,7 +1926,7 @@ export function useTaskEditor({
 						options?.backlogTaskStartReadinessConditionsTextOverride ??
 						newBacklogTaskStartReadinessConditionsText,
 					prompt,
-					baseRef,
+					...(usePeerDefault ? {} : { baseRef }),
 					startInPlanMode: newTaskStartInPlanMode,
 					taskAgentPermissionMode: newTaskAgentPermissionMode,
 					agentId: submittedAgentId,

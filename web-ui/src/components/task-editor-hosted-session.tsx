@@ -83,7 +83,11 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		? fallback.createTaskBranchOptions
 		: props.branchOptions;
 	const resolvedInitialDefaultBranchRef = fetchedSourceWorkspaceGit
-		? fallback.defaultCreateTaskBranchRef
+		? sourceBranchLoad?.defaultUnknown
+			? (fallback.createTaskBranchOptions.find(
+					(option) => option.value === (sourceBranchRef || rememberedSourceBranch),
+				)?.value ?? "")
+			: fallback.defaultCreateTaskBranchRef
 		: sourceBranchRef || (hasSourceSnapshot && props.resolvedDefaultTaskCreateBaseRef) || "";
 	const discardedSourceBranch = needsFallbackBranchLoad
 		? fetchedSourceWorkspaceGit && fallback.rememberedTaskCreateBaseRefDiscardedBecauseBranchNoLongerExists
@@ -363,9 +367,10 @@ const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, 
 	formKind: TASK_EDITOR_FLOATING_FORM_KIND,
 	resolveOpeningProps: (props, host) => {
 		if (props.taskEditorMode === "edit") return [props];
+		if (props.openingRequestIdentity && host.acceptTaskCreationRequest?.(props.openingRequestIdentity) === false)
+			return [];
 		const sessions = host.getTaskCreationSessions?.() ?? [];
-		const reusable = [...sessions].reverse().find((session) => !session.isSubmitting());
-		if (reusable) return [{ ...props, taskCreationSession: reusable }];
+		// 每次显式新建都分配独立草稿。已挂载的会话只用于排除重复恢复。
 		const source = props.editorSessionWorkspaceId ?? props.workspaceId;
 		const peerTarget = !!props.workspaceId && looksLikePeerKanbanInstanceQualifiedWorkspaceId(props.workspaceId);
 		const stored = source ? recoverCreationSessionIds(source) : [];
@@ -379,7 +384,6 @@ const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, 
 		if (!openings.some((item) => !item.localTarget) || props.taskCreationDraftSeed)
 			openings.push({ id: sessions.length || stored.length ? createRandomUuidV4WithInsecureContextFallback() : "" });
 		return openings.map(({ id, localTarget }, index) => {
-			const pending = !!source && !!localStorage.getItem(taskEditorPendingCreationStorageKey(source, id));
 			return {
 				...props,
 				...(localTarget
@@ -394,7 +398,7 @@ const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, 
 							images: [],
 						}
 					: {}),
-				taskCreationSession: { id, workspaceId: source, isSubmitting: () => pending },
+				taskCreationSession: { id, workspaceId: source },
 				taskCreationDraftSeed: index === openings.length - 1 ? props.taskCreationDraftSeed : null,
 			};
 		});

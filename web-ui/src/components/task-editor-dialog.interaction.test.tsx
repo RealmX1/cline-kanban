@@ -451,7 +451,7 @@ describe("TaskEditorDialog interactions", () => {
 
 	it.each([undefined, true, false])("归属分析换项目后按目标目录和手选通道提交（%s）", async (choice) => {
 		vi.stubGlobal("location", new URL("http://localhost:3484/"));
-		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockRejectedValue(new Error("分支暂不可读"));
+		vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockRejectedValue(new Error("分支暂不可读"));
 		const probe = vi
 			.spyOn(runtimeConfigQueries, "fetchCodexChatAvailability")
 			.mockImplementation(async (id) => (id === "project-1" ? null : "该项目的 Codex 不可用"));
@@ -1500,15 +1500,10 @@ describe("TaskEditorDialog interactions", () => {
 			localStorage.clear();
 		});
 
-		type WorkspaceState = Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>;
+		type WorkspaceState = Awaited<ReturnType<typeof workspaceStateQueries.fetchTaskEditorBranchSource>>;
 		function workspaceWithBranch(name: string): WorkspaceState {
 			return {
-				repoPath: "/repo",
-				statePath: "/repo/state.json",
 				git: { currentBranch: name, defaultBranch: name, branches: [{ name }] },
-				board: { columns: [] },
-				sessions: {},
-				revision: 1,
 			};
 		}
 
@@ -1562,7 +1557,7 @@ describe("TaskEditorDialog interactions", () => {
 				.spyOn(runtimeConfigQueries, "fetchTerminalAgentModelSelectionOptions")
 				.mockReturnValue(new Promise(() => {}));
 			const git = vi
-				.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+				.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource")
 				.mockRejectedValueOnce(new Error("timeout"))
 				.mockResolvedValueOnce(workspaceWithBranch("release"));
 			const create = vi
@@ -1570,7 +1565,7 @@ describe("TaskEditorDialog interactions", () => {
 				.mockResolvedValue({ ok: true, taskId: "rem01", taskIncarnationCreatedAtEpochMs: 77 });
 			await openHostedCreation(REMOTE_PROJECT);
 			expect(models).toHaveBeenCalledWith(REMOTE_PROJECT, "claude", undefined);
-			expect(git).toHaveBeenCalledWith(REMOTE_PROJECT, expect.any(AbortSignal));
+			expect(git).toHaveBeenCalledWith(REMOTE_PROJECT, expect.any(AbortSignal), false);
 			expect(document.body.textContent).toContain("基础分支失败");
 			expect(findButtonByText("创建任务")?.disabled).toBe(true);
 			await dispatchDocumentKeyDown({ key: "Enter", metaKey: true });
@@ -1587,10 +1582,56 @@ describe("TaskEditorDialog interactions", () => {
 			);
 		});
 
+		it.each(["", "stale"])("读取失败可委托所属设备选择分支，重试沿用原键，原分支 %s", async (branchRef) => {
+			vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockRejectedValue(new Error("timeout"));
+			const create = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockRejectedValueOnce(new Error("连接中断"))
+				.mockResolvedValueOnce({ ok: true, taskId: "rem05" });
+			await openHostedCreation(REMOTE_PROJECT, { branchRef });
+			const toggle = document.querySelector<HTMLInputElement>('[role="alert"] input[type="checkbox"]');
+			expect(toggle?.checked).toBe(false);
+			expect(findButtonByText("创建任务")?.disabled).toBe(!branchRef);
+			await act(async () => toggle?.click());
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(create).toHaveBeenCalledTimes(1);
+			expect(create.mock.calls[0]?.[1].requested).not.toHaveProperty("baseRef");
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(create).toHaveBeenCalledTimes(2);
+			expect(create.mock.calls[1]?.[1].idempotencyKey).toBe(create.mock.calls[0]?.[1].idempotencyKey);
+		});
+
+		it("旧设备未报告默认分支时不自动采用临时分支", async () => {
+			const source = workspaceWithBranch("feature");
+			source.git.defaultBranch = null;
+			source.git.branches.push({ name: "main" });
+			vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockResolvedValue({
+				...source,
+				defaultUnknown: true,
+			});
+			await openHostedCreation(REMOTE_PROJECT);
+			expect(document.body.textContent).toContain("所属设备未报告默认分支");
+			expect(findButtonByText("创建任务")?.disabled).toBe(true);
+			expect(document.querySelector('[data-task-editor-setting="base_ref"]')?.hasAttribute("hidden")).toBe(false);
+		});
+
+		it("已拒绝读取分支时保留重试，不能委托所属设备或沿用旧分支提交", async () => {
+			await render({
+				...remoteProps(),
+				branchLoad: { status: "denied", failureReason: "没有读取权限。", retry: vi.fn() },
+			});
+			expect(document.body.textContent).toContain("没有读取权限");
+			expect(document.body.textContent).not.toContain("请确认分支仍可用");
+			expect(document.body.textContent).not.toContain("按所属设备的建卡设置选择分支");
+			expect(findButtonByText("重试")).toBeDefined();
+			expect(findButtonByText("创建任务")?.disabled).toBe(true);
+		});
+
 		it("来源快照未返回时重新核对记忆分支，撤掉过期的删除提示", async () => {
 			const state = workspaceWithBranch("main");
 			state.git.branches.push({ name: "kept" });
-			vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockResolvedValue(state);
+			vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockResolvedValue(state);
 			const create = vi
 				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
 				.mockResolvedValue({ ok: true, taskId: "rem04" });
@@ -1610,7 +1651,7 @@ describe("TaskEditorDialog interactions", () => {
 
 		it("有记忆分支也提示读取失败，可原地重试并回落到实际分支", async () => {
 			let finishRetry!: (state: WorkspaceState) => void;
-			vi.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+			vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource")
 				.mockRejectedValueOnce(new Error("timeout"))
 				.mockReturnValueOnce(
 					new Promise((resolve) => {
@@ -1638,7 +1679,7 @@ describe("TaskEditorDialog interactions", () => {
 		});
 
 		it("已有来源分支选项不清空，不把待选择误报为查询失败", async () => {
-			const git = vi.spyOn(workspaceStateQueries, "fetchWorkspaceState");
+			const git = vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource");
 			saveUserInterfacePreferencesSharedAcrossBrowserOrigins({
 				taskEditorSettingPresentationBySettingKey: { base_ref: "hidden" },
 			});
@@ -1657,7 +1698,7 @@ describe("TaskEditorDialog interactions", () => {
 
 		it.each([false, true])("远端浮窗改选本机，等本机关系草稿和分支就绪后可提交，带远端种子 %s", async (withSeed) => {
 			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
-			vi.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+			vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource")
 				.mockRejectedValueOnce(new Error("timeout"))
 				.mockResolvedValueOnce(workspaceWithBranch("local-branch"));
 			await openHostedCreation(REMOTE_PROJECT, {
@@ -1680,7 +1721,7 @@ describe("TaskEditorDialog interactions", () => {
 		it("从远端转投本机后刷新，按原 ID 恢复本机请求，另开空白远端窗", async () => {
 			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
 			const git = vi
-				.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+				.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource")
 				.mockResolvedValue(workspaceWithBranch("main"));
 			const submit = vi.mocked(creationQueries.submitTaskEditorCreation).mockReturnValueOnce(new Promise(() => {}));
 			const peer = vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance");
@@ -1718,7 +1759,7 @@ describe("TaskEditorDialog interactions", () => {
 			});
 			const local = workspaceWithBranch("local-default");
 			local.git.branches.push({ name: "keep" });
-			vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockImplementation(async (id) =>
+			vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockImplementation(async (id) =>
 				id === "local" ? local : workspaceWithBranch("peer"),
 			);
 			await openHostedCreation(REMOTE_PROJECT, {
@@ -1743,7 +1784,7 @@ describe("TaskEditorDialog interactions", () => {
 			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
 			let finishOld!: (state: WorkspaceState) => void;
 			const git = vi
-				.spyOn(workspaceStateQueries, "fetchWorkspaceState")
+				.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource")
 				.mockReturnValueOnce(
 					new Promise((resolve) => {
 						finishOld = resolve;
@@ -1861,7 +1902,7 @@ describe("TaskEditorDialog interactions", () => {
 				.mockRejectedValue(new Error("结果未确认"));
 			for (const id of ["", "second", "", "second"]) {
 				const props = remoteProps();
-				await render({ ...props, taskCreationSession: { id, isSubmitting: () => false } });
+				await render({ ...props, taskCreationSession: { id } });
 				await act(async () => findButtonByText("创建任务")?.click());
 				await render({ ...props, open: false });
 			}
@@ -1873,7 +1914,7 @@ describe("TaskEditorDialog interactions", () => {
 			const props = remoteProps();
 			await render({
 				...props,
-				taskCreationSession: { id: "different", workspaceId: "another-source", isSubmitting: () => false },
+				taskCreationSession: { id: "different", workspaceId: "another-source" },
 			});
 			await act(async () => findButtonByText("创建任务")?.click());
 			expect(create.mock.calls[4]?.[1].idempotencyKey).toBe(keys[1]);
@@ -2416,6 +2457,46 @@ describe("TaskEditorDialog interactions", () => {
 		});
 	});
 
+	it("同一次请求在入口重挂或来源恢复时不会重复创建，显式新建独立开窗", async () => {
+		const deferred = prepareDeferredRelationDraftRead();
+		const request = Symbol();
+		const mount = (openingRequestIdentity: symbol, open: boolean, key: string) =>
+			act(async () => {
+				root.render(
+					<TooltipProvider>
+						<NonModalFloatingFormWindowHostProvider>
+							<TaskEditorDialog
+								key={key}
+								{...makeProps({ openingRequestIdentity, open, workspaceId: "project-1", prompt: key })}
+							/>
+						</NonModalFloatingFormWindowHostProvider>
+					</TooltipProvider>,
+				);
+			});
+		await mount(request, true, "原稿");
+		await act(async () => deferred.resolveDraftRead(null));
+		await mount(request, false, "原稿");
+		await mount(request, true, "原稿");
+		await mount(request, true, "重连");
+		const second = Symbol();
+		await mount(second, true, "新稿");
+		expect(
+			Array.from(
+				document.querySelectorAll<HTMLTextAreaElement>('textarea[aria-label="任务正文"]'),
+				(node) => node.value,
+			),
+		).toEqual(["原稿", "新稿"]);
+		await mount(second, true, "再次重挂");
+		await act(async () => document.querySelectorAll<HTMLButtonElement>('[aria-label="关闭任务编辑器"]')[1]?.click());
+		await mount(second, true, "关窗后重连");
+		expect(
+			Array.from(
+				document.querySelectorAll<HTMLTextAreaElement>('textarea[aria-label="任务正文"]'),
+				(node) => node.value,
+			),
+		).toEqual(["原稿"]);
+	});
+
 	it.each(["并行恢复", "已放弃", "远端目标"] as const)("预留本机提交与再次开窗隔离：%s", async (scenario) => {
 		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "two-projects");
 		const deferred = prepareDeferredRelationDraftRead();
@@ -2477,8 +2558,19 @@ describe("TaskEditorDialog interactions", () => {
 		if (scenario !== "并行恢复") {
 			await act(async () => deferred.resolveDraftRead(null));
 			await open("project-1");
-			expect(document.querySelectorAll('[data-verification-anchor="task-editor-floating-window"]')).toHaveLength(1);
-			expect(getPromptTextarea().value).toBe(scenario === "已放弃" ? followUpSeed().prompt : "");
+			const windows = document.querySelectorAll('[data-verification-anchor="task-editor-floating-window"]');
+			expect(windows).toHaveLength(2);
+			expect(
+				Array.from(
+					windows,
+					(editor) => editor.querySelector<HTMLTextAreaElement>('textarea[aria-label="任务正文"]')?.value,
+				),
+			).toEqual(scenario === "已放弃" ? [followUpSeed().prompt, followUpSeed().prompt] : ["", ""]);
+			expect(
+				creationBrowserRecovery.readPendingTaskEditorCreationSubmission(
+					creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1"),
+				)?.request.newTaskCard.prompt,
+			).toBe("project-1");
 			return;
 		}
 		vi.mocked(creationQueries.readTaskEditorCreationSubmissionStatus).mockReturnValue(new Promise(() => {}));
@@ -2678,7 +2770,7 @@ describe("TaskEditorDialog interactions", () => {
 	});
 
 	it("托管浮窗：从其他项目空分支打开自动补查基础分支，可直接提交到来源项目", async () => {
-		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockResolvedValue({
+		vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockResolvedValue({
 			repoPath: "/repo-b",
 			statePath: "/repo-b/state.json",
 			git: {
@@ -2692,7 +2784,7 @@ describe("TaskEditorDialog interactions", () => {
 			board: { columns: [] },
 			sessions: {},
 			revision: 1,
-		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>);
+		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchTaskEditorBranchSource>>);
 		const deferred = prepareDeferredRelationDraftRead();
 		const sourceTask = {
 			workUnitType: "kanban_board_card" as const,
@@ -2737,7 +2829,7 @@ describe("TaskEditorDialog interactions", () => {
 	});
 
 	it("托管浮窗：来源项目记住过已删除旧分支且初始分支列表为空时，自动回落仓库真实默认分支", async () => {
-		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockResolvedValue({
+		vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockResolvedValue({
 			repoPath: "/repo-b",
 			statePath: "/repo-b/state.json",
 			git: {
@@ -2751,7 +2843,7 @@ describe("TaskEditorDialog interactions", () => {
 			board: { columns: [] },
 			sessions: {},
 			revision: 1,
-		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>);
+		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchTaskEditorBranchSource>>);
 		const deferred = prepareDeferredRelationDraftRead();
 		const sourceTask = {
 			workUnitType: "kanban_board_card" as const,
@@ -2795,7 +2887,7 @@ describe("TaskEditorDialog interactions", () => {
 	});
 
 	it("托管浮窗：水合前先改选远端设备项目再切回本机，不在远端提前消费种子，切回本机后仍完整挂入来源关系", async () => {
-		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockResolvedValue({
+		vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockResolvedValue({
 			repoPath: "/repo-b",
 			statePath: "/repo-b/state.json",
 			git: {
@@ -2806,7 +2898,7 @@ describe("TaskEditorDialog interactions", () => {
 			board: { columns: [] },
 			sessions: {},
 			revision: 1,
-		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>);
+		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchTaskEditorBranchSource>>);
 		const deferred = prepareDeferredRelationDraftRead();
 		const sourceTask = {
 			workUnitType: "kanban_board_card" as const,
@@ -2889,7 +2981,7 @@ describe("TaskEditorDialog interactions", () => {
 	});
 
 	it("托管浮窗：水合完成前在浮窗内改选其他本机项目不死锁，并保留对来源任务的关联草稿", async () => {
-		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockImplementation(
+		vi.spyOn(workspaceStateQueries, "fetchTaskEditorBranchSource").mockImplementation(
 			async (workspaceId) =>
 				({
 					repoPath: `/repo-${workspaceId}`,
@@ -2902,7 +2994,7 @@ describe("TaskEditorDialog interactions", () => {
 					board: { columns: [] },
 					sessions: {},
 					revision: 1,
-				}) as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>,
+				}) as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchTaskEditorBranchSource>>,
 		);
 		const deferred = prepareDeferredRelationDraftRead();
 		const sourceTask = {

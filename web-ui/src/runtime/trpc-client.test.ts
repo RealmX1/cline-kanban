@@ -12,7 +12,7 @@ import {
 import { fetchTerminalAgentModelSelectionOptions } from "@/runtime/runtime-config-query";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { readRelationModelingEditorDraft } from "@/runtime/work-unit-relation-modeling-query";
-import { fetchWorkspaceState } from "@/runtime/workspace-state-query";
+import { fetchTaskEditorBranchSource } from "@/runtime/workspace-state-query";
 import { browserPerformanceSnapshot } from "./browser-performance";
 
 // 一个假的 runtime：签发 nonce 的 procedure 永远成功（可按需让它失败），其它 procedure 只认「当前有效」的 nonce——
@@ -75,6 +75,30 @@ function createFakeRuntimeEnforcingPageLoadNonce() {
 			) {
 				return unknownNonceErrorEnvelope;
 			}
+			if (procedurePath === "workspace.getGitRepositoryInfo")
+				return {
+					result: {
+						data: {
+							currentBranch: "feature",
+							defaultBranch: "integration",
+							branches: [{ name: "integration" }, { name: "feature" }],
+						},
+					},
+				};
+			if (procedurePath === "workspace.getGitRefs")
+				return {
+					result: {
+						data: {
+							ok: true,
+							refs: [
+								{ type: "branch", name: "feature", isHead: true },
+								{ type: "remote", name: "origin/main" },
+								{ type: "detached", name: "1234567" },
+								{ type: "branch", name: "integration" },
+							],
+						},
+					},
+				};
 			return { result: { data: { procedurePath } } };
 		});
 		const firstEnvelope = envelopes[0];
@@ -115,18 +139,46 @@ describe("runtime tRPC client page-load nonce", () => {
 		const local = workspaceId === "local";
 		await Promise.all([
 			fetchTerminalAgentModelSelectionOptions(workspaceId, "codex", true),
-			local ? readRelationModelingEditorDraft(workspaceId, "draft") : fetchWorkspaceState(workspaceId),
+			local ? readRelationModelingEditorDraft(workspaceId, "draft") : fetchTaskEditorBranchSource(workspaceId),
 		]);
 		const paths = fakeRuntime.fetchMock.mock.calls.map(
 			([input]) => new URL(String(input), "http://kanban.test").pathname,
 		);
 		expect(paths.sort()).toEqual([
 			"/api/trpc/runtime.getTerminalAgentModelSelectionOptions",
-			local ? "/api/trpc/workUnit.readRelationModelingEditorDraft" : "/api/trpc/workspace.getState",
+			local ? "/api/trpc/workUnit.readRelationModelingEditorDraft" : "/api/trpc/workspace.getGitRefs",
 		]);
 		for (const request of fakeRuntime.observedRequests) {
 			expect(request.headers["x-kanban-workspace-id"]).toBe(workspaceId);
 		}
+	});
+
+	it("旧设备只列本地分支，不推断仓库默认分支", async () => {
+		const source = await fetchTaskEditorBranchSource("bbbbbbbbbbbb~project");
+		expect(source).toEqual({
+			defaultUnknown: true,
+			git: {
+				currentBranch: "feature",
+				defaultBranch: null,
+				branches: [{ name: "feature" }, { name: "integration" }],
+			},
+		});
+	});
+
+	it("新版远端独立读取 Git 仓库信息，保留所属设备的默认分支", async () => {
+		const workspaceId = "bbbbbbbbbbbb~project";
+		const [source] = await Promise.all([
+			fetchTaskEditorBranchSource(workspaceId, undefined, true),
+			getRuntimeTrpcClient(workspaceId).workspace.getState.query(),
+		]);
+		expect(source.git).toEqual({
+			currentBranch: "feature",
+			defaultBranch: "integration",
+			branches: [{ name: "integration" }, { name: "feature" }],
+		});
+		expect(
+			fakeRuntime.fetchMock.mock.calls.map(([url]) => new URL(String(url), "http://kanban.test").pathname).sort(),
+		).toEqual(["/api/trpc/workspace.getGitRepositoryInfo", "/api/trpc/workspace.getState"]);
 	});
 
 	it.each(["text/plain", "text/html", "application/json"])(

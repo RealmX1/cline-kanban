@@ -33,7 +33,6 @@ function inputs(): Inputs {
 		projects: [
 			{ id: "source-project", name: "来源项目", availability: { status: "available" } } as RuntimeProjectSummary,
 		],
-		isTaskEditorOpen: false,
 		canOpenTaskEditor: true,
 		openTaskEditor: vi.fn(),
 		initializeFollowUpDraft: vi.fn(),
@@ -90,7 +89,7 @@ describe("历史及已删除来源的续接建卡编排", () => {
 		await act(async () => createFollowUp("history", "task-1", []));
 		expect(input.initializeFollowUpDraft).toHaveBeenCalledOnce();
 	});
-	it("等待读取期间打开其他编辑器，会取消迟到的续接结果", async () => {
+	it("等待读取期间项目配置变得不可用，会取消迟到的续接结果", async () => {
 		let resolveIdentity!: (value: { title: string; createdAt: number }) => void;
 		readIdentity.mockImplementation(
 			() =>
@@ -101,7 +100,7 @@ describe("历史及已删除来源的续接建卡编排", () => {
 		const input = inputs();
 		render(input);
 		const pending = createFollowUp("history", "task-1", []);
-		render({ ...input, isTaskEditorOpen: true });
+		render({ ...input, canOpenTaskEditor: false });
 		await act(async () => {
 			resolveIdentity({ title: "来源", createdAt: 1 });
 			await pending;

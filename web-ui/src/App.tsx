@@ -1787,17 +1787,12 @@ export default function App(): ReactElement {
 		moveToTrashLoadingById,
 		moveToReviewLoadingById,
 	});
-	// 预填只与仍可填写的创建窗冲突，不能用入口的 open 状态推断提交是否结束。
-	const isTaskCreationEditorOpenNow = () =>
-		floatingFormWindowHost?.getTaskCreationSessions?.().some((session) => !session.isSubmitting()) ??
-		(isInlineTaskCreateOpen || editingTaskId !== null);
 	const handleCreateFollowUpTaskFromPostDeployVerificationChecklistItems = useCreatePostDeployVerificationFollowUpTask(
 		{
 			activeGroup: postDeployVerification.activeGroup,
 			historyGroups: postDeployVerification.historyGroups,
 			board: boardShownInPostDeployVerificationPanel,
 			projects,
-			isTaskEditorOpen: isTaskCreationEditorOpenNow,
 			canOpenTaskEditor: runtimeProjectConfig !== null,
 			openTaskEditor: handleOpenCreateTaskInBoardScopeOnAvailableEditorSession,
 			initializeFollowUpDraft: setTaskCreationDraftSeed,
@@ -1805,7 +1800,6 @@ export default function App(): ReactElement {
 	);
 	const handleRequestCreateRelatedTask = useCreateRelatedTaskFromSourceTask({
 		projects,
-		isTaskEditorOpen: isTaskCreationEditorOpenNow,
 		canOpenTaskEditor: runtimeProjectConfig !== null,
 		openTaskEditor: handleOpenCreateTaskInBoardScopeOnAvailableEditorSession,
 		initializeTaskCreationDraft: setTaskCreationDraftSeed,
@@ -3263,7 +3257,7 @@ export default function App(): ReactElement {
 							deleteTaskTarget !== null ||
 							taskPinboardPinReasonRequest !== null ||
 							editingTaskId !== null ||
-							isInlineTaskCreateOpen
+							(floatingFormWindowHost?.hasTaskCreationWindow ?? isInlineTaskCreateOpen)
 						}
 						postDeployVerificationWorkspaceProjectNameShownInPanelHeader={
 							postDeployVerificationWorkspaceProjectNameShownInPanelHeader

@@ -7,7 +7,6 @@ import type { RuntimeProjectSummary } from "@/runtime/types";
 
 export function useCreateRelatedTaskFromSourceTask(input: {
 	projects: readonly RuntimeProjectSummary[];
-	isTaskEditorOpen: boolean | (() => boolean);
 	canOpenTaskEditor: boolean;
 	openTaskEditor: (workspaceId: string) => void;
 	initializeTaskCreationDraft: (seed: TaskCreationDraftSeed) => void;
@@ -18,12 +17,6 @@ export function useCreateRelatedTaskFromSourceTask(input: {
 		const current = latest.current;
 		if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(sourceTask.workspaceId)) {
 			showAppToast({ intent: "warning", message: "跨设备任务的关系请在所属设备上创建和记录。" });
-			return false;
-		}
-		const editorOpen =
-			typeof current.isTaskEditorOpen === "function" ? current.isTaskEditorOpen() : current.isTaskEditorOpen;
-		if (editorOpen) {
-			showAppToast({ intent: "warning", message: "请先完成或关闭当前任务创建窗口，再创建关联任务。" });
 			return false;
 		}
 		if (!current.canOpenTaskEditor) {

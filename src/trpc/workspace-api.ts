@@ -45,6 +45,7 @@ import {
 import { discardQueuedTaskPromptDeliveriesForTasks } from "../state/queued-task-prompt-delivery-store";
 import { allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import {
+	detectGitRepositoryInfo,
 	loadWorkspaceBoardById,
 	mutateWorkspaceState,
 	saveWorkspaceState,
@@ -1000,6 +1001,14 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				maxCount: input.maxCount,
 				skip: input.skip,
 			});
+		},
+		// 使用已登记的项目目录，复用工作区分支探测及在途去重，无需加载看板、会话或计算跟踪分支差异。
+		loadGitRepositoryInfo: async (workspaceScope) => {
+			try {
+				return await detectGitRepositoryInfo(workspaceScope.workspacePath, "task_editor");
+			} catch {
+				throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "无法读取项目 Git 分支。" });
+			}
 		},
 		loadGitRefs: async (workspaceScope, input) => {
 			const taskScope = normalizeOptionalTaskWorkspaceScopeInput(input ?? null);

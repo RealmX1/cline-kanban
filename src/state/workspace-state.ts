@@ -791,32 +791,45 @@ function findWorkspaceEntry(index: WorkspaceIndexFile, repoPath: string): Worksp
 	return entry;
 }
 
-const runGitCapture = shareInFlightGitProbe(async (cwd: string, args: string[]): Promise<string | null> => {
-	const result = await workspaceContextGitSpawnConcurrencyLimiter(() => runGit(cwd, args));
-	if (!result.ok) {
-		return null;
-	}
-	const value = result.stdout.trim();
-	return value.length > 0 ? value : null;
-});
+// 编辑器在转发读超时（20 秒）内依次采样四次。与普通工作区区分在途键，避免复用无期限的探测。
+type RepositoryProbe = "workspace" | "task_editor";
+const runGitCapture = shareInFlightGitProbe(
+	async (cwd: string, args: string[], probe: RepositoryProbe): Promise<string | null> => {
+		const result = await workspaceContextGitSpawnConcurrencyLimiter(() =>
+			probe === "task_editor" ? runGit(cwd, args, { timeoutMs: 4_000 }) : runGit(cwd, args),
+		);
+		if (!result.ok) {
+			// symbolic-ref --quiet 返回 1 表示 HEAD 游离或没有 origin/HEAD，可以正常回落。
+			if (probe === "task_editor" && !(args[0] === "symbolic-ref" && result.exitCode === 1))
+				throw new Error("无法读取项目 Git 信息。");
+			return null;
+		}
+		const value = result.stdout.trim();
+		return value.length > 0 ? value : null;
+	},
+);
 
-async function detectGitRoot(cwd: string): Promise<string | null> {
-	return await runGitCapture(cwd, ["rev-parse", "--show-toplevel"]);
+async function detectGitRoot(cwd: string, probe: RepositoryProbe = "workspace"): Promise<string | null> {
+	return await runGitCapture(cwd, ["rev-parse", "--show-toplevel"], probe);
 }
 
-async function detectGitCurrentBranch(repoPath: string): Promise<string | null> {
-	return await runGitCapture(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+async function detectGitCurrentBranch(repoPath: string, probe: RepositoryProbe): Promise<string | null> {
+	return await runGitCapture(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"], probe);
 }
 
-async function detectGitBranches(repoPath: string): Promise<RuntimeGitBranch[]> {
+async function detectGitBranches(repoPath: string, probe: RepositoryProbe): Promise<RuntimeGitBranch[]> {
 	// TODO: support showing remote branches again once worktree creation can safely fetch/pull
 	// and resolve missing local tracking branches automatically.
-	const output = await runGitCapture(repoPath, [
-		"for-each-ref",
-		"--sort=-committerdate",
-		"--format=%(refname:short)%09%(committerdate:iso-strict)",
-		"refs/heads",
-	]);
+	const output = await runGitCapture(
+		repoPath,
+		[
+			"for-each-ref",
+			"--sort=-committerdate",
+			"--format=%(refname:short)%09%(committerdate:iso-strict)",
+			"refs/heads",
+		],
+		probe,
+	);
 	if (!output) {
 		return [];
 	}
@@ -836,8 +849,16 @@ async function detectGitBranches(repoPath: string): Promise<RuntimeGitBranch[]> 
 	return branches;
 }
 
-async function detectGitDefaultBranch(repoPath: string, branchNames: string[]): Promise<string | null> {
-	const remoteHead = await runGitCapture(repoPath, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+async function detectGitDefaultBranch(
+	repoPath: string,
+	branchNames: string[],
+	probe: RepositoryProbe,
+): Promise<string | null> {
+	const remoteHead = await runGitCapture(
+		repoPath,
+		["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+		probe,
+	);
 	if (remoteHead) {
 		const normalized = remoteHead.startsWith("origin/") ? remoteHead.slice("origin/".length) : remoteHead;
 		if (normalized) {
@@ -855,20 +876,24 @@ async function detectGitDefaultBranch(repoPath: string, branchNames: string[]): 
 
 // 导出是给 `kanban task create --preview` 用的：预览必须在**不注册项目**的前提下也能说清 base ref
 // 会怎么解析，而 loadWorkspaceContext 的 autoCreateIfMissing 路径会写工作区索引。
-export async function detectGitRepositoryInfo(repoPath: string): Promise<RuntimeGitRepositoryInfo> {
-	const gitRoot = await detectGitRoot(repoPath);
+export async function detectGitRepositoryInfo(
+	repoPath: string,
+	probe: RepositoryProbe = "workspace",
+): Promise<RuntimeGitRepositoryInfo> {
+	const gitRoot = await detectGitRoot(repoPath, probe);
 	if (!gitRoot) {
 		throw new Error(`No git repository detected at ${repoPath}`);
 	}
 
-	const currentBranch = await detectGitCurrentBranch(repoPath);
-	const branches = await detectGitBranches(repoPath);
+	const currentBranch = await detectGitCurrentBranch(repoPath, probe);
+	const branches = await detectGitBranches(repoPath, probe);
 	const branchNames = branches.map((branch) => branch.name);
 	const orderedBranches =
 		currentBranch && !branchNames.includes(currentBranch) ? [{ name: currentBranch }, ...branches] : branches;
 	const defaultBranch = await detectGitDefaultBranch(
 		repoPath,
 		orderedBranches.map((branch) => branch.name),
+		probe,
 	);
 
 	return {
