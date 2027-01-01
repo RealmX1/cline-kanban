@@ -19,6 +19,7 @@ import {
 } from "../../../src/core/managed-task-prompt-delivery";
 import { buildMergedQueuedTaskPromptDeliveryText } from "../../../src/core/queued-task-prompt-delivery-merge";
 import type { KanbanBoardCardIdentityProjection } from "../../../src/inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
+import { applyAgentIdleGatedProgrammaticInjectionEnqueue } from "../../../src/state/enqueue-agent-idle-gated-programmatic-injection-into-prompt-delivery-queue";
 import { resolveDeliveryProvenance, startupProvenance } from "../../../src/state/message-provenance";
 import { applyQueuedTaskPromptDeliveryMutation } from "../../../src/state/queued-task-prompt-delivery-store";
 import { projectTaskSessionIntentMessages } from "../../../src/task-indexing-support/read-task-session-intent-material";
@@ -606,6 +607,55 @@ describe("受管投递来源与独立轨迹", () => {
 			human,
 		);
 		expect(deliveredMessageText(retried.entriesByTaskId.main[1])).toBe(report.text);
+	});
+	it("主持改口仅在通知号吻合时保留原文，人工重排合并仍区分作者", () => {
+		const text = "【改口通知 N-1234567890】\n这是程序发的通知，不是用户亲手输入。";
+		const key = "user-intent-N-1234567890-1";
+		const enqueue = (body: string, source = "chief_of_staff", ledgerKey = key, origin = system) =>
+			applyAgentIdleGatedProgrammaticInjectionEnqueue(
+				{ entriesByTaskId: {} },
+				{
+					taskId: "main",
+					queueEntryId: "notice",
+					text: body,
+					injectionSource: source,
+					injectionLedgerIdempotencyKey: ledgerKey,
+					provenance: { ...origin, method: "after_agent_turn" },
+					agentIdleWaitDeadlineAtEpochMs: timestamp + 60_000,
+				},
+				timestamp,
+			).next.entriesByTaskId.main[0];
+		const notice = enqueue(text);
+		notice.deliveryState = "settled_failed";
+		notice.settledAt = timestamp + 1;
+		const retried = applyQueuedTaskPromptDeliveryMutation(
+			{ entriesByTaskId: { main: [notice] } },
+			{
+				kind: "retry_settled_failed_queued_prompt_delivery",
+				taskId: "main",
+				queueEntryId: "notice",
+				replacementQueueEntryId: "retry",
+			},
+			timestamp + 2,
+			human,
+		).entriesByTaskId.main[1];
+		expect(retried.programmaticInjectionLedgerReceiptLink).toBeNull();
+		const user = delivery("user", "我的补充", human);
+		const local = delivery("agent", "开始", agent);
+		local.contextPrefix = "[Agent · abc12]\n";
+		expect(buildMergedQueuedTaskPromptDeliveryText([retried, user])).toBe(`${text}\n\n[Human]\n我的补充`);
+		expect(buildMergedQueuedTaskPromptDeliveryText([local, retried])).toBe(`[Agent · abc12]\n开始\n\n${text}`);
+		expect(enqueue("普通委托").contextPrefix).toBe("[Programmatic]\n");
+		expect(enqueue(text, "chief_of_staff", "chair-ordinary").contextPrefix).toBe("[Programmatic]\n");
+		expect(enqueue(text, "chief_of_staff", "user-intent-N-1234567890-trial-retry").contextPrefix).toBeUndefined();
+		expect(enqueue("【改口通知 N-1234567890】\n其他正文").contextPrefix).toBe("[Programmatic]\n");
+		for (const source of ["chief_of_staff", "user-intent", "user-intent-records"]) {
+			expect(enqueue(text, source).contextPrefix).toBeUndefined();
+			expect(enqueue(text.replace("1234567890", "123456789a"), source).contextPrefix).toBe("[Programmatic]\n");
+		}
+		expect(enqueue(text, "other", "ordinary").contextPrefix).toBe("[Programmatic]\n");
+		expect(enqueue(text, "chief_of_staff", key, agent).contextPrefix).toBe("[Agent · abc12]\n");
+		expect(messageContextPrefix(text, system, "ordinary")).toBe("[Programmatic]\n");
 	});
 	it("跨实例转述的真人身份没有本地确证时不能靠用户角色或标签补认", () => {
 		const provenance = indexSessionProvenance(scope, [delivery("earlier", "较早的发送", human)]);

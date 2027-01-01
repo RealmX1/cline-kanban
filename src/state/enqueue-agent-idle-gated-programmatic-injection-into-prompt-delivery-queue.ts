@@ -64,7 +64,8 @@ export function applyAgentIdleGatedProgrammaticInjectionEnqueue(
 	}
 	const enqueued: QueuedTaskPromptDeliveryEntry = {
 		provenance: input.provenance,
-		contextPrefix: input.provenance && messageContextPrefix(input.text, input.provenance),
+		contextPrefix:
+			input.provenance && messageContextPrefix(input.text, input.provenance, input.injectionLedgerIdempotencyKey),
 		targetTaskCreatedAt: input.waitTarget?.taskCreatedAt,
 		taskConversationSessionReportOrigin: input.taskConversationSessionReportOrigin,
 		queueEntryId: input.queueEntryId,

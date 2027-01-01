@@ -233,7 +233,7 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 			origin: buildManagedTaskPromptDeliveryOrigin(input),
 			provenance: deps.provenance,
 			targetTaskCreatedAt: deps.targetTaskCreatedAt,
-			contextPrefix: deps.provenance && messageContextPrefix(input.text, deps.provenance),
+			contextPrefix: deps.provenance && messageContextPrefix(input.text, deps.provenance, input.idempotencyKey),
 			deliveryRequestId: input.deliveryRequestId,
 			idempotencyKey: input.idempotencyKey,
 			injectionLedgerTaskId: deps.programmaticInjectionLedgerTaskId,
