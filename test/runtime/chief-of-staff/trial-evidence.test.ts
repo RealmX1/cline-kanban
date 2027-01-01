@@ -11,9 +11,12 @@ import { createTrialEvidence, type TrialEvidenceScope } from "../../../src/chair
 import { readLargeEvidenceLine } from "../../../src/chair/trial-evidence-native";
 import { trialPrompt } from "../../../src/chair/trial-start";
 import { runtimeBoardDataSchema, runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
+import { buildMergedQueuedTaskPromptDeliveryText } from "../../../src/core/queued-task-prompt-delivery-merge";
 import * as deliveries from "../../../src/core/task-message-injection-ledger";
 import { createDispatchedWorkMonitoringStore } from "../../../src/dispatched-work-monitoring/monitoring-store";
 import { pendingItemSchema } from "../../../src/dispatched-work-monitoring/pending-item";
+import { applyAgentIdleGatedProgrammaticInjectionEnqueue } from "../../../src/state/enqueue-agent-idle-gated-programmatic-injection-into-prompt-delivery-queue";
+import { runtimeMessageProvenance } from "../../../src/state/message-provenance";
 import * as workspace from "../../../src/state/workspace-state";
 import { createKanbanHostAccess } from "../../../src/user-intent-records/kanban-host-access";
 import { createRecordsStorage } from "../../../src/user-intent-records/records-storage";
@@ -743,7 +746,22 @@ it("终端投递改口需原号、摘要、已确认投递及同线程的原生�
 	);
 	await proof.observe();
 	expect((await proof.acknowledged()).size).toBe(0);
-	await appendFile(path, turn(thread, "accepted", created + 40, body));
+	// 按出队实发内容生成原生转录。改口通知须保留原始首行和全文摘要。
+	const { next } = applyAgentIdleGatedProgrammaticInjectionEnqueue(
+		{ entriesByTaskId: {} },
+		{
+			taskId: task.taskId,
+			queueEntryId: id,
+			injectionLedgerIdempotencyKey: id,
+			injectionSource: "chief_of_staff",
+			provenance: runtimeMessageProvenance("programmatic_injection", "after_agent_turn"),
+			text: body,
+			agentIdleWaitDeadlineAtEpochMs: created + 60_000,
+		},
+		created + 10,
+	);
+	const sent = buildMergedQueuedTaskPromptDeliveryText(next.entriesByTaskId[task.taskId]);
+	await appendFile(path, turn(thread, "accepted", created + 40, sent));
 	await proof.observe();
 	expect(await proof.acknowledged()).toEqual(new Set([sha256Hex(id)]));
 	await proof.observe();

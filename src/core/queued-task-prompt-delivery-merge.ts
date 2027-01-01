@@ -4,6 +4,7 @@
 // Node-only（碰 fs）。放这里让它跟着 @runtime-contract 那条纯契约链路走。
 
 import {
+	type MessageProvenance,
 	QUEUED_TASK_PROMPT_DELIVERY_TEXT_PREVIEW_MAX_LENGTH,
 	type QueuedTaskPromptDeliveryEntry,
 } from "./api-contract";
@@ -37,6 +38,12 @@ export function collectQueuedTaskPromptDeliveryChainFromHead(
 	return chain;
 }
 
+// 人工重排会解除原注入账本关联，但仍保留通知的作者和首行。不能仅从正文推断来源。
+export function runtimeRevisionNoticeId(text: string, origin: MessageProvenance | undefined): string | undefined {
+	if (origin?.evidence !== "runtime" || origin.author !== "programmatic") return;
+	return /^【改口通知 (N-[a-f0-9]{10})】\r?\n/u.exec(text)?.[1];
+}
+
 // 把一条链拼成一条投递正文。
 //
 // 普通人工合并不加任何标记。若链中有 Agent 或程序来信，保留各段的来源行，并标出后续真人段的起点。
@@ -49,9 +56,10 @@ export function queuedDeliveryTextParts(chain: readonly QueuedTaskPromptDelivery
 	return chain.flatMap((entry) => {
 		const text = chain.length === 1 && entry.programmaticInjectionLedgerReceiptLink ? entry.text : entry.text.trim();
 		if (!text) return [];
-		// 远端与会话回报已有独立来源行，不重复标记，但必须为后续真人输入结束它的作者范围。
+		// 远端、改口通知与会话回报已有来源标识，但必须为后续真人输入结束它的作者范围。
 		const embedded =
 			entry.provenance?.evidence === "forwarded" ||
+			runtimeRevisionNoticeId(text, entry.provenance) !== undefined ||
 			(entry.provenance?.author === "agent" &&
 				text.startsWith("来自会话 ") &&
 				text.includes("的 Agent 回报（程序化消息，不代表真人批准）："));

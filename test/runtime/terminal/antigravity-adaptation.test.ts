@@ -85,6 +85,7 @@ import type {
 	HostedTerminalPtyProcessSpawnRequest,
 	TerminalPtyProcessHandle,
 } from "../../../src/terminal/terminal-pty-process-handle";
+import type { TaskChatInputDeliveryOutcome } from "../../../src/terminal/terminal-session-active-process-state";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestWorkspaceFixture,
@@ -114,6 +115,14 @@ const originalLedgerRoot = process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_ST
 const tempDirs: string[] = [];
 const managersToDispose: TerminalSessionManager[] = [];
 const gitFixturesToCleanup: IsolatedGitTestWorkspaceFixture[] = [];
+
+function confirmedDelivery(nativeSessionId: string, step: string): TaskChatInputDeliveryOutcome {
+	return {
+		status: "delivered_and_submit_confirmed",
+		reason: null,
+		nativeInputAcceptance: { nativeSessionId, eventId: `antigravity:${nativeSessionId}:${step}` },
+	};
+}
 
 function createIsolatedHome(): string {
 	const dir = mkdtempSync(join(tmpdir(), "kanban-agy-adapt-"));
@@ -907,7 +916,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		});
 		const procA = spawned[0];
 		const incA = manager.getSummary("agy-handover-a")?.runtimeSessionIncarnationId ?? "";
-		const outcomesA: Array<{ status: string; reason: string | null }> = [];
+		const outcomesA: TaskChatInputDeliveryOutcome[] = [];
 		manager.submitTaskChatInputWhenReady("agy-handover-a", "KANBAN_MAIN_SESSION_HANDOVER_REPORT:h1:report:0\n正文", {
 			idempotencyKey: "k-a",
 			onDeliveryOutcome: (outcome) => outcomesA.push(outcome),
@@ -948,7 +957,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 				],
 			},
 		);
-		expect(outcomesA).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomesA).toEqual([confirmedDelivery(NEW_CONVERSATION_ID, "step0-hash")]);
 
 		// 场景 B：空基线建立后再实时追加 step 0（confirmAcceptedAgentConversationInput 路径）
 		await manager.startTaskSession({
@@ -961,7 +970,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		});
 		const procB = spawned[1];
 		const incB = manager.getSummary("agy-handover-b")?.runtimeSessionIncarnationId ?? "";
-		const outcomesB: Array<{ status: string; reason: string | null }> = [];
+		const outcomesB: TaskChatInputDeliveryOutcome[] = [];
 		manager.submitTaskChatInputWhenReady("agy-handover-b", "空框实时确认消息", {
 			idempotencyKey: "k-b",
 			onDeliveryOutcome: (outcome) => outcomesB.push(outcome),
@@ -976,7 +985,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 			runtimeSessionIncarnationId: incB,
 			submittedPromptText: "空框实时确认消息",
 		});
-		expect(outcomesB).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomesB).toEqual([confirmedDelivery(SEED_CONVERSATION_ID, "live-step0")]);
 
 		// 场景 C：已观测对话在 initializing 期间阻塞粘贴，收到 idle 后立刻放行
 		await manager.startTaskSession({
@@ -1069,7 +1078,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		const oldEventId = preCursorResult?.cursor?.seenEventIds[0];
 		expect(oldEventId).toBeTruthy();
 
-		const outcomes1: Array<{ status: string; reason: string | null }> = [];
+		const outcomes1: TaskChatInputDeliveryOutcome[] = [];
 		manager.submitTaskChatInputWhenReady("agy-f01-f02", "重复正文消息", {
 			idempotencyKey: "k-f02",
 			onDeliveryOutcome: (outcome) => outcomes1.push(outcome),
@@ -1099,7 +1108,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 			runtimeSessionIncarnationId: inc1,
 			submittedPromptText: "重复正文消息",
 		});
-		expect(outcomes1).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomes1).toEqual([confirmedDelivery(NEW_CONVERSATION_ID, "fresh-step-1")]);
 		expect(manager.getSummary("agy-f01-f02")?.turnOwner).toBe("agent");
 
 		// FR-2：working -> idle 后同秒迟到的 USER_INPUT（无晚于交棒时间的程序化提交证据）不得把已结束回合重开为 agent
@@ -2949,7 +2958,7 @@ rl.on("close", () => process.exit(0));
 		});
 		const procLive = spawned[0];
 		const incLive = manager.getSummary("agy-plan-live-acceptance")?.runtimeSessionIncarnationId ?? "";
-		const outcomesLive: Array<{ status: string; reason: string | null }> = [];
+		const outcomesLive: TaskChatInputDeliveryOutcome[] = [];
 		manager.submitTaskChatInputWhenReady("agy-plan-live-acceptance", "实时 Plan 模式跟进消息", {
 			idempotencyKey: "k-plan-live",
 			onDeliveryOutcome: (outcome) => outcomesLive.push(outcome),
@@ -2967,7 +2976,7 @@ rl.on("close", () => process.exit(0));
 			runtimeSessionIncarnationId: incLive,
 			submittedPromptText: "/plan 实时 Plan 模式跟进消息",
 		});
-		expect(outcomesLive).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomesLive).toEqual([confirmedDelivery(NEW_CONVERSATION_ID, "plan-live-0")]);
 		expect(manager.getSummary("agy-plan-live-acceptance")?.agentConversationPromptSubmissionAcceptance?.status).toBe(
 			"accepted",
 		);
@@ -2983,7 +2992,7 @@ rl.on("close", () => process.exit(0));
 		});
 		const procBase = spawned[1];
 		const incBase = manager.getSummary("agy-plan-baseline-acceptance")?.runtimeSessionIncarnationId ?? "";
-		const outcomesBase: Array<{ status: string; reason: string | null }> = [];
+		const outcomesBase: TaskChatInputDeliveryOutcome[] = [];
 		manager.submitTaskChatInputWhenReady("agy-plan-baseline-acceptance", "/plan 已有前缀的基线消息", {
 			idempotencyKey: "k-plan-base",
 			onDeliveryOutcome: (outcome) => outcomesBase.push(outcome),
@@ -3009,7 +3018,7 @@ rl.on("close", () => process.exit(0));
 				],
 			},
 		);
-		expect(outcomesBase).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomesBase).toEqual([confirmedDelivery(SEED_CONVERSATION_ID, "plan-base-0")]);
 		expect(
 			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
 		).toBe("accepted");

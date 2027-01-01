@@ -9,6 +9,7 @@ import { previewStorage } from "../../src/chief-of-staff/board-port";
 import { createPreviewHandler } from "../../src/chief-of-staff/browser";
 import { ConversationService } from "../../src/chief-of-staff/conversation";
 import { delegate, withDelegation } from "../../src/chief-of-staff/delegation";
+import { buildMergedQueuedTaskPromptDeliveryText } from "../../src/core/queued-task-prompt-delivery-merge";
 import {
 	createDispatchedWorkMonitoringStore,
 	readMonitoringProjection,
@@ -245,7 +246,11 @@ export async function replay(
 		).toBe(true);
 		const queue = async () =>
 			(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[task.taskId] ?? [];
-		expect((await queue()).filter((e) => e.deliveryState === "queued")).toHaveLength(1);
+		const notices = (await queue()).filter((e) => e.deliveryState === "queued");
+		expect(notices).toHaveLength(1);
+		expect(notices[0].provenance).toMatchObject({ author: "programmatic", evidence: "runtime" });
+		expect(notices[0].text).toMatch(/^【改口通知 N-[a-f0-9]{10}】\n/u);
+		expect(buildMergedQueuedTaskPromptDeliveryText(notices)).toBe(notices[0].text);
 		await control.patrol();
 		expect(await queue()).toHaveLength(1);
 		const kinds = ["commit", "push", "publish", "deploy"] as const;
