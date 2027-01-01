@@ -5,6 +5,7 @@
 
 import { hasProgramNotificationHeader } from "../user-intent-records/program-notification-header";
 import {
+	type MessageProvenance,
 	QUEUED_TASK_PROMPT_DELIVERY_TEXT_PREVIEW_MAX_LENGTH,
 	type QueuedTaskPromptDeliveryEntry,
 } from "./api-contract";
@@ -36,6 +37,12 @@ export function collectQueuedTaskPromptDeliveryChainFromHead(
 		chain.push(next);
 	}
 	return chain;
+}
+
+// 人工重排会解除原注入账本关联，但仍保留通知的作者和首行。不能仅从正文推断来源。
+export function runtimeRevisionNoticeId(text: string, origin: MessageProvenance | undefined): string | undefined {
+	if (origin?.evidence !== "runtime" || origin.author !== "programmatic") return;
+	return /^【改口通知 (N-[a-f0-9]{10})】\r?\n/u.exec(text)?.[1];
 }
 
 // 把一条链拼成一条投递正文。
