@@ -1,12 +1,20 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { createDefaultAcpSummary } from "../../src/acp-client-session/acp-session-state";
+import { createAcpTaskSessionService } from "../../src/acp-client-session/acp-task-session-service";
+import { bindingDirectory } from "../../src/agent-conversation/codex-native-chat-owner";
+import {
+	includeCodexQuestionsOnHistoryPage,
+	saveCodexQuestionHistory,
+} from "../../src/agent-conversation/codex-native-question-history";
 import {
 	buildAgentRaisedUserDecisionHistoryEntriesFromDecisionLedger,
 	collectToolUseIdsAlreadyRecordedInDecisionLedger,
 	mergeAgentRaisedUserDecisionHistoryEntries,
 } from "../../src/agent-session-history/agent-raised-user-decision-history-builder";
+import { collectItems } from "../../src/cockpit/service";
 import {
 	extractCodexUserQuestionPayload,
 	extractCodexUserQuestionResolution,
@@ -394,6 +402,269 @@ describe.sequential("Codex 问答跨回收、恢复及历史查询的隔离闭�
 			});
 		},
 	);
+	it("App Server 冷读旧转录只回填有结果的静态问卷，不从 exec、中断或未决调用创建待答", async () => {
+		await withIsolatedWorkspaceHome(async (register) => {
+			const { workspaceId, path } = await register("native-question-history");
+			const taskId = "app01";
+			const scope = { workspaceId, workspacePath: path };
+			const home = join(homedir(), ".codex");
+			const directory = join(home, "sessions", "2026", "10", "17");
+			await mkdir(directory, { recursive: true });
+			const transcriptPath = join(directory, `rollout-${nativeSessionId}.jsonl`);
+			const summary: RuntimeTaskSessionSummary = {
+				...createDefaultAcpSummary(taskId, "codex"),
+				sessionTransport: "codex_app_server_subprocess",
+				workspacePath: path,
+				codexConversationStorageHomeDirectoryPath: home,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "codex",
+					nativeSessionId,
+					transcriptPath,
+					observedAt: 1000,
+				},
+			};
+			await mutateWorkspaceState(path, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: addTaskToColumn(
+					state.board,
+					"review",
+					{ taskId, prompt: "样例题", baseRef: "main", agentId: "codex", worktreeMode: "inplace" },
+					() => taskId,
+					500,
+				).board,
+				sessions: { ...state.sessions, [taskId]: summary },
+				value: null,
+			}));
+			const dir = bindingDirectory(workspaceId, taskId, 500);
+			await mkdir(dir, { recursive: true });
+			await writeFile(
+				join(dir, "binding.json"),
+				JSON.stringify({
+					ownerPid: null,
+					childPid: null,
+					generation: "old",
+					account: "test",
+					thread: nativeSessionId,
+					cwd: path,
+					mode: "plan",
+					permission: "ask_for_every_tool_use",
+					lastConfirmedTurnId: "turn",
+				}),
+			);
+			const native = {
+				questions: [
+					{
+						header: "预览",
+						id: "theme",
+						question: "选用哪种主题？",
+						options: [{ label: "深色", description: "低亮度" }, { label: "浅色" }],
+					},
+				],
+			};
+			const nested = (id: string, input: string) => [
+				{
+					type: "response_item",
+					timestamp: new Date(2000).toISOString(),
+					payload: {
+						type: "custom_tool_call",
+						name: "exec",
+						call_id: id,
+						input: `text(await tools.message_user__request_user_input(${input}))`,
+					},
+				},
+				{
+					type: "response_item",
+					timestamp: new Date(4000).toISOString(),
+					payload: { type: "custom_tool_call_output", call_id: id, output: "aborted by user after 2.0s" },
+				},
+			];
+			await writeFile(
+				transcriptPath,
+				`${[
+					JSON.stringify({
+						type: "session_meta",
+						timestamp: new Date(1000).toISOString(),
+						payload: { id: nativeSessionId, cwd: path },
+					}),
+					...[
+						...nested("outer", JSON.stringify(native)),
+						...nested("dynamic", "getQuestions()"),
+						...nested(
+							"secret",
+							JSON.stringify({ questions: [{ id: "s", isSecret: true, question: "敏感内容" }] }),
+						),
+					].map((r) => JSON.stringify(r)),
+					callLine("answered", 4100),
+					resultLine(
+						"answered",
+						JSON.stringify({
+							answers: { reclaimed_session_recovery_gesture: { answers: ["鼠标停留自动恢复"] } },
+						}),
+					),
+					callLine("open", 6000),
+					callLine("cancelled", 4500),
+					resultLine(
+						"cancelled",
+						JSON.stringify({
+							status: "cancelled",
+							answers: { reclaimed_session_recovery_gesture: { answers: ["鼠标停留自动恢复"] } },
+						}),
+					),
+				].join("\n")}\n`,
+			);
+			const makeApi = () => {
+				const acp = createAcpTaskSessionService({ workspaceId, workspaceRepositoryPath: path });
+				return createRuntimeApi({
+					getScopedTerminalManager: async () => ({ getSummary: () => null }),
+					getScopedAcpTaskSessionService: async () => acp,
+				} as unknown as CreateRuntimeApiDependencies);
+			};
+			for (let i = 0; i < 2; i++) {
+				const api = makeApi();
+				expect((await api.listAgentRaisedPendingUserDecisions(scope, { taskId })).decisions).toEqual([]);
+				const history = await api.listAgentRaisedUserDecisionHistoryForTask(scope, { taskId });
+				expect(history.historyEntries).toMatchObject([
+					{ resolution: "native_question_without_confirmed_answer", questionAnswers: [] },
+					{
+						resolution: "answered_in_native_session",
+						questionAnswers: [{ selectedOptionLabels: ["鼠标停留自动恢复"] }],
+					},
+					{
+						resolution: "native_question_without_confirmed_answer",
+						resolvedAt: 4000,
+						orderedQuestions: [
+							{
+								headerMarkdown: "预览",
+								questionMarkdown: "选用哪种主题？",
+								options: [{ label: "深色", description: "低亮度" }, { label: "浅色" }],
+							},
+						],
+						questionAnswers: [],
+					},
+				]);
+				const page = await api.getTaskConversationHistoryPage(scope, {
+					workspaceTaskId: taskId,
+					taskConversationSessionId: taskId,
+					detailLevel: "skeleton",
+					primaryMessageLimit: 20,
+				});
+				const cards = page.messages.filter((m) => m.meta?.userDecision?.questions);
+				expect(cards).toHaveLength(3);
+				const latest = {
+					...page,
+					nextCursor: "older",
+					messages: [
+						{
+							id: "paired",
+							role: "tool" as const,
+							content: "工具结果",
+							createdAt: 4100,
+							meta: {
+								structuredDecisionDisplay: {
+									decisionToolName: "request_user_input",
+									toolCallId: "answered",
+									resolutionState: "answered" as const,
+									questions: [],
+								},
+							},
+						},
+					],
+				};
+				includeCodexQuestionsOnHistoryPage(latest, cards, false);
+				expect(latest.messages.map((m) => m.id)).toEqual(cards.slice(1).map((m) => m.id));
+				const previous = {
+					...page,
+					nextCursor: null,
+					messages: [{ id: "before", role: "user" as const, createdAt: 1900, content: "前一页" }],
+				};
+				includeCodexQuestionsOnHistoryPage(previous, cards, true, 4100);
+				expect(previous.messages.map((m) => m.id)).toEqual(["before", cards[0]?.id]);
+				if (i === 1) {
+					expect(page.snapshotHeadCursor).toBeTruthy();
+					await saveCodexQuestionHistory(
+						workspaceId,
+						taskId,
+						500,
+						nativeSessionId,
+						cards.map((message) => {
+							const d = message.meta?.userDecision;
+							return d
+								? { ...message, meta: { ...message.meta, userDecision: { ...d, resolvedAt: 6500 } } }
+								: message;
+						}),
+					);
+					const refreshed = await api.getTaskConversationHistoryPage(scope, {
+						workspaceTaskId: taskId,
+						taskConversationSessionId: taskId,
+						detailLevel: "skeleton",
+						afterSnapshotCursor: page.snapshotHeadCursor,
+					});
+					expect(refreshed.deltaMode).toBe("reset_required");
+					expect(refreshed.messages.filter((m) => m.meta?.userDecision?.resolvedAt === 6500)).toHaveLength(3);
+					await unlink(transcriptPath);
+				}
+				const chat = await api.getTaskChatMessages(scope, { taskId });
+				const questions = chat.messages.flatMap((m) => (m.meta?.userDecision ? [m.meta.userDecision] : []));
+				expect(questions.map((d) => d.resolvedOutcome)).toEqual(["cancelled", "selected", "cancelled"]);
+				expect(questions[0]?.questions?.[0]?.options[0]?.description).toBe("低亮度");
+				const question = questions[0];
+				if (!question) throw new Error("缺少问卷");
+				const cockpit = await collectItems(
+					() => [
+						{
+							...summary,
+							turnOwner: "user",
+							userTurnKind: "question",
+							liveness: "live",
+							runtimeSessionIncarnationId: "live",
+						},
+					],
+					{},
+					undefined,
+					undefined,
+					() => [
+						{
+							id: "live-q",
+							role: "status",
+							content: "Codex",
+							createdAt: 7000,
+							projection: {
+								workspaceTaskId: taskId,
+								conversationSessionId: taskId,
+								generation: "live",
+								sequence: 1,
+							},
+							meta: {
+								source: "codex_app_server",
+								userDecision: { ...question, decisionId: "active", resolvedOutcome: null },
+							},
+						},
+					],
+				);
+				const visible = cockpit.items.filter((item) => item.taskId === taskId);
+				expect(visible).toHaveLength(1);
+				expect(visible[0]).toMatchObject({
+					section: "pending",
+					questionId: null,
+					orderedQuestions: history.historyEntries.at(-1)?.orderedQuestions,
+				});
+				expect(visible[0]?.capabilities).not.toContain("answer");
+				expect(
+					(
+						await api.resolveTaskAgentUserDecision(scope, {
+							taskId,
+							decisionId: questions[0]?.decisionId ?? "",
+							outcome: "selected",
+							answers: { theme: ["深色"] },
+						})
+					).ok,
+				).toBe(false);
+				expect(
+					(await api.listAgentRaisedUserDecisionHistoryForTask(scope, { taskId: "other" })).historyEntries,
+				).toEqual([]);
+				expect(await readAgentRaisedPendingUserDecisions(workspaceId)).toEqual([]);
+			}
+		});
+	});
 	it("实时 hook 落库 → 回收标记 → 新 incarnation → 面板答案投递一次；拒答与重提的真实答案分别记录", async () => {
 		await withIsolatedWorkspaceHome(async (register) => {
 			const { workspaceId, path } = await register("codex-question-recovery");

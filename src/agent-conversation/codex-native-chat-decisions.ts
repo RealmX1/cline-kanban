@@ -9,19 +9,51 @@ const questions = z
 	.array(
 		z.object({
 			id: z.string().min(1),
+			header: z.string().nullish(),
 			question: z.string().min(1),
 			isSecret: z.literal(false).optional(),
+			is_secret: z.literal(false).optional(),
 			// GUI 以去掉首尾空白的标签提交答案，归一后仍须能唯一识别选项。
 			options: z
-				.array(z.object({ label: z.string().trim().min(1), description: z.string().optional() }))
+				.array(
+					z.object({
+						label: z.string().trim().min(1),
+						description: z
+							.string()
+							.nullish()
+							.transform((v) => v ?? undefined),
+					}),
+				)
 				.refine((options) => new Set(options.map((option) => option.label)).size === options.length)
 				.nullish(),
-			isOther: z.boolean().optional(),
-			multiSelect: z.boolean().optional(),
+			isOther: z.boolean().nullish(),
+			is_other: z.boolean().nullish(),
+			multiSelect: z.boolean().nullish(),
+			multi_select: z.boolean().nullish(),
 		}),
 	)
 	.min(1)
 	.max(50);
+
+// 会话回放与实时问卷必须遵循同一敏感字段和选项校验。
+export function parseCodexNativeQuestions(value: unknown) {
+	const parsed = questions.safeParse(value);
+	if (
+		!parsed.success ||
+		new Set(parsed.data.map((q) => q.id)).size !== parsed.data.length ||
+		parsed.data.some((q) => ["__proto__", "constructor", "prototype"].includes(q.id))
+	)
+		return null;
+	return parsed.data.map((q) => ({
+		id: q.id,
+		...(q.header ? { header: q.header } : {}),
+		question: q.question,
+		options: q.options ?? [],
+		multiple: (q.multiSelect ?? q.multi_select) === true,
+		freeText: !q.options?.length || (q.isOther ?? q.is_other) === true,
+	}));
+}
+
 const choices = [
 	{ optionId: "accept", label: "允许本次", kind: "allow_once" },
 	{ optionId: "decline", label: "拒绝", kind: "reject_once" },
@@ -82,23 +114,14 @@ export async function handleNativeRequest(input: {
 		},
 	};
 	if (method === "item/tool/requestUserInput") {
-		const parsed = questions.safeParse(p.questions);
-		if (
-			!parsed.success ||
-			new Set(parsed.data.map((q) => q.id)).size !== parsed.data.length ||
-			parsed.data.some((q) => ["__proto__", "constructor", "prototype"].includes(q.id))
-		)
-			throw new CodexNativeInteractionError("不支持敏感或格式不明的问题。");
+		const parsed = parseCodexNativeQuestions(p.questions);
+		if (!parsed) throw new CodexNativeInteractionError("不支持敏感或格式不明的问题。");
 		decision.kind = "elicitation_form";
 		decision.promptMarkdown = "请回答 Codex 的问题";
 		decision.options = [];
-		decision.questions = parsed.data.map((q) => ({
-			id: q.id,
-			question: q.question,
-			options: q.options ?? [],
-			multiple: q.multiSelect === true,
-			freeText: !q.options?.length || q.isOther === true,
-		}));
+		decision.questions = parsed;
+		if (typeof p.turnId === "string") decision.nativeTurnId = p.turnId;
+		if (typeof p.itemId === "string") decision.nativeItemId = p.itemId;
 	} else if (
 		method === "item/commandExecution/requestApproval" ||
 		method === "item/fileChange/requestApproval" ||

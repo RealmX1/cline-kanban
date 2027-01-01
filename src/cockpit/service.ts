@@ -9,6 +9,7 @@ import type {
 	CockpitOriginalRequest,
 	CockpitRead,
 	CockpitTarget,
+	RuntimeTaskChatMessage,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
@@ -33,7 +34,7 @@ import { readCockpitDecisions, readCockpitPatrol } from "../user-intent-records/
 import { type Cards, decisionItems, patrolItem, readVerification, verificationItems } from "./facts";
 import { type AnswerNative, applyHandling, createHandling, readHandlingRecords } from "./handling";
 import { createInvalidation } from "./invalidation";
-import { identity, monitoringItem, nativeItem, reviewItem, row } from "./projection";
+import { codexQuestionItem, identity, monitoringItem, nativeItem, reviewItem, row } from "./projection";
 import {
 	listAnnotations,
 	matchesQuestionOwner,
@@ -54,6 +55,7 @@ export async function collectItems(
 	providers: CockpitProviders = {},
 	target?: CockpitTarget,
 	isManaged?: (workspaceId: string, taskId: string) => Promise<boolean>,
+	listCodexQuestions?: (workspaceId: string, sessionId: string) => RuntimeTaskChatMessage[],
 ): Promise<Snapshot> {
 	const items: CockpitItem[] = [];
 	const recordsByItem = new Map<string, Awaited<ReturnType<typeof readHandlingRecords>>>();
@@ -356,6 +358,66 @@ export async function collectItems(
 							return [item];
 						}),
 				);
+				// 只投影本机正在等待的原生问卷。没有账本记录或答复能力，必须回原会话提交。
+				if (listCodexQuestions)
+					await read(
+						"Codex 会话",
+						workspaceId,
+						async () => {
+							if (!view) throw new Error("项目不可读");
+							return live;
+						},
+						(sessions, now) =>
+							[...sessions.values()].flatMap((summary) => {
+								if (
+									summary.sessionTransport !== "codex_app_server_subprocess" ||
+									!summary.runtimeSessionIncarnationId ||
+									resolveSessionFacets(summary).liveness !== "live"
+								)
+									return [];
+								const sessionId = summary.taskId;
+								const owned = cards.find(
+									({ card }) =>
+										card.id === (summary.taskConversationSessionMetadata?.workspaceTaskId ?? sessionId),
+								);
+								if (
+									!owned ||
+									owned.column === "trash" ||
+									owned.column === "backlog" ||
+									isTaskCardShelved(owned.card) ||
+									isTaskCardMovedOutToPeerInstance(owned.card)
+								)
+									return [];
+								return listCodexQuestions(workspaceId, sessionId).flatMap(({ projection, meta, createdAt }) => {
+									const d = meta?.userDecision;
+									if (
+										!projection ||
+										projection.generation !== summary.runtimeSessionIncarnationId ||
+										projection.conversationSessionId !== sessionId ||
+										projection.workspaceTaskId !== owned.card.id ||
+										createdAt < owned.card.createdAt ||
+										meta?.source !== "codex_app_server" ||
+										d?.kind !== "elicitation_form" ||
+										d.resolvedOutcome !== null ||
+										!d.questions?.length
+									)
+										return [];
+									active.add(sessionId);
+									return [
+										codexQuestionItem(
+											workspaceId,
+											owned.card,
+											sessionId,
+											instanceId,
+											now,
+											createdAt,
+											d.decisionId,
+											d.questions,
+										),
+									];
+								});
+							}),
+					);
 				await read(
 					"Review",
 					workspaceId,

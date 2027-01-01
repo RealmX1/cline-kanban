@@ -24,6 +24,15 @@ export function findQuestionMessage(
 	const ids = new Set(item.orderedQuestions.map((q) => q.decisionQuestionId));
 	let best: { id: string; score: number; distance: number } | undefined;
 	for (const message of messages) {
+		const native = message.meta?.userDecision;
+		if (
+			message.meta?.source === "codex_app_server" &&
+			native?.questions?.some((q) => ids.has(q.id) && texts.includes(normalize(q.question)))
+		) {
+			const distance = item.askedAt == null ? -message.createdAt : Math.abs(item.askedAt - message.createdAt);
+			if (!best || best.score < 5 || distance <= best.distance) best = { id: message.id, score: 5, distance };
+			continue;
+		}
 		const display = message.meta?.structuredDecisionDisplay;
 		if (
 			(message.role !== "assistant" && message.role !== "tool") ||

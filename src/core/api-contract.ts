@@ -6288,6 +6288,7 @@ export type RuntimeTaskAgentUserDecisionOutcome = z.infer<typeof runtimeTaskAgen
 
 const nativeQuestionSchema = z.object({
 	id: z.string().min(1),
+	header: z.string().optional(),
 	question: z.string().min(1),
 	options: z.array(z.object({ label: z.string(), description: z.string().optional() })),
 	multiple: z.boolean(),
@@ -6297,6 +6298,9 @@ const nativeAnswersSchema = z.record(z.string().min(1), z.array(z.string().trim(
 export const runtimeTaskAgentUserDecisionSchema = z.object({
 	questions: z.array(nativeQuestionSchema).optional(),
 	resolvedAnswers: nativeAnswersSchema.optional(),
+	nativeTurnId: z.string().optional(),
+	nativeItemId: z.string().optional(),
+	resolvedAt: z.number().optional(),
 	decisionId: z.string(),
 	kind: runtimeTaskAgentUserDecisionKindSchema,
 	options: z.array(runtimeTaskAgentUserDecisionOptionSchema),
@@ -8585,6 +8589,8 @@ export type RuntimeAgentRaisedPendingUserDecision = z.infer<typeof runtimeAgentR
 // 存在意义：答案与备注在 TUI 里要么被折叠成 [Pasted text #N]、要么和选项混在一起看不清结构；
 // 这里把「问了什么、选了什么、补充了什么、在哪答的、有没有送达」结构化地摆出来。
 export const runtimeAgentRaisedUserDecisionHistoryResolutionSchema = z.enum([
+	"native_question_without_confirmed_answer",
+	"answered_in_native_session",
 	"interrupted_without_answer",
 	"failed_without_answer",
 	"answered_in_kanban_panel",
@@ -8617,8 +8623,8 @@ export type RuntimeAgentRaisedUserDecisionHistoryQuestionAnswer = z.infer<
 export const runtimeAgentRaisedUserDecisionHistoryEntrySchema = z.object({
 	historyEntryId: z.string(),
 	taskId: z.string(),
-	// 记录来源：Kanban 决策账本，或从 agent 转录回填（早于本功能、或账本已裁剪的旧问答）。
-	recordSource: z.enum(["kanban_decision_ledger", "agent_conversation_transcript"]),
+	// 记录来源：决策账本、原生会话问卷或旧转录回填。
+	recordSource: z.enum(["kanban_decision_ledger", "agent_conversation_transcript", "codex_app_server"]),
 	decisionKind: z.enum(["ordinary_user_question", "tool_permission_request"]),
 	askedAt: z.number(),
 	resolvedAt: z.number().nullable(),

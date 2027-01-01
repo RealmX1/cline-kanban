@@ -153,7 +153,8 @@ describe("AgentConversationChatPanel", () => {
 						{
 							id: "actions",
 							question: "操作",
-							options: [{ label: "编译" }, { label: "测试" }],
+							header: "构建选项",
+							options: [{ label: "编译", description: "只生成构建产物" }, { label: "测试" }],
 							freeText: false,
 							multiple: true,
 						},
@@ -185,6 +186,9 @@ describe("AgentConversationChatPanel", () => {
 			),
 		);
 		expect(container.textContent).not.toContain("旧代问题");
+		expect(container.textContent).toContain("构建选项");
+		expect(container.textContent).toContain("只生成构建产物");
+		expect(container.querySelectorAll('button[type="submit"]')).toHaveLength(1);
 		const text = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="目标"]');
 		if (!text) throw new Error("未显示文本问题");
 		await act(async () => {
@@ -196,6 +200,63 @@ describe("AgentConversationChatPanel", () => {
 		await act(async () => container.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
 		expect(answer).toHaveBeenCalledWith("task-1", "q1", null, { target: ["测试项目"], actions: ["编译", "测试"] });
 	});
+	it.each(["selected", "cancelled", null] as const)(
+		"只读和已结算问卷逐题回显，不提供答复按钮 · %s",
+		async (resolvedOutcome) => {
+			const question: AgentConversationChatMessage = {
+				id: "q",
+				createdAt: 1,
+				role: "status",
+				content: "请回答 Codex 的问题",
+				projection: { generation: "cold", sequence: 1, conversationSessionId: "task-1", workspaceTaskId: "task-1" },
+				meta: {
+					source: "codex_app_server",
+					userDecision: {
+						decisionId: "old",
+						kind: "elicitation_form",
+						options: [],
+						resolvedOutcome,
+						resolvedOptionId: null,
+						resolvedAnswers: resolvedOutcome === "selected" ? { name: ["样例项目"], place: ["本地"] } : undefined,
+						questions: [
+							{
+								id: "place",
+								header: "位置",
+								question: "在哪里运行？",
+								options: [{ label: "本地" }, { label: "远端", description: "使用另一台设备" }],
+								freeText: false,
+								multiple: false,
+							},
+							{ id: "name", question: "项目叫什么？", options: [], freeText: true, multiple: false },
+						],
+					},
+				},
+			};
+			await act(async () =>
+				renderPanel(
+					root,
+					<AgentConversationChatPanel
+						taskId="task-1"
+						summary={createSummary("idle", null, {
+							agentId: "codex",
+							sessionTransport: "codex_app_server_subprocess",
+							runtimeSessionIncarnationId: null,
+						})}
+						incomingMessages={[question]}
+						onResolveUserDecision={resolvedOutcome === "cancelled" ? vi.fn() : undefined}
+					/>,
+				),
+			);
+			const text = container.textContent ?? "";
+			for (const label of ["位置", "在哪里运行？", "本地", "远端", "使用另一台设备", "项目叫什么？"])
+				expect(text).toContain(label);
+			expect(text).not.toMatch(/Cancelled|本人取消|用户取消|提交回答/u);
+			if (resolvedOutcome === "selected")
+				expect(text).toMatch(/在哪里运行？.*回答\s*本地.*项目叫什么？.*回答\s*样例项目/u);
+			else expect(text).toContain(resolvedOutcome === "cancelled" ? "未记录到确认的回答" : "待作答（只读）");
+			expect(container.querySelector('form input, button[type="submit"]')).toBeNull();
+		},
+	);
 	it("首次启动结果不明时先预览原题，明确确认才重发", async () => {
 		const run = vi.fn().mockResolvedValue({ ok: true });
 		await act(async () =>
