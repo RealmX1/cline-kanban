@@ -16,6 +16,7 @@ import {
 	createEmptyRecordedInterWorkUnitRelationProjectionStateInheritingLiveCaptureActivationSeededFactIndex,
 	isRetroactiveRebuildOfRecordedInterWorkUnitRelationProjectionRequiredBecauseLateSeededActivationFact,
 	listRecordedInterWorkUnitRelationsTouchingWorkUnit,
+	RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION,
 	type RecordedInterWorkUnitRelationProjectionState,
 } from "../../../src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events";
 import {
@@ -365,9 +366,15 @@ describe("recorded inter-work-unit relation projection", () => {
 		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, { changedTaskCardFieldName: "prompt" });
 		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, { changedTaskCardFieldName: "title" });
 		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, { changedTaskCardFieldName: "baseRef" });
-		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, {
-			changedTaskCardFieldName: "initialSessionTransport",
-		});
+		// 版本 11 将续接通道和切换记录一起纳入执行配置。
+		expect(RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION).toBeGreaterThanOrEqual(11);
+		for (const changedTaskCardFieldName of [
+			"initialSessionTransport",
+			"sessionTransportSwitch",
+			"resumeSessionTransport",
+		]) {
+			ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, { changedTaskCardFieldName });
+		}
 		// 置顶不在白名单：只进日志。
 		ledger.taskMutation("task_card_field_value_changed", CHILD, byParent, {
 			changedTaskCardFieldName: "pinnedToTaskPinboardAt",
@@ -408,8 +415,15 @@ describe("recorded inter-work-unit relation projection", () => {
 				relationKind: "interaction_execution_configuration_changed_by",
 				subject: "c0001",
 				anchor: "p0001",
-				occurrenceCountByTaskMutationEventKind: { task_card_field_value_changed: 2 },
-				attributes: { changedExecutionConfigurationFieldNames: ["baseRef", "initialSessionTransport"] },
+				occurrenceCountByTaskMutationEventKind: { task_card_field_value_changed: 4 },
+				attributes: {
+					changedExecutionConfigurationFieldNames: [
+						"baseRef",
+						"initialSessionTransport",
+						"resumeSessionTransport",
+						"sessionTransportSwitch",
+					],
+				},
 				primary: false,
 			},
 			{
