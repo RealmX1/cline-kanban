@@ -36,10 +36,75 @@ async function openWorkbench(page: Page, width: number, height: number, scenario
 	});
 	await page.addScriptTag({ type: "module", url: "/tests/desktop-focus-view-task-workbench-browser-harness.tsx" });
 	await expect(page.locator('[data-verification-anchor="task-detail:workbench-test-task"]')).toBeVisible();
-	if (!scenario.includes("column=trash") && !scenario.includes("acp"))
+	if (!scenario.includes("column=trash") && !scenario.includes("acp") && !scenario.includes("native_chat"))
 		await expect(page.locator(".xterm-screen")).toBeVisible();
 	return () => terminalConnections;
 }
+
+async function openNativeChat(page: Page, width: number, remote = false) {
+	const errors: string[] = [];
+	page.on("pageerror", (error) => errors.push(error.message));
+	page.on("console", (message) => {
+		if (message.text().includes("same key")) errors.push(message.text());
+	});
+	await openWorkbench(page, width, 900, remote ? "native_chat&remote" : "native_chat");
+	const agent = page.locator("[data-focus-view-agent-panel]");
+	return {
+		agent,
+		timeline: agent.locator("[data-agent-conversation-timeline]"),
+		notices: agent.locator("[data-agent-conversation-chat-readonly-notice]"),
+		switchTask: page.getByRole("button", { name: "切换对话任务" }),
+		errors,
+	};
+}
+
+for (const { label, width, remote, readOnly } of [
+	{ label: "本机桌面", width: 1380, remote: false, readOnly: false },
+	{ label: "手机", width: 390, remote: false, readOnly: true },
+	{ label: "远程项目", width: 1380, remote: true, readOnly: true },
+]) {
+	test(`${label}原生对话连续切卡不堆积只读面板`, async ({ page }) => {
+		const { timeline, notices, switchTask, errors } = await openNativeChat(page, width, remote);
+		let initialHeight = 0;
+		for (let i = 0; i <= 20; i++) {
+			if (i > 0) await switchTask.click();
+			const taskId = i % 2 === 0 ? "workbench-test-task" : "another-task";
+			await expect(timeline).toHaveText([new RegExp(`当前会话 ${taskId}`)]);
+			await expect(notices).toHaveCount(readOnly ? 1 : 0);
+			const height = await timeline.evaluate((node) => node.parentElement!.clientHeight);
+			if (i === 0) initialHeight = height;
+			expect(height).toBeGreaterThan(0);
+			expect(Math.abs(height - initialHeight)).toBeLessThanOrEqual(1);
+		}
+		expect(errors).toEqual([]);
+	});
+}
+
+test("原生对话连续切卡和切入只读布局时按卡找回草稿", async ({ page }) => {
+	const { agent, timeline, notices, switchTask, errors } = await openNativeChat(page, 1380);
+	const composer = agent.getByPlaceholder(/Codex 发送消息/);
+	const draft = "仅第一张卡的草稿";
+	await expect(composer).toBeEditable();
+	await composer.fill(draft);
+	await switchTask.click();
+	await expect(composer).toHaveValue("");
+	await switchTask.click();
+	await expect(composer).toHaveValue(draft);
+
+	await page.setViewportSize({ width: 390, height: 900 });
+	const preview = agent.getByTestId("task-message-composer");
+	await expect(preview).toContainText(draft);
+	const height = await timeline.evaluate((node) => node.parentElement!.clientHeight);
+	expect(height).toBeGreaterThan(0);
+	await switchTask.click();
+	await expect(preview).toHaveCount(0);
+	await switchTask.click();
+	await expect(preview).toContainText(draft);
+	await expect(notices).toHaveCount(1);
+	await expect(timeline).toHaveCount(1);
+	expect(await timeline.evaluate((node) => node.parentElement!.clientHeight)).toBe(height);
+	expect(errors).toEqual([]);
+});
 
 test("录音快捷键从收起状态开录，不把按键传给终端", async ({ page }) => {
 	await openWorkbench(page, 1440, 950, "compact&column=review");

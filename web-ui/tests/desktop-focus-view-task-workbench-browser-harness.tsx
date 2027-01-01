@@ -8,7 +8,7 @@ import { CardDetailView } from "../src/components/card-detail-view";
 import { TaskCommentsDialogProvider } from "../src/components/task-comments-dialog-provider";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { LayoutCustomizationsProvider, useLayoutCustomizations } from "../src/resize/layout-customizations";
-import type { RuntimeProjectSummary, RuntimeTaskSessionSummary } from "../src/runtime/types";
+import type { RuntimeProjectSummary, RuntimeTaskChatMessage, RuntimeTaskSessionSummary } from "../src/runtime/types";
 import { setTaskWorkspaceSnapshot } from "../src/stores/workspace-metadata-store";
 import type { BoardCard, CardSelection } from "../src/types";
 import "../src/styles/globals.css";
@@ -69,6 +69,57 @@ if (scenario.has("compact")) {
 }
 const sideSummary: RuntimeTaskSessionSummary = {...summary, taskId: "workbench-side-session", taskConversationSessionMetadata: {workspaceTaskId: card.id, taskConversationSessionRole: "by_the_way", taskConversationSessionContextSource: "started_from_scratch", parentTaskConversationSessionId: null, mainSessionOriginTurnNumber: 1, mainSessionOriginUserMessagePreview: card.prompt, latestUserMessagePreview: "侧会话验证"}};
 setTaskWorkspaceSnapshot({taskId: card.id, path: "/isolated/workbench", changedFiles: columnId === "review" ? 1 : 0, additions: 0, deletions: 0, commitsAheadOfBaseRef: 0, commitsBehindBaseRef: 0});
+// 同一个详情视图连续接收新选卡，和真实切卡一样保留两张卡的活会话摘要。
+const chatCards = [card, { ...card, id: "another-task", createdAt: card.createdAt + 1 }];
+const chatSessions = Object.fromEntries(
+	chatCards.map(({ id }) => [
+		id,
+		{
+			...summary,
+			taskId: id,
+			sessionTransport: "codex_app_server_subprocess",
+			runtimeSessionIncarnationId: id,
+		} satisfies RuntimeTaskSessionSummary,
+	]),
+);
+async function loadMessages(taskId: string): Promise<RuntimeTaskChatMessage[]> {
+	return [
+		{
+			id: taskId,
+			role: "assistant",
+			content: `当前会话 ${taskId}`,
+			createdAt: 1,
+			projection: { workspaceTaskId: taskId, conversationSessionId: taskId, generation: taskId, sequence: 1 },
+		},
+	];
+}
+function NativeChatWorkbench() {
+	const [index, setIndex] = useState(0);
+	const active = chatCards[index]!;
+	const chatColumn = { ...selection.column, cards: chatCards };
+	return (
+		<div className="flex h-dvh flex-col overflow-hidden">
+			<button type="button" onClick={() => setIndex((value) => 1 - value)}>切换对话任务</button>
+			<CardDetailView
+				selection={{ card: active, column: chatColumn, allColumns: [chatColumn] }}
+				currentProjectId={scenario.has("remote") ? "kimqcvgglqm5~isolated-workbench" : "isolated-workbench"}
+				workspacePath="/isolated/workbench"
+				selectedAgentId="codex"
+				sessionSummary={chatSessions[active.id]!}
+				taskSessions={chatSessions}
+				onLoadAgentConversationChatMessages={loadMessages}
+				onSendAgentConversationChatMessage={async () => ({ ok: false, message: "隔离环境禁止发送" })}
+				onSessionSummary={() => {}}
+				onMoveToTrash={() => {}}
+				bottomTerminalOpen={false}
+				bottomTerminalTaskId={null}
+				bottomTerminalSummary={null}
+				onBottomTerminalClose={() => {}}
+			/>
+		</div>
+	);
+}
+
 function Harness() {
 	const [changesOpen, setChangesOpen] = useState(false);
 	const [isBoardScopeAllProjectsSelected, setIsBoardScopeAllProjectsSelected] = useState(true);
@@ -84,6 +135,7 @@ function Harness() {
 		});
 	}
 	const {resetLayoutCustomizations} = useLayoutCustomizations();
+	if (scenario.has("native_chat")) return <NativeChatWorkbench />;
 	return <div className="flex h-dvh flex-col overflow-hidden bg-surface-0 text-text-primary">
 		<header className="flex h-10 shrink-0 gap-3 px-3"><button type="button" onClick={() => setChangesOpen((value) => !value)}>Changes</button><button type="button" onClick={resetLayoutCustomizations}>重置布局</button></header>
 		<CardDetailView boardScopeFocusedTaskProject={scenario.has("project_navigation") && isBoardScopeAllProjectsSelected ? focusedTaskProject : null} onNarrowToFocusedTaskProject={() => {actionInvocations.push(`project:${focusedTaskProject.id}`); setIsBoardScopeAllProjectsSelected(false);}} onBackToBoard={scenario.has("back_to_board") ? () => actionInvocations.push("back") : undefined} onRestoreTaskFromTrash={(taskId) => actionInvocations.push(`restore:${taskId}`)} selection={selection} currentProjectId="isolated-workbench" workspacePath="/isolated/workbench" selectedAgentId="codex" sessionSummary={workbenchSummary} taskSessions={{[card.id]: workbenchSummary, ...(scenario.has("side") ? {[sideSummary.taskId]: sideSummary} : {})}} onSessionSummary={() => {}} onMoveToTrash={() => actionInvocations.push("done")} onMoveToValidation={() => actionInvocations.push("validation")} onAgentCommitTask={() => actionInvocations.push("commit")} onAgentOpenPrTask={() => actionInvocations.push("pr")} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} isTaskChangesSidebarOpen={changesOpen} onCreateTaskConversationSession={async () => ({ok: false, message: "隔离环境：创建失败后保留草稿"})} explorationThreadGraph={{queryPhase: "ready", view: null, turnSourceUnavailableSessionIds: []}} />
