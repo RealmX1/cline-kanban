@@ -723,7 +723,7 @@ it("旧回报只有提交意图时单独保留未知，不阻断后来收到的�
 it("终端投递改口需原号、摘要、已确认投递及同线程的原生输入同时吻合", async () => {
 	const { thread, path, target } = await fixture();
 	const id = "user-intent-N-1234567890-1";
-	const body = "【改口通知 N-1234567890】\n新的要求";
+	const body = "【改口通知 N-1234567890】\n这是程序发的通知，不是用户亲手输入。\n\n新的要求";
 	const digest = sha256Hex(body);
 	const record = deliveries.createPendingTaskMessageInjectionRecord({
 		taskId: task.taskId,

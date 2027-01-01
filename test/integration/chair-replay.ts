@@ -246,13 +246,14 @@ export async function replay(
 		).toBe(true);
 		const queue = async () =>
 			(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[task.taskId] ?? [];
-		const notices = (await queue()).filter((e) => e.deliveryState === "queued");
-		expect(notices).toHaveLength(1);
-		expect(notices[0].provenance).toMatchObject({ author: "programmatic", evidence: "runtime" });
-		expect(notices[0].text).toMatch(/^【改口通知 N-[a-f0-9]{10}】\n/u);
-		expect(buildMergedQueuedTaskPromptDeliveryText(notices)).toBe(notices[0].text);
+		const queued = (await queue()).filter((e) => e.deliveryState === "queued");
+		expect(queued).toHaveLength(1);
+		expect(queued[0].text).toMatch(/^【改口通知 N-[a-f0-9]{10}】\n/u);
+		expect(queued[0].provenance?.author).toBe("programmatic");
+		expect(queued[0].contextPrefix).toBeUndefined();
 		await control.patrol();
 		expect(await queue()).toHaveLength(1);
+		expect(buildMergedQueuedTaskPromptDeliveryText(queued)).toBe(queued[0].text);
 		const kinds = ["commit", "push", "publish", "deploy"] as const;
 		for (const k of kinds) await expect(attempt(candidate, k)).rejects.toThrow(/@1[\s\S]*@2/u);
 		online = false;

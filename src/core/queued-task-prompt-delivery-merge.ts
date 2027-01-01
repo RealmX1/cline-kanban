@@ -3,6 +3,7 @@
 // 单列一个模块而不是塞进 store：出队引擎、推流投影、前端预览三处都要用同一份口径，而 store 是
 // Node-only（碰 fs）。放这里让它跟着 @runtime-contract 那条纯契约链路走。
 
+import { hasProgramNotificationHeader } from "../user-intent-records/program-notification-header";
 import {
 	type MessageProvenance,
 	QUEUED_TASK_PROMPT_DELIVERY_TEXT_PREVIEW_MAX_LENGTH,
@@ -56,10 +57,10 @@ export function queuedDeliveryTextParts(chain: readonly QueuedTaskPromptDelivery
 	return chain.flatMap((entry) => {
 		const text = chain.length === 1 && entry.programmaticInjectionLedgerReceiptLink ? entry.text : entry.text.trim();
 		if (!text) return [];
-		// 远端、改口通知与会话回报已有来源标识，但必须为后续真人输入结束它的作者范围。
+		// 远端、程序通知与会话回报已有独立声明，不重复标记，但必须为后续真人输入结束它的作者范围。
 		const embedded =
 			entry.provenance?.evidence === "forwarded" ||
-			runtimeRevisionNoticeId(text, entry.provenance) !== undefined ||
+			(entry.provenance?.author === "programmatic" && hasProgramNotificationHeader(text)) ||
 			(entry.provenance?.author === "agent" &&
 				text.startsWith("来自会话 ") &&
 				text.includes("的 Agent 回报（程序化消息，不代表真人批准）："));
