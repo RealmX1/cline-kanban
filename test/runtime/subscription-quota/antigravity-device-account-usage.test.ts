@@ -40,11 +40,16 @@ describe("Antigravity 设备用量", () => {
 	let home: ReturnType<typeof createTempDir>;
 	let dir: string;
 	let now: number;
-	function signIn(email: string) {
-		writeFileSync(
-			join(dir, "antigravity-oauth-token"),
-			JSON.stringify({ id_token_email: email, token: { access_token: "private" } }),
-		);
+	function placeholderSessionPayload(label: string, email?: string) {
+		const sessionValue = ["fixture", label].join("-");
+		const payload =
+			email === undefined
+				? { token: { access_token: sessionValue } }
+				: { id_token_email: email, token: { access_token: sessionValue } };
+		return JSON.stringify(payload);
+	}
+	function signIn(email: string, revisionLabel = "default") {
+		writeFileSync(join(dir, "antigravity-oauth-token"), placeholderSessionPayload(revisionLabel, email));
 	}
 	const command = vi.fn(async () => output);
 	function reader() {
@@ -222,6 +227,476 @@ describe("Antigravity 设备用量", () => {
 		]);
 		await read();
 		expect(command).toHaveBeenCalledTimes(1);
+	});
+
+	it("冷启动被动读和慢采样占位态保留原生已核验身份，错误态与非原生身份仍置空", async () => {
+		vi.useFakeTimers();
+		signIn("Alice@Example.com");
+		const expectedFingerprint = computeSubscriptionAccountFingerprint("antigravity", "email:alice@example.com");
+		const read = reader();
+		const cold = await read(false);
+		expect(localDeviceUsageSchema.parse(cold)).toEqual(cold);
+		expect(cold).toEqual([
+			{
+				providerId: "antigravity",
+				antigravityStatus: "unknown",
+				accountFingerprint: expectedFingerprint,
+				maskedEmail: "a***@example.com",
+				planTier: null,
+				sampledAtEpochMs: null,
+				fiveHour: null,
+				sevenDay: null,
+			},
+		]);
+		expect(command).not.toHaveBeenCalled();
+
+		let finish = () => {};
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					finish = () => resolve(output);
+				}),
+		);
+		const pending = read(true);
+		// 在途慢采样期间的被动读也应保留已核验身份。
+		expect(await read(false)).toMatchObject([
+			{
+				antigravityStatus: "sampling",
+				accountFingerprint: expectedFingerprint,
+				maskedEmail: "a***@example.com",
+			},
+		]);
+		await vi.advanceTimersByTimeAsync(401);
+		expect(await pending).toMatchObject([
+			{
+				antigravityStatus: "sampling",
+				accountFingerprint: expectedFingerprint,
+				maskedEmail: "a***@example.com",
+			},
+		]);
+		finish();
+		expect((await read(true))[0]?.antigravityStatus).toBe("signed_in");
+
+		// 慢采样 400ms 竞态窗口内若切号，不泄漏旧账号身份。
+		const raceRead = reader();
+		let finishRace = () => {};
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					finishRace = () => resolve(output);
+				}),
+		);
+		const racePending = raceRead(true);
+		await vi.advanceTimersByTimeAsync(200);
+		signIn("bob@example.com");
+		await vi.advanceTimersByTimeAsync(201);
+		expect(await racePending).toMatchObject([
+			{
+				antigravityStatus: "sampling",
+				accountFingerprint: null,
+				maskedEmail: null,
+			},
+		]);
+		finishRace();
+		await Promise.resolve();
+
+		// 即使存在原生登录文件，所有错误态（含越过 3 秒按需重试 TTL 后的被动读）均保持错误态且不泄漏身份；
+		// 按需读取在 3 秒后仍可重试恢复，切号也会立即清除旧失败记忆。
+		for (const [reason, status] of [
+			["run agy login", "signed_out"],
+			["spawn agy ENOENT", "cli_unavailable"],
+			["429", "rate_limited"],
+			["timeout", "unavailable"],
+		] as const) {
+			command.mockRejectedValueOnce(new Error(reason));
+			const errRead = reader();
+			const errRows = await errRead(true);
+			expect(errRows).toMatchObject([
+				{ antigravityStatus: status, accountFingerprint: null, maskedEmail: null, fiveHour: null, sevenDay: null },
+			]);
+			expect(await errRead(false)).toEqual(errRows);
+			now += 4_000;
+			expect(await errRead(false)).toEqual(errRows);
+			// 3 秒后按需重试仍可恢复成功并清除失败记忆。
+			command.mockResolvedValueOnce(output);
+			expect((await errRead(true))[0]?.antigravityStatus).toBe("signed_in");
+			expect((await errRead(false))[0]?.antigravityStatus).toBe("signed_in");
+		}
+	});
+
+	it("后台探针失败或熔断时回调 observe 清除旧被动缓存并抑制被动读身份，切号后立即失效", async () => {
+		signIn("alice@example.com");
+		const read = reader();
+		await probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: read.observe,
+		});
+		expect((await read(false))[0]?.antigravityStatus).toBe("signed_in");
+
+		now += 60_000;
+		command.mockRejectedValueOnce(new Error("run agy login"));
+		await probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: read.observe,
+		});
+		expect(await read(false)).toMatchObject([
+			{ antigravityStatus: "signed_out", accountFingerprint: null, maskedEmail: null },
+		]);
+
+		// 切号后立即清除旧账号失败记忆，恢复新账号被动身份。
+		signIn("bob@example.com");
+		expect(await read(false)).toMatchObject([
+			{
+				antigravityStatus: "unknown",
+				accountFingerprint: computeSubscriptionAccountFingerprint("antigravity", "email:bob@example.com"),
+				maskedEmail: "b***@example.com",
+			},
+		]);
+
+		// 触发进程级熔断后，后续后台探针继续通过 observe 抑制被动读身份。
+		now += 60_000;
+		command.mockResolvedValueOnce({ stdout: '{"type":"assistant"}', stderr: "" });
+		await probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: read.observe,
+		});
+		expect(await read(false)).toMatchObject([
+			{ antigravityStatus: "unavailable", accountFingerprint: null, maskedEmail: null },
+		]);
+	});
+
+	it("后台探针遇到合法空模型组、全禁用桶或无数值桶时按已登录回传，不误判为读取失败", async () => {
+		signIn("alice@example.com");
+		const expectedFp = computeSubscriptionAccountFingerprint("antigravity", "email:alice@example.com");
+		for (const data of [[], [groups[2]], [{ name: "EmptyBuckets", buckets: [] }]]) {
+			const read = reader();
+			command.mockResolvedValueOnce({ stdout: JSON.stringify({ groups: data }), stderr: "" });
+			await probeAntigravityQuotaReadOnly({
+				samplingInstanceId: "private",
+				runCommand: command,
+				now: () => now,
+				onDeviceObservation: read.observe,
+			});
+			const rows = await read(false);
+			expect(rows[0]).toMatchObject({
+				antigravityStatus: "signed_in",
+				accountFingerprint: expectedFp,
+				maskedEmail: "a***@example.com",
+			});
+		}
+	});
+
+	it("后台失败同步清除旧前台缓存，并发乱序时旧结果不覆盖更新的退出或成功状态", async () => {
+		signIn("alice@example.com");
+		const read = reader();
+
+		// 第 0 秒前台成功，第 5 秒后台确认未登录：立刻清掉 30 秒前台缓存。
+		expect((await read(true))[0]?.antigravityStatus).toBe("signed_in");
+		now += 5_000;
+		command.mockRejectedValueOnce(new Error("run agy login"));
+		await probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: read.observe,
+		});
+		expect(await read(false)).toMatchObject([
+			{ antigravityStatus: "signed_out", accountFingerprint: null, maskedEmail: null },
+		]);
+
+		// 确定性错误超过 10 分钟不静默翻案；同号重登写入新凭据后立刻失效恢复。
+		now += 15 * 60_000;
+		expect(await read(false)).toMatchObject([
+			{ antigravityStatus: "signed_out", accountFingerprint: null, maskedEmail: null },
+		]);
+		signIn("alice@example.com", "fresh-token");
+		expect(await read(false)).toMatchObject([
+			{
+				antigravityStatus: "unknown",
+				accountFingerprint: computeSubscriptionAccountFingerprint("antigravity", "email:alice@example.com"),
+				maskedEmail: "a***@example.com",
+			},
+		]);
+
+		// 较早启动的后台慢成功晚于更新的前台退出返回时，不覆盖退出状态。
+		let resolveSlowBg!: (value: { stdout: string; stderr: string }) => void;
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveSlowBg = resolve;
+				}),
+		);
+		const slowBg = probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: read.observe,
+		});
+		now += 2_000;
+		command.mockRejectedValueOnce(new Error("run agy login"));
+		expect((await read(true))[0]?.antigravityStatus).toBe("signed_out");
+		resolveSlowBg(output);
+		await slowBg;
+		expect(await read(false)).toMatchObject([
+			{ antigravityStatus: "signed_out", accountFingerprint: null, maskedEmail: null },
+		]);
+
+		// 较早启动的前台慢成功晚于更新的后台退出返回时，不覆盖退出状态。
+		signIn("alice@example.com", "relogin-token");
+		let resolveSlowFg!: (value: { stdout: string; stderr: string }) => void;
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveSlowFg = resolve;
+				}),
+		);
+		const slowFg = read(true);
+		now += 2_000;
+		command.mockRejectedValueOnce(new Error("run agy login"));
+		await probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: read.observe,
+		});
+		resolveSlowFg(output);
+		expect((await slowFg)[0]?.antigravityStatus).toBe("signed_out");
+		expect(await read(false)).toMatchObject([
+			{ antigravityStatus: "signed_out", accountFingerprint: null, maskedEmail: null },
+		]);
+	});
+
+	it("reconcileAfterWait 保留在途 sampling 与有效读数，精确识别不可共享身份切号，同号续期不误判切号", async () => {
+		vi.useFakeTimers();
+		signIn("alice@example.com", "token-1");
+		const read = reader();
+
+		// 采样期间同号 token 续期（文件变化但邮箱未变）不误判为切号。
+		let finishRefresh!: () => void;
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					finishRefresh = () => resolve(output);
+				}),
+		);
+		const refreshPending = read(true);
+		signIn("alice@example.com", "token-2");
+		finishRefresh();
+		expect((await refreshPending)[0]?.antigravityStatus).toBe("signed_in");
+
+		// 30 秒缓存过期但 10 分钟 passive 仍在时，新慢采样返回 sampling，reconcileAfterWait 不得用旧 passive 覆盖 sampling。
+		now += 60_000;
+		let finishSlow!: () => void;
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					finishSlow = () => resolve(output);
+				}),
+		);
+		const stampBeforeSlow = read.identityStamp();
+		const slowPending = read(true);
+		await vi.advanceTimersByTimeAsync(401);
+		const initialSampling = await slowPending;
+		expect(initialSampling[0]?.antigravityStatus).toBe("sampling");
+		const reconciledStillSampling = await read.reconcileAfterWait(stampBeforeSlow, initialSampling);
+		expect(reconciledStillSampling[0]?.antigravityStatus).toBe("sampling");
+		finishSlow();
+		await vi.advanceTimersByTimeAsync(1);
+		const reconciledDone = await read.reconcileAfterWait(stampBeforeSlow, initialSampling);
+		expect(reconciledDone[0]?.antigravityStatus).toBe("signed_in");
+
+		// 不可共享身份（oauth_creds.json）等待慢对端期间缓存过期保留 sampling，若切换身份则立即替换掉旧用量。
+		const anonHome = createTempDir("kanban-antigravity-anon-");
+		try {
+			vi.stubEnv("HOME", anonHome.path);
+			const anonDir = join(anonHome.path, ".gemini");
+			mkdirSync(anonDir, { recursive: true });
+			writeFileSync(join(anonDir, "oauth_creds.json"), JSON.stringify({ email: "one@example.com" }));
+			const anonRead = reader();
+			const stamp1 = anonRead.identityStamp();
+			const signedInAnon = await anonRead(true);
+			expect(signedInAnon[0]?.antigravityStatus).toBe("signed_in");
+			expect(signedInAnon[0]?.accountFingerprint).toBeNull();
+			// 未切号但 3 秒短期缓存过期：reconcileAfterWait 保留新鲜读数（或 sampling）。
+			now += 4_000;
+			expect(await anonRead.reconcileAfterWait(stamp1, signedInAnon)).toEqual(signedInAnon);
+			// 切换到另一不可共享身份：即使对外 fingerprint 均为 null，仍经内部 stamp 识别并丢弃旧用量。
+			writeFileSync(join(anonDir, "oauth_creds.json"), JSON.stringify({ email: "two@example.com" }));
+			const afterSwitch = await anonRead.reconcileAfterWait(stamp1, signedInAnon);
+			expect(afterSwitch[0]?.antigravityStatus).toBe("unknown");
+			expect(afterSwitch[0]?.sevenDay).toBeNull();
+		} finally {
+			anonHome.cleanup();
+		}
+	});
+
+	it("临时超时 10 分钟后恢复借读，采样期间重登不把旧失败绑到新凭据，空组不掩盖后续错误，匿名凭据切换失效且旧成功不盖新被动读数", async () => {
+		vi.useFakeTimers();
+		signIn("alice@example.com", "old-token");
+		const expectedFp = computeSubscriptionAccountFingerprint("antigravity", "email:alice@example.com");
+
+		// 1. 非熔断临时 unavailable 10 分钟后自动恢复带身份 unknown（不永久阻断借读）。
+		const tempRead = reader();
+		command.mockRejectedValueOnce(new Error("timeout"));
+		expect((await tempRead(true))[0]?.antigravityStatus).toBe("unavailable");
+		now += 5 * 60_000;
+		expect((await tempRead(false))[0]?.antigravityStatus).toBe("unavailable");
+		now += 6 * 60_000;
+		expect(await tempRead(false)).toMatchObject([
+			{ antigravityStatus: "unknown", accountFingerprint: expectedFp, maskedEmail: "a***@example.com" },
+		]);
+
+		// 2. 采样期间同号重登写入新凭据，旧凭据的 signed_out 失败不得绑定到新凭据（前台与后台两条路径）。
+		const reloginRead = reader();
+		let rejectOldFg!: (err: Error) => void;
+		command.mockImplementationOnce(
+			() =>
+				new Promise((_, reject) => {
+					rejectOldFg = reject;
+				}),
+		);
+		const oldFg = reloginRead(true);
+		signIn("alice@example.com", "new-token-fg");
+		rejectOldFg(new Error("run agy login"));
+		expect((await oldFg)[0]?.antigravityStatus).toBe("unknown");
+		expect(await reloginRead(false)).toMatchObject([
+			{ antigravityStatus: "unknown", accountFingerprint: expectedFp, maskedEmail: "a***@example.com" },
+		]);
+
+		let rejectOldBg!: (err: Error) => void;
+		command.mockImplementationOnce(
+			() =>
+				new Promise((_, reject) => {
+					rejectOldBg = reject;
+				}),
+		);
+		const oldBg = probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: reloginRead.observe,
+		});
+		signIn("alice@example.com", "new-token-bg");
+		rejectOldBg(new Error("run agy login"));
+		await oldBg;
+		expect(await reloginRead(false)).toMatchObject([
+			{ antigravityStatus: "unknown", accountFingerprint: expectedFp, maskedEmail: "a***@example.com" },
+		]);
+
+		// 3. 首次失败后 3 秒重试耗时 >400ms：reconcileAfterWait 保留 sampling 不被旧失败覆盖；初始失败后后台成功则切到成功。
+		const retryRead = reader();
+		command.mockRejectedValueOnce(new Error("run agy login"));
+		const firstFailure = await retryRead(true);
+		expect(firstFailure[0]?.antigravityStatus).toBe("signed_out");
+		const stampFail = retryRead.identityStamp();
+		now += 4_000;
+		let finishRetry!: () => void;
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					finishRetry = () => resolve(output);
+				}),
+		);
+		const retryPending = retryRead(true);
+		await vi.advanceTimersByTimeAsync(401);
+		const retrySampling = await retryPending;
+		expect(retrySampling[0]?.antigravityStatus).toBe("sampling");
+		expect((await retryRead.reconcileAfterWait(stampFail, retrySampling))[0]?.antigravityStatus).toBe("sampling");
+		finishRetry();
+		await vi.advanceTimersByTimeAsync(1);
+		expect((await retryRead.reconcileAfterWait(stampFail, firstFailure))[0]?.antigravityStatus).toBe("signed_in");
+
+		// 4. 前置空桶模型组后紧跟明确 ERROR 包时，预测与设备展示均识别为未登录。
+		const errOrderRead = reader();
+		command.mockResolvedValueOnce({
+			stdout: '{"groups":[{"name":"Empty","buckets":[]}]}\n{"status":"ERROR","error":"Not logged in"}',
+			stderr: "",
+		});
+		await probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: errOrderRead.observe,
+		});
+		expect(await errOrderRead(false)).toMatchObject([
+			{ antigravityStatus: "signed_out", accountFingerprint: null, maskedEmail: null },
+		]);
+
+		// 5. 无法识别账号字段的原生凭据切换时，3 秒短期缓存与 reconcileAfterWait 立即失效。
+		const rawAnonHome = createTempDir("kanban-antigravity-raw-anon-");
+		try {
+			vi.stubEnv("HOME", rawAnonHome.path);
+			const rawAnonDir = join(rawAnonHome.path, ".gemini", "antigravity-cli");
+			mkdirSync(rawAnonDir, { recursive: true });
+			writeFileSync(join(rawAnonDir, "antigravity-oauth-token"), placeholderSessionPayload("acct-a"));
+			const rawRead = reader();
+			const rawStamp = rawRead.identityStamp();
+			const rawRows = await rawRead(true);
+			expect(rawRows[0]?.antigravityStatus).toBe("signed_in");
+			writeFileSync(join(rawAnonDir, "antigravity-oauth-token"), placeholderSessionPayload("acct-b"));
+			expect((await rawRead.reconcileAfterWait(rawStamp, rawRows))[0]?.antigravityStatus).toBe("unknown");
+		} finally {
+			rawAnonHome.cleanup();
+			vi.stubEnv("HOME", home.path);
+		}
+
+		// 6. 较早启动的前台慢成功晚于更新的后台被动成功返回时，按需与被动读取均返回较新读数。
+		signIn("alice@example.com", "ordered-token");
+		const orderRead = reader();
+		let resolveOldFg!: (value: { stdout: string; stderr: string }) => void;
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveOldFg = resolve;
+				}),
+		);
+		const oldFgSample = orderRead(true);
+		now += 5_000;
+		const newerOutput = {
+			stdout: JSON.stringify({
+				groups: [{ name: "Gemini Models", buckets: [{ window: "weekly", remaining_fraction: 0.2 }] }],
+			}),
+			stderr: "",
+		};
+		command.mockResolvedValueOnce(newerOutput);
+		await probeAntigravityQuotaReadOnly({
+			samplingInstanceId: "private",
+			runCommand: command,
+			now: () => now,
+			onDeviceObservation: orderRead.observe,
+		});
+		resolveOldFg(output);
+		expect((await oldFgSample)[0]?.sevenDay?.utilizationPercent).toBe(80);
+		expect((await orderRead(true))[0]?.sevenDay?.utilizationPercent).toBe(80);
+	});
+
+	it("非原生身份在冷启动被动读和慢采样时仍保持身份为空", async () => {
+		vi.useFakeTimers();
+		writeFileSync(join(dir, "..", "oauth_creds.json"), JSON.stringify({ email: "other@example.com" }));
+		const read = reader();
+		expect(await read(false)).toMatchObject([
+			{ antigravityStatus: "unknown", accountFingerprint: null, maskedEmail: null },
+		]);
+		let finish = () => {};
+		command.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					finish = () => resolve(output);
+				}),
+		);
+		const pending = read(true);
+		await vi.advanceTimersByTimeAsync(401);
+		expect(await pending).toMatchObject([
+			{ antigravityStatus: "sampling", accountFingerprint: null, maskedEmail: null },
+		]);
+		finish();
+		await Promise.resolve();
 	});
 
 	it("慢采样先返回等待态，下一次查询复用同一结果，超时与切号有别", async () => {
