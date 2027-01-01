@@ -9,6 +9,7 @@ import { previewStorage } from "../../src/chief-of-staff/board-port";
 import { createPreviewHandler } from "../../src/chief-of-staff/browser";
 import { ConversationService } from "../../src/chief-of-staff/conversation";
 import { delegate, withDelegation } from "../../src/chief-of-staff/delegation";
+import { buildMergedQueuedTaskPromptDeliveryText } from "../../src/core/queued-task-prompt-delivery-merge";
 import {
 	createDispatchedWorkMonitoringStore,
 	readMonitoringProjection,
@@ -252,6 +253,7 @@ export async function replay(
 		expect(queued[0].contextPrefix).toBeUndefined();
 		await control.patrol();
 		expect(await queue()).toHaveLength(1);
+		expect(buildMergedQueuedTaskPromptDeliveryText(queued)).toBe(queued[0].text);
 		const kinds = ["commit", "push", "publish", "deploy"] as const;
 		for (const k of kinds) await expect(attempt(candidate, k)).rejects.toThrow(/@1[\s\S]*@2/u);
 		online = false;
