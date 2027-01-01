@@ -146,6 +146,36 @@ describe("本机订阅对话访问范围", () => {
 		await expect(remote.runtime.stopTaskSession({ taskId })).rejects.toMatchObject(forbidden);
 		await expect(remote.runtime.sendTaskChatMessage({ taskId, text: "hello" })).rejects.toMatchObject(forbidden);
 	});
+	it("客户端不能自报启动、交接用途或把注入消息标成界面操作", async () => {
+		const cli = caller("cli").runtime;
+		for (const messageType of [
+			"session_startup",
+			"system_continuation",
+			"user_decision_answer",
+			"task_action",
+			"prompt_library",
+		] as const) {
+			for (const source of [undefined, "cli"]) {
+				await expect(
+					cli.sendTaskChatMessage({ taskId, text: "report", source, deliveryOrigin: { messageType } }),
+				).rejects.toMatchObject(forbidden);
+			}
+		}
+		const browser = caller("browser").runtime;
+		expect(
+			(await browser.sendTaskChatMessage({ taskId, text: "操作", deliveryOrigin: { messageType: "task_action" } }))
+				.ok,
+		).toBe(true);
+		await expect(
+			browser.sendTaskChatMessage({
+				taskId,
+				text: "操作",
+				source: "cli",
+				deliveryOrigin: { messageType: "task_action" },
+			}),
+		).rejects.toMatchObject(forbidden);
+	});
+
 	it("同卡侧会话和外部委派不受影响，本机 CLI 可投递和停止但不能代批", async () => {
 		const cli = caller("cli").runtime;
 		expect((await cli.sendTaskChatMessage({ taskId, text: "report" })).ok).toBe(true);

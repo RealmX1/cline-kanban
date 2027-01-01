@@ -398,6 +398,7 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 		[false, false],
 		[true, false],
 		[true, true],
+		[false, true],
 	] as const)(
 		"空创建 Plan=%s 不发请求，随后首个真实请求包含指导且原文只显示一次，统一登记=%s",
 		async (startInPlanMode, managed) => {
@@ -432,6 +433,8 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 			expect(service.getSummary(TASK_ID)?.agentResponseGenerationTurnSequence ?? 0).toBe(0);
 			expect(service.getSummary(TASK_ID)?.lastAgentConversationUserHandoffObservation ?? null).toBeNull();
 			const firstText = managed ? "首条受管输入" : "  第一条真实输入  ";
+			const fromAgent = managed && !startInPlanMode;
+			const submitted = fromAgent ? `[Agent]\n${firstText}` : firstText;
 			if (managed) {
 				const result = await sendTaskChatMessageAcrossSessionTransports(
 					{
@@ -440,23 +443,24 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 						getScopedTerminalManager: vi.fn(),
 						loadScopedRuntimeConfig: vi.fn(),
 						provenance: {
-							author: "human",
-							initiator: "human",
+							author: fromAgent ? "agent" : "human",
+							initiator: fromAgent ? "agent" : "human",
 							method: "immediate",
 							purpose: "human_message",
-							evidence: "verified_browser",
+							evidence: fromAgent ? "resolved_agent" : "verified_browser",
 						},
 					},
 					{ workspaceId: MANAGED_DELIVERY_WORKSPACE_ID, workspacePath: "/workspace/task" },
 					{ taskId: TASK_ID, text: firstText },
 				);
 				expect(result.ok).toBe(true);
+				expect(result.message?.content).toBe(firstText);
 			} else service.sendTaskSessionInput(TASK_ID, firstText);
 			expect(connection.prompt).toHaveBeenCalledExactlyOnceWith([
 				{ type: "text", text: expect.stringContaining("协作会话的责任边界") },
 			]);
 			expect(vi.mocked(connection.prompt).mock.calls[0][0][0]).toMatchObject({
-				text: expect.stringContaining(firstText),
+				text: expect.stringContaining(submitted),
 			});
 			expect(
 				service
@@ -469,6 +473,12 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 				expect(service.getSummary(TASK_ID)?.agentConversationPromptSubmissionAcceptance?.status).toBe("accepted"),
 			);
 			if (managed) {
+				expect(service.getSummary(TASK_ID)?.taskConversationSessionMetadata?.latestUserMessagePreview).toBe(
+					firstText,
+				);
+				expect(service.getSummary(TASK_ID)?.agentConversationPromptSubmissionAcceptance).toMatchObject({
+					submittedPromptSha256: submittedPromptSha256(submitted),
+				});
 				const sent = vi.mocked(connection.prompt).mock.calls[0][0][0];
 				if (sent.type !== "text") throw Error("expected text");
 				await vi.waitFor(async () =>
@@ -476,7 +486,7 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 						text: firstText,
 						startupWireSha256: submittedPromptSha256(sent.text),
 						deliveryState: "settled_delivered",
-						provenance: { author: "human", purpose: "human_message" },
+						provenance: { author: fromAgent ? "agent" : "human", purpose: "human_message" },
 					}),
 				);
 				expect(

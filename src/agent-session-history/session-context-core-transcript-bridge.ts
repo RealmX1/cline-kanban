@@ -33,7 +33,6 @@ import type {
 	RuntimeTaskChatMessageStructuredDecisionQuestion,
 	RuntimeTaskChatMessageToolRejection,
 } from "../core/api-contract";
-import { humanMessageContent } from "../core/managed-task-prompt-delivery";
 import { isKanbanProgramMessage } from "../user-intent-records/programmatic-message-markers";
 import { parseTranscriptJsonRecord } from "./bounded-agent-transcript-reader";
 import {
@@ -275,7 +274,7 @@ export function parseTranscriptToSessionExtractionTrace(input: {
 	const inheritedLineCount = input.inheritedLineCount ?? 0;
 	const duplicate = new Set<string>();
 	const observed = new Set<string>();
-	const humanSegments = new Map<number, string>();
+	const mixedPrompts = new Map<number, { origin: MessageProvenance; text: string }>();
 	const codexInputLines = new Set<number>();
 	for (const draft of parsed.draftItems) {
 		if (harness === "codex" && input.provenance && !input.completionAtLine && draft.kind === "user_prompt")
@@ -351,10 +350,7 @@ export function parseTranscriptToSessionExtractionTrace(input: {
 					: undefined;
 		if (origin && prompt) input.onPromptProvenance?.(line, origin, prompt);
 		if (origin && input.observeProvenanceOnly) continue;
-		if (origin?.author === "mixed" && !draft.forceProgrammatic) {
-			const human = humanMessageContent(draft.text, origin);
-			if (human.trim()) humanSegments.set(line, human);
-		}
+		if (origin?.author === "mixed" && !draft.forceProgrammatic) mixedPrompts.set(line, { origin, text: draft.text });
 		if (origin ? origin.author !== "human" : isKanbanProgramMessage(draft.text)) {
 			draft.forceProgrammatic = true;
 			draft.forceProgrammaticReason = `kanban_${origin?.author ?? "programmatic"}`;
@@ -366,12 +362,15 @@ export function parseTranscriptToSessionExtractionTrace(input: {
 		hideProgrammaticInjectionsInCondensed: false,
 		...input.projectionOptions,
 	});
-	if (humanSegments.size) {
+	if (mixedPrompts.size) {
 		// 时间线始终保留完整协作上下文，只重投严格意图中的真人片段。按片段重新脱敏，不能复用整段偏移。
 		trace.strictIntent = projectStrictIntentEvidence(
 			trace.canonicalItems.map((item) => {
-				const part = humanSegments.get(item.sourceSpan.startLine);
-				if (item.kind !== "user_prompt" || !part || item.redactionHits.length) return item;
+				const mixed = mixedPrompts.get(item.sourceSpan.startLine);
+				if (item.kind !== "user_prompt" || !mixed) return item;
+				const spans = verifiedHumanSpans(mixed.origin, mixed.text, item.text);
+				const part = spans?.map(({ start, end }) => item.text.slice(start, end)).join("\n\n");
+				if (!part?.trim()) return item;
 				const clean = redactSecrets(part).text;
 				return {
 					...item,
@@ -384,6 +383,29 @@ export function parseTranscriptToSessionExtractionTrace(input: {
 		);
 	}
 	return trace;
+}
+
+/** 脱敏可能改变偏移。只有分段脱敏后与整条逐字吻合才采用新区间，防止跨段凭据被拆开还原。 */
+export function verifiedHumanSpans(origin: MessageProvenance, original: string, projected: string) {
+	const spans = origin.segments?.filter((part) => part.author === "human") ?? [];
+	const result: typeof spans = [];
+	let cursor = 0;
+	let offset = 0;
+	const advance = (end: number) => {
+		const part = original.slice(cursor, end);
+		const visible = original === projected ? part : redactSecrets(part).text;
+		if (!projected.startsWith(visible, offset)) return false;
+		cursor = end;
+		offset += visible.length;
+		return true;
+	};
+	for (const span of spans) {
+		if (span.start < cursor || span.end <= span.start || span.end > original.length || !advance(span.start)) return;
+		const start = offset;
+		if (!advance(span.end)) return;
+		if (start < offset) result.push({ ...span, start, end: offset });
+	}
+	if (advance(original.length) && offset === projected.length) return result;
 }
 
 export interface ProjectedHistoryRawLineEntry {

@@ -948,7 +948,16 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 				],
 			},
 		);
-		expect(outcomesA).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomesA).toEqual([
+			{
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: {
+					nativeSessionId: NEW_CONVERSATION_ID,
+					eventId: `antigravity:${NEW_CONVERSATION_ID}:step0-hash`,
+				},
+			},
+		]);
 
 		// 场景 B：空基线建立后再实时追加 step 0（confirmAcceptedAgentConversationInput 路径）
 		await manager.startTaskSession({
@@ -976,7 +985,16 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 			runtimeSessionIncarnationId: incB,
 			submittedPromptText: "空框实时确认消息",
 		});
-		expect(outcomesB).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomesB).toEqual([
+			{
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: {
+					nativeSessionId: SEED_CONVERSATION_ID,
+					eventId: `antigravity:${SEED_CONVERSATION_ID}:live-step0`,
+				},
+			},
+		]);
 
 		// 场景 C：已观测对话在 initializing 期间阻塞粘贴，收到 idle 后立刻放行
 		await manager.startTaskSession({
@@ -1099,7 +1117,16 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 			runtimeSessionIncarnationId: inc1,
 			submittedPromptText: "重复正文消息",
 		});
-		expect(outcomes1).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomes1).toEqual([
+			{
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: {
+					nativeSessionId: NEW_CONVERSATION_ID,
+					eventId: `antigravity:${NEW_CONVERSATION_ID}:fresh-step-1`,
+				},
+			},
+		]);
 		expect(manager.getSummary("agy-f01-f02")?.turnOwner).toBe("agent");
 
 		// FR-2：working -> idle 后同秒迟到的 USER_INPUT（无晚于交棒时间的程序化提交证据）不得把已结束回合重开为 agent
@@ -2967,7 +2994,16 @@ rl.on("close", () => process.exit(0));
 			runtimeSessionIncarnationId: incLive,
 			submittedPromptText: "/plan 实时 Plan 模式跟进消息",
 		});
-		expect(outcomesLive).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomesLive).toEqual([
+			{
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: {
+					nativeSessionId: NEW_CONVERSATION_ID,
+					eventId: `antigravity:${NEW_CONVERSATION_ID}:plan-live-0`,
+				},
+			},
+		]);
 		expect(manager.getSummary("agy-plan-live-acceptance")?.agentConversationPromptSubmissionAcceptance?.status).toBe(
 			"accepted",
 		);
@@ -3009,7 +3045,16 @@ rl.on("close", () => process.exit(0));
 				],
 			},
 		);
-		expect(outcomesBase).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomesBase).toEqual([
+			{
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: {
+					nativeSessionId: SEED_CONVERSATION_ID,
+					eventId: `antigravity:${SEED_CONVERSATION_ID}:plan-base-0`,
+				},
+			},
+		]);
 		expect(
 			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
 		).toBe("accepted");

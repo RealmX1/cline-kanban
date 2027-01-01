@@ -945,7 +945,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				message,
 				{
 					decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
-					messageInitiator: "runtime",
+					messageInitiator: "cockpit_reply",
 				},
 			);
 			return result.ok;

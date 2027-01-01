@@ -5726,10 +5726,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 							? await resolveDeliveryProvenance(
 									kanbanRequestOriginActorEvidence,
 									"immediate",
-									input.source
-										? "programmatic_injection"
-										: buildManagedTaskPromptDeliveryOrigin(input).messageType,
-									input.deliveryOrigin?.voiceInput?.composed ||
+									buildManagedTaskPromptDeliveryOrigin(input).messageType,
+									!!input.source ||
+										input.deliveryOrigin?.voiceInput?.composed ||
 										input.deliveryOrigin?.sourceLabel === "评审意见",
 								)
 							: undefined,

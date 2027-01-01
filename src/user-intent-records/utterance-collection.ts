@@ -18,7 +18,7 @@ import {
 } from "./utterance-index";
 
 /** 分类规则的版本。规则变了就加一，收录器会把所有会话重看一遍。 */
-export const UTTERANCE_CLASSIFIER_VERSION = 13;
+export const UTTERANCE_CLASSIFIER_VERSION = 14;
 
 export interface ParsedInputSegment {
 	origin: "typed" | "pasted_content_block" | "unresolved_after_redaction";

@@ -990,6 +990,56 @@ describe("session manager 的 Codex 原生投递", () => {
 		}
 	});
 
+	it.each(["early", "late"])("Codex 原生接受事件 %s 到达时，仅对应回执的消息用原文预览", async (timing) => {
+		const task = "conversation-1";
+		const submittedPromptText = "[Agent]\n原消息";
+		const event = {
+			eventId: "codex:thread-1:turn-1:message-1",
+			nativeSessionId: "thread-1",
+			runtimeSessionIncarnationId: INCARNATION,
+			submittedPromptText,
+		};
+		const observe = () => manager.confirmAcceptedAgentConversationInput(task, { ...event, observedAtMs: Date.now() });
+		const manager = new TerminalSessionManager({
+			deliverCodexNativePromptWithoutChangingComposer: async (input) => {
+				if (!(await input.beforeSubmit())) return { status: "cancelled" };
+				if (timing === "early") observe();
+				return {
+					status: "confirmed",
+					evidence: {
+						clientUserMessageId: input.clientUserMessageId,
+						nativeSessionId: "thread-1",
+						nativeTurnId: "turn-1",
+						nativeUserMessageId: "message-1",
+					},
+				};
+			},
+		});
+		const { entry } = installSession(manager, "");
+		entry.summary.taskConversationSessionMetadata = {
+			workspaceTaskId: "host-task",
+			taskConversationSessionRole: "task_collaborator",
+			taskConversationSessionContextSource: "started_from_scratch",
+			parentTaskConversationSessionId: null,
+			mainSessionOriginTurnNumber: 1,
+			mainSessionOriginUserMessagePreview: null,
+			latestUserMessagePreview: null,
+		};
+		const onDeliveryOutcome = vi.fn();
+		manager.submitTaskChatInputWhenReady(task, submittedPromptText, { displayText: "原消息", onDeliveryOutcome });
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(onDeliveryOutcome).toHaveBeenCalledWith(
+			expect.objectContaining({ status: "delivered_and_submit_confirmed" }),
+		);
+		if (timing === "late") observe();
+		expect(manager.getSummary(task)?.taskConversationSessionMetadata?.latestUserMessagePreview).toBe("原消息");
+		manager.confirmAcceptedAgentConversationInput(task, { ...event, eventId: "manual", observedAtMs: Date.now() });
+		expect(manager.getSummary(task)?.taskConversationSessionMetadata?.latestUserMessagePreview).toBe(
+			submittedPromptText,
+		);
+		manager.dispose();
+	});
+
 	it.each(["claude", "codex"] as const)("%s 的空侧会话在首次真实接受后显示用户原文预览", (agentId) => {
 		for (const role of ["by_the_way", "task_collaborator"] as const) {
 			const manager = new TerminalSessionManager();

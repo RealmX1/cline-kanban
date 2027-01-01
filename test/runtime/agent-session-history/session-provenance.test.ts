@@ -12,7 +12,11 @@ import {
 	type QueuedTaskPromptDeliveryEntry,
 	runtimeTaskChatSendRequestSchema,
 } from "../../../src/core/api-contract";
-import { deliveredMessageText, messageContextPrefix } from "../../../src/core/managed-task-prompt-delivery";
+import {
+	deliveredMessageText,
+	messageContextPrefix,
+	queuedMessagePresentation,
+} from "../../../src/core/managed-task-prompt-delivery";
 import { buildMergedQueuedTaskPromptDeliveryText } from "../../../src/core/queued-task-prompt-delivery-merge";
 import type { KanbanBoardCardIdentityProjection } from "../../../src/inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
 import { resolveDeliveryProvenance, startupProvenance } from "../../../src/state/message-provenance";
@@ -405,6 +409,44 @@ describe("受管投递来源与独立轨迹", () => {
 		expect(merged).toContain("[Agent · abc12]\n协作材料");
 		expect(merged).toContain("用户补充");
 	});
+	it.each(["程序段", "真人段", "跨段"])("混合消息在%s命中脱敏，原话与严格意图只取可核验的脱敏区间", (where) => {
+		const label = "Authorization: Bearer ";
+		const credential = label + invalidBearerValue;
+		const question = "请保留原始版本，另外附一份报告。";
+		const prefix = where === "跨段" ? label : `${where === "程序段" ? credential : "内部自动提示"}\n`;
+		const body =
+			where === "跨段"
+				? `${invalidBearerValue}\n${question}`
+				: question + (where === "真人段" ? `\n${credential}` : "");
+		const text = prefix + body;
+		const provenance = {
+			...indexSessionProvenance(scope, []),
+			resolve: (): MessageProvenance => ({
+				...human,
+				author: "mixed",
+				segments: [
+					{ start: 0, end: prefix.length, author: "programmatic" },
+					{ start: prefix.length, end: text.length, author: "human" },
+				],
+			}),
+		};
+		const jsonlText = line("redacted", text).rawLine;
+		const trace = parseTranscriptToSessionExtractionTrace({ agentId: "claude", jsonlText, provenance });
+		const signals = trace?.strictIntent.signals.filter((s) => s.channel === "typed_user_prompt").map((s) => s.text);
+		const input = parseUserInputsWithSessionContextCore("claude", jsonlText, "fixture.jsonl", provenance)?.inputs[0];
+		if (input?.kind !== "prompt") throw Error("没有得到输入");
+		expect(JSON.stringify([signals, input.text])).not.toContain(invalidBearerValue);
+		if (where === "跨段") {
+			expect(signals).toEqual([]);
+			expect(input.sourceUnknown).toBe(true);
+			return;
+		}
+		const start = input.text.indexOf(question);
+		expect(start).toBeGreaterThan(0);
+		expect(input.verifiedDelivery?.humanRanges).toEqual([{ start, end: input.text.length }]);
+		expect(signals).toEqual([input.text.slice(start)]);
+	});
+
 	it("脱敏不能把去掉前言的短正文区间挂到完整原文上", () => {
 		const body = `请核对示例。\nAuthorization: Bearer ${invalidBearerValue}`;
 		const prefix = "# Kanban Task Workspace\n自动说明\n# Task\n";
@@ -493,6 +535,12 @@ describe("受管投递来源与独立轨迹", () => {
 		parts[1].voiceInput = { original: question, composed: false };
 		for (const part of parts) part.mergedDeliveryIds = ["a", "b"];
 		const text = buildMergedQueuedTaskPromptDeliveryText(parts).replaceAll("\n", "\r\n");
+		const display = queuedMessagePresentation(parts, text);
+		expect(display.displayText).toBe(`📎 材料\n修改建议\n\n${question}`);
+		expect(display.provenance.segments?.map((s) => [s.author, display.displayText?.slice(s.start, s.end)])).toEqual([
+			["agent", "📎 材料\n修改建议"],
+			["human", question],
+		]);
 		expect(text).toBe(`[Agent · abc12]\r\n📎 材料\r\n修改建议\r\n\r\n[Human]\r\n${question}`);
 		const provenance = indexSessionProvenance(scope, parts);
 		const origin = provenance.resolve({ text, timestamp, nativeMessageId: "event" });
@@ -660,9 +708,48 @@ describe("受管投递来源与独立轨迹", () => {
 		expect(unboundOrigin("[Human]\n同意").author).toBe("unknown");
 	});
 
+	it("驾驶舱模板和主会话交接保留用途，不能以整段模板充当真人原话", async () => {
+		const decodedCliActorClaimsRequestHeader = { cliActorClaimsRequestHeaderStatus: "absent" } as const;
+		const reply = await resolveDeliveryProvenance(
+			{ decodedCliActorClaimsRequestHeader, messageInitiator: "cockpit_reply" },
+			"after_agent_turn",
+			"programmatic_injection",
+		);
+		expect(reply).toMatchObject({ author: "unknown", initiator: "programmatic", purpose: "user_decision_answer" });
+		expect(messageContextPrefix("选择：甲", reply)).toBeUndefined();
+		const retried = delivery("retry", "选择：甲", { ...reply, initiator: "human", retryOf: "question" });
+		const provenance = indexSessionProvenance(scope, [retried]);
+		const input = parseUserInputsWithSessionContextCore(
+			"claude",
+			line("retry", retried.text).rawLine,
+			"fixture.jsonl",
+			provenance,
+		);
+		expect(input?.inputs[0]).toMatchObject({ kind: "prompt", declaredProgrammatic: true });
+		const report = await resolveDeliveryProvenance(
+			{ decodedCliActorClaimsRequestHeader, messageInitiator: "runtime" },
+			"immediate",
+			"system_continuation",
+		);
+		expect(report.author).toBe("programmatic");
+		expect(messageContextPrefix("交接", report)).toBeUndefined();
+	});
+
 	it("短行仅投影基本来源，保留命令与跨设备原有来源行", () => {
 		expect(messageContextPrefix("结果", agent)).toBe("[Agent · abc12]\n");
 		expect(messageContextPrefix("结果", system)).toBe("[Programmatic]\n");
+		const notification = "【改口通知 N-0123456789】\n这是程序发的通知，不是用户亲手输入。";
+		expect(
+			buildMergedQueuedTaskPromptDeliveryText([
+				delivery("retry", notification, { ...system, retryOf: "notice", initiator: "human" }),
+				delivery("follow", "本人补充", human),
+			]),
+		).toBe(`${notification}\n\n[Human]\n本人补充`);
+		expect(
+			messageContextPrefix("【改口通知 N-0123456789】\n这是程序发的通知，不是用户亲手输入。\n", system),
+		).toBeUndefined();
+		expect(messageContextPrefix("【Kanban 工作监控】以下是生成摘要时的情况", system)).toBeUndefined();
+		expect(messageContextPrefix("【改口通知 N-0123456789】\n其他正文", system)).toBe("[Programmatic]\n");
 		expect(messageContextPrefix("/compact", agent)).toBeUndefined();
 		expect(messageContextPrefix(" /plan 提议\n正文", agent)).toBeUndefined();
 		expect(messageContextPrefix("结果", { ...agent, evidence: "forwarded" })).toBeUndefined();

@@ -182,7 +182,8 @@ describe("所有主动投递使用统一记录", () => {
 		const before = await sessionDeliveryRevision("workspace", summary.taskId);
 		const result = await send();
 		expect(result.ok).toBe(true);
-		expect(await send()).toMatchObject({ deliveryId: result.deliveryId });
+		expect(result.message?.content).toBe("冻结正文");
+		expect(await send()).toMatchObject({ deliveryId: result.deliveryId, message: { content: "冻结正文" } });
 		expect(terminal.submitTaskChatInputWhenReady).toHaveBeenCalledExactlyOnceWith(
 			summary.taskId,
 			"[Agent · abc12]\n冻结正文",

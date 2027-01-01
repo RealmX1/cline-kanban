@@ -4208,6 +4208,14 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskChatSendRequestSchema)
 		.output(runtimeTaskChatSendResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			// 外部显示标签不能声明内部协议用途，或把带 source 的注入改作免投影的界面操作。
+			const type = input.deliveryOrigin?.messageType;
+			const uiAction =
+				(type === "task_action" || type === "prompt_library") &&
+				(isVerifiedHumanBrowserSession(ctx) ||
+					ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin);
+			if (type && type !== "programmatic_injection" && (input.source || (type !== "human_message" && !uiAction)))
+				throw new TRPCError({ code: "FORBIDDEN", message: "消息用途与发送入口不匹配。" });
 			if (
 				input.deliveryOrigin?.voiceInput &&
 				(!isVerifiedHumanBrowserSession(ctx) ||

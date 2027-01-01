@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -505,7 +505,14 @@ it.each(["旧进程与换任", "本机委托与改口", "首启前重签", "未�
 					data: { result: "queued" },
 				});
 				expect(await ledger()).toHaveLength(2);
-				expect((await queue()).filter((e) => e.deliveryState === "queued")).toHaveLength(1);
+				const queued = (await queue()).filter((e) => e.deliveryState === "queued");
+				expect(queued).toHaveLength(1);
+				expect(queued[0]).toMatchObject({
+					text: send.text,
+					contextPrefix: "[Programmatic]\n",
+					provenance: { author: "programmatic", initiator: "programmatic", evidence: "runtime" },
+				});
+				expect((await ledger())[1].prompt_sha256).toBe(createHash("sha256").update(send.text).digest("hex"));
 				const id = String(target.taskId);
 				const running = summaries.get(id);
 				const finalGrant = control.current();
@@ -538,7 +545,7 @@ it.each(["旧进程与换任", "本机委托与改口", "首启前重签", "未�
 				dispatcher.requestDispatchAttempt(workspaceId, id);
 				await vi.waitFor(() => expect(dispatch).toBeDefined(), { timeout: 5000 });
 				await dispatch;
-				expect(writes).toEqual([send.text]);
+				expect(writes).toEqual([`[Programmatic]\n${send.text}`]);
 				await vi.waitFor(
 					async () => expect((await ledger())[1].terminal_delivery_status).toBe("delivered_and_submit_confirmed"),
 					{ timeout: 5000 },
