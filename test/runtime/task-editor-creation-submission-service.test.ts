@@ -464,28 +464,28 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 	it("保存即发布确认，关系仍在等待；没有关系成功证据时不启动", async () => {
 		const test = await scenario();
 		const request = test.request();
-		let notifyRelations!: () => void;
-		const relationsEntered = new Promise<void>((resolve) => {
-			notifyRelations = resolve;
-		});
+		let signalStarted!: () => void;
 		let finishRelations!: () => void;
-		const relationGate = new Promise<void>((resolve) => {
+		const started = new Promise<void>((resolve) => {
+			signalStarted = resolve;
+		});
+		const pending = new Promise<void>((resolve) => {
 			finishRelations = resolve;
 		});
-		test.applyRelations.mockImplementation(async () => {
-			notifyRelations();
-			await relationGate;
+		test.applyRelations.mockImplementation(() => {
+			signalStarted();
+			return pending;
 		});
 		await test.service.submit(test.source, request, evidence);
+		// 用关系写入入口作观察屏障，期间不放行写入，也不依赖磁盘在一秒内完成。
 		try {
-			await Promise.race([relationsEntered, test.service.settle()]);
-			expect(test.applyRelations).toHaveBeenCalledTimes(1);
+			await started;
 			expect((await test.service.getStatus(test.source, request))?.cardPersisted).toBe(true);
 			expect(test.start).not.toHaveBeenCalled();
 		} finally {
 			finishRelations();
-			await test.service.settle();
 		}
+		await test.service.settle();
 		expect(test.start).toHaveBeenCalledTimes(1);
 	});
 
