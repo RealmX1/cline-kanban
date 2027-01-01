@@ -1188,8 +1188,40 @@ export function CardDetailView({
 	const setIsDiffExpanded = onDiffExpandedChange ?? setUncontrolledIsDiffExpanded;
 	// 跨项目过渡会卸载详情，但保留 App 与顶栏；最大化只属于本次详情挂载。
 	useUnmount(() => onDiffExpandedChange?.(false));
-	const [selectedTaskConversationSessionId, setSelectedTaskConversationSessionId] = useState(
-		resolveMainTaskConversationSessionId(selection.card),
+	const mainSessionId = resolveMainTaskConversationSessionId(selection.card);
+	const initialSessionSelection = () => {
+		const requestedSessionId =
+			typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("conversationSession");
+		const requestedSession = requestedSessionId ? taskSessions[requestedSessionId] : null;
+		return {
+			taskIdentity: focusedTaskIdentityForSessionCreation,
+			mainSessionId,
+			id:
+				requestedSession?.taskConversationSessionMetadata?.workspaceTaskId === selection.card.id
+					? requestedSession.taskId
+					: mainSessionId,
+		};
+	};
+	const [sessionSelection, setSessionSelection] = useState(initialSessionSelection);
+	// 详情视图在切卡时复用。首帧就切换会话归属，避免拿新卡和旧会话挂载只读面板、读取历史。
+	let currentSession = sessionSelection;
+	if (
+		sessionSelection.taskIdentity !== focusedTaskIdentityForSessionCreation ||
+		sessionSelection.mainSessionId !== mainSessionId
+	) {
+		currentSession = initialSessionSelection();
+		setSessionSelection(currentSession);
+	}
+	const selectedTaskConversationSessionId = currentSession.id;
+	// 新建侧会话浮窗归属于打开时的任务。期间交接主会话，仍可选中同一张卡刚创建的侧会话。
+	const setSelectedTaskConversationSessionId = useCallback(
+		(id: string) =>
+			setSessionSelection((current) =>
+				current.taskIdentity === focusedTaskIdentityForSessionCreation && current.id !== id
+					? { ...current, id }
+					: current,
+			),
+		[focusedTaskIdentityForSessionCreation],
 	);
 	// 递增的请求 key 是发给两条 agent 通道的「把键盘焦点接过去」信号：key 不变就不重跑，
 	// 所以不会重复抢焦，也不需要下游回执（对照 `use-persistent-terminal-session` 的 searchOpenRequestKey）。
@@ -1284,8 +1316,7 @@ export function CardDetailView({
 			selectedTaskConversationSessionId,
 		],
 	);
-	const isMainTaskConversationSessionSelected =
-		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card);
+	const isMainTaskConversationSessionSelected = selectedTaskConversationSessionId === mainSessionId;
 	const selectedCardMain =
 		isMainTaskConversationSessionSelected && selectedTaskConversationSessionId === selection.card.id;
 	const transportSwitch = selectedCardMain ? selection.card.sessionTransportSwitch : undefined;
@@ -1598,13 +1629,6 @@ export function CardDetailView({
 	useEffect(() => {
 		setDiffComments(new Map());
 		setDiffMode("working_copy");
-		const requestedSessionId = new URLSearchParams(window.location.search).get("conversationSession");
-		const requestedSession = requestedSessionId ? taskSessions[requestedSessionId] : null;
-		setSelectedTaskConversationSessionId(
-			requestedSession?.taskConversationSessionMetadata?.workspaceTaskId === selection.card.id
-				? requestedSession.taskId
-				: resolveMainTaskConversationSessionId(selection.card),
-		);
 	}, [currentProjectId, selection.card.id, selection.card.mainTaskConversationSessionId]);
 
 	// 选中新卡（或切到该卡的另一个子会话）后，键盘焦点应当自动落进该卡的 agent 输入入口，
@@ -2187,7 +2211,7 @@ export function CardDetailView({
 		<AgentConversationChatPanel
 			isPanelVisible={boardActive && isAgentPanelVisible}
 			ref={agentConversationChatPanelRef}
-			key={isNativeChat ? sessionIdentityKeySuffix : undefined}
+			key={isNativeChat ? `agent-chat:${sessionIdentityKeySuffix}` : undefined}
 			refreshKey={
 				isNativeChat
 					? `${runtimeStreamSnapshotGeneration}:${taskChatGapRevisionByTaskId?.[selectedTaskConversationSessionId] ?? 0}`
@@ -2610,7 +2634,10 @@ export function CardDetailView({
 				/>
 			) : null}
 			{messageComposer && !showsTerminalOverlay ? (
-				<TaskMessageComposer key={serializeTaskMessageDraftKey(messageComposer.target)} {...messageComposer} />
+				<TaskMessageComposer
+					key={`task-message-composer:${serializeTaskMessageDraftKey(messageComposer.target)}`}
+					{...messageComposer}
+				/>
 			) : null}
 		</div>
 	);
