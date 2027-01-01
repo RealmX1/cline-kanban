@@ -38,6 +38,12 @@ import type {
 	StructuredAgentConversationTaskConnection,
 } from "./structured-agent-conversation-connection-runtime";
 
+const idleSettingsSchema = z.object({
+	thread: z.object({ id: z.string(), cwd: z.string(), status: z.object({ type: z.literal("idle") }) }),
+	model: z.string(),
+	reasoningEffort: z.string().nullable(),
+	collaborationMode: z.object({ mode: z.string() }).nullish(),
+});
 const openedThreadSchema = z.object({
 	thread: z.object({ id: z.string().min(1), cwd: z.string(), path: z.string().nullish() }),
 	modelProvider: z.string().optional(),
@@ -212,7 +218,9 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 			rejectReady = reject;
 		});
 		let record: NativeConnectionRecord | undefined;
-		let proposedPlan: string | null = null;
+		// turn/start 的回包可能晚于 item/completed。只在确认回合归属后消费。
+		const plans = new Map<string, Map<string, string>>();
+		const partialPlans = new Map<string, string>();
 		const streamed = new Set<string>();
 		const fileChanges = new Map<string, string>();
 		const nativeRequests = new Map<string, { key: string; settle(written: boolean): void }>();
@@ -236,11 +244,33 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 			if (active.interactionError) return active.reject(active.interactionError);
 			if (turn.status === "completed" || turn.status === "interrupted") {
 				const stopReason = turn.status === "interrupted" ? ("cancelled" as const) : ("end_turn" as const);
-				if (binding?.state.mode === "plan" && turn.status === "completed") {
-					// 纯文字的规划回复也应有退出 Plan 的入口。切换仍要求本人明确确认。
-					binding.state.proposedPlan = proposedPlan ?? turn.id;
+				const items = plans.get(turn.id);
+				if (
+					binding?.state.mode === "plan" &&
+					turn.status === "completed" &&
+					items?.size === 1 &&
+					!active.cancelRequested &&
+					recovery
+				) {
+					const [item, text] = [...items][0];
+					if (partialPlans.size) this.handlers.onNativePlanPreview?.(input.taskId, item, text, true);
+					recovery.propose(turn.id, item, text);
 					void binding.save().then(() => active.resolve({ stopReason }), active.reject);
-				} else active.resolve({ stopReason });
+				} else {
+					for (const [item, text] of items ?? [])
+						if (partialPlans.has(item) && this.handlers.onNativePlanPreview)
+							this.handlers.onNativePlanPreview(input.taskId, item, text, true);
+						else
+							this.deliver(input, {
+								sessionId: current.sessionId,
+								update: {
+									sessionUpdate: "agent_message_chunk",
+									messageId: item,
+									content: { type: "text", text },
+								},
+							});
+					active.resolve({ stopReason });
+				}
 			} else active.reject(new Error("原生回合失败，未自动重发。"));
 		};
 
@@ -346,15 +376,21 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								const nativeInput = blocks.map(toNativeUserInput);
 								const clientId = randomUUID();
 								const previousReceipt = binding?.state.input;
+								const previousPlan = binding?.state.proposal;
 								if (binding) {
 									await binding.verify(port);
 									evidence?.assertCurrent();
 									if (binding.state.input && !binding.state.input.turn)
 										throw new Error("上次消息未确认送达，请先核查原生记录。");
+									recovery?.assertProposal(evidence?.approvedPlanVersion);
 									recovery?.expire();
-									binding.state.proposedPlan = undefined;
+									binding.state.proposal = undefined;
 									if (previousReceipt?.turn) binding.state.lastConfirmedTurnId = previousReceipt.turn;
-									binding.state.input = { event: evidence?.eventId ?? clientId, clientId };
+									binding.state.input = {
+										event: evidence?.eventId ?? clientId,
+										clientId,
+										approvedPlanVersion: evidence?.approvedPlanVersion,
+									};
 									try {
 										await binding.save();
 										binding.assertCurrent();
@@ -362,6 +398,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 										if (owner.active || owner.disposed || this.records.get(input.taskId) !== owner)
 											throw new Error("投递已过期。");
 									} catch (error) {
+										binding.state.proposal = previousPlan;
 										binding.state.input = previousReceipt;
 										await binding.save();
 										throw error;
@@ -371,10 +408,13 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								const humanQueuedAt = evidence?.humanQueuedAt;
 								const confirmedAt = binding?.state.executionConfirmedAt;
 								const keepPlanning =
-									(humanQueuedAt !== undefined && confirmedAt !== undefined && humanQueuedAt <= confirmedAt) ||
-									(binding?.state.awaitingHumanExecution &&
-										evidence?.queued &&
-										(humanQueuedAt === undefined || confirmedAt === undefined));
+									!evidence?.approvedPlanVersion &&
+									((humanQueuedAt !== undefined &&
+										confirmedAt !== undefined &&
+										humanQueuedAt <= confirmedAt) ||
+										(binding?.state.awaitingHumanExecution &&
+											evidence?.queued &&
+											(humanQueuedAt === undefined || confirmedAt === undefined)));
 								const turnMode = keepPlanning ? "plan" : mode;
 								return await new Promise<AcpPromptResponse>((accept, reject) => {
 									const active: NativeActiveTurn = {
@@ -386,7 +426,8 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 										resolve: accept,
 										reject,
 									};
-									proposedPlan = null;
+									plans.clear();
+									partialPlans.clear();
 									streamed.clear();
 									fileChanges.clear();
 									owner.active = active;
@@ -456,6 +497,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 												error.outcome === "native_error" &&
 												binding.state.input?.clientId === clientId
 											) {
+												binding.state.proposal = previousPlan;
 												binding.state.input = previousReceipt;
 												await binding.save().catch(() => binding.invalidate());
 											}
@@ -478,13 +520,64 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 							setSessionMode: async (requestedMode) => {
 								if (requestedMode !== "plan" && requestedMode !== "default") throw new Error("未知原生模式。");
 								if (binding) {
-									const previous = binding.state.mode;
-									binding.state.mode = requestedMode;
-									try {
-										await binding.save();
+									const readSettings = async () => {
+										const settings = idleSettingsSchema.parse(
+											await port.request("thread/resume", {
+												threadId: opened.thread.id,
+												excludeTurns: true,
+											}),
+										);
 										binding.assertCurrent();
+										if (
+											settings.thread.id !== opened.thread.id ||
+											settings.thread.cwd !== opened.thread.cwd ||
+											settings.model !== opened.model ||
+											record?.active ||
+											record?.disposed
+										)
+											throw new Error("当前原生线程或配置已变化。");
+										return settings;
+									};
+									const before = await readSettings();
+									try {
+										if (before.collaborationMode?.mode !== requestedMode) {
+											await port.request("thread/settings/update", {
+												threadId: opened.thread.id,
+												collaborationMode: {
+													mode: requestedMode,
+													settings: {
+														model: before.model,
+														reasoning_effort: before.reasoningEffort,
+														developer_instructions: null,
+													},
+												},
+											});
+											const confirmed = await readSettings();
+											if (
+												confirmed.collaborationMode?.mode !== requestedMode ||
+												confirmed.reasoningEffort !== before.reasoningEffort
+											)
+												throw new Error("原生模式未确认，请重新核对。");
+										}
+										const previous = binding.state.mode;
+										const previousTime = binding.state.executionConfirmedAt;
+										const previousAwaiting = binding.state.awaitingHumanExecution;
+										binding.state.executionConfirmedAt = requestedMode === "default" ? Date.now() : undefined;
+										binding.state.awaitingHumanExecution = requestedMode === "default";
+										binding.state.mode = requestedMode;
+										try {
+											await binding.save();
+											binding.assertCurrent();
+										} catch (error) {
+											binding.state.mode = previous;
+											binding.state.executionConfirmedAt = previousTime;
+											binding.state.awaitingHumanExecution = previousAwaiting;
+											throw error;
+										}
 									} catch (error) {
-										binding.state.mode = previous;
+										// 写出以后未经确认的连接不能继续发消息。按原绑定重开前必须先等旧进程真正退出。
+										binding.invalidate();
+										release();
 										throw error;
 									}
 								}
@@ -503,6 +596,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 									throw new Error("原生线程非空闲或已失效。");
 							});
 							record.notifyReadyForInput = recovery.offer;
+							record.hasPendingPlanExecution = () => binding.state.proposal?.approved === true;
 							record.assertCanSubmit = recovery.beforeSubmit;
 						}
 						this.records.set(input.taskId, record);
@@ -565,8 +659,10 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 									if (receipt && confirmed)
 										this.handlers.onNativeReceipt?.(input.taskId, receipt.event, record.sessionId);
 								}
+								const pendingPlan = await recovery?.restore(turns.at(-1));
 								for (const turn of turns)
 									for (const item of turn.items) {
+										if (item.type === "plan" && turn === turns.at(-1) && item.id === pendingPlan) continue;
 										if (
 											(item.type === "agentMessage" || item.type === "plan") &&
 											typeof item.text === "string"
@@ -691,6 +787,19 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								parameters.delta
 							)
 								streamed.add(parameters.itemId);
+							if (
+								binding?.state.mode === "plan" &&
+								method === "item/plan/delta" &&
+								record.active?.id &&
+								parameters.turnId === record.active.id &&
+								typeof parameters.itemId === "string" &&
+								typeof parameters.delta === "string"
+							) {
+								const text = (partialPlans.get(parameters.itemId) ?? "") + parameters.delta;
+								partialPlans.set(parameters.itemId, text);
+								this.handlers.onNativePlanPreview?.(input.taskId, parameters.itemId, parameters.delta, false);
+								return;
+							}
 							if (binding && method === "item/started") {
 								const item = readNativeProtocolRecord(parameters.item);
 								if (item.type === "fileChange" && typeof item.id === "string") {
@@ -701,6 +810,20 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 							}
 							if (binding && method === "item/completed") {
 								const item = readNativeProtocolRecord(parameters.item);
+								if (
+									item.type === "plan" &&
+									typeof parameters.turnId === "string" &&
+									parameters.turnId &&
+									typeof item.id === "string" &&
+									item.id &&
+									typeof item.text === "string" &&
+									item.text.trim()
+								) {
+									const items = plans.get(parameters.turnId) ?? new Map<string, string>();
+									items.set(item.id, item.text);
+									plans.set(parameters.turnId, items);
+									return;
+								}
 								if (
 									typeof item.id === "string" &&
 									typeof item.text === "string" &&
@@ -714,7 +837,6 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 											content: { type: "text", text: item.text },
 										},
 									});
-									if (item.type === "plan" && binding.state.mode === "plan") proposedPlan = item.id;
 								}
 							}
 							if (method === "turn/completed") {

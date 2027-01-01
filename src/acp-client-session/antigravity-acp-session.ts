@@ -51,6 +51,8 @@ const bindingSchema = z.object({
 	model: z.string().optional(),
 	effort: z.string().optional(),
 	pending: z.string().optional(),
+	executionConfirmedAt: z.number().optional(),
+	awaitingHumanExecution: z.boolean().optional(),
 	hasSubmitted: z.boolean().optional(),
 });
 type Binding = z.infer<typeof bindingSchema>;
@@ -172,7 +174,7 @@ export async function prepareAntigravitySession(
 	let active = false;
 	let cancelled = false;
 	let localDecision: string | null = null;
-	let executeAfter: number | null = null;
+
 	let configuring = false;
 	let terminate: () => void;
 	const permissions = new Set<string>();
@@ -244,7 +246,7 @@ export async function prepareAntigravitySession(
 	function offerDecision() {
 		if (closed || active || localDecision || !handlers.onNativeDecision || !binding.sessionId) return;
 		const event = binding.pending;
-		if (!event && (binding.mode !== "plan" || !binding.hasSubmitted || executeAfter !== null)) return;
+		if (!event) return;
 		const requestId = randomUUID();
 		localDecision = requestId;
 		void handlers
@@ -252,15 +254,8 @@ export async function prepareAntigravitySession(
 				local: true,
 				requestId,
 				kind: "elicitation_form",
-				promptMarkdown: event
-					? `${uncertain}取消后仍可能入史。解除等待不会重发原消息。`
-					: "当前为规划模式。切换后，下一条由你主动发送的新指令开始执行，已排队的指令仍按规划处理。",
-				options: event
-					? [{ optionId: "abandon", kind: "reject_once", label: "已核对记录，解除等待" }]
-					: [
-							{ optionId: "act", kind: "elicitation_choice", label: "切换到执行" },
-							{ optionId: "plan", kind: "elicitation_choice", label: "继续规划" },
-						],
+				promptMarkdown: `${uncertain}取消后仍可能入史。解除等待不会重发原消息。`,
+				options: [{ optionId: "abandon", kind: "reject_once", label: "已核对记录，解除等待" }],
 				claim: async (resolution) => {
 					await verify();
 					if (localDecision !== requestId || active || event !== binding.pending)
@@ -268,7 +263,7 @@ export async function prepareAntigravitySession(
 					if (event && resolution.optionId === "abandon") {
 						await save({ pending: undefined });
 						handlers.onNativeReceiptAbandoned?.(input.taskId, event, binding.sessionId ?? "");
-					} else if (!event && resolution.optionId === "act") executeAfter = Date.now();
+					}
 				},
 			})
 			.finally(() => {
@@ -314,7 +309,7 @@ export async function prepareAntigravitySession(
 			throw new AntigravityAcpError(invalidBinding);
 		verifyAntigravityTier(session);
 		let config = session.configOptions ?? [];
-		const configure = async (mode: Binding["mode"]) => {
+		const configure = async (mode: Binding["mode"], manual = false) => {
 			configuring = true;
 			try {
 				config = await configureAntigravitySession(config, { ...binding, mode }, async (configId, value) => {
@@ -326,7 +321,18 @@ export async function prepareAntigravitySession(
 					});
 					return reply.configOptions;
 				});
-				await save({ sessionId, mode, model: current(config, "model"), effort: current(config, "thought_level") });
+				await save({
+					sessionId,
+					mode,
+					...(manual
+						? {
+								executionConfirmedAt: mode === "default" ? Date.now() : undefined,
+								awaitingHumanExecution: mode === "default",
+							}
+						: {}),
+					model: current(config, "model"),
+					effort: current(config, "thought_level"),
+				});
 				handlers.onNativeMode?.(input.taskId, mode);
 			} finally {
 				configuring = false;
@@ -334,13 +340,26 @@ export async function prepareAntigravitySession(
 		};
 		await verify();
 		await configure(binding.mode);
-		const assertCanSubmit = async () => {
+		const assertCanSubmit = async (_version?: string, humanQueuedAt?: number, programmatic = false) => {
+			if (programmatic && binding.awaitingHumanExecution)
+				throw new AntigravityAcpError("请先主动发送一条新指令，程序消息不能开启执行。");
+			if (
+				binding.mode === "default" &&
+				binding.executionConfirmedAt !== undefined &&
+				humanQueuedAt !== undefined &&
+				humanQueuedAt <= binding.executionConfirmedAt
+			)
+				throw new AntigravityAcpError("该消息在规划模式下排队，请先切回 Plan 再提交。");
 			assertCurrent();
 			if (active) throw new AntigravityAcpError("Antigravity 正在处理上一条输入，请排队发送。");
 			if (binding.pending) throw new AntigravityAcpError(uncertain);
 		};
 		const prompt: AcpTaskConnection["prompt"] = async (blocks, evidence) => {
-			await assertCanSubmit();
+			await assertCanSubmit(
+				undefined,
+				evidence?.humanQueuedAt,
+				evidence?.queued && evidence.humanQueuedAt === undefined,
+			);
 			if (active || !evidence) throw new AntigravityAcpError(invalidBinding);
 			active = true;
 			cancelled = false;
@@ -349,10 +368,7 @@ export async function prepareAntigravitySession(
 				await verify();
 				evidence.assertCurrent();
 				if (localDecision) handlers.onNativeRequestExpired?.(input.taskId, localDecision);
-				if (executeAfter !== null && (!evidence.queued || (evidence.humanQueuedAt ?? 0) > executeAfter)) {
-					await configure("default");
-					executeAfter = null;
-				}
+
 				evidence.assertCurrent();
 				await save({ pending: evidence.eventId, hasSubmitted: true });
 				evidence.assertCurrent();
@@ -363,7 +379,7 @@ export async function prepareAntigravitySession(
 				});
 				if (!cancelled && response.stopReason !== "cancelled") {
 					evidence.assertCurrent();
-					await save({ pending: undefined });
+					await save({ pending: undefined, awaitingHumanExecution: false });
 					evidence.accepted();
 				}
 				return response;
@@ -391,7 +407,13 @@ export async function prepareAntigravitySession(
 				if (mode !== "plan" && mode !== "default") throw new AntigravityAcpError(invalidMode);
 				await assertCanSubmit();
 				await verify();
-				await configure(mode);
+				try {
+					await configure(mode, true);
+				} catch (error) {
+					// 远端可能已切换，配置无法回读时关闭旧连接，禁止按旧设置继续发送。
+					terminate?.();
+					throw error;
+				}
 			},
 		};
 	}

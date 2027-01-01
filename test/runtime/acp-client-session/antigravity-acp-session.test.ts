@@ -267,6 +267,17 @@ describe("Antigravity 续接、投递与模式", () => {
 		expect(request.mock.calls.map(([, params]) => params.value)).toEqual(["xhigh", "plan"]);
 		expect(submit).toHaveBeenCalledOnce();
 	});
+	it("切换到执行前的排队消息写前拒绝，新消息仍可发送", async () => {
+		const { open, submit } = fixture();
+		const { session } = await open();
+		await session.setSessionMode("default");
+		await expect(session.assertCanSubmit(undefined, 1)).rejects.toThrow("排队");
+		expect(submit).not.toHaveBeenCalled();
+		await expect(session.assertCanSubmit(undefined, undefined, true)).rejects.toThrow("程序消息");
+		await session.prompt([], evidence());
+		await session.prompt([], { ...evidence(), queued: true });
+		expect(submit).toHaveBeenCalledTimes(2);
+	});
 	it("换号后拒绝投递，无新写入意图", async () => {
 		const { open, checkLogin, submit } = fixture();
 		const { session } = await open();

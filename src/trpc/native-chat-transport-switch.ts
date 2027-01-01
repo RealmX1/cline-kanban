@@ -23,7 +23,10 @@ import {
 	readAgentRaisedPendingUserDecisions,
 } from "../state/agent-raised-pending-user-decision-store";
 import { supersedeAgentSessionRetentionDeadlinesForTask } from "../state/agent-session-reclamation-deadline-store";
-import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
+import {
+	isNonTerminalQueuedTaskPromptDeliveryState,
+	readWorkspaceQueuedTaskPromptDeliverySnapshot,
+} from "../state/queued-task-prompt-delivery-store";
 import { loadPersistedWorkspaceStateById, mutateWorkspaceState } from "../state/workspace-state";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router";
@@ -107,11 +110,14 @@ export async function clearLocalSwitch(scope: Scope, card: RuntimeBoardCard, dep
 	await persist(scope, card, deps, intent, card.sessionTransportSwitch.id);
 }
 
-async function assertNoPendingWrites(workspaceId: string, taskId: string) {
+async function assertNoPendingWrites(workspaceId: string, taskId: string, leavingGui = false) {
 	const queue = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
 	if (
 		queue.entriesByTaskId[taskId]?.some(
-			(e) => e.deliveryState === "claimed_for_dispatch" || e.deliveryState === "handed_to_transport",
+			(e) =>
+				(leavingGui && isNonTerminalQueuedTaskPromptDeliveryState(e.deliveryState)) ||
+				e.deliveryState === "claimed_for_dispatch" ||
+				e.deliveryState === "handed_to_transport",
 		)
 	)
 		throw new Error("有待确认的投递，请稍后重试。");
@@ -199,7 +205,7 @@ export async function switchLocalConversation({
 	const liveAfterSwitch = () => (fromGui ? terminalLive() && !chatLive() : chatLive() && !terminalLive());
 	const wasLive = live();
 	const waiting = switchReadiness(initial, initial, wasLive) === "waiting";
-	if (!waiting) await assertNoPendingWrites(workspaceId, taskId);
+	if (!waiting) await assertNoPendingWrites(workspaceId, taskId, fromGui);
 	const lock = reserveNativeChatSwitch(workspaceId, taskId, target);
 	const id = lock.id;
 	let unsub: (() => void) | undefined;
@@ -242,7 +248,7 @@ export async function switchLocalConversation({
 			lock.phase = "switching";
 			unsub?.();
 			await persist(scope, card, deps, intent, id, record("switching"));
-			await assertNoPendingWrites(workspaceId, taskId);
+			await assertNoPendingWrites(workspaceId, taskId, fromGui);
 			const proof =
 				wasLive && !fromGui ? await readCodexSwitchSource(workspaceId, card.createdAt, source, true) : undefined;
 			if (proof) {

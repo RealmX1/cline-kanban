@@ -174,6 +174,7 @@ import type {
 	RuntimeListWorkspacesHavingPostDeployVerificationDeploymentGroupsResponse,
 	RuntimeMarkPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDoneRequest,
 	RuntimeMarkPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDoneResponse,
+	RuntimeNativeChatModeRequest,
 	RuntimeNotificationClearRequest,
 	RuntimeNotificationMarkVisitedRequest,
 	RuntimeNotificationMutationResponse,
@@ -470,6 +471,7 @@ import {
 	runtimeListWorkspacesHavingPostDeployVerificationDeploymentGroupsResponseSchema,
 	runtimeMarkPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDoneRequestSchema,
 	runtimeMarkPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDoneResponseSchema,
+	runtimeNativeChatModeRequestSchema,
 	runtimeNotificationClearRequestSchema,
 	runtimeNotificationMarkVisitedRequestSchema,
 	runtimeNotificationMutationResponseSchema,
@@ -1680,6 +1682,14 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskChatCancelRequest,
 		) => Promise<RuntimeTaskChatCancelResponse>;
+		inspectNativeChat: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: { taskId: string },
+		) => Promise<{ summary: RuntimeTaskSessionSummary; canWake: boolean; stopped: boolean }>;
+		setNativeChatMode: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeNativeChatModeRequest,
+		) => Promise<RuntimeTaskSessionInputResponse>;
 		resolveTaskAgentUserDecision: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskAgentUserDecisionResolveRequest,
@@ -4220,6 +4230,16 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			if (type && type !== "programmatic_injection" && (input.source || (type !== "human_message" && !uiAction)))
 				throw new TRPCError({ code: "FORBIDDEN", message: "消息用途与发送入口不匹配。" });
 			if (
+				input.expectedRecovery &&
+				(!localChatBrowser(ctx) ||
+					!isVerifiedHumanBrowserSession(ctx) ||
+					input.source !== undefined ||
+					input.idempotencyKey !== undefined ||
+					input.targetTaskConversationSessionId !== input.taskId ||
+					!input.deliveryRequestId)
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			if (
 				input.deliveryOrigin?.voiceInput &&
 				(!isVerifiedHumanBrowserSession(ctx) ||
 					input.deliveryOrigin.messageType !== "human_message" ||
@@ -4434,6 +4454,20 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskChatCancelResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.cancelTaskChatTurn(ctx.workspaceScope, input);
+		}),
+	inspectNativeChat: workspaceProcedure
+		.input(z.object({ taskId: z.string().min(1) }))
+		.query(async ({ ctx, input }) => {
+			if (!localChatBrowser(ctx)) throw new TRPCError({ code: "FORBIDDEN" });
+			const result = await ctx.runtimeApi.inspectNativeChat(ctx.workspaceScope, input);
+			return { ...result, summary: projectTaskSessionSummaryForBrowser(result.summary) };
+		}),
+	setNativeChatMode: workspaceProcedure
+		.input(runtimeNativeChatModeRequestSchema)
+		.output(runtimeTaskSessionInputResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
+		.mutation(async ({ ctx, input }) => {
+			if (!localChatBrowser(ctx)) throw new TRPCError({ code: "FORBIDDEN", message: "请在本机桌面切换模式。" });
+			return ctx.runtimeApi.setNativeChatMode(ctx.workspaceScope, input);
 		}),
 	resolveTaskAgentUserDecision: workspaceProcedure
 		.input(runtimeTaskAgentUserDecisionResolveRequestSchema)

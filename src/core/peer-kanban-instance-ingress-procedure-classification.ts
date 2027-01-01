@@ -92,6 +92,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.getAvailableAgentSessions": read(),
 	"runtime.getTerminalAgentModelSelectionOptions": read(),
 	"runtime.getTaskChatMessages": read(),
+	"runtime.inspectNativeChat": read(),
 	"runtime.searchWorkspaceEvidence": read(),
 	"runtime.getTaskConversationHistoryPage": read(),
 	"runtime.getTaskConversationHistoryMessageBodies": read(),
@@ -188,6 +189,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.dismissAgentRaisedPendingUserDecision": actAsUser(),
 	"runtime.reconcileAgentRaisedPendingUserDecisionAnswerDelivery": actAsUser(),
 	"runtime.confirmAgentRaisedPendingUserDecisionAnswerHandled": actAsUser(),
+	"runtime.setNativeChatMode": actAsUser(),
 	"runtime.resolveTaskAgentUserDecision": actAsUser(),
 
 	// ── 跨实例认领（所属实例侧迁出）：只由来访实例的 runtime 认领作业直接调用，聚合方不转发 ──────────

@@ -1859,6 +1859,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// 从 facet 投影回 state，使输出型 state 仍为 required（消费者类型不破，见下方 transform）。
 	state: runtimeTaskSessionStateSchema.optional(),
 	mode: runtimeTaskSessionModeSchema.nullable().optional(),
+	nativePlanDecisionId: z.string().nullish(),
 	agentId: runtimeAgentIdSchema.nullable(),
 	workspacePath: z.string().nullable(),
 	pid: z.number().nullable(),
@@ -3025,6 +3026,8 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	// 卡片当前所在的 board 列。面板的区归属**不读**它（只用来排除 Done 与显示 stage 标签）——
 	// 自动移列由所属运行时异步完成，阶段展示与回合判定分开。
 	columnId: runtimeBoardColumnIdSchema,
+	nativeChatInactive: z.enum(["reclaimed", "verifying", "stopped", "exited", "failed"]).optional(),
+	nativePlanDecisionId: z.string().optional(),
 	// 第三个 facet。缓存倒计时区的判据 isNotifiableUserTurn 要用完整三元组。
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
 	// 上一轮因错误停下时 harness 报告的错误类型原文（agentTurnFailureReportedByHarness.failureType）。
@@ -6294,7 +6297,17 @@ const nativeQuestionSchema = z.object({
 	freeText: z.boolean(),
 });
 const nativeAnswersSchema = z.record(z.string().min(1), z.array(z.string().trim().min(1).max(16000)).min(1).max(50));
+export const runtimeNativeChatModeRequestSchema = z.object({
+	taskId: z.string().min(1),
+	nativeSessionId: z.string().min(1),
+	runtimeSessionIncarnationId: z.string().min(1),
+	currentMode: z.enum(["plan", "act"]),
+	mode: z.enum(["plan", "act"]),
+});
+export type RuntimeNativeChatModeRequest = z.infer<typeof runtimeNativeChatModeRequestSchema>;
+
 export const runtimeTaskAgentUserDecisionSchema = z.object({
+	nativePlan: z.object({ version: z.string(), approved: z.boolean() }).optional(),
 	questions: z.array(nativeQuestionSchema).optional(),
 	resolvedAnswers: nativeAnswersSchema.optional(),
 	decisionId: z.string(),
@@ -7022,6 +7035,13 @@ export const runtimeTaskConversationSessionGetResponseSchema = z.object({
 export type RuntimeTaskConversationSessionGetResponse = z.infer<typeof runtimeTaskConversationSessionGetResponseSchema>;
 
 export const runtimeTaskChatSendRequestSchema = z.object({
+	expectedRecovery: z
+		.object({
+			runtimeSessionIncarnationId: z.string().min(1),
+			nativeSessionId: z.string().min(1),
+			sessionTransport: runtimeAgentSessionTransportSchema,
+		})
+		.optional(),
 	// 仅新版手动快捷操作携带，不能用作授权证据。
 	manualGitAction: z.enum(["commit", "pr"]).optional(),
 	deliveryRequestId: z.string().min(1).optional(),
