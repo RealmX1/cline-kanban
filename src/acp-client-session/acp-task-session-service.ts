@@ -36,6 +36,7 @@ import type {
 	RuntimeAgentNativeConversationSessionIdentity,
 	RuntimeAgentSessionReclamationOutcome,
 	RuntimeAgentWorkProgressEntry,
+	RuntimeNativeChatModeRequest,
 	RuntimePriorAgentConversationResumption,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskConversationMode,
@@ -203,6 +204,7 @@ type PromptDelivery = {
 	displayText?: string;
 	humanQueuedAt?: number;
 	programmatic: boolean;
+	approvedPlanVersion?: string;
 	provenance?: MessageProvenance;
 	onStartupWireSha256?: (digest: string) => void;
 };
@@ -264,26 +266,45 @@ export class AcpTaskSessionService {
 	private readonly connectionRuntime: StructuredAgentConversationConnectionRuntime;
 	// 决策以聊天消息承载：presentDecision 落一条带 meta.userDecision 的消息，
 	// settleDecision 回写同一条，使前端把按钮换成「已选 X」。
+	private readonly planPreviews = new WeakMap<AcpTaskSessionEntry, string>();
 	private readonly pendingUserDecisionBroker = new AcpPendingUserDecisionBroker({
 		presentDecision: ({ taskId, decision, promptMarkdown }) => {
 			const entry = this.registry.getEntry(taskId);
 			if (!entry) {
 				return;
 			}
-			const message = appendAcpMessage(
-				entry,
-				createAcpMessage(taskId, "status", promptMarkdown, {
-					messageKind: decision.kind === "tool_permission" ? "acp_permission_request" : "acp_elicitation_request",
-					source: "acp",
-					userDecision: decision,
-				}),
-			);
+			const previousId = decision.nativePlan?.approved
+				? [...entry.messages]
+						.reverse()
+						.find((m) => m.meta?.userDecision?.nativePlan?.version === decision.nativePlan?.version)?.id
+				: decision.nativePlan
+					? this.planPreviews.get(entry)
+					: undefined;
+			const updated = previousId
+				? replaceAcpMessage(entry, previousId, (m) => ({
+						...m,
+						role: "status",
+						content: promptMarkdown,
+						meta: { source: "acp", messageKind: "acp_elicitation_request", userDecision: decision },
+					}))
+				: null;
+			const message =
+				updated ??
+				appendAcpMessage(
+					entry,
+					createAcpMessage(taskId, "status", promptMarkdown, {
+						messageKind:
+							decision.kind === "tool_permission" ? "acp_permission_request" : "acp_elicitation_request",
+						source: "acp",
+						userDecision: decision,
+					}),
+				);
 			this.decisionMessageIdByDecisionId.set(decision.decisionId, message.id);
 			this.emitMessage(taskId, message);
 			if (decision.questions) this.saveNativeQuestions(entry);
-			// 本地 Plan 切换不占原生请求，排队的补充输入可以继续在规划模式下投递。
+			// 只有已核实的正式计划阻塞队列，普通 Plan 回复保持 review。
 			const local = this.pendingUserDecisionBroker.isLocal(decision.decisionId);
-			const isModeChoice = local && decision.options.some((option) => option.optionId === "act");
+
 			// agent 停下来等人了：把卡片翻成「等你处理」，人轴按决策类型区分
 			// （plan 审批 → plan_review，工具授权 → permission）。
 			this.emitSummary(
@@ -292,8 +313,8 @@ export class AcpTaskSessionService {
 						"awaiting_review",
 						"hook",
 						{ pid: entry.summary.pid, agentId: entry.summary.agentId ?? "omp" },
-						isModeChoice
-							? "review"
+						decision.nativePlan
+							? "plan_review"
 							: decision.questions
 								? "question"
 								: local
@@ -302,6 +323,8 @@ export class AcpTaskSessionService {
 										? "plan_review"
 										: "permission",
 					),
+					nativePlanDecisionId: decision.nativePlan ? decision.decisionId : null,
+					...(decision.nativePlan?.approved ? { agentConversationPromptSubmissionAcceptance: null } : {}),
 					reviewReason: "hook",
 				}),
 			);
@@ -313,6 +336,8 @@ export class AcpTaskSessionService {
 			if (!entry || !messageId) {
 				return;
 			}
+			if (entry.summary.nativePlanDecisionId === decisionId)
+				this.emitSummary(updateAcpSummary(entry, { nativePlanDecisionId: null }));
 			const updated = replaceAcpMessage(entry, messageId, (message) => ({
 				...message,
 				meta: {
@@ -409,6 +434,25 @@ export class AcpTaskSessionService {
 					this.emitMessage(taskId, appendAcpMessage(entry, message));
 			},
 			onNativeDecision: (taskId, request) => this.pendingUserDecisionBroker.requestNative(taskId, request),
+			onNativePlanPreview: (taskId, itemId, text, final) => {
+				const context = this.buildUpdateContext(taskId);
+				const turn = this.promptTurnAwaitingProtocolEvidenceByTaskId.get(taskId);
+				if (!context?.entry.projection || !turn || turn.cancellationRequested) return;
+				const { entry } = context;
+				const messageId = `plan:${itemId}`;
+				const old = entry.assistantMessageIdByAcpMessageId.get(messageId);
+				if (final && old) {
+					const updated = replaceAcpMessage(entry, old, (m) => ({ ...m, content: text }));
+					if (updated) this.emitMessage(taskId, updated);
+				} else {
+					applyAcpSessionUpdate(context, {
+						sessionId: turn.connection.sessionId,
+						update: { sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } },
+					});
+				}
+				const id = entry.assistantMessageIdByAcpMessageId.get(messageId);
+				if (id) this.planPreviews.set(entry, id);
+			},
 			onNativeMode: (taskId, mode) => {
 				const entry = this.registry.getEntry(taskId);
 				if (entry?.projection)
@@ -503,11 +547,181 @@ export class AcpTaskSessionService {
 	}
 
 	// 用户在会话面板上点了某个决策按钮。返回 false 表示该决策已不在等待中（重复点击或已取消）。
+	private readonly modeChanges = new Set<string>();
+
+	async setNativeChatMode(input: RuntimeNativeChatModeRequest) {
+		const { taskId, mode } = input;
+		const entry = this.registry.getEntry(taskId);
+		const connection = this.connectionRuntime.getConnection(taskId);
+		if (
+			!entry ||
+			!connection ||
+			!isLocalNativeChatSession(entry.summary) ||
+			(connection.agentId !== "codex" && connection.agentId !== "antigravity")
+		)
+			throw new Error("当前会话不支持在输入区切换模式。");
+		const check = () => {
+			this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
+			const summary = entry.summary;
+			const facets = resolveSessionFacets(summary);
+			if (
+				this.registry.getEntry(taskId) !== entry ||
+				this.connectionRuntime.getConnection(taskId) !== connection ||
+				connection.sessionId !== input.nativeSessionId ||
+				summary.agentNativeConversationSessionIdentity?.nativeSessionId !== input.nativeSessionId ||
+				summary.runtimeSessionIncarnationId !== input.runtimeSessionIncarnationId ||
+				summary.mode !== input.currentMode ||
+				facets.liveness !== "live" ||
+				facets.turnOwner !== "user" ||
+				(facets.userTurnKind !== "review" &&
+					facets.userTurnKind !== "interrupted" &&
+					facets.userTurnKind !== "error") ||
+				this.pendingUserDecisionBroker.hasPending(taskId) ||
+				this.promptTurnAwaitingProtocolEvidenceByTaskId.has(taskId) ||
+				this.inFlightPromptCancellationNotificationCountByConnection.has(connection) ||
+				isParkedAwaitingDispatchedBackgroundWork(summary)
+			)
+				throw new Error("会话已变化或尚未空闲，请先核对状态及待办。");
+		};
+		check();
+		if (this.modeChanges.has(taskId)) throw new Error("正在切换模式。");
+		this.modeChanges.add(taskId);
+		try {
+			await connection.assertCanSubmit?.();
+			check();
+			await connection.setSessionMode(mode === "plan" ? "plan" : "default");
+			this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
+			if (this.connectionRuntime.getConnection(taskId) !== connection || entry.summary.mode !== mode)
+				throw new Error("模式待核实，请重新检查会话。");
+			return cloneAcpSummary(entry.summary);
+		} finally {
+			this.modeChanges.delete(taskId);
+		}
+	}
+
+	private async executeApprovedPlan(
+		taskId: string,
+		decisionId: string,
+		version: string,
+		resolution: AcpUserDecisionResolution,
+	) {
+		const entry = this.registry.getEntry(taskId);
+		const connection = this.connectionRuntime.getConnection(taskId);
+		const workspaceId = this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId;
+		if (!entry || !connection || !workspaceId) throw new Error("无法确认原对话归属。");
+		const check = () => {
+			this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
+			if (
+				this.connectionRuntime.getConnection(taskId) !== connection ||
+				entry.summary.nativePlanDecisionId !== decisionId ||
+				entry.summary.mode !== "act" ||
+				this.getTaskSessionInputSubmissionReadiness(taskId).isBusy ||
+				resolveSessionFacets(entry.summary).liveness !== "live"
+			)
+				throw new Error("原会话已变化。");
+		};
+		// 一个决定只对应一次尝试。只有原生明确拒收或尚未写出才会为同一版签发新的重试决定。
+		const eventId = `plan-execution-${decisionId}`;
+		const text = "请执行刚刚批准的这份计划。";
+		const provenance: MessageProvenance = {
+			author: "programmatic",
+			initiator: "human",
+			method: "immediate",
+			purpose: "system_continuation",
+			evidence: "runtime",
+		};
+		check();
+		const { handle, newlyRegistered } = await beginManagedTaskPromptDelivery({
+			workspaceId,
+			taskId,
+			workspaceTaskId: entry.summary.taskConversationSessionMetadata?.workspaceTaskId,
+			text,
+			summary: entry.summary,
+			origin: { messageType: "system_continuation", sourceLabel: "批准并执行" },
+			deliveryRequestId: eventId,
+			provenance,
+		});
+		if (!newlyRegistered) throw new Error("投递已登记，请核对执行记录。");
+		let settle!: (ok: boolean) => void;
+		const receipt = new Promise<boolean>((resolve) => {
+			settle = resolve;
+		});
+		try {
+			await connection.assertCanSubmit?.(version);
+			check();
+			if (!this.pendingUserDecisionBroker.resolvePendingDecision(taskId, decisionId, resolution))
+				throw new Error("审批已失效。");
+			// 保持 plan_review 直至原生接受，避免先让出队列。系统动作不写作用户键入。
+			void this.runPromptTurn(
+				taskId,
+				connection,
+				buildAcpPromptBlocks(text),
+				text,
+				(accepted, nativeInputAcceptance) => {
+					settle(accepted);
+					settleManagedTaskPromptDeliveryWithoutBlocking(
+						handle,
+						accepted
+							? {
+									status: "delivered_and_submit_confirmed",
+									reason: null,
+									...(nativeInputAcceptance ? { nativeInputAcceptance } : {}),
+								}
+							: { status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" },
+					);
+				},
+				eventId,
+				undefined,
+				{
+					programmatic: true,
+					approvedPlanVersion: version,
+					provenance,
+					onStartupWireSha256: handle.onStartupWireSha256,
+				},
+			);
+			return receipt;
+		} catch (error) {
+			settleManagedTaskPromptDeliveryWithoutBlocking(handle, {
+				status: "delivery_failed",
+				reason: "cancelled_before_delivery",
+			});
+			throw error;
+		}
+	}
+
 	async answerUserDecision(taskId: string, decisionId: string, resolution: AcpUserDecisionResolution) {
+		const plan = this.pendingUserDecisionBroker.plan(taskId, decisionId);
+		if (
+			plan &&
+			(this.registry.getEntry(taskId)?.summary.nativePlanDecisionId !== decisionId || this.modeChanges.has(taskId))
+		)
+			return false;
 		this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
 		if (!(await this.pendingUserDecisionBroker.claimNative(taskId, decisionId, resolution))) return false;
 		try {
 			this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
+			if (plan && resolution.optionId === "act") {
+				try {
+					const accepted = await this.executeApprovedPlan(taskId, decisionId, plan.version, resolution);
+					if (!accepted) throw new Error("计划执行未确认");
+					return true;
+				} catch {
+					if (!this.pendingUserDecisionBroker.plan(taskId, decisionId)) {
+						throw new Error(
+							this.connectionRuntime.getConnection(taskId)?.hasPendingPlanExecution?.()
+								? "已切换，未开始执行。请核对计划后重试。"
+								: "已批准，执行结果待核实。请检查原生记录，不要重复提交。",
+						);
+					}
+					this.pendingUserDecisionBroker.resolvePendingDecision(taskId, decisionId, {
+						outcome: "cancelled",
+						optionId: null,
+					});
+					await Promise.resolve();
+					this.connectionRuntime.getConnection(taskId)?.notifyReadyForInput?.();
+					throw new Error("已切换，未开始执行。请检查当前计划后重试。");
+				}
+			}
 			const written = this.pendingUserDecisionBroker.submitClaimedReply(taskId, decisionId, resolution);
 			if (written && !(await written))
 				throw new CodexNativeInteractionError("原生交互答复写入未确认，请核验后恢复。");
@@ -1167,6 +1381,7 @@ export class AcpTaskSessionService {
 	getTaskSessionInputSubmissionReadiness(taskId: string): { isBusy: boolean; observationSequenceNumber: number } {
 		const connection = this.connectionRuntime.getConnection(taskId);
 		const isBusy =
+			this.modeChanges.has(taskId) ||
 			this.promptTurnAwaitingProtocolEvidenceByTaskId.has(taskId) ||
 			Boolean(connection && this.inFlightPromptCancellationNotificationCountByConnection.has(connection));
 		const previous = this.inputSubmissionReadinessObservationsByTaskId.get(taskId);
@@ -1197,11 +1412,12 @@ export class AcpTaskSessionService {
 			onPromptSubmissionNotStarted?.("connection_unavailable");
 			return null;
 		}
+		if (this.modeChanges.has(taskId)) throw new Error("正在切换模式。");
 		if (connection.assertCanSubmit) {
-			await connection.assertCanSubmit();
+			await connection.assertCanSubmit(undefined, delivery?.humanQueuedAt, delivery?.programmatic);
 			this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
-			if (this.connectionRuntime.getConnection(taskId) !== connection)
-				throw new Error("原生会话已更换，请核对后再提交。");
+			if (this.connectionRuntime.getConnection(taskId) !== connection || this.modeChanges.has(taskId))
+				throw new Error("原生会话已更换或正在切换模式，请核对后再提交。");
 		}
 		const previousAcceptance = entry.summary.agentConversationPromptSubmissionAcceptance;
 		if (
@@ -1812,7 +2028,10 @@ export class AcpTaskSessionService {
 	): Promise<void> {
 		const entry = this.registry.getEntry(taskId);
 		const runtimeSessionIncarnationId = entry?.summary.runtimeSessionIncarnationId;
-		if (!entry || !runtimeSessionIncarnationId || this.promptTurnAwaitingProtocolEvidenceByTaskId.has(taskId)) return;
+		if (!entry || !runtimeSessionIncarnationId || this.promptTurnAwaitingProtocolEvidenceByTaskId.has(taskId)) {
+			onPromptAcceptanceSettled?.(false);
+			return;
+		}
 		const pending: AcpPromptTurnAwaitingProtocolEvidence = {
 			connection,
 			entry,
@@ -1829,6 +2048,7 @@ export class AcpTaskSessionService {
 			onPromptAcceptanceSettledCallbacks: onPromptAcceptanceSettled ? [onPromptAcceptanceSettled] : [],
 			acceptanceOutcomeReported: false,
 		};
+		this.planPreviews.delete(entry);
 		this.promptTurnAwaitingProtocolEvidenceByTaskId.set(taskId, pending);
 		const submittedSha256 = pending.originalSubmittedPromptText
 			? submittedPromptSha256(pending.originalSubmittedPromptText)
@@ -1965,6 +2185,7 @@ export class AcpTaskSessionService {
 				getNativeChatTransport(connection.agentId) !== null
 					? await connection.prompt(blocksForProtocolRequest, {
 							eventId: pending.eventId,
+							approvedPlanVersion: delivery?.approvedPlanVersion,
 							queued: delivery
 								? delivery.programmatic || delivery.humanQueuedAt !== undefined
 								: !!programmaticPromptSubmissionIdempotencyKey,
@@ -2016,7 +2237,7 @@ export class AcpTaskSessionService {
 				}
 				return;
 			}
-			if (!pending.accepted)
+			if (!pending.accepted && !connection.hasPendingPlanExecution?.())
 				this.emitSummary(
 					updateAcpSummary(entry, {
 						agentConversationPromptSubmissionAcceptance: {
@@ -2170,6 +2391,7 @@ export class AcpTaskSessionService {
 		if (pending.confirmationTimeout) clearTimeout(pending.confirmationTimeout);
 		pending.confirmationTimeout = null;
 		if (!pending.accepted) this.reportPromptAcceptanceOutcome(pending, false);
+		if (pending.connection.hasPendingPlanExecution?.()) return;
 		if (
 			!pending.accepted &&
 			this.registry.getEntry(taskId) === pending.entry &&

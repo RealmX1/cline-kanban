@@ -112,6 +112,7 @@ export interface AcpConnectionClosedDetail {
 export interface AcpConnectionRuntimeHandlers {
 	onNativeQuestionReplay?: (taskId: string, message: RuntimeTaskChatMessage) => void;
 	onNativeDecision?: (taskId: string, request: NativeDecision) => Promise<AcpUserDecisionResolution>;
+	onNativePlanPreview?: (taskId: string, itemId: string, text: string, final: boolean) => void;
 	onNativeMode?: (taskId: string, mode: "plan" | "default") => void;
 	onNativeReceipt?: (taskId: string, eventId: string, sessionId: string) => void;
 	onNativeReceiptAbandoned?: (taskId: string, eventId: string, sessionId: string) => void;
@@ -132,11 +133,13 @@ export interface AcpTaskConnection {
 	readonly pid: number | null;
 	readonly transcriptPath?: string | null;
 	notifyReadyForInput?(): void;
-	assertCanSubmit?(): Promise<void>;
+	hasPendingPlanExecution?(): boolean;
+	assertCanSubmit?(approvedPlanVersion?: string, humanQueuedAt?: number, programmatic?: boolean): Promise<void>;
 	readonly initializeResponse: AcpInitializeResponse;
 	prompt(
 		promptBlocks: AcpContentBlock[],
 		evidence?: {
+			approvedPlanVersion?: string;
 			queued?: boolean;
 			humanQueuedAt?: number;
 			eventId: string;

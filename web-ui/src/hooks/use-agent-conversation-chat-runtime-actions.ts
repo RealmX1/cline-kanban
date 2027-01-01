@@ -1,4 +1,5 @@
 // 任务聊天的发送、取消和历史读取共用同一组运行时接口。
+import type { RuntimeTaskChatSendRequest } from "@runtime-contract";
 import { useCallback, useRef } from "react";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
@@ -17,6 +18,7 @@ export interface AgentConversationChatActionResult {
 }
 
 export interface SendAgentConversationChatMessageOptions {
+	expectedRecovery?: RuntimeTaskChatSendRequest["expectedRecovery"];
 	deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
 	manualGitAction?: "commit" | "pr";
 	mode?: RuntimeTaskSessionMode;
@@ -59,6 +61,7 @@ function describeTaskChatMessageForRetryIdentity(
 	return JSON.stringify({
 		text,
 		mode: options?.mode ?? null,
+		expectedRecovery: options?.expectedRecovery,
 		deliveryOrigin: options?.deliveryOrigin ?? null,
 		manualGitAction: options?.manualGitAction ?? null,
 		// 图片正文可能很大，只取能区分不同图片的摘要。
@@ -101,6 +104,7 @@ export function useAgentConversationChatRuntimeActions({
 					targetTaskConversationSessionId: taskId,
 					text,
 					deliveryRequestId,
+					...(options?.expectedRecovery ? { expectedRecovery: options.expectedRecovery } : {}),
 					...(options?.deliveryOrigin ? { deliveryOrigin: options.deliveryOrigin } : {}),
 					...(options?.manualGitAction ? { manualGitAction: options.manualGitAction } : {}),
 					...(options?.images && options.images.length > 0 ? { images: options.images } : {}),

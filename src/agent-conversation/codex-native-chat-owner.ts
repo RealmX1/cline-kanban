@@ -88,14 +88,24 @@ const stateSchema = z.object({
 	thread: z.string().optional(),
 	cwd: z.string(),
 	mode: z.enum(["plan", "default"]),
-	proposedPlan: z.string().optional(),
+	// 旧 proposedPlan 只有 item 或 turn ID，没有正文版本，绝不能用于审批。
+	proposal: z
+		.object({ thread: z.string(), turn: z.string(), item: z.string(), version: z.string(), approved: z.boolean() })
+		.optional(),
 	awaitingHumanExecution: z.boolean().optional(),
 	executionConfirmedAt: z.number().optional(),
 	abandoned: z.array(z.object({ event: z.string(), clientId: z.string(), turn: z.string().optional() })).optional(),
 	model: z.string().optional(),
 	effort: z.string().nullish(),
 	permission: z.string(),
-	input: z.object({ event: z.string(), clientId: z.string(), turn: z.string().optional() }).optional(),
+	input: z
+		.object({
+			event: z.string(),
+			clientId: z.string(),
+			turn: z.string().optional(),
+			approvedPlanVersion: z.string().optional(),
+		})
+		.optional(),
 	lastConfirmedTurnId: z.string().optional(),
 	lastIntent: z.string().optional(),
 	decisions: z.record(z.string(), z.enum(["claimed", "writing", "written", "resolved"])).optional(),
@@ -139,7 +149,7 @@ export async function checkBoundCodexSwitchSource(
 		prior.cwd !== source.cwd ||
 		prior.account !== source.account ||
 		(prior.input && (!prior.input.turn || prior.input.turn !== prior.lastConfirmedTurnId)) ||
-		prior.awaitingHumanExecution ||
+		prior.proposal ||
 		Object.values(prior.decisions ?? {}).some((d) => d !== "resolved")
 	)
 		throw new Error("原会话身份、投递或审批尚未核实，无法切换。");

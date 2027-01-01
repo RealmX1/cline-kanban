@@ -1,8 +1,8 @@
 {
 	"src/agent-session-history/task-conversation-history-cache-store.ts#PERSISTED_SESSION_CACHE_SCHEMA_VERSION": {
 		"version": 2,
-		"shapeSha256": "94239cff9a8fca6bd165f54e425019f509b79903a71dde64fba87365cf169ad3",
-		"compatibleChangeReason": "会话消息的原生问卷只新增可选题头、回合与工具标识及结算时间。旧缓存缺少字段仍可解析，旧读者忽略新字段，问答回放独立读取本机记录，不依赖缓存字段保真。"
+		"shapeSha256": "cc0a359c2aedd950dd50afa23483aa6ebde153dcb8356277baa770bde5b71ec5",
+		"compatibleChangeReason": "原生问卷的题头、回合、工具标识、结算时间及原生计划展示信息均为可选字段。旧缓存仍可读取，旧读者忽略新增字段。问答回放独立读取本机记录，计划审批仍须匹配运行中同代决定，缓存不授予执行资格。"
 	},
 	"src/agent-session-pty-host/wire-protocol/agent-session-pty-host-wire-protocol-messages.ts#AGENT_SESSION_PTY_HOST_WIRE_PROTOCOL_VERSION": {
 		"version": 1,

@@ -456,33 +456,40 @@ describe("本机 Codex 对话", () => {
 		broker.resolvePendingDecision("task1", id, choice);
 		await expect(send("explicit-resend")).resolves.toMatchObject({ stopReason: "end_turn" });
 	});
-	it("在原生回合之外确认计划，先前排队的输入仍按 Plan 执行", async () => {
-		const { runtime, broker, decisions, modes } = fixture();
+	it("只认领当前计划一次，其他消息和错误版本不能借用批准", async () => {
+		const { runtime, broker, decisions, modes, updates } = fixture();
 		const connection = await runtime.startTaskConnection(launch());
 		await connection.prompt([{ type: "text", text: "plan" }]);
 		connection.notifyReadyForInput?.();
-		const id = decisions[0].decisionId;
+		const { decisionId, nativePlan } = decisions[0];
+		expect(updates).not.toContain("先检查");
+		expect(nativePlan?.version).toHaveLength(64);
 		const choice = { outcome: "selected" as const, optionId: "act" };
-		expect(await broker.claimNative("task1", id, choice)).toBe(true);
-		broker.resolvePendingDecision("task1", id, choice);
-		await connection.prompt([{ type: "text", text: "queued" }], {
+		const first = broker.claimNative("task1", decisionId, choice);
+		expect(await broker.claimNative("task1", decisionId, choice)).toBe(false);
+		expect(await first).toBe(true);
+		broker.resolvePendingDecision("task1", decisionId, choice);
+		await expect(connection.assertCanSubmit?.()).rejects.toThrow(/计划/);
+		await expect(connection.assertCanSubmit?.("stale")).rejects.toThrow(/计划/);
+		const evidence = {
+			approvedPlanVersion: nativePlan?.version,
 			queued: true,
-			eventId: "queued",
+			eventId: "execute",
 			assertCurrent: vi.fn(),
 			accepted: vi.fn(),
-		});
-		await connection.prompt([{ type: "text", text: "start work" }]);
-		expect(modes).toEqual(["plan", "plan", "default"]);
+		};
+		await connection.prompt([{ type: "text", text: "execute" }], evidence);
+		await expect(connection.prompt([{ type: "text", text: "again" }], evidence)).rejects.toThrow(/计划/);
+		expect(modes).toEqual(["plan", "default"]);
 	});
-	it("纯文本规划也能退出，确认后的新排队指令可执行，旧队列即使晚到也只能规划", async () => {
-		const { runtime, broker, decisions, modes } = fixture();
+	it("纯文本规划不弹审批，手动切换不启动回合，旧排队指令仍按 Plan 处理", async () => {
+		const { runtime, decisions, modes } = fixture();
 		const connection = await runtime.startTaskConnection(launch());
 		await connection.prompt([{ type: "text", text: "请分析" }]);
 		connection.notifyReadyForInput?.();
-		const id = decisions[0].decisionId;
-		const choice = { outcome: "selected" as const, optionId: "act" };
-		expect(await broker.claimNative("task1", id, choice)).toBe(true);
-		broker.resolvePendingDecision("task1", id, choice);
+		expect(decisions).toHaveLength(0);
+		await connection.setSessionMode("default");
+		expect(modes).toEqual(["plan"]);
 		for (const humanQueuedAt of [undefined, Date.now() + 1, 1]) {
 			await connection.prompt([{ type: "text", text: "queued" }], {
 				queued: true,
@@ -493,6 +500,73 @@ describe("本机 Codex 对话", () => {
 			});
 		}
 		expect(modes).toEqual(["plan", "plan", "default", "plan"]);
+	});
+	it.each(["先检查", "计划已变"])("重新加载必须与原计划正文一致 · %s", async (text) => {
+		const { runtime, decisions, updates } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		await connection.prompt([{ type: "text", text: "plan" }]);
+		await runtime.stopTaskConnectionAndConfirmExit("task1");
+		environment.KANBAN_TEST_PLAN_HISTORY = text;
+		const resumed = await runtime.startTaskConnection({
+			...launch(),
+			observedAgentNativeSessionId: connection.sessionId,
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"durable_task_conversation_session_resume",
+			),
+		});
+		resumed.notifyReadyForInput?.();
+		resumed.notifyReadyForInput?.();
+		expect(decisions).toHaveLength(text === "先检查" ? 1 : 0);
+		expect(updates.includes(text)).toBe(text !== "先检查");
+	});
+	it("原生明确拒收可重试同一计划，送达未明只能查证", async () => {
+		const { runtime, broker, decisions } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		await connection.prompt([{ type: "text", text: "foreign_plan" }]);
+		connection.notifyReadyForInput?.();
+		expect(decisions).toHaveLength(0);
+		await connection.prompt([{ type: "text", text: "plan" }]);
+		for (const text of ["refuse", "invalid_turn_start_response"]) {
+			connection.notifyReadyForInput?.();
+			const decision = decisions.at(-1);
+			expect(decision?.nativePlan?.approved).toBe(text === "invalid_turn_start_response");
+			const choice = { outcome: "selected" as const, optionId: "act" };
+			const id = decision?.decisionId ?? "";
+			expect(await broker.claimNative("task1", id, choice)).toBe(true);
+			broker.resolvePendingDecision("task1", id, choice);
+			await expect(
+				connection.prompt([{ type: "text", text }], {
+					approvedPlanVersion: decision?.nativePlan?.version,
+					queued: true,
+					eventId: id,
+					assertCurrent: vi.fn(),
+					accepted: vi.fn(),
+				}),
+			).rejects.toThrow();
+		}
+		connection.notifyReadyForInput?.();
+		expect(decisions.at(-1)?.nativePlan).toBeUndefined();
+		expect(decisions.at(-1)?.options.map((o) => o.optionId)).toEqual(["check"]);
+		await runtime.stopTaskConnectionAndConfirmExit("task1");
+		environment.KANBAN_TEST_PLAN_HISTORY = "先检查";
+		const resumed = await runtime.startTaskConnection({
+			...launch(),
+			observedAgentNativeSessionId: connection.sessionId,
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"durable_task_conversation_session_resume",
+			),
+		});
+		resumed.notifyReadyForInput?.();
+		expect(decisions.at(-1)?.nativePlan?.approved).toBe(true);
+	});
+	it("原生拒绝回读模式时不持久化 Act，不会启动回合", async () => {
+		environment.KANBAN_TEST_MODE_MISMATCH = "1";
+		const { runtime, modes } = fixture();
+		const connection = await runtime.startTaskConnection(launch());
+		await expect(connection.setSessionMode("default")).rejects.toThrow(/未确认/);
+		expect(modes).toEqual([]);
+		await expect(connection.prompt([{ type: "text", text: "check" }])).rejects.toThrow();
+		expect(modes).toEqual([]);
 	});
 	it("放弃未知回执后重启仍检查最后确认的回合", async () => {
 		const { runtime, broker, decisions } = fixture();
@@ -531,6 +605,87 @@ describe("本机 Codex 对话", () => {
 		expect(requests).not.toContain("turn/start");
 		await expect(connection.prompt([{ type: "text", text: "again" }])).resolves.toEqual({ stopReason: "end_turn" });
 	});
+	it("生产服务只允许本代空闲切模式，批准一次立即执行，保留真人消息归属", async () => {
+		vi.stubEnv("CODEX_HOME", join(cwd, ".codex"));
+		vi.stubEnv("KANBAN_COMPARISON_TEST_WS_MODULE_PATH", require.resolve("ws"));
+		for (const key of [
+			"HTTP_PROXY",
+			"HTTPS_PROXY",
+			"ALL_PROXY",
+			"OPENAI_API_KEY",
+			"OPENAI_BASE_URL",
+			"CODEX_API_KEY",
+		])
+			vi.stubEnv(key, undefined);
+		const taskId = "task1";
+		const service = createAcpTaskSessionService({ workspaceId: "native-test", workspaceRepositoryPath: cwd });
+		const summary = () => service.getSummary(taskId);
+		const idle = async () =>
+			vi.waitFor(() => expect(service.getTaskSessionInputSubmissionReadiness(taskId).isBusy).toBe(false), {
+				timeout: 8000,
+			});
+		try {
+			const ready = await service.startTaskSession({
+				...launch(),
+				taskCreatedAt: 42,
+				prompt: "",
+				workspaceTaskId: taskId,
+				beforeAgentProcessLaunch: async () => {},
+			});
+			const input = {
+				taskId,
+				nativeSessionId: ready.agentNativeConversationSessionIdentity?.nativeSessionId ?? "",
+				runtimeSessionIncarnationId: ready.runtimeSessionIncarnationId ?? "",
+				currentMode: "plan" as const,
+				mode: "act" as const,
+			};
+			await service.sendTaskSessionInput(taskId, "research", undefined, vi.fn(), "research");
+			await idle();
+			expect(summary()).toMatchObject({ userTurnKind: "review", mode: "plan" });
+			await expect(service.setNativeChatMode({ ...input, runtimeSessionIncarnationId: "stale" })).rejects.toThrow();
+			await expect(service.setNativeChatMode(input)).resolves.toMatchObject({ mode: "act" });
+			expect(summary()?.agentConversationPromptSubmissionAcceptance?.eventId).toBe("research");
+			await service.setNativeChatMode({ ...input, currentMode: "act", mode: "plan" });
+			const propose = async (id: string) => {
+				await service.sendTaskSessionInput(taskId, "plan", undefined, vi.fn(), id);
+				await idle();
+				expect(summary()).toMatchObject({ userTurnKind: "plan_review", mode: "plan" });
+				return summary()?.nativePlanDecisionId ?? "";
+			};
+			await service.sendTaskSessionInput(taskId, "multi_plan", undefined, vi.fn(), "multi");
+			await idle();
+			const chunks = service
+				.listMessages(taskId)
+				.filter((m) => m.role === "assistant")
+				.map((m) => m.content);
+			expect(chunks.filter((text) => text.startsWith("第"))).toEqual(["第一段", "第二段"]);
+			expect(summary()?.userTurnKind).toBe("review");
+			const first = await propose("one");
+			expect(
+				service
+					.listMessages(taskId)
+					.filter((m) => m.content === "先检查")
+					.map((m) => m.role),
+			).toEqual(["status"]);
+			await expect(service.setNativeChatMode(input)).rejects.toThrow();
+			expect(await service.answerUserDecision(taskId, first, { outcome: "selected", optionId: "plan" })).toBe(true);
+			expect(summary()).toMatchObject({ userTurnKind: "review", mode: "plan" });
+			const latest = await propose("two");
+			const approve = (decisionId: string) =>
+				service.answerUserDecision(taskId, decisionId, { outcome: "selected", optionId: "act" });
+			expect(await approve(first)).toBe(false);
+			expect(await Promise.all([approve(latest), approve(latest)])).toEqual([true, false]);
+			await idle();
+			expect(summary()).toMatchObject({
+				userTurnKind: "review",
+				mode: "act",
+				agentConversationPromptSubmissionAcceptance: { status: "accepted", eventId: `plan-execution-${latest}` },
+			});
+			expect(service.listMessages(taskId).filter((m) => m.role === "user")).toHaveLength(4);
+		} finally {
+			await service.stopTaskSession(taskId);
+		}
+	}, 30000);
 	it("生产服务中断、原生回合失败后仍保留 PID 和输入权，冷恢复按同一 clientId 补证", async () => {
 		vi.stubEnv("CODEX_HOME", join(cwd, ".codex"));
 		vi.stubEnv("KANBAN_COMPARISON_TEST_WS_MODULE_PATH", require.resolve("ws"));

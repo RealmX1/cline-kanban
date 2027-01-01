@@ -1,7 +1,7 @@
 // 管理结构化会话的消息列表、发送与取消。
 // It merges loaded history with streamed updates and guards against stale task
 // switches so chat surfaces can stay reactive without duplicating logic.
-import type { ManagedTaskPromptDeliveryOrigin } from "@runtime-contract";
+import type { ManagedTaskPromptDeliveryOrigin, RuntimeTaskChatSendRequest } from "@runtime-contract";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conversation-chat-runtime-actions";
 import type { RuntimeTaskChatMessage, RuntimeTaskImage, RuntimeTaskSessionMode } from "@/runtime/types";
@@ -19,6 +19,7 @@ interface UseAgentConversationChatSessionInput {
 			mode?: RuntimeTaskSessionMode;
 			images?: RuntimeTaskImage[];
 			deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
+			expectedRecovery?: RuntimeTaskChatSendRequest["expectedRecovery"];
 		},
 	) => Promise<AgentConversationChatActionResult>;
 	onCancelTurn?: (taskId: string) => Promise<{ ok: boolean; message?: string }>;
@@ -43,6 +44,7 @@ interface UseAgentConversationChatSessionResult {
 			mode?: RuntimeTaskSessionMode;
 			images?: RuntimeTaskImage[];
 			deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
+			expectedRecovery?: RuntimeTaskChatSendRequest["expectedRecovery"];
 		},
 	) => Promise<boolean>;
 	cancelTurn: () => Promise<boolean>;
@@ -234,6 +236,7 @@ export function useAgentConversationChatSession({
 				mode?: RuntimeTaskSessionMode;
 				images?: RuntimeTaskImage[];
 				deliveryOrigin?: ManagedTaskPromptDeliveryOrigin;
+				expectedRecovery?: RuntimeTaskChatSendRequest["expectedRecovery"];
 			},
 		): Promise<boolean> => {
 			const trimmed = text.trim();
