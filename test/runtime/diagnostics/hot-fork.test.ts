@@ -14,6 +14,7 @@ import {
 	type HotForkHost,
 	openHotFork,
 	openHotForkPair,
+	ParentNotReadyError,
 	type ParentObservation,
 	queryHotFork,
 	readHotForkResult,
@@ -670,6 +671,42 @@ it("首发前受管端丢失归属或底层请求失败，不依赖消费端回�
 	}
 	expect(request.mock.calls.some(([m]) => m === "turn/start")).toBe(false);
 });
+it("同源捕获交付前拒绝任一子工具声明漂移，不发送请求且只回收两侧", async () => {
+	const { host, source, request } = await setupPair();
+	const catalog = (description: string) => ({
+		data: [
+			{
+				name: "codex_apps",
+				httpOrigin: "https://chatgpt.com",
+				runtimeStatus: "connected",
+				tools: { synthetic: { description } },
+			},
+		],
+	});
+	const profile = await toolProfile.readNativeToolProfile({ request: async () => catalog("parent") }, "source", true);
+	source.config = { ...managedApplications, tools: profile.tools, toolDeclaration: profile.declaration };
+	const reads: string[] = [];
+	host.port = {
+		request: async (method, params) => {
+			if (method !== "mcpServerStatus/list") return request(method, params);
+			reads.push(String(params.threadId));
+			return catalog(params.threadId === "child-2" ? "changed" : "parent");
+		},
+	};
+	await expect(capturePairForMeasurement(host, ["one", "two"], source, 20000)).rejects.toMatchObject({
+		code: "tool_profile_changed",
+	});
+	expect(reads.sort()).toEqual(["child-1", "child-2"]);
+	expect(request.mock.calls.some(([method]) => method === "turn/start")).toBe(false);
+	for (const method of ["thread/unsubscribe", "thread/backgroundTerminals/clean"]) {
+		expect(
+			request.mock.calls
+				.filter(([m]) => m === method)
+				.map(([, p]) => p.threadId)
+				.sort(),
+		).toEqual(["child-1", "child-2"]);
+	}
+});
 it.each(["drift", "cancel"])("隔离目录联调，分身一侧 %s 不影响另一侧的首发和回收", async (fault) => {
 	const { host, source, request } = await setupPair();
 	const catalog = {
@@ -1046,6 +1083,31 @@ async function prepareBinding() {
 	};
 	return { binding, source, host, summary };
 }
+it("原生先空闲时允许稍后复查，换代与实际档位不符仍独立拒绝", async () => {
+	const { binding, summary, source } = await prepareBinding();
+	const waiting = { liveness: "live", turnOwner: "agent", userTurnKind: null } as const;
+	Object.assign(summary, waiting, { state: projectLegacyState(waiting) });
+	await expect(readBoundSource(binding)).rejects.toBeInstanceOf(ParentNotReadyError);
+	await expect(readBoundSource({ ...binding, workspaceId: "wrong" })).rejects.toMatchObject({
+		code: "source_changed",
+	});
+	const ready = { liveness: "live", turnOwner: "user", userTurnKind: "review" } as const;
+	Object.assign(summary, ready, { state: projectLegacyState(ready) });
+	expect((await readBoundSource(binding)).source.turnId).toBe(source.turnId);
+	expect(() => requireMeasuredParent({ ...source, session: { ...source.session, model: "other" } }, [])).toThrow(
+		expect.objectContaining({ code: "source_changed" }),
+	);
+	const managed = await setupPair();
+	expect(() => requireMeasuredParent({ ...managed.source, contextWindow: -1 }, [])).toThrow(
+		expect.objectContaining({ code: "parent_usage_unavailable", detail: "缺少有效的父上下文容量" }),
+	);
+	expect(() => requireMeasuredParent({ ...managed.source, lastTurnRequestCount: 0 }, [])).toThrow(
+		expect.objectContaining({ code: "parent_usage_unavailable", detail: "缺少有效的父轮原生请求数" }),
+	);
+	expect(() => requireMeasuredParent({ ...source, session: { ...source.session, serviceTier: "fast" } }, [])).toThrow(
+		expect.objectContaining({ code: "capability_unavailable" }),
+	);
+});
 it("任务接入检查归属、自然锚点及首发之前的原生末轮", async () => {
 	const { binding, host } = await prepareBinding();
 	await expect(readBoundSource({ ...binding, workspaceId: "wrong" })).rejects.toThrow("归属");

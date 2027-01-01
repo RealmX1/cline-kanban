@@ -54,6 +54,30 @@ async function save(file: string, data: unknown) {
 function assertHotWindow(until: number) {
 	if (!Number.isFinite(until) || until <= Date.now()) throw new HotForkRejection("cache_expired");
 }
+async function verifyChildTools(
+	host: HotForkHost,
+	parent: ParentObservation,
+	childId: string,
+	first: boolean,
+	turnSignal: AbortSignal,
+) {
+	const apps = parent.config.tools.startsWith("builtin+codex_tui+codex_apps/");
+	if (apps || parent.config.protocol) {
+		const expiry = first
+			? AbortSignal.timeout(Math.max(1, Math.min(60000, parent.cacheExpiresAt - Date.now())))
+			: undefined;
+		const budget = expiry ? AbortSignal.any([turnSignal, expiry]) : turnSignal;
+		const current = await readNativeToolProfile(host.port, childId, apps, budget).catch((error: unknown) => {
+			// 外部取消和调用方时限优先，不能把它们混同为热窗过期。
+			turnSignal.throwIfAborted();
+			if (expiry?.aborted || (first && parent.cacheExpiresAt <= Date.now()))
+				throw new HotForkRejection("cache_expired");
+			throw error;
+		});
+		if (current.tools !== parent.config.tools || current.declaration !== parent.config.toolDeclaration)
+			throw new HotForkRejection("tool_profile_changed");
+	}
+}
 function assertSameBoundary(parent: ParentObservation, active: ParentObservation) {
 	assertHotWindow(Math.min(parent.cacheExpiresAt, active.cacheExpiresAt));
 	if (
@@ -187,24 +211,7 @@ export async function captureForMeasurement(
 				signal.throwIfAborted();
 				if (first && evidence) assertFirstTurnRoom(parent, Buffer.byteLength(text));
 				if (first) assertHotWindow(parent.cacheExpiresAt);
-				const apps = parent.config.tools.startsWith("builtin+codex_tui+codex_apps/");
-				if (apps || parent.config.protocol) {
-					const expiry = first
-						? AbortSignal.timeout(Math.max(1, Math.min(60000, parent.cacheExpiresAt - Date.now())))
-						: undefined;
-					const budget = expiry ? AbortSignal.any([turnSignal, expiry]) : turnSignal;
-					const current = await readNativeToolProfile(host.port, snapshot.childId, apps, budget).catch(
-						(error: unknown) => {
-							// 外部取消和调用方时限优先，不能把它们混同为热窗过期。
-							turnSignal.throwIfAborted();
-							if (expiry?.aborted || (first && parent.cacheExpiresAt <= Date.now()))
-								throw new HotForkRejection("cache_expired");
-							throw error;
-						},
-					);
-					if (current.tools !== parent.config.tools || current.declaration !== parent.config.toolDeclaration)
-						throw new HotForkRejection("tool_profile_changed");
-				}
+				await verifyChildTools(host, parent, snapshot.childId, first, turnSignal);
 				const active = await host.observe(first, turnSignal);
 				turnSignal.throwIfAborted();
 				if (
@@ -331,6 +338,22 @@ export async function capturePairForMeasurement(
 		if (right.status === "rejected") throw right.reason;
 		if (left.value.snapshot.childId === right.value.snapshot.childId) throw new Error("同源分身身份重复");
 		host.signal.throwIfAborted();
+		// 默认应用目录可以异步就绪。交出配对前两侧都须通过，发送时仍逐子重查。
+		// 这是目录预检，不能保证两个模型请求原子发送，也不改变单分身资格。
+		if (parent.config.tools.startsWith("builtin+codex_tui+codex_apps/")) {
+			assertHotWindow(parent.cacheExpiresAt);
+			const controller = new AbortController();
+			const check = AbortSignal.any([host.signal, controller.signal]);
+			try {
+				await Promise.all(
+					[left.value, right.value].map((child) =>
+						verifyChildTools(host, parent, child.snapshot.childId, true, check),
+					),
+				);
+			} finally {
+				controller.abort();
+			}
+		}
 		const current = await host.observe(true, host.signal);
 		host.signal.throwIfAborted();
 		assertSameBoundary(parent, current);

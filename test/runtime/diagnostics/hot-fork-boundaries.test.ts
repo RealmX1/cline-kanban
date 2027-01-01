@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { compareBoundary } from "../../../scripts/hot-fork-managed-boundaries.mjs";
-import { queryHotFork, taskCodex } from "../../../src/hot-fork/capability";
+import { compareBoundary, historyDifference, matchesToolCut } from "../../../scripts/hot-fork-managed-boundaries.mjs";
+import { builtInCodex, queryHotFork, taskCodex } from "../../../src/hot-fork/capability";
 
 const user = { id: "server-1", type: "message", role: "user", content: [{ text: "first" }] };
 const call = { type: "function_call", name: "exec_command", arguments: "{}", call_id: "one" };
@@ -18,6 +18,26 @@ const parent = {
 const first = { ...parent, input: [...parent.input, end, { ...user, content: [{ text: "new input" }] }] };
 
 describe("原生父轮截止点的请求对照", () => {
+	it("诊断定位多出、丢失和换序的前缀项，不记录正文或调用 ID", () => {
+		const injected = { ...user, role: "developer", content: [{ text: "fixture-instruction" }] };
+		const actual = [user, injected, call, output];
+		const added = historyDifference(parent.input, actual, parent.input);
+		expect(added).toMatchObject({ index: 1, kind: "inserted", recordedAt: [1, -1] });
+		expect(JSON.stringify(added)).not.toContain("fixture-instruction");
+		expect(historyDifference(actual, parent.input)).toMatchObject({ index: 1, kind: "missing" });
+		expect(historyDifference(parent.input, [user, output, call])).toMatchObject({ index: 1, kind: "swap" });
+		const changed = historyDifference(parent.input, [user, { ...call, call_id: "secret-id" }, output]);
+		expect(changed).toMatchObject({ kind: "changed", keys: ["call_id"] });
+		expect(JSON.stringify(changed)).not.toContain("secret-id");
+		const tools = { type: "additional_tools", role: "developer", tools: [{ name: "b" }, { name: "a" }] };
+		expect(historyDifference([tools], [{ ...tools, tools: [...tools.tools].reverse() }])).toMatchObject({
+			index: 0,
+			kind: "changed",
+			keys: ["tools"],
+			reordered: ["tools"],
+		});
+		expect(historyDifference([tools], [{ ...tools, id: "transport" }])).toBeNull();
+	});
 	it("只有消息传输编号可变，缺缓存键和路由漂移不会被记录为相等", () => {
 		const child = { ...first, input: [{ ...user, id: "changed" }, ...first.input.slice(1)] };
 		expect(compareBoundary(parent, end, child)).toMatchObject({
@@ -362,5 +382,209 @@ it("两个绑定版本各三组，按实际父轮和子身份回放，回环结�
 				}
 			}
 		}
+	}
+});
+
+it("控制面显示完成、原始调用结果未写入时不分叉，结果必须对应原调用与原轮", () => {
+	const started = { type: "event_msg", payload: { type: "task_started", turn_id: "t" } };
+	const recorded = (payload: Record<string, unknown>) => ({ type: "response_item", payload });
+	const second = { ...call, call_id: "two" };
+	const issued = [call, second];
+	const records = [started, recorded(call), recorded(second)];
+	expect(matchesToolCut([], "t", issued, [])).toBe(false);
+	expect(matchesToolCut(records, "t", issued, [])).toBe(true);
+	expect(matchesToolCut(records, "t", issued, ["one"])).toBe(false);
+	expect(matchesToolCut([...records, recorded(output)], "t", issued, ["one"])).toBe(true);
+	for (const extra of [
+		[recorded({ ...output, call_id: "two" })],
+		[recorded(output), recorded(output)],
+		[recorded({ ...output, output: "aborted" })],
+		[{ type: "compacted", payload: {} }],
+		[{ type: "event_msg", payload: { type: "task_complete" } }],
+		[started],
+	])
+		expect(() => matchesToolCut([...records, ...extra], "t", issued, ["one"])).toThrow();
+	expect(() => matchesToolCut(records, "renamed", issued, [])).toThrow();
+	expect(() => matchesToolCut(records, "t", [{ ...call, arguments: "changed" }, second], [])).toThrow();
+	expect(() => matchesToolCut(records, "t", issued, ["foreign"])).toThrow();
+});
+
+const loadRecords = <T>(name: string): T[] =>
+	readFileSync(join("docs/measurement-evidence", `hot-fork-codex-${name}.jsonl`), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+it("父压缩后按原轮派生，两版各六组真实 Hook 均先响应后等待空闲，未签发首读或升级配对", () => {
+	const all = loadRecords<{
+		run: string;
+		version: string;
+		scenario: string;
+		localRequests: number;
+		verified?: boolean;
+		hook?: {
+			strategy: string;
+			responseMs: number;
+			sentMs: number;
+			postMs: number;
+			receiptMs: number;
+			idleMs: number;
+		};
+		parent: string;
+		child: string;
+		generation: number;
+		afterGeneration: number;
+		createdThisLaunch?: boolean;
+	}>("fixed-boundary");
+	expect(all.reduce((n, x) => n + x.localRequests, 0)).toBe(167);
+	expect(new Set(all.map((x) => x.parent)).size).toBe(16);
+	for (const version of ["0.172.0", "0.180.0"])
+		for (const scenario of ["auto", "manual"]) {
+			const samples = all.filter(
+				(x) => x.version === version && x.scenario === scenario && x.hook?.strategy === "after_idle",
+			);
+			expect(samples).toHaveLength(3);
+			for (const record of samples) {
+				const hook = record.hook;
+				expect(hook?.responseMs).toBeGreaterThanOrEqual(0);
+				expect(hook?.sentMs).toBeGreaterThanOrEqual(hook?.idleMs ?? Infinity);
+				expect(hook?.idleMs).toBeGreaterThanOrEqual(hook?.postMs ?? Infinity);
+				expect(hook?.receiptMs).toBeGreaterThanOrEqual(hook?.sentMs ?? Infinity);
+				expect(record.child).not.toEqual(record.parent);
+				expect(record).toMatchObject({
+					equalPrefix: true,
+					sameTools: true,
+					sameCacheKey: true,
+					sameSystemPrefix: true,
+					completedTools: 1,
+					captureRequests: 0,
+					afterGeneration: record.generation + 1,
+					continued: true,
+					cache: "unmeasured",
+					extraIngests: 0,
+				});
+			}
+		}
+	const resumed = all.filter((x) => x.run.startsWith("resume-"));
+	expect(resumed).toHaveLength(3);
+	for (const row of resumed) expect(row.createdThisLaunch).toBe(false);
+});
+it("两次并行调用须核对已写入的原始结果，六组零返回和部分返回都保留身份和实际完成数", () => {
+	type Audit = {
+		scenario: string;
+		statuses: { status: string; marker: boolean; id: string }[];
+		atCompletion: { results: string[] };
+		afterFlush: { results: string[] };
+	};
+	const audit = loadRecords<{ observed: Audit[]; localRequests: number; completedTools: number[] }>(
+		"tool-commit-audit",
+	);
+	expect(audit.reduce((n, x) => n + x.localRequests, 0)).toBe(50);
+	for (const {
+		observed: [, sample],
+		completedTools,
+	} of audit) {
+		expect(sample.statuses).toMatchObject([{ status: "completed", marker: true }]);
+		const expected = [sample.statuses[0].id];
+		expect(sample.atCompletion.results).toEqual(sample.scenario === "parallel" ? [] : expected);
+		expect(sample.afterFlush.results).toEqual(expected);
+		expect(completedTools).toEqual([0, 1]);
+	}
+	type Cut = {
+		cut: { issued: string[]; completed: string[]; digest: string; immediate: boolean };
+		child: string;
+		turn: string;
+		parent: string;
+	};
+	const rows = loadRecords<{ records: Cut[]; version: string; localRequests: number }>("parallel-results");
+	expect(rows.reduce((n, x) => n + x.localRequests, 0)).toBe(72);
+	for (const version of ["0.172.0", "0.180.0"]) {
+		const samples = rows.filter((x) => x.version === version);
+		expect(samples).toHaveLength(3);
+		for (const {
+			records: [pending, partial],
+		} of samples) {
+			expect(new Set([pending.parent, pending.child, partial.child]).size).toBe(3);
+			expect(pending.turn).toBe(partial.turn);
+			expect(pending.cut.issued).toHaveLength(2);
+			expect(pending.cut.completed).toEqual([]);
+			expect(partial.cut.completed).toEqual([pending.cut.issued[0]]);
+			expect(partial.cut.issued).toEqual(pending.cut.issued);
+			expect(partial.cut.digest).not.toBe(pending.cut.digest);
+			expect(partial.cut.immediate).toBe(false);
+			for (const [i, row] of [pending, partial].entries())
+				expect(row).toMatchObject({
+					completedTools: i,
+					cache: "unmeasured",
+					sameCacheKey: true,
+					captureRequests: 0,
+					issuedTogether: 2,
+					parentCalls: 2,
+					childCalls: 1,
+					continued: true,
+					extraIngests: 0,
+				});
+		}
+	}
+});
+it("真实默认应用目录双叉的失败侧不能据通过样本补齐", () => {
+	const rows = loadRecords<{ reason: string | null; localRequests: number; paired?: { observed: unknown[] } }>(
+		"default-pair",
+	);
+	expect(rows.reduce((n, x) => n + x.localRequests, 0)).toBe(52);
+	expect(rows.filter((x) => x.paired)).toHaveLength(2);
+	expect(rows.flatMap((x) => (x.reason ? [x.reason] : [])).sort()).toEqual([
+		"catalog_unavailable",
+		"catalog_unavailable",
+		"continuation_catalog_changed",
+		"first_catalog_changed",
+		"reply_check_failed",
+	]);
+	for (const { paired } of rows)
+		if (paired) {
+			expect(paired).toMatchObject({
+				firstRequests: [2, 2],
+				sameParent: true,
+				siblingContinued: true,
+				initialRequests: 0,
+				extraIngests: 0,
+			});
+			for (const child of paired.observed)
+				expect(child).toMatchObject({ sameTools: true, equalPrefix: true, cache: "unmeasured" });
+		}
+});
+it("受控只读变更保留原历史与工具，实际禁止写入，不能外推到 0.180 的订阅", () => {
+	const evidence = loadRecords<{ version: string; model: string; effort: string }>("0.180.0-readonly");
+	expect(evidence).toHaveLength(3);
+	for (const row of evidence) {
+		expect(row).toMatchObject({
+			childPolicy: "readOnly",
+			childApproval: "never",
+			parentPolicy: "workspaceWrite",
+			sameKey: true,
+			sameTools: true,
+			sameSystem: false,
+			sameSystemAtBoundary: true,
+			extraBeforePrompt: 2,
+			historyEqual: true,
+			recalled: true,
+			writeDenied: true,
+			continued: true,
+			cache: "unmeasured",
+			localRequests: 11,
+		});
+		expect(
+			queryHotFork({
+				...builtInCodex,
+				model: row.model,
+				effort: row.effort,
+				version: row.version,
+				route: "loopback",
+				policy: "workspaceWrite/on-request/child:readOnly/never",
+			}),
+		).toMatchObject({
+			admission: "evidence_only",
+			findings: { cache: "unknown", tools: "verified", readOnly: "verified" },
+		});
+		expect(queryHotFork({ ...builtInCodex, version: row.version }).admission).toBe("unmeasured");
 	}
 });

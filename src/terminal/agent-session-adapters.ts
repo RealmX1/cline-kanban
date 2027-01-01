@@ -84,6 +84,7 @@ import {
 	readAmbientClaudeAutoCompactWindowOverrideSync,
 	resolveClaudeAutoCompactWindowEnv,
 } from "./claude-auto-compact-window-env";
+import { CLAUDE_CLI_VALUE_OPTIONS, CLAUDE_CLI_VARIADIC_VALUE_OPTIONS } from "./claude-cli-options";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
 import {
 	hasExplicitCodexConversationSelectionForRestart,
@@ -235,6 +236,8 @@ export type AgentOutputTransitionDetector = (
 export type AgentOutputTransitionInspectionPredicate = (summary: RuntimeTaskSessionSummary) => boolean;
 
 export interface PreparedAgentLaunch {
+	/** Claude 适配器追加位置提示之前的选项个数，不含初始消息。 */
+	claudeOptionCount?: number;
 	sessionSystemPromptSnapshot?: SessionSystemPromptSnapshot | null;
 	codexAutomaticCompactionPhaseHooksConfigured?: boolean;
 	binary?: string;
@@ -452,35 +455,7 @@ function removeCliOptionsWithValues(args: string[], optionNames: readonly string
 // 按各 CLI 的值参数边界保护字面值；恢复只移除选择器与会自动提交的新输入。
 // Claude 的列表选项会吃到下一个旗标；Kimi 的 -p 是 prompt，OMP 的 -p 则只是 print 开关。
 const NATIVE_SESSION_RESUME_VALUE_OPTIONS = {
-	claude: new Set([
-		"--agent",
-		"--agents",
-		"--append-system-prompt",
-		"--append-system-prompt-file",
-		"--autocompact",
-		"--debug-file",
-		"--effort",
-		"--environment",
-		"--fallback-model",
-		"--input-format",
-		"--json-schema",
-		"--max-budget-usd",
-		"--model",
-		"--name",
-		"-n",
-		"--output-format",
-		"--permission-mode",
-		"--permission-prompts",
-		"--permission-prompt-tool",
-		"--plugin-dir",
-		"--plugin-url",
-		"--remote-control-session-name-prefix",
-		"--setting-sources",
-		"--settings",
-		"--system-prompt",
-		"--system-prompt-file",
-		"--system-prompt-snapshot",
-	]),
+	claude: CLAUDE_CLI_VALUE_OPTIONS,
 	kimi: new Set(["--model", "-m", "--output-format", "--skills-dir", "--agent", "--agent-file", "--add-dir"]),
 	omp: new Set([
 		"--model",
@@ -517,17 +492,6 @@ const NATIVE_SESSION_RESUME_VALUE_OPTIONS = {
 		"--plugin-dir",
 	]),
 };
-const CLAUDE_CLI_VARIADIC_VALUE_OPTIONS = new Set([
-	"--add-dir",
-	"--allowedTools",
-	"--allowed-tools",
-	"--disallowedTools",
-	"--disallowed-tools",
-	"--betas",
-	"--file",
-	"--mcp-config",
-	"--tools",
-]);
 const CLAUDE_CLI_OPTIONAL_VALUE_OPTIONS = new Set([
 	"--debug",
 	"-d",
@@ -1706,12 +1670,14 @@ const claudeAdapter: AgentSessionAdapter = {
 
 		await applyClaudeOrOmpSystemPromptOptions("claude", args, input.systemPromptPlan);
 
+		const claudeOptionCount = args.length;
 		const trimmed = input.prompt.trim();
 		if (!continuesWithoutNewPrompt && trimmed) {
 			args.push(trimmed);
 		}
 		return {
 			args,
+			claudeOptionCount,
 			env: {
 				...env,
 			},

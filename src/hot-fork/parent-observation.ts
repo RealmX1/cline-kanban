@@ -12,7 +12,6 @@ import {
 	CodexTranscriptRecordTooLargeError,
 	CodexTranscriptSourceChangedError,
 	codexTranscriptMetadataMatchesPersistentMainConversation,
-	scanNativeTranscriptPrefix,
 } from "../agent-session-history/codex-transcript-read-source";
 import { readOwnedCodexNativeControlEndpointFromDurableLaunchSpecification } from "../codex-native-session-control-host/prepare-codex-native-session-control-host-launch";
 import { withRunningCodexAppServerControlSocketConnection } from "../codex-native-session-protocol/codex-app-server-control-socket-request-connection";
@@ -30,11 +29,8 @@ import { HotForkRejection, ParentNotReadyError } from "./rejection";
 import type { TaskForkBinding } from "./task-host";
 import { observedCatalogUpper, readNativeToolProfile } from "./tool-profile";
 
-// 单条 JSONL 的原始字节数，不含 LF。与转录总长、单轮请求数和模型窗口无关。
-const maximumRecordBytes = 8 * 1024 * 1024;
-function checkRecordBytes(bytes: number) {
-	if (bytes > maximumRecordBytes) throw new HotForkRejection("history_record_too_large");
-}
+import { checkRecordBytes, maximumRecordBytes, scanTranscriptLines } from "./transcript-lines";
+
 const nativeUsage = z
 	.object({ input_tokens: z.int(), cached_input_tokens: z.int(), output_tokens: z.int() })
 	.transform((x) => ({
@@ -390,35 +386,15 @@ async function readCompletion(path: string, source: Source, signal?: AbortSignal
 		if (cache?.entry?.version === stat.version) return structuredClone(cache.entry.evidence);
 		const history = parentHistory(source);
 		const digest = createHash("sha256");
-		const decoder = new TextDecoder("utf-8", { fatal: true });
-		// 读取器复用块内存。跨块只保留尚未结束的行，换行后一次解码完整 UTF-8。
-		const tail: Buffer[] = [];
-		let lineStart = 0,
-			offset = 0;
-		await scanNativeTranscriptPrefix(file, stat.size, (chunk) => {
-			signal?.throwIfAborted();
-			digest.update(chunk);
-			let start = 0;
-			for (;;) {
-				const eol = chunk.indexOf(10, start);
-				if (eol < 0) break;
-				checkRecordBytes(offset + eol - lineStart);
-				const part = chunk.subarray(start, eol);
-				const segmentStart = lineStart > 0 && file.segmentStartOffsets?.has(lineStart) === true;
-				lineStart = offset + eol + 1;
-				if (tail.length) {
-					const bytes = Buffer.concat([...tail, part]);
-					tail.length = 0;
-					history.consume(decoder.decode(bytes), segmentStart);
-				} else history.consume(decoder.decode(part), segmentStart);
-				start = eol + 1;
-			}
-			checkRecordBytes(offset + chunk.length - lineStart);
-			if (start < chunk.length) tail.push(Buffer.from(chunk.subarray(start)));
-			offset += chunk.length;
-		});
-		signal?.throwIfAborted();
-		if (tail.length || offset !== stat.size) throw new ParentNotReadyError("父转录未写完或核验期间已变化");
+		await scanTranscriptLines(
+			file,
+			stat.size,
+			signal,
+			(text, position) => {
+				history.consume(text, position > 0 && file.segmentStartOffsets?.has(position) === true);
+			},
+			{ onChunk: (chunk) => digest.update(chunk) },
+		);
 		const latest = await openParentHistory(path, source.threadId);
 		try {
 			if ((await fileVersion(latest, source)).version !== stat.version)

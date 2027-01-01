@@ -6,6 +6,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
+	existsSync,
 	appendFileSync,
 	mkdirSync,
 	mkdtempSync,
@@ -45,7 +46,9 @@ import { createSyntheticForkCacheMeasurementPrompt as synthetic } from "./measur
 
 const flags = process.argv.slice(2);
 const scenarios = ["--capture-manual", "--capture-auto", "--capture-in-flight", "--capture-parallel"];
+const committedTools = flags.includes("--committed-tools");
 const controlOnly = flags.includes("--without-fork");
+const deferred = flags.includes("--defer-fork");
 const scenario = flags.find((x) => scenarios.includes(x))?.slice("--capture-".length);
 const duringTool = scenario === "in-flight" || scenario === "parallel";
 assert(
@@ -55,6 +58,7 @@ assert(
 			"--task",
 			"--verified-call",
 			"--native-tools",
+			"--catalog-login",
 			"--reuse-baseline",
 			"--disconnect",
 			"--pair",
@@ -62,6 +66,8 @@ assert(
 			"--compact-auto",
 			...scenarios,
 			"--without-fork",
+			"--defer-fork",
+			"--committed-tools",
 			"--compact-manual",
 		].includes(v),
 	),
@@ -72,7 +78,12 @@ const live = flags.includes("--subscription"),
 const defaults = flags.includes("--native-tools");
 assert(!defaults || task);
 assert(!controlOnly || scenario === "manual" || scenario === "auto", "对照只用于压缩");
-assert(!scenario || (!live && task && flags.length === (controlOnly ? 3 : 2)), "边界测试仅允许 --task 和一种隔离场景");
+assert(!committedTools || duringTool);
+assert(!deferred || (!controlOnly && (scenario === "manual" || scenario === "auto")));
+assert(
+	!scenario || (!live && task && flags.length === (controlOnly || deferred || committedTools ? 3 : 2)),
+	"边界测试仅允许 --task 和一种隔离场景",
+);
 const reuse = flags.includes("--reuse-baseline");
 assert(!reuse || (defaults && live));
 assert(!verified || !live || reuse, "实测调用必须指定同一配置的空历史记录");
@@ -87,7 +98,9 @@ const label = reuse
 				: "managed";
 const disconnect = flags.includes("--disconnect");
 const pairTest = flags.includes("--pair");
-assert(!pairTest || (!live && !disconnect && !verified && !defaults && task));
+const catalogLogin = flags.includes("--catalog-login");
+assert(!catalogLogin || (!live && defaults && task && pairTest && flags.length === 4));
+assert(!pairTest || (!live && !disconnect && !verified && task));
 assert(!disconnect || !live);
 const scratch = process.env.KANBAN_TASK_SCRATCH_DIR;
 const loginHome = process.env.CODEX_HOME ?? join(homedir(), ".codex");
@@ -132,10 +145,12 @@ const receiver = createServer(async (req, res) => {
 		res.writeHead(404).end();
 		return;
 	}
+	const received = performance.now();
 	let body = "";
 	for await (const b of req) body += b;
 	const hook = JSON.parse(body)["0"];
 	events.push({
+		received,
 		event: hook.event,
 		identity: hook.agentNativeConversationSessionIdentity,
 		task: hook.taskId,
@@ -144,8 +159,12 @@ const receiver = createServer(async (req, res) => {
 		compactId: hook.mainAgentConversationContextCompactionNativeTurnId,
 		trigger: hook.mainAgentConversationContextCompactionTriggerReportedByHarness,
 	});
+	const event = events.at(-1);
+	res.once("finish", () => {
+		event.finished = performance.now();
+		loopback?.compaction?.(event);
+	});
 	res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify([{ result: { data: { ok: true } } }]));
-	loopback?.compaction?.(events.at(-1));
 });
 const loopback = live ? null : await fixture();
 if (automatic && pairTest) loopback.reportedSeedTokens = 61000;
@@ -397,7 +416,10 @@ async function trial(baseline, index) {
 					const deadline = Date.now() + 10000;
 					do {
 						const { thread } = await port.request("thread/read", { threadId, includeTurns: false });
-						if (thread.status.type === "idle") return;
+						if (thread.status.type === "idle") {
+							if (catalogLogin && role !== "before") await readNativeToolProfile(port, threadId, true);
+							return;
+						}
 						await delay(100);
 					} while (!closed && Date.now() < deadline);
 					throw Error("父回合未收尾");
@@ -431,6 +453,7 @@ async function trial(baseline, index) {
 			const { source } = await readBoundSource(binding);
 			assert.equal(source.config.version, launch.endpoint.cliVersion);
 			assert.equal(source.session.thread.id, threadId);
+			if (catalogLogin) assert.equal(source.session.modelProvider, "loopback");
 			assert(
 				events.every(
 					(e) => e.task === taskId && e.identity?.nativeSessionId === threadId && e.incarnation === incarnation,
@@ -441,6 +464,7 @@ async function trial(baseline, index) {
 			if (defaults) {
 				log({
 					inventory: source.config.tools,
+					declaration: source.config.toolDeclaration,
 					window: source.contextWindow,
 					protocol: source.config.protocol,
 					version: source.config.version,
@@ -691,6 +715,8 @@ async function trial(baseline, index) {
 					turns,
 					mock: loopback,
 					controlOnly,
+					committedTools,
+					deferred,
 					events,
 					scenario,
 					source: before,
@@ -727,9 +753,37 @@ async function trial(baseline, index) {
 					assert.equal(loopback.inputs.length, countBefore);
 					assert.equal(children[0].snapshot.transcriptDigest, before.transcriptDigest);
 					assert.equal(children[1].snapshot.transcriptDigest, before.transcriptDigest);
+					if (defaults) {
+						const catalogs = await Promise.all(
+							children.map((child) => readNativeToolProfile(port, child.snapshot.childId, true)),
+						);
+						const matches = catalogs.map(
+							(x) => x.tools === before.config.tools && x.declaration === before.config.toolDeclaration,
+						);
+						log({
+							catalogs,
+							matches,
+							parent: hash(threadId),
+							children: children.map((c) => hash(c.snapshot.childId)),
+							initialRequests: loopback.inputs.length - countBefore,
+						});
+						assert(matches.every(Boolean), "未通过两侧目录预检");
+					}
 					const replies = await Promise.all(
 						children.map((child, i) => child.send("first", "MANAGED_SHELL_CHECK PAIRED_" + i)),
 					);
+					log({
+						requests: replies.map((reply, i) => ({
+							child: hash(reply.threadId),
+							readsValue: reply.text.includes(pairValues[i]),
+							mixed: reply.text.includes(pairValues[1 - i]),
+							recalls: reply.text.includes(key),
+							requests: reply.requests.length,
+							compacted: reply.compacted,
+							executed:
+								existsSync(sideEffect) && readFileSync(sideEffect, "utf8").split("\n").includes(reply.threadId),
+						})),
+					});
 					for (const [i, reply] of replies.entries()) {
 						assert.equal(reply.threadId, children[i].snapshot.childId);
 						assert(
@@ -743,7 +797,32 @@ async function trial(baseline, index) {
 					const seen = readFileSync(sideEffect, "utf8").trim().split("\n");
 					assert.deepEqual(seen.sort(), replies.map((x) => x.threadId).sort());
 					const sources = [0, 1].map((i) => childInput(loopback, "PAIRED_" + i));
-					const observed = sources.map((b) => compareBoundary(parentPrompt, answer.output[0], b));
+					const recorded = readFileSync(identity.transcriptPath, "utf8")
+						.trim()
+						.split("\n")
+						.map(JSON.parse)
+						.filter((row) => row.type === "response_item")
+						.map((row) => row.payload);
+					const observed = sources.map((b, i) => {
+						try {
+							return compareBoundary(parentPrompt, answer.output[0], b, false, undefined, recorded);
+						} catch (error) {
+							if (error.difference)
+								log({
+									version,
+									upgrade,
+									parent: hash(threadId),
+									child: hash(replies[i].threadId),
+									turn: hash(before.turnId),
+									lastResponse: hash(before.responseId),
+									generation: before.generation,
+									localRequests: loopback.inputs.length,
+									verified: false,
+									difference: error.difference,
+								});
+							throw error;
+						}
+					});
 					assert(observed.every((x) => x.completedTools === 1));
 					const literal = isDeepStrictEqual(sources[0].input.slice(0, -1), sources[1].input.slice(0, -1));
 					const sameInstructions = isDeepStrictEqual(
@@ -767,6 +846,7 @@ async function trial(baseline, index) {
 					assert.equal(events.length, originalCount);
 					log({
 						paired: true,
+						...(defaults ? { inventory: before.config.tools, declaration: before.config.toolDeclaration } : {}),
 						...(verifyCompaction ? { compression: manual ? "manual" : "auto" } : {}),
 						createdThisLaunch: before.config.createdThisLaunch,
 						parent: hash(threadId),
@@ -820,7 +900,7 @@ async function trial(baseline, index) {
 				onServerRequest: binding.handleChildRequest,
 			});
 	} catch (error) {
-		if (!live) console.error(output.replaceAll(/\x1b\[[^a-zA-Z]*[a-zA-Z]/g, "").slice(-450));
+		if (!live && !catalogLogin) console.error(output.replaceAll(/\x1b\[[^a-zA-Z]*[a-zA-Z]/g, "").slice(-450));
 		throw error;
 	} finally {
 		if (term && !closed) {
@@ -855,12 +935,12 @@ try {
 		join(codexHome, "config.toml"),
 		"check_for_update_on_startup=false\n[projects." + JSON.stringify(cwd) + ']\ntrust_level="trusted"\n',
 	);
-	if (live) {
+	if (live || catalogLogin) {
 		assert(scratch);
 		symlinkSync(join(loginHome, "auth.json"), join(codexHome, "auth.json"));
 		const status = spawnSync(binary, ["login", "status"], { env, cwd, encoding: "utf8" });
 		assert(status.status === 0 && /ChatGPT/.test(status.stdout + status.stderr));
-		mkdirSync(join(scratch, label + "-started"));
+		if (live) mkdirSync(join(scratch, label + "-started"));
 	} else writeFileSync(join(codexHome, "auth.json"), '{"OPENAI_API_KEY":"loopback-only"}', { mode: 0o600 });
 	log({
 		live,
@@ -873,6 +953,7 @@ try {
 		policy: "dangerFullAccess/never",
 		firstTool: true,
 		defaults,
+		catalogLogin,
 		reuse,
 	});
 	let baseline;
@@ -906,6 +987,7 @@ try {
 			: {}),
 	});
 } finally {
+	if (catalogLogin) log({ localRequestsBeforeCleanup: loopback.inputs.length });
 	loopback?.close();
 	receiver.close();
 	rmSync(root, { recursive: true, force: true });

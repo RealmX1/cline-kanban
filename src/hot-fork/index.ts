@@ -8,6 +8,7 @@ export {
 	queryHotFork,
 	requireMeasuredParent,
 } from "./capability";
+export { observeClaudeTaskParent } from "./claude-observation";
 export { CodexForkTurns, type CodexSession, codexSession, HotForkUnconfirmedError } from "./codex";
 export { createCodexTaskForkBinding, ParentNotReadyError, type TaskForkSource } from "./parent-observation";
 export { HotForkRejection } from "./rejection";

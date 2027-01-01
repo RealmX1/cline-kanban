@@ -16,27 +16,69 @@ const normalized = (items) =>
 		const { id, ...rest } = item;
 		return rest;
 	});
-function sameHistory(expected, actual) {
+// 仅输出结构与摘要。保留数组顺序，避免把声明换序、调用或结果变化归为传输编号差异。
+function itemShape(item) {
+	if (!item) return null;
+	const labels = ["message", "function_call", "function_call_output", "additional_tools", "reasoning"];
+	const fields = {};
+	for (const key of ["content", "arguments", "output", "call_id", "tools", "name"]) {
+		if (item[key] === undefined) continue;
+		const value = JSON.stringify(item[key]);
+		fields[key] = { bytes: Buffer.byteLength(value), digest: short(value) };
+	}
+	return {
+		type: labels.includes(item.type) ? item.type : "other",
+		role: ["user", "developer", "assistant", "system"].includes(item.role) ? item.role : null,
+		digest: short(JSON.stringify(item)),
+		fields,
+	};
+}
+export function historyDifference(expected, actual, recorded = []) {
 	const a = normalized(expected),
 		b = normalized(actual);
 	const difference = a.findIndex((item, i) => !equal(item, b[i]));
-	if (difference !== -1 || a.length !== b.length) {
-		const i = difference === -1 ? Math.min(a.length, b.length) : difference;
-		const keys = [...new Set([...Object.keys(a[i] ?? {}), ...Object.keys(b[i] ?? {})])].filter(
-			(k) => !equal(a[i]?.[k], b[i]?.[k]),
-		);
-		throw Error("分身缺少父历史或发生漂移 " + JSON.stringify({ index: i, type: a[i]?.type, role: a[i]?.role, keys }));
-	}
+	if (difference === -1 && a.length === b.length) return null;
+	const index = difference === -1 ? Math.min(a.length, b.length) : difference;
+	const left = a[index],
+		right = b[index];
+	const projection = normalized(recorded);
+	const locate = (item) => (item ? projection.findIndex((row) => equal(row, item)) : -1);
+	const moved = Boolean(left && right && equal(left, b[index + 1]) && equal(right, a[index + 1]));
+	const kind = moved
+		? "swap"
+		: !right || equal(right, a[index + 1])
+			? "missing"
+			: !left || equal(left, b[index + 1])
+				? "inserted"
+				: "changed";
+	const keys = ["role", "type", "content", "call_id", "name", "arguments", "output", "tools"].filter(
+		(k) => !equal(left?.[k], right?.[k]),
+	);
+	const reordered = keys.filter((k) => {
+		const sorted = (entries) => entries.map((v) => JSON.stringify(v)).sort();
+		return Array.isArray(left?.[k]) && Array.isArray(right?.[k]) && equal(sorted(left[k]), sorted(right[k]));
+	});
+	const context = (items) => items.slice(Math.max(0, index - 1), index + 2).map(itemShape);
+	return {
+		index,
+		kind,
+		keys,
+		reordered,
+		parent: context(a),
+		child: context(b),
+		recordedAt: [locate(left), locate(right)],
+	};
 }
 function identities(items) {
 	return items.filter((item) => item.type === "function_call" || item.type === "function_call_output");
 }
 // 父模型末次请求的完整输入 + 它实际发出的最后一条响应构成截止点。保留 call_id 和参数。
-export function compareBoundary(parent, reply, child, pending = false, parentAfter) {
+export function compareBoundary(parent, reply, child, pending = false, parentAfter, recorded) {
 	assert.equal(child.input.at(-1)?.role, "user");
 	const prefix = child.input.slice(0, -1),
 		end = parent.input.length;
-	sameHistory(parent.input, prefix.slice(0, end));
+	const difference = historyDifference(parent.input, prefix.slice(0, end), recorded);
+	if (difference) throw Object.assign(Error("分身缺少父历史或发生漂移"), { difference });
 	const previous = identities(parent.input);
 	const calls = previous.filter((item) => item.type === "function_call");
 	assert.equal(previous.length, calls.length * 2);
@@ -219,12 +261,104 @@ async function waitIdle(port, threadId) {
 }
 
 // 只在隔离 TUI 内运行。观察原生 fork 本身，不伪造生产端的热度或“仍属同一代”。
+// 控制端 commandExecution 已完成不等于 rollout 已写入结果。只允许原调用和原结果，不填充缺项。
+export function matchesToolCut(records, turnId, issued, completed) {
+	const started = records.filter((x) => x.type === "event_msg" && x.payload.type === "task_started");
+	if (!started.length) return false;
+	assert(started.length === 1 && started[0].payload.turn_id === turnId, "在途来源换代");
+	assert(
+		!records.some(
+			(x) =>
+				x.type === "compacted" ||
+				(x.type === "event_msg" && ["task_complete", "turn_aborted"].includes(x.payload.type)),
+		),
+		"捕获期间父轮已闭合或压缩",
+	);
+	const items = records.filter((x) => x.type === "response_item").map((x) => x.payload);
+	const calls = items.filter((x) => x.type === "function_call");
+	const outputs = items.filter((x) => x.type === "function_call_output");
+	const identifiers = issued.map((x) => x.call_id);
+	assert(new Set(identifiers).size === issued.length && identifiers.every(Boolean), "原生调用不唯一");
+	assert(
+		new Set(completed).size === completed.length && completed.every((x) => identifiers.includes(x)),
+		"控制端完成项不属于本轮",
+	);
+	assert(calls.length <= issued.length);
+	for (const [i, x] of calls.entries()) {
+		const expected = issued[i];
+		assert(
+			x.name === expected.name && x.arguments === expected.arguments && x.call_id === expected.call_id,
+			"调用与真实响应不符",
+		);
+	}
+	const returned = new Set();
+	for (const x of outputs) {
+		const call = calls.find((c) => c.call_id === x.call_id);
+		assert(
+			call &&
+				items.indexOf(call) < items.indexOf(x) &&
+				completed.includes(x.call_id) &&
+				!returned.has(x.call_id) &&
+				typeof x.output === "string" &&
+				!/aborted/i.test(x.output),
+			"完成结果不匹配",
+		);
+		returned.add(x.call_id);
+	}
+	return calls.length === issued.length && returned.size === completed.length;
+}
+
+// 仅测试端合成工具保持在途。真实 Hook 与生产主会话均不走这段等待。
+async function waitForToolCut({ transcript, raw, issued, active, step, observe }) {
+	const completedIds = (turn) =>
+		turn.items.filter((x) => x.type === "commandExecution" && x.status === "completed").map((x) => x.id);
+	const completed = completedIds(active);
+	assert.equal(completed.length, step);
+	const since = performance.now();
+	const read = () => {
+		const contents = readFileSync(transcript);
+		assert(contents.subarray(0, raw.length).equals(raw));
+		const newline = contents.lastIndexOf(10);
+		if (newline < raw.length) return null;
+		const suffix = contents.subarray(raw.length, newline + 1);
+		const records = suffix.toString("utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+		return matchesToolCut(records, active.id, issued, completed) ? short(suffix) : null;
+	};
+	let digest = read();
+	const immediate = Boolean(digest);
+	while (!digest && performance.now() - since < 2500) {
+		await delay(25);
+		digest = read();
+	}
+	assert(digest, "原结果未写入，不允许以中止替代");
+	const verify = async () => {
+		const { thread } = await observe();
+		const turn = thread.turns.at(-1);
+		assert(thread.status.type === "active" && turn?.id === active.id);
+		assert.deepEqual(completedIds(turn), completed);
+		assert.equal(read(), digest, "捕获前后在途边界发生变化");
+	};
+	await verify();
+	return {
+		verify,
+		evidence: {
+			digest,
+			immediate,
+			issued: issued.map((x) => short(x.call_id)),
+			completed: completed.map(short),
+			waitMs: +(performance.now() - since).toFixed(1),
+		},
+	};
+}
+
 export async function measureManagedCapture({
 	source,
 	port,
 	turns,
 	mock,
 	controlOnly,
+	committedTools,
+	deferred,
 	events,
 	scenario,
 	transcript,
@@ -264,11 +398,11 @@ export async function measureManagedCapture({
 			},
 		);
 		const receipt = performance.now();
-		snapshots.push({ child, parent, turnId, step, wait: receipt - since });
+		snapshots.push({ child, parent, turnId, step, since, receipt, wait: receipt - since });
 		assert.equal(child.thread.forkedFromId, threadId);
 		if (inFlight) assert.equal(mock.inputs.length, startCount);
 	};
-	let hook, gate, capture;
+	let hook, gate, capture, pre;
 	try {
 		if (inFlight) {
 			gate = holdTools(threadId);
@@ -295,12 +429,23 @@ export async function measureManagedCapture({
 					if (i) assert.equal(active.id, snapshots[0].turnId);
 					const parent = mock.inputs.at(-1);
 					assert.equal(mock.replies.get(parent).output[0].name, "exec_command");
+					const issued = mock.inputs
+						.slice(initialRequests)
+						.flatMap((b) => mock.replies.get(b).output)
+						.filter((x) => x.type === "function_call");
+					const cut = committedTools
+						? await waitForToolCut({ transcript, raw, issued, active, step: i, observe })
+						: null;
 					await fork(parent, active.id, i);
+					if (cut) {
+						await cut.verify();
+						snapshots.at(-1).cut = cut.evidence;
+					}
 				}),
 			]);
 		} else {
 			const done = Promise.withResolvers();
-			let pre, post, error;
+			let post, error;
 			const trigger = scenario === "auto" ? "automatic_context_window_compaction" : "manual_compact_command";
 			let preCount = 0,
 				postCount = 0;
@@ -310,9 +455,9 @@ export async function measureManagedCapture({
 					preCount++;
 					if (pre) return;
 					const at = performance.now();
-					pre = { at, id: event.compactId, trigger: event.trigger };
+					pre = { at, id: event.compactId, trigger: event.trigger, event };
 					// 不等待 fork。即使捕获失败也先让父进程正常完成压缩。
-					if (!controlOnly)
+					if (!controlOnly && !deferred)
 						capture = fork(last, source.turnId, 0).catch((reason) => {
 							error = reason;
 						});
@@ -353,11 +498,23 @@ export async function measureManagedCapture({
 			hook = {
 				turn: short(pre.id),
 				trigger,
+				responseMs: +(pre.event.finished - pre.event.received).toFixed(3),
 				handlerMs: +(pre.returned - pre.at).toFixed(3),
 				postMs: +(post.at - pre.at).toFixed(1),
 			};
 		}
 		await waitIdle(port, threadId);
+		if (pre) {
+			hook.idleMs = +(performance.now() - pre.at).toFixed(1);
+			assert(Number.isFinite(hook.responseMs));
+			// 对照策略只冻结闭合轮，父线程已压缩且空闲后才用 lastTurnId 派生。
+			if (deferred) await fork(last, source.turnId, 0);
+			if (!controlOnly) {
+				hook.strategy = deferred ? "after_idle" : "at_pre";
+				hook.sentMs = +(snapshots[0].since - pre.at).toFixed(1);
+				hook.receiptMs = +(snapshots[0].receipt - pre.at).toFixed(1);
+			}
+		}
 		const updated = readFileSync(transcript);
 		assert(raw.equals(updated.subarray(0, raw.length)), "压缩前的物理前缀已改写");
 		const generation = updated
@@ -406,7 +563,7 @@ export async function measureManagedCapture({
 			return;
 		}
 		const effects = [];
-		for (const { child, parent, turnId, step, wait } of snapshots) {
+		for (const { child, parent, turnId, step, wait, cut } of snapshots) {
 			const id = child.thread.id;
 			const catalog = await readNativeToolProfile(port, id, false);
 			assert.equal(catalog.tools, source.config.tools);
@@ -418,7 +575,41 @@ export async function measureManagedCapture({
 			assert.equal(mock.inputs.length - before, 2);
 			const body = childInput(mock, marker);
 			const responses = mock.replies.get(parent).output;
-			const result = compareBoundary(parent, parallel ? responses : responses[0], body, inFlight, inputs.at(-1));
+			const recorded = raw
+				.toString("utf8")
+				.trim()
+				.split("\n")
+				.map(JSON.parse)
+				.filter((row) => row.type === "response_item")
+				.map((row) => row.payload);
+			let result;
+			try {
+				result = compareBoundary(
+					parent,
+					parallel ? responses : responses[0],
+					body,
+					inFlight,
+					inputs.at(-1),
+					recorded,
+				);
+			} catch (error) {
+				if (error.difference)
+					log({
+						scenario,
+						version: source.config.version,
+						parent: short(threadId),
+						child: short(id),
+						turn: short(turnId),
+						lastResponse: short(source.responseId),
+						generation: source.generation,
+						afterGeneration: generation,
+						hook,
+						verified: false,
+						localRequests: mock.inputs.length,
+						difference: error.difference,
+					});
+				throw error;
+			}
 			if (inFlight && result.completedTools !== step)
 				log({
 					scenario,
@@ -457,6 +648,7 @@ export async function measureManagedCapture({
 				generation: source.generation,
 				afterGeneration: generation,
 				hook,
+				cut,
 				waitMs: +wait.toFixed(1),
 				captureRequests: 0,
 				firstRequests: first.requests.length,

@@ -66,8 +66,30 @@ describe("asserted relation injection receipt is committed only after the task s
 
 		await expect(manager.startTaskSession(startTaskSessionRequestFor("b0002"))).rejects.toThrow();
 
+		expect(manager.getClaudeTaskLaunch("b0002")).toBeNull();
 		expect(prepareAgentLaunchMock).toHaveBeenCalledTimes(1);
 		expect(commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded).not.toHaveBeenCalled();
+	});
+
+	it("Claude 服务端的启动证据只属于真实安装且尚未退出的进程", async () => {
+		const session = createMockPtySession(100);
+		ptySessionSpawnMock.mockReturnValueOnce(session);
+		prepareAgentLaunchMock.mockResolvedValueOnce({
+			binary: process.execPath,
+			args: ["--model", "default", "--permission-mode", "acceptEdits"],
+			env: {},
+		});
+		const manager = new TerminalSessionManager();
+		manager.attach("b0002", { onState: vi.fn(), onOutput: vi.fn(), onExit: vi.fn() });
+		await manager.startTaskSession(startTaskSessionRequestFor("b0002"));
+		const bound = manager.getClaudeTaskLaunch("b0002");
+		expect(bound?.launch.requestedMode).toBe("acceptEdits");
+		expect(bound?.launch.binary).toBe(process.execPath);
+		expect(await bound?.launch.executable).toBeTruthy();
+		expect(bound?.summary).toEqual(manager.getSummary("b0002"));
+		expect(bound?.summary.pid).toBe(100);
+		session.hasExited.mockReturnValue(true);
+		expect(manager.getClaudeTaskLaunch("b0002")).toBeNull();
 	});
 
 	it("commits the receipt exactly once per successful spawn, after the spawn", async () => {

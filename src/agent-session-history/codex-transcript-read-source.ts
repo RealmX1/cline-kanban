@@ -750,10 +750,14 @@ export async function scanNativeTranscriptPrefix(
 	source: NativeTranscriptReadHandle,
 	endByteOffset: number,
 	inspectChunk: (chunk: Uint8Array) => void,
+	startByteOffset = 0,
 ): Promise<void> {
-	if (source.streamingRangeReads && source.scanPrefix) return source.scanPrefix(endByteOffset, inspectChunk);
+	if (!Number.isSafeInteger(startByteOffset) || startByteOffset < 0 || startByteOffset > endByteOffset)
+		throw new RangeError("转录读取起点无效");
+	if (startByteOffset === 0 && source.streamingRangeReads && source.scanPrefix)
+		return source.scanPrefix(endByteOffset, inspectChunk);
 	const buffer = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
-	for (let position = 0; position < endByteOffset; ) {
+	for (let position = startByteOffset; position < endByteOffset; ) {
 		const length = Math.min(buffer.length, endByteOffset - position);
 		const { bytesRead } = await source.read(buffer, 0, length, position);
 		if (bytesRead !== length) throw new CodexTranscriptSourceChangedError();

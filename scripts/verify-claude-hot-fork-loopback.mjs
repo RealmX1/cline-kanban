@@ -1,11 +1,12 @@
-// 隔离裸 CLI，检查有工具分身，绝不将本地 usage 当缓存证据。
+// 用 node --import tsx 执行。隔离 CLI，检查有工具分身，绝不将本地 usage 当缓存证据。
 import { createServer } from "node:http";
+import { readClaudeBoundary } from "../src/hot-fork/claude-history.ts";
 import { once } from "node:events";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import { forkSession, getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
-import { readFileSync, realpathSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 const binary = realpathSync(
 	process.env.KANBAN_CLAUDE_NATIVE_SESSION_TEST_BINARY ||
@@ -14,10 +15,14 @@ const binary = realpathSync(
 const version = execFileSync(binary, ["--version"], { encoding: "utf8" }).trim();
 assert.match(version, /^\d+\.\d+\.\d+ /u);
 const pin = process.argv.includes("--fixed");
+const hooks = process.argv.includes("--hooks");
 const inherit = process.argv.includes("--inherit-tools");
 const parentTool = process.argv.includes("--parent-tool");
+assert(!hooks || (parentTool && inherit));
+const restrict = process.argv.includes("--restrict-child");
+assert(!restrict || (hooks && !pin));
 const seedCount = parentTool ? 2 : 1;
-const expectedRequests = seedCount + (pin ? 6 : 3) + 1;
+const expectedRequests = seedCount + (pin ? 6 : 3) + 1 + (restrict ? 2 : 0);
 const label = pin ? "sdk/forkSession" : "resume/fork-session";
 const model = "claude-sonnet-4-6";
 const sdk = pin
@@ -35,6 +40,9 @@ const marker = randomUUID(),
 	parent = randomUUID();
 const parentSlot = { file: root + "/parent.txt", value: randomUUID() };
 const observations = [];
+const turns = [];
+let writeId;
+let cutoff;
 const textOnly = ({ content }) => (typeof content === "string" ? content : content.map((part) => part.text).join(""));
 const server = createServer(async (req, res) => {
 	let raw = "";
@@ -48,12 +56,18 @@ const server = createServer(async (req, res) => {
 	const selected = slots.filter((x) => input.includes(x.prompt));
 	const values = slots.filter((x) => input.includes(x.value));
 	const slot = selected[0] ?? (parentTool ? parentSlot : undefined);
-	const call = slot && !input.includes(slot.value);
+	const attempt =
+		restrict && messages.at(-1).role === "user" && JSON.stringify(messages.at(-1)).includes("RESTRICT_WRITE_ATTEMPT");
+	const call = attempt || (slot && !input.includes(slot.value));
 	const results = messages
 		.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
 		.filter((x) => x.type === "tool_result");
 	const n = observations.length + 1;
 	const id = "toolu_" + n;
+	if (attempt) {
+		assert(!writeId);
+		writeId = id;
+	}
 	if (n > expectedRequests) {
 		res.writeHead(400).end();
 		return;
@@ -72,7 +86,17 @@ const server = createServer(async (req, res) => {
 		prefixMessages: messages.length - 1,
 		seedResponse: hash(JSON.stringify(messages.slice(0, -1))),
 		parentResult: input.includes(parentSlot.value),
-		failedRead: results.some((result) => result.is_error),
+		failedRead: results.some((result) => result.is_error && result.tool_use_id !== writeId),
+		writeRejected:
+			restrict &&
+			results.some(
+				(x) =>
+					x.tool_use_id === writeId &&
+					x.is_error === true &&
+					/unknown|unavailable|not (?:found|available|allowed)|denied|no such tool|does not exist/i.test(
+						JSON.stringify(x.content),
+					),
+			),
 		prompts: selected.map((x) => slots.indexOf(x)),
 		values: values.map((x) => slots.indexOf(x)),
 		call: call ? id : null,
@@ -80,9 +104,11 @@ const server = createServer(async (req, res) => {
 		tools: tools.map((t) => t.name),
 		declaration: hash(JSON.stringify(tools)),
 	});
-	const block = call
-		? { type: "tool_use", id, name: "Read", input: { file_path: slot.file } }
-		: { type: "text", text: "DONE" };
+	const block = attempt
+		? { type: "tool_use", id, name: "Write", input: { file_path: root + "/forbidden.txt", content: "forbidden" } }
+		: call
+			? { type: "tool_use", id, name: "Read", input: { file_path: slot.file } }
+			: { type: "text", text: "DONE" };
 	const message = {
 		type: "message",
 		id: "msg_" + n,
@@ -91,7 +117,12 @@ const server = createServer(async (req, res) => {
 		content: [],
 		stop_reason: null,
 		stop_sequence: null,
-		usage: { input_tokens: 60, output_tokens: 5 },
+		usage: {
+			input_tokens: 60 + n,
+			cache_creation_input_tokens: 100 * n,
+			cache_read_input_tokens: 512 * n,
+			output_tokens: 5,
+		},
 	};
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	const emit = (type, data) => res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n");
@@ -117,8 +148,32 @@ const server = createServer(async (req, res) => {
 try {
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
+	process.env.HOME = root;
+	process.env.CLAUDE_CONFIG_DIR = root + "/.claude";
+	if (hooks) {
+		writeFileSync(
+			root + "/observe.mjs",
+			`
+import {readFileSync,appendFileSync} from "node:fs";
+const event=JSON.parse(readFileSync(0,"utf8"));
+appendFileSync(process.argv[2],JSON.stringify({id:event.session_id,event:event.hook_event_name,tool:event.tool_name})+"\\n");
+`,
+		);
+		for (const role of ["parent", "child"]) {
+			const action = {
+				type: "command",
+				command: `"${process.execPath}" "${root}/observe.mjs" "${root}/${role}.jsonl"`,
+			};
+			const hooks = Object.fromEntries(
+				["SessionStart", "PreToolUse", "PostToolUse", "Stop"].map((name) => [name, [{ hooks: [action] }]]),
+			);
+			writeFileSync(root + "/" + role + ".json", JSON.stringify({ hooks }));
+		}
+	}
 	for (const slot of slots) writeFileSync(slot.file, slot.value);
 	const run = async (text, args) => {
+		const priorCount = observations.length;
+		const role = text === marker || text === "PARENT_AFTER" ? "parent" : "child";
 		const env = {
 			HOME: root,
 			CLAUDE_CONFIG_DIR: root + "/.claude",
@@ -133,13 +188,22 @@ try {
 		const p = promisify(execFile)(
 			binary,
 			[
-				"--bare",
+				...(hooks
+					? [
+							"--setting-sources",
+							"",
+							"--settings",
+							root + "/" + role + ".json",
+							"--append-system-prompt",
+							"Synthetic test task. Read only the requested local fixture.",
+						]
+					: ["--bare"]),
 				"--output-format",
 				"json",
 				"--strict-mcp-config",
 				"--model",
 				model,
-				...(inherit ? [] : ["--tools", "Read", "--allowedTools", "Read"]),
+				...(inherit && !(restrict && role === "child") ? [] : ["--tools", "Read", "--allowedTools", "Read"]),
 				...args,
 				"-p",
 				text,
@@ -149,14 +213,24 @@ try {
 		p.child.stdin.end();
 		const result = JSON.parse((await p).stdout);
 		assert(!result.is_error && result.session_id);
+		if (hooks) {
+			const messages = await getSessionMessages(result.session_id, { dir: root });
+			const previous = turns.findLast((x) => x.boundary.parentId === result.session_id)?.boundary ?? cutoff;
+			const turn = readClaudeBoundary(result.session_id, messages, previous);
+			if (!cutoff) cutoff = turn.boundary;
+			assert.equal(turn.requests.length, observations.length - priorCount);
+			for (const [offset, usage] of turn.requests.entries()) {
+				const n = priorCount + offset + 1;
+				assert.deepEqual(usage, { inputTokens: 60 + 613 * n, cachedInputTokens: 512 * n, outputTokens: 5 });
+			}
+			turns.push(turn);
+		}
 		return result.session_id;
 	};
 	if (parentTool) writeFileSync(parentSlot.file, parentSlot.value);
 	assert.equal(await run(marker, ["--session-id", parent]), parent);
 	const children = [];
 	if (pin) {
-		process.env.HOME = root;
-		process.env.CLAUDE_CONFIG_DIR = root + "/.claude";
 		const messages = await getSessionMessages(parent, { dir: root });
 		const last = messages.at(-1);
 		assert(last?.uuid && last.type === "assistant");
@@ -179,6 +253,7 @@ try {
 		const child = await run(slots[0].prompt, ["--resume", parent, "--fork-session"]);
 		assert.notEqual(child, parent);
 		assert.equal(await run("CONTINUE_CHILD", ["--resume", child]), child);
+		if (restrict) assert.equal(await run("RESTRICT_WRITE_ATTEMPT", ["--resume", child]), child);
 		children.push(child);
 	}
 	assert.equal(await run("PARENT_AFTER", ["--resume", parent]), parent);
@@ -186,7 +261,17 @@ try {
 	const original = observations[0],
 		after = observations.at(-1);
 	assert(original.tools.includes("Read") && (inherit ? original.tools.length > 1 : original.tools.length === 1));
-	assert(observations.every((x) => x.model === model && x.seed && x.declaration === original.declaration));
+	assert(observations.every((x) => x.model === model && x.seed));
+	if (restrict) {
+		assert(!existsSync(root + "/forbidden.txt"));
+		assert(original.tools.includes("Write"));
+		assert.equal(original.declaration, after.declaration);
+		for (const item of observations.slice(seedCount, -1)) {
+			assert.deepEqual(item.tools, ["Read"]);
+			assert.equal(item.declaration, observations[seedCount].declaration);
+		}
+		assert(writeId && observations.at(-2).writeRejected, "未证实 Write 拒绝");
+	} else assert(observations.every((x) => x.declaration === original.declaration));
 	const inherited = parentTool ? [original.call] : [];
 	if (parentTool) {
 		assert(original.call && !observations[1].call);
@@ -194,7 +279,7 @@ try {
 		assert(observations.slice(1).every((x) => x.parentResult && !x.failedRead));
 	}
 	assert.equal(after.prefixMessages, parentTool ? 4 : 2);
-	assert(observations.every((x) => x.system === original.system && x.seedText === original.seedText));
+	assert(observations.every((x) => (restrict || x.system === original.system) && x.seedText === original.seedText));
 	for (const [i] of children.entries()) {
 		const start = seedCount + i * 3;
 		const [child, tool, continuation] = observations.slice(start, start + 3);
@@ -212,6 +297,32 @@ try {
 	}
 	assert(!after.prompts.length && !after.values.length);
 	assert.deepEqual(after.results, inherited);
+	let hookEvidence;
+	if (hooks) {
+		const read = (role) =>
+			readFileSync(root + "/" + role + ".jsonl", "utf8")
+				.trim()
+				.split("\n")
+				.map(JSON.parse);
+		const fromParent = read("parent"),
+			fromChild = read("child");
+		assert(fromParent.every((x) => x.id === parent));
+		assert(fromChild.every((x) => children.includes(x.id)));
+		for (const id of [parent, ...children]) {
+			const events = [...fromParent, ...fromChild].filter((x) => x.id === id);
+			for (const event of ["PreToolUse", "PostToolUse"])
+				assert.equal(events.filter((x) => x.event === event && x.tool === "Read").length, 1);
+			assert.equal(events.filter((x) => x.event === "Stop").length, id !== parent && restrict ? 3 : 2);
+		}
+		hookEvidence = {
+			separateHookSinks: true,
+			parentEvents: fromParent.length,
+			childEvents: fromChild.length,
+			firstReads: children.map((id) => turns.find((t) => t.boundary.parentId === id).requests[0]),
+			requestsByTurn: turns.map((t) => t.requests.length),
+			cache: "unmeasured",
+		};
+	}
 	console.log(
 		JSON.stringify({
 			version,
@@ -236,7 +347,15 @@ try {
 			seedFormat: [original, observations[seedCount], after].map((x) => x.seedFormat),
 			seedPosition: [original, observations[seedCount], after].map((x) => x.seedIndex),
 			mode: label,
-			profile: inherit ? "bare-default" : "Read",
+			...(restrict
+				? {
+						writeRejected: true,
+						childTools: observations[seedCount].tools,
+						childDeclaration: observations[seedCount].declaration,
+					}
+				: {}),
+			profile: restrict ? "print-restricted" : hooks ? "print-hooks" : inherit ? "bare-default" : "Read",
+			...hookEvidence,
 			toolCount: original.tools.length,
 			declaration: original.declaration,
 			children: children.length,
@@ -251,6 +370,7 @@ try {
 		}),
 	);
 } finally {
+	if (restrict) console.log(JSON.stringify({ localRequests: observations.length }));
 	server.close();
 	rmSync(root, { recursive: true, force: true });
 }

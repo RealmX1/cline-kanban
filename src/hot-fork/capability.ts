@@ -140,6 +140,11 @@ const claudeRead: ForkConfiguration = {
 	tools: "Read/d2f5bc36d48b9df3bb93655340d1fb3a927c8621ad77f77cc05d7ed3ddd09238",
 	policy: "allowedTools:Read",
 };
+const claudePrint: ForkConfiguration = {
+	...bareClaude,
+	system: "print-hooks",
+	tools: "print-default/6e1c8c79fc289bd16e1c20fb4b95dfd90dfe762ffbc4e0063ca1573cc8533cbe",
+};
 const gemini: ForkConfiguration = {
 	harness: "antigravity",
 	version: "1.6.7",
@@ -161,17 +166,53 @@ const isolatedObservations: {
 	...[
 		bareClaude,
 		claudeRead,
+		claudePrint,
+		{ ...claudePrint, path: "sdk/forkSession" },
 		{ ...bareClaude, path: "sdk/forkSession" },
 		{ ...claudeRead, path: "sdk/forkSession" },
 	].map((config) => ({
 		config,
 		verified: config.path === "sdk/forkSession" ? { ...claudeProof, pair: "verified" as const } : claudeProof,
 		evidence:
-			config.path === "sdk/forkSession" && config.tools === claudeRead.tools
-				? "hot-fork-claude-read-pair.jsonl"
-				: "hot-fork-claude-isolated.jsonl",
+			config.system === "print-hooks"
+				? "hot-fork-claude-print-hooks.jsonl"
+				: config.path === "sdk/forkSession" && config.tools === claudeRead.tools
+					? "hot-fork-claude-read-pair.jsonl"
+					: "hot-fork-claude-isolated.jsonl",
 		reason: "回环服务不能证明订阅首请求热读",
 	})),
+	{
+		config: {
+			...claudePrint,
+			policy: "default/child:allowedTools:Read",
+			tools: `${claudePrint.tools}/Read/8ccd86a7b9128fb3dea1125c5de0736d0dc7233462c89b7de93564d246e52fc3`,
+		},
+		verified: { ...claudeProof, toolSubset: "verified" },
+		evidence: "hot-fork-claude-print-restricted.jsonl",
+		reason: "仅证实打印模式收窄到 Read 后实际拒绝 Write，工具声明已变，订阅首读缺证",
+	},
+	{
+		config: {
+			...bareClaude,
+			system: "kanban-tui/isolated",
+			path: "sdk/forkSession/tui",
+			tools: "tui-default/6b230dee980305a61fbca462aeb0b9a6a56b9c02fcf706f560b065065d39339c",
+		},
+		verified: claudeProof,
+		evidence: "hot-fork-claude-managed.jsonl",
+		reason: "受管 TUI 回环的历史缓存标记发生变化，实机订阅和有效权限缺证",
+	},
+	{
+		config: {
+			...builtInCodex,
+			version: "0.180.0",
+			route: "loopback",
+			policy: "workspaceWrite/on-request/child:readOnly/never",
+		},
+		verified: { history: "verified", tools: "verified", readOnly: "verified", continue: "verified" },
+		evidence: "hot-fork-codex-0.180.0-readonly.jsonl",
+		reason: "回环验证内置工具实际读写限制，权限切换后的订阅首读缺证",
+	},
 	{
 		config: gemini,
 		verified: { history: "verified", cache: "miss" },
@@ -225,8 +266,13 @@ export function queryHotFork(config: ForkConfiguration) {
 							"hot-fork-codex-managed-boundaries.jsonl",
 							"hot-fork-codex-post-compact-pairs.jsonl",
 							"hot-fork-codex-boundary-controls.jsonl",
+							"hot-fork-codex-fixed-boundary.jsonl",
+							"hot-fork-codex-parallel-results.jsonl",
+							"hot-fork-codex-tool-commit-audit.jsonl",
 						]
-					: (matched.additional ?? []),
+					: profile === nativeTaskCodex || profile === managedApplications
+						? [...(matched.additional ?? []), "hot-fork-codex-default-pair.jsonl"]
+						: (matched.additional ?? []),
 			readOnlyEvidence: profile === builtInCodex ? "hot-fork-codex-0.172.0-readonly.jsonl" : null,
 			reason: null,
 		};
@@ -303,28 +349,34 @@ export function requireMeasuredParent(parent: ParentObservation, requested: Capa
 	if (requested.includes("pair") && (!parent.responseId || !parent.transcriptDigest))
 		throw HotForkRejection.withMessage("capability_unavailable", "缺少可核验的同源边界");
 	const s = parent.session;
+	if (!parent.turnId || !parent.hostInstance || !Number.isSafeInteger(parent.generation) || parent.generation < 0)
+		throw HotForkRejection.withMessage("source_changed", "父会话有效配置与实测配置不一致");
+	if (s.model !== parent.config.model || s.reasoningEffort !== parent.config.effort)
+		throw HotForkRejection.withMessage("source_changed", "父会话有效配置与实测配置不一致");
+	if (managed) {
+		const missingWindow =
+			!parent.contextWindow || parent.contextWindow < 1 || !Number.isSafeInteger(parent.contextWindow);
+		const missingCount =
+			!parent.lastTurnRequestCount ||
+			parent.lastTurnRequestCount < 1 ||
+			!Number.isSafeInteger(parent.lastTurnRequestCount);
+		if (missingWindow || missingCount)
+			throw new HotForkRejection(
+				"parent_usage_unavailable",
+				missingWindow ? "缺少有效的父上下文容量" : "缺少有效的父轮原生请求数",
+				"父会话有效配置与实测配置不一致",
+			);
+	}
 	if (
-		!parent.turnId ||
-		!parent.hostInstance ||
-		!Number.isSafeInteger(parent.generation) ||
-		parent.generation < 0 ||
-		s.model !== parent.config.model ||
 		s.modelProvider !== "openai" ||
-		s.reasoningEffort !== parent.config.effort ||
 		s.serviceTier !== (managed ? "default" : null) ||
 		s.approvalPolicy !== (managed ? "never" : "on-request") ||
 		s.sandbox.type !== (managed ? "dangerFullAccess" : "workspaceWrite") ||
 		s.approvalsReviewer !== "user" ||
 		s.disabledPluginIds.length !== 0 ||
-		(managed &&
-			(!parent.contextWindow ||
-				!Number.isSafeInteger(parent.contextWindow) ||
-				!Number.isSafeInteger(parent.lastTurnRequestCount) ||
-				!parent.lastTurnRequestCount ||
-				parent.lastTurnRequestCount < 1)) ||
 		s.activePermissionProfile !== null
 	)
-		throw HotForkRejection.withMessage("source_changed", "父会话有效配置与实测配置不一致");
+		throw HotForkRejection.withMessage("capability_unavailable", "父会话有效配置与实测配置不一致");
 	if (
 		managed &&
 		parent.contextWindow !== undefined &&

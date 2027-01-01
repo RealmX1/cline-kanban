@@ -1,11 +1,66 @@
 # 原生热分身实测与接入
 
-## 验证计划
+## 后续计划
 
-1. **优先保住首读。** 保留已校准配置的单分身入口。观测真实宿主、父末请求、工具目录和窗口。首发前再次核验，按首个新增请求记录扣除公共前缀后的覆盖率与绝对冷读。
-2. **先核实能复制到哪里。** 逐项对照最后一轮、父工具在途、手动和自动压缩前后的输入与结果。保留失败记录。跨版本续接、压缩前及并行工具部分返回已经出现反例，需要先解决前缀漂移或结果缺失，再评估订阅热读。
-3. **按配置独立验收。** 默认应用双分身、两路同时热读、指定工具组合分别取证。Claude Code 需补同配置订阅对照。Antigravity 已有有效未命中，只有出现不同的原生保持路径才值得重测。新能力缺证时不影响已通过的单分身。
-4. **再核实现场。** 核对实际服务构建和绑定的执行文件。用自然产生的请求观察命中与拒因，不发父保温请求。校准只用合成内容，先明确请求数量、最坏冷读和预算。
+研发顺序依据使用需求、依赖关系、实现风险和预期收益安排。Cache Hit 是每项热分身能力的验收条件。交付、Codex、跨 harness 三条工作线可以并行推进。交付等待期间可先做两项 P1，某个配置缺证时保留其他已经验证的能力。
+
+| 优先级 | 工作线 | 已核实 | 剩余验收 |
+| --- | --- | --- | --- |
+| P0 | 交付 | 两项通用依赖已由消费方整合，主线、运行构建和现场观测分开核查 | 按授权核对上线后的真实控制端、版本拒因、慢目录恢复与自然首读，避免重复派发 |
+| P1 | Codex | 压缩前固定上一完整轮，等父线程空闲后分叉，手动与自动均可复核 | 原前缀漂移未复现，保留反例。补未闭合内容及旧快照的订阅首读，保持 Hook 不等待模型 |
+| P1 | Claude Code | 受管宿主只读观测、真实终端、独立工具、续接、单请求计量及子取消已在回环验证 | 核实真实订阅路由、有效权限、完整工具与历史缓存标记，做同配置父热对照和子首读 |
+| P2 | Codex | 默认应用双叉有成功和失败样本。创建代次和两侧目录已能独立核对 | 定位目录漂移与升级反例，分别核对同源和两路首读，保持单分身独立 |
+| P2 | Antigravity / Gemini | 原 ACP 路径首读为零。独立网关的初始化条件未满足 | 有不同的合法可用路径后，再验证历史、工具、续接与订阅首读 |
+| P3 | Codex | 已定位并行工具结果落盘滞后，按调用 ID 核验后两版都保留正确结果 | 无受控停顿的活跃主会话仍需观测。前缀不稳时拒绝，不重放父调用，单独验证首读 |
+| P4 | 各 harness | Codex 0.180 内置只读和 Claude 从默认工具收窄到 Read 已核实行为 | 对新增档位补相同配置的首读，继续按具体组合独立校验。实际授权以父会话为上限 |
+
+### 共同验收条件
+
+- 基础单分身、压缩后新回合、压缩前旧快照、同源配对和双首读分别验收。已确认[压缩后新回合配对](measurement-evidence/hot-fork-codex-post-compact-pairs.jsonl)，不可外推到旧快照。先对照[已知反例](measurement-evidence/hot-fork-codex-boundary-controls.jsonl)，只补缺失证据。
+- 以子线程首个新增模型请求计算扣除公共前缀后的历史覆盖率和绝对冷读。保留热窗、容量、预算与身份校验。回环结果、相同缓存键、历史存在或后续热读不能替代首读计量。缺证时明确拒绝，禁止静默冷启动。
+- 校准优先使用合成内容和隔离模型桩。需要真实计量时使用对应 coding agent 的订阅，先核实预算并列明请求数和最坏冷读成本。每个必要配置先测 3 组，确有必要最多 5 组，足以否定即停。现场观察不另发父请求保温，不用私有工作历史压测。
+
+## 2027-01-01 新增对照与准入结论
+
+以下全部是隔离环境中的合成任务。Codex 和 Claude 使用真实 CLI，模型回复与用量来自本机桩。**没有新增可走订阅热启动的配置。** 已证的基础单分身和关闭应用的完成轮配对继续独立可用。其他配置由 `queryHotFork` 返回原生证据或缺证原因，不能用版本号跨档推断。运行中的父任务未参与压测。
+
+### Codex 压缩与并行工具
+
+- [固定已完成轮，父压缩完成并空闲后再派生](measurement-evidence/hot-fork-codex-fixed-boundary.jsonl)。控制端 0.172.0 和 0.180.0 各做 3 组手动、3 组自动压缩。合成父工具先完成，已有原始转录、末请求、轮次和代次。PreCompact 的 HTTP 应答完成后只记录事件，PostCompact 核对相同压缩 ID 和触发类型。等父线程空闲后按原 lastTurnId 分叉。12 组都保持父输入、回答、原工具及其结果、系统前缀和非空缓存键，排除自动压缩后新输入。创建时无模型请求，子工具执行一次，续接成功，未新增父 Hook。
+- HTTP 收到请求至响应写完用时 0.202–0.713 ms，Pre 到 Post 通知间隔 327.2–558.4 ms，至观测到空闲 437.4–1,968.8 ms，此后原生分叉另用 19.6–92.9 ms。分叉耗时在父压缩之外。三种时间来自接收端，不能推导零调度成本。旧方案的不分叉对照见下方压缩时间表。另补 0.172 自动压缩原方案 1 组、0.172 → 0.180 续接双叉 3 组，均未再现旧漂移。旧失败没有保存差异字段，根因仍未知。新增诊断只留邻项结构、摘要、长度、换序和原始转录中的位置。
+- [并行工具写入时序](measurement-evidence/hot-fork-codex-tool-commit-audit.jsonl)。两版各用串行响应、同一响应并行两种场景对照一次。第二个合成工具被测试闸门保持在途。控制端显示第一个命令完成时，两个串行样本均已有对应原始结果，两个并行样本却只有调用。1,100 ms 后并行结果也已写入。四组在可复核截点均保留首个结果。下方的原始失败是**过早分叉**的反例。
+- [按原调用 ID 核验实际写入](measurement-evidence/hot-fork-codex-parallel-results.jsonl)。两版各 3 组，每组分别在零返回、部分返回时捕获。部分返回从首次观察完成项到结果写入并二次核实需 254.7–418.6 ms。分叉前后须保持同一活动轮、调用顺序、参数、结果 ID 和转录摘要，子首请求的真实结果再与父最终请求逐项对照。6 组均只在父侧执行各命令一次，12 个子会话独立调用工具并可续接。此等待限于合成实验，不在生产 Hook 或主会话锁中执行。未返回的工具在子历史中仍显示中止。尚缺在途、跨压缩的订阅首读，以及自动压缩当轮未闭合内容的完整捕获，生产继续分别拒绝。
+- [默认应用双分身](measurement-evidence/hot-fork-codex-default-pair.jsonl)。未登录回环两版均无官方应用目录。另用原生登录取得真实目录，模型仍走回环。0.180 三次中两次完整通过，一次回复联合断言失败，未留存具体子项。0.172 一次在首发时目录不一致，一次预检通过且两侧各读出独立值，另一侧关闭后的续接遇到目录漂移。现在交付默认应用实验配对前先同时核对两侧声明，失败回收两侧，发送前仍各自复核。预检无法保证后续两路同时发送或同时命中。默认应用单分身继续按原条件核验。
+- [0.180 内置工具只读切换](measurement-evidence/hot-fork-codex-0.180.0-readonly.jsonl)共 3 组。父 workspaceWrite / on-request，子 readOnly / never。原历史、截止点前系统指导、工具声明和缓存键一致，截止点后多两项，完整指导有差异。实际读文件成功，写入失败，仍能续接。0.172 的订阅只读证明继续只适用于原校准档。
+
+### Claude Code 受管来源与工具组合
+
+`observeClaudeTaskParent(manager, conversationSessionId, signal?)` 从服务端终端管理器取得本次活进程的启动证据。只读入口会检查 PID、启动代次、真实可执行路径与文件版本、Hook 原生身份、有效历史主干、末助手消息和自然时间锚点。取证前后复查归属和转录文件。重启接回但缺原启动证据、无法核实的分段、截断、未完成工具、重复或不完整用量都不签发来源。返回 `evidence_only`，其中 `boundary.turnId` 是末助手消息 UUID，`transcriptDigest` 覆盖有序角色和完整消息。版本取末消息报告，模型实值与启动别名单列。启动模式、转录最近报告模式和工具选项摘要均不能证明当前有效授权。该入口不派发、不读取登录秘密，不将实际宿主引用放入对外会话摘要。
+
+[受管 TUI、打包 Hook 与 SDK 固定消息](measurement-evidence/hot-fork-claude-managed.jsonl)。2.1.331，SDK 0.2.132，Sonnet 4.6。隔离终端使用本仓启动器、真实进程和打包 Hook，回环接收器只接收该合成父会话事件。打印子进程两组系统提示均不同，留有分块诊断的一组仅计费头块不同。改用独立子 TUI 的四组均有相同系统提示、首条消息和 13 项工具声明。后三组额外验证完整历史去掉 cache_control 才一致，取消挂起中的子请求后连接断开，父会话仍可读取，边界未变。每组子线程都实际 Read、续接且没有向父端投递事件。首次启动遇到默认绕权提示，未确认也未发出请求，后续统一显式按逐工具询问启动。
+
+[打印模式独立 Hook](measurement-evidence/hot-fork-claude-print-hooks.jsonl)使用隔离的父子记录文件。原生直接分叉和 SDK 固定末消息双叉各 3 组。父子工具 ID 与结果逐项匹配，兄弟值不串线。SDK 复制时不推理。计量按助手消息的请求 ID 去重，先排除完整父前缀，新增输入为普通输入、写缓存、读缓存三者之和。脚本注入不同的合成数值逐请求核对。[收窄到 Read](measurement-evidence/hot-fork-claude-print-restricted.jsonl)另测 3 组，父 12 项声明变为子 1 项，实际 Read 成功，模型尝试未声明的 Write 得到错误且文件未创建。不能外推任意组合、真实订阅或完整用户插件配置。
+
+[裸命令与并行工具复验](measurement-evidence/hot-fork-claude-parallel.jsonl)。按真实默认启动传入裸命令 `claude`，只按该次 PTY 的 PATH 和工作目录定位启动程序。前三组在启动前核实执行文件。为避免影响重启和 Stop 时序，后两组保留原 PTY 命令，文件核验与启动并行，读取证据时再复核同一启动环境。五个受管父会话均在同一响应并行执行两次 Read，再按末消息零请求固定快照。子 TUI 均继承两项结果，独立读取第三个文件，续接并在新请求挂起时取消。五次都观察到启动参数为默认而转录报告 auto。基础观测继续只提供证据，不以任何一项代替当前授权。
+
+单沿 parentUuid 回溯会漏掉并行兄弟的结果。现在只将已绑定文件的记录交给 SDK 的只读 SessionStore 解析，按主干核实目录、角色和工具 ID，允许同一次响应的多个内容块与其工具结果交错。输入计量必须相同，未结束响应的累计输出只取最后一次，冲突拒绝。同一文件句柄先扫描结构，按活跃父链计算压缩代次，排除已撤回分支的压缩。再按有效边界把原始记录交给 SDK，遇到嵌套保留段时保留祖先。整份记录不受通用读取器的 32 MiB 显示窗口限制，单行原始记录上限 8 MiB。手动压缩后没有新请求、未验证的跨文件续接、最新本地报错都不能证明父热度。历史中的本地报错不记作模型请求。通过原生摘要明确登记的迁移来源目录和本机等价路径可核对。
+
+### 计量与复现
+
+上述 Codex 试验为固定截点与续接 167、工具时序 50、并行核验 72、默认应用 52、只读 33，共 374 个本地请求。额外 4 个 Codex 本地请求用于隔离取样和跨目录对照。Claude 为结构诊断 9、打印模式 45、受管终端 33、收窄工具 24、并行裁剪诊断 2、裸命令复验 30，共 143 个本地请求。结构诊断只做样式确认，未计为独立达标组。所有数值只用于实验复核，外部计费模型请求为零。审核席另计。Antigravity 1.6.7 在仅允许本地网络的合成 HOME 测试 PTY 网关，既有消费者初始化状态未满足该入口的条款确认。没有代为确认，没有模型请求，未重做已否定的 ACP 订阅实验。
+
+```sh
+node --import tsx scripts/measure-managed-codex-hot-fork.mjs --task --capture-auto --defer-fork
+node --import tsx scripts/measure-managed-codex-hot-fork.mjs --task --capture-parallel --committed-tools
+node --import tsx scripts/measure-codex-hot-fork.mjs --read-only
+node scripts/verify-managed-claude-hot-fork.mjs --child-terminal --parallel
+node --import tsx scripts/verify-claude-hot-fork-loopback.mjs --hooks --inherit-tools --parent-tool --fixed
+node --import tsx scripts/verify-claude-hot-fork-loopback.mjs --hooks --inherit-tools --parent-tool --restrict-child
+```
+
+另测独立 CLI 跨目录分叉。在跨 worktree 冒烟中，0.180 对未保存权限的旧记录拒绝显式跨目录 fork。改用同版完整保存的合成只读历史后仍拒绝。0.172 的独立旧夹具对照成功。保持原权限保护和原测试断言，不把此限制外推到同目录 thread/fork。
+
+手动压缩改用 `--capture-manual`。Claude TUI 探针需要已打包的 Hook，移除 `--child-terminal` 可对照打印子进程。Codex 目录实验仅在本机原生登录条件下显式使用 `--task --native-tools --pair --catalog-login`，会联系真实目录服务，只允许回环模型。不能与订阅开关组合。
 
 ## 2027-01-01 受管截点复核
 
@@ -60,7 +115,7 @@ node --import tsx scripts/measure-managed-codex-hot-fork.mjs --task --capture-pa
 node --import tsx scripts/measure-managed-codex-hot-fork.mjs --task --pair --upgrade
 node --import tsx scripts/measure-managed-codex-hot-fork.mjs --task --pair --compact-manual
 node --import tsx scripts/measure-managed-codex-hot-fork.mjs --task --pair --compact-auto
-node scripts/verify-claude-hot-fork-loopback.mjs --fixed --parent-tool
+node --import tsx scripts/verify-claude-hot-fork-loopback.mjs --fixed --parent-tool
 ```
 
 ## 续验（2026-12-31）
@@ -145,9 +200,9 @@ Codex 0.172.0、gpt-6.3-astra xhigh、ChatGPT 订阅共 20 个有首请求计量
 
 | 能力 | Codex 当前配置 | Claude 当前配置 | Antigravity 当前配置 |
 | --- | --- | --- | --- |
-| 父历史、独立工具、续接 | 同一宿主进程内通过 | 回环通过，重启 CLI 后按子会话 ID 续接 | 1.6.7 已核对独立身份、数据库和历史标记，工具及续接缺证 |
+| 父历史、独立工具、续接 | 同一宿主进程内通过 | 受管 TUI 和打印模式回环通过，可按子会话 ID 续接 | 1.6.7 已核对独立身份、数据库和历史标记，工具及续接缺证 |
 | 首请求热读 | 完成轮临时分支通过 | 缺证 | 1.6.7 未命中，1.6.2 缺证 |
-| 只读、指定组合 | 内置只读通过，任意工具组合缺证 | Read 单工具实测，权限变化后热读缺证 | 缺证 |
+| 只读、指定组合 | 0.172 内置只读通过，0.180 仅行为实测，任意组合缺证 | 收窄到 Read 已实测，权限变化后热读缺证 | 缺证 |
 | 同源配对、在途、压缩前 | 无应用看板档可核实已完成轮同源，默认应用配对、压缩前及在途热读缺证 | SDK 同源双快照回环通过，订阅缺证 | 缺证 |
 | 进程重启后恢复 | 临时线程不支持 | 未验证 | 未验证 |
 
@@ -180,9 +235,9 @@ await withCodexTaskHotFork(binding, requestKey, requested, async child => {
 const stored = await readHotForkResult(binding, requestKey, "first");
 ```
 
-- `HotForkRejection` 提供稳定的 code 与具体 detail。已有拒因保留原 message，消费端应按 code 分类，不能依赖历史文案捕获新增的单条超限。宿主握手冲突为 host_version_mismatch，绑定及阈值漂移为 source_changed，计量无效为 parent_usage_unavailable，目录缺少同源上界或热读不足为 parent_cache_unverified，热窗耗尽为 cache_expired，工具目录变化为 tool_profile_changed，原生容量不足为 window_too_small，单条记录超限为 history_record_too_large，请求能力无法满足为 capability_unavailable。子目录单次控制连接超时或内部 30 秒期限耗尽为 tool_profile_timeout。调用方的时限、外部停止与父热窗另行区分。未校准工具、启动指导、订阅路由分别为 tools_not_measured、guidance_not_measured 和 route_not_measured。外部 Stop、调用方超时、原生 RPC 异常和可重试的 ParentNotReadyError 独立处理。已就绪工具的过期来源仍能读取观测，资格检查禁止发送。
+- `HotForkRejection` 提供稳定的 code 与具体 detail。兼容文案仅供显示，消费端应按 code 分类，不能依赖历史文案捕获新增的单条超限。宿主握手冲突为 host_version_mismatch，绑定及阈值漂移为 source_changed，计量无效为 parent_usage_unavailable，目录缺少同源上界或热读不足为 parent_cache_unverified，热窗耗尽为 cache_expired，工具目录变化为 tool_profile_changed，原生容量不足为 window_too_small，单条记录超限为 history_record_too_large，请求能力无法满足为 capability_unavailable。子目录单次控制连接超时或内部 30 秒期限耗尽为 tool_profile_timeout。调用方的时限、外部停止与父热窗另行区分。未校准工具、启动指导、订阅路由分别为 tools_not_measured、guidance_not_measured 和 route_not_measured。外部 Stop、调用方超时、原生 RPC 异常和可重试的 ParentNotReadyError 独立处理。已就绪工具的过期来源仍能读取观测，资格检查禁止发送。
 - `queryHotFork(config)` 按配置返回 admission。check_parent 允许继续核验父来源。evidence_only 仅有原生行为或未命中记录，unmeasured 表示没有匹配的实测配置。Claude Read 档需提供实际工具声明摘要，不能仅填工具名。`requireMeasuredParent` 成功返回 ready。分身首发时重新核验父自然热度和工具目录上界，读取覆盖率采用两次核验中较大的公共前缀。
-- `requireMeasuredParent` 另查本次真实权限、输入规模、自然热度与剩余窗口。缺失或不一致会返回空值或抛出具体错误。缺证不得改走无历史启动。只读仅适用于此前实测的内置工具 workspace-write 分支。指定任意工具组合、在途、压缩前仍拒绝。调用配对接口前单独检查 pair。配对另需宿主从转录核实 `createdThisLaunch`。只有本次启动创建、关闭应用且带标准任务指导的实测受管档可核实双分身截止点。默认应用配对未实测，不开放。所有两路同时首读命中的 pairedCache 均缺证，显式同时要求 pair 和 cache 会拒绝。单次分身仍执行自身的热度检查。
+- `requireMeasuredParent` 另查本次真实权限、输入规模、自然热度与剩余窗口。缺失或不一致会返回空值或抛出具体错误。缺证不得改走无历史启动。只读仅适用于此前实测的内置工具 workspace-write 分支。指定任意工具组合、在途、压缩前仍拒绝。调用配对接口前单独检查 pair。配对另需宿主从转录核实 `createdThisLaunch`。只有本次启动创建、关闭应用且带标准任务指导的实测受管档可核实双分身截止点。默认应用配对已实测但存在目录漂移及回复校验失败，仍不开放。所有两路同时首读命中的 pairedCache 均缺证，显式同时要求 pair 和 cache 会拒绝。单次分身仍执行自身的热度检查。
 - `withCodexTaskHotForkPair(binding, [leftKey, rightKey], requested, async (left, right) => …)` 使用两个独立的捕获键，在同一连接上并行指定相同 lastTurnId。快照中的 historyFingerprint 是完整有效转录的 SHA-256，可供 2875a 比较。两边的身份、父轮、代次、响应 ID、转录摘要与配置必须可复核，首发前再次验证。只在两个快照都通过时调用消费方。单边失败会清理另一边，停止与超时只按子线程和子回合 ID 生效。两个分身独立报告 read、requests 与结果位置。
 - 首发准备失败或超时会清理当前子线程，父暂未就绪与操作键已用除外。另一侧仍可独立决定是否发送。调用方仍应在 finally 中关闭所持分身。read.publicUpper 保存实际扣除的公共前缀上界，快照 publicUpper 保留捕获时下限，read.targetInput 保存对应的父输入量。读回核对首请求、快照和复算结果。过渡格式只在回复中保存上界，按父用量和回复复算。更早格式没有完整计量或父用量时只能读取模型结果。父计量重放、续接轮和发生过压缩的结果不得携带首读证明。
 - 同源只覆盖父历史至指定轮末回复。升级实测用 0.172.0 建会话、0.180.0 续接同一 ID，分别核对父输入、子历史正文、调用关联和工具声明。分支会重建 message 和 additional_tools 的传输 ID。曾观察到整段指导或前缀比较不一致，额外试验在新会话也看到父末回复之后附加开发者消息。保留这些差异，不能保证两路完整模型输入逐字相同或两个首请求都命中。临时线程不提供 thread/turns/list，线上依赖捕获前后的父转录和原生截止点，真实子前缀只在隔离回环中比较。
@@ -199,12 +254,12 @@ const stored = await readHotForkResult(binding, requestKey, "first");
 
 用 KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY 指明二进制。隔离边界探针使用 `node --import tsx scripts/measure-codex-hot-fork.mjs --boundaries`，可另选 --unpinned 或 --after-post。受管探针 --task --pair 实跑两个工具，设置 KANBAN_HOT_FORK_ALTERNATE_PATH_BINARY 可令 PATH 指向另一个安装版本，另加 --upgrade 就先用该版建会话，再用目标版续接。高负载下可为隔离回环指定独立打包的 KANBAN_HOT_FORK_TEST_HOOK_BUNDLE。上述边界、升级与配对探针均不允许订阅模式。
 
-Claude 使用 `node scripts/verify-claude-hot-fork-loopback.mjs --fixed --inherit-tools` 在本地回环验证 SDK 双快照，去掉 --fixed 验证直接分叉。Antigravity 使用 `node scripts/measure-agy-hot-fork.mjs` 只核对 ACP 能力和零请求创建，实际订阅需另加 --subscription 并先列预算。
+Claude 使用 `node --import tsx scripts/verify-claude-hot-fork-loopback.mjs --fixed --inherit-tools` 在本地回环验证 SDK 双快照，去掉 --fixed 验证直接分叉。Antigravity 使用 `node scripts/measure-agy-hot-fork.mjs` 只核对 ACP 能力和零请求创建，实际订阅需另加 --subscription 并先列预算。
 
 对照仅在合成校准时建立。公共上界取父子空历史总输入和首次父读取的最大值。以父前对照总输入扣上界为目标历史量，净缓存读取除以该量得到覆盖估计，同时除以前后父净热读较小值计算相对值。两侧父净热读率都须至少 80%，每个子样本两项都须至少 90% 且标记正确。生产仅看自然用量。Codex 取 thread/turn 匹配的 tokenUsage.last，agy 取单个完成 agent_response 的 input + cache_read。缺失不补零。
 
 - 离线重算与生命周期回归使用 `npm test -- test/runtime/diagnostics/hot-fork.test.ts test/runtime/diagnostics/managed-hot-fork.test.ts`。
-- 本地合成测试使用 `node --import tsx scripts/measure-codex-hot-fork.mjs`，可分别加 `--boundaries` 或 `--read-only`。Claude 使用 `node scripts/verify-claude-hot-fork-loopback.mjs`。
+- 本地合成测试使用 `node --import tsx scripts/measure-codex-hot-fork.mjs`，可分别加 `--boundaries` 或 `--read-only`。Claude 使用 `node --import tsx scripts/verify-claude-hot-fork-loopback.mjs`。
 - 受管 TUI 使用 `node --import tsx scripts/measure-managed-codex-hot-fork.mjs`，`--task` 注入合成任务指导，`--verified-call` 专门验证受管准入（回环路由应被拒绝）。加 `--native-tools` 可查默认应用与父工具回合，`--disconnect` 仅允许运行本地断连回归。通过 KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY 指定确切的原生可执行文件，并核对端点与握手，需可用 node-pty。真实订阅另需显式 --subscription 和事前预算。--reuse-baseline 读取同一实验目录的原始空历史，验证版本、工具目录和来源，不能跨配置复用。
 - 真实测试必须先核对预算和授权。仅显式 `--subscription` 开启真实请求，Codex 可再选择 `--builtin` 或 `--read-only`，agy 入口为 `scripts/measure-agy-hot-fork.mjs`。每配置在任务 scratch 使用独占标记，保留脱敏结果。不要清除标记重跑未知提交。
 

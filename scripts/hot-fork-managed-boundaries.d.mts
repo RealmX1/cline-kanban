@@ -7,6 +7,7 @@ export function compareBoundary(
 	child: ModelRequest,
 	pending?: boolean,
 	parentAfter?: ModelRequest,
+	recorded?: ModelRequest["input"],
 ): {
 	parentItems: number;
 	completedTools: number;
@@ -24,3 +25,22 @@ export function compareBoundary(
 	sameCacheKey: true;
 	cache: "unmeasured";
 };
+
+export function historyDifference(
+	expected: ModelRequest["input"],
+	actual: ModelRequest["input"],
+	recorded?: ModelRequest["input"],
+): null | {
+	index: number;
+	kind: "swap" | "missing" | "inserted" | "changed";
+	keys: string[];
+	reordered: string[];
+	recordedAt: number[];
+};
+
+export function matchesToolCut(
+	records: {type: string; payload: Record<string,unknown>}[],
+	turnId: string,
+	issued: ModelRequest["input"],
+	completed: string[],
+): boolean;

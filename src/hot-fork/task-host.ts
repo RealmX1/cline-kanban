@@ -18,7 +18,7 @@ import { resolveSessionFacets } from "../core/session-activity";
 import { type Capability, hotForkObservationWindowMs, type ParentObservation } from "./capability";
 import { CodexForkTurns } from "./codex";
 import { verifyControlVersion } from "./parent-observation";
-import { HotForkRejection } from "./rejection";
+import { HotForkRejection, ParentNotReadyError } from "./rejection";
 import { type HotFork, type HotForkHost, openHotFork, openHotForkPair } from "./session";
 
 export interface TaskForkBinding {
@@ -47,8 +47,6 @@ export async function readBoundSource(
 	const endpoint = summary.codexNativeSessionControlEndpoint;
 	const id = summary.agentNativeConversationSessionIdentity;
 	const facets = resolveSessionFacets(summary);
-	if (requireBoundary && (facets.turnOwner !== "user" || facets.userTurnKind !== "review"))
-		throw HotForkRejection.withMessage("source_changed", "父会话不在完整回合边界");
 	const anchor = resolveLastAgentConversationPromptCacheReferenceObservation(summary);
 	if (
 		summary.agentId !== "codex" ||
@@ -63,6 +61,10 @@ export async function readBoundSource(
 		facets.liveness !== "live"
 	)
 		throw HotForkRejection.withMessage("source_changed", "控制端点与父会话归属不符");
+	// 原生线程可能先于 Stop Hook 退回空闲。仅在同一活体且交棒待确认时允许重试。
+	if (requireBoundary && facets.turnOwner === "agent") throw new ParentNotReadyError("父会话尚未完成交棒");
+	if (requireBoundary && (facets.turnOwner !== "user" || facets.userTurnKind !== "review"))
+		throw HotForkRejection.withMessage("source_changed", "父会话不在完整回合边界");
 	if (
 		!summary.startedAt ||
 		!anchor ||

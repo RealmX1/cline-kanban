@@ -21,6 +21,7 @@ import {
 	KANBAN_TASK_OUTBOX_DIR_ENV,
 } from "../file-exchange/file-exchange-contract";
 import { ensureTaskFileExchangeDirectories } from "../file-exchange/file-exchange-storage-paths";
+import { captureClaudeTaskLaunch } from "../hot-fork/claude-launch";
 import {
 	persistAutomaticAgentFailureContinuation,
 	readAutomaticAgentFailureContinuations,
@@ -1816,6 +1817,10 @@ export type CodexReviewMisclassificationPersistenceHandler = (
 ) => Promise<RuntimeTaskSessionSummary | null>;
 
 export class TerminalSessionManager implements TerminalSessionService {
+	private readonly claudeLaunches = new WeakMap<
+		ActiveProcessState,
+		{ incarnation: string; launch: ReturnType<typeof captureClaudeTaskLaunch> }
+	>();
 	private readonly pendingUserTerminalWritesAfterStopByActiveProcess = new WeakMap<
 		ActiveProcessState,
 		Promise<void>
@@ -6381,6 +6386,27 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return summary ? cloneSummary(summary) : null;
 	}
 
+	// 仅供服务端取证。重启后接回的存量进程没有启动快照，不能按新配置代填。
+	getClaudeTaskLaunch(taskId: string) {
+		const entry = this.entries.get(taskId);
+		const active = entry?.active;
+		if (
+			!active ||
+			active.session.hasExited() ||
+			entry?.summary.agentId !== "claude" ||
+			active.session.pid !== entry.summary.pid
+		)
+			return null;
+		const binding = this.claudeLaunches.get(active);
+		return binding && binding.incarnation === entry.summary.runtimeSessionIncarnationId
+			? {
+					summary: cloneSummary(entry.summary),
+					launch: binding.launch,
+					spawnedAt: active.terminalSessionIncarnationSpawnedAtEpochMs,
+				}
+			: null;
+	}
+
 	hasLiveTaskSession(taskId: string): boolean {
 		const active = this.entries.get(taskId)?.active;
 		return Boolean(active && !active.session.hasExited());
@@ -7896,6 +7922,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// (for example, Codex uses a wrapper script to watch session logs for hook transitions).
 		const commandBinary = codexControlHost?.binary ?? launch.binary ?? request.binary;
 		const commandArgs = codexControlHost?.args ?? [...launch.args];
+		// 取证与启动并行。不要在重启退避、Stop 和安装进程的路径上等待文件系统。
+		const claudeLaunch =
+			request.agentId === "claude"
+				? captureClaudeTaskLaunch(commandBinary, commandArgs.slice(0, launch.claudeOptionCount), {
+						env,
+						cwd: request.cwd,
+					})
+				: undefined;
 		const hasCodexLaunchSignature = [commandBinary, ...commandArgs].some((part) =>
 			part.toLowerCase().includes("codex"),
 		);
@@ -8354,6 +8388,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (!carriedAntigravityPrompt)
 				skippedForkPromptWarning = "复刻首条消息尚未投递，本次启动未携带旧消息。请核对原来的子会话，按需手动补发。";
 		}
+		if (claudeLaunch)
+			this.claudeLaunches.set(active, {
+				incarnation: runtimeSessionIncarnationId,
+				launch: claudeLaunch,
+			});
 		entry.active = active;
 		if (
 			request.agentId === "claude" &&

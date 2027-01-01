@@ -1,5 +1,7 @@
 // node --import tsx scripts/measure-codex-hot-fork.mjs [--subscription]
-import { fixture } from "./hot-fork-loopback.mjs";
+import { isDeepStrictEqual as equal } from "node:util";
+import { historyDifference } from "./hot-fork-managed-boundaries.mjs";
+import { fixture, modelPrefix, sameCacheKey } from "./hot-fork-loopback.mjs";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
 import { writeFileSync, mkdtempSync, symlinkSync, existsSync, rmSync, mkdirSync, appendFileSync } from "node:fs";
@@ -217,12 +219,38 @@ try {
 					signal: AbortSignal.timeout(240000),
 					observe: async () => observation,
 				};
+				const beforeBody = mock?.inputs.at(-1);
 				const fork = await captureForMeasurement(host, randomUUID(), observation, prefix, readOnly);
 				const result = await run(
 					fork,
 					"first",
 					"Return only the original RECALL_KEY value. Do not use tools. " + randomUUID(),
 				);
+				if (mock && readOnly) {
+					const first = mock.inputs.at(-1);
+					const difference = historyDifference(beforeBody.input, first.input.slice(0, beforeBody.input.length));
+					const shape = modelPrefix(beforeBody),
+						copy = modelPrefix(first);
+					log({
+						version: port.serverVersion,
+						route: "loopback",
+						phase: "first",
+						parentPolicy: parent.sandbox.type,
+						childPolicy: fork.snapshot.sandbox.type,
+						childApproval: fork.snapshot.approval,
+						sameKey: sameCacheKey(beforeBody, first),
+						sameTools: equal(shape.tools, copy.tools),
+						sameSystem: equal(shape.instructions, copy.instructions),
+						sameSystemAtBoundary: equal(
+							shape.instructions,
+							modelPrefix({ ...first, input: first.input.slice(0, beforeBody.input.length) }).instructions,
+						),
+						extraBeforePrompt: first.input.length - beforeBody.input.length - 2,
+						historyEqual: difference === null,
+						difference,
+						cache: "unmeasured",
+					});
+				}
 				const after = await run(parent, "after", "Reply with OK only. Do not use tools. " + randomUUID());
 				const recalled = result.text.includes(nonce);
 				log({ recalled, parent: hash(parent.thread.id), child: hash(fork.snapshot.childId) });
@@ -308,6 +336,7 @@ try {
 		await exited;
 		clearTimeout(timer);
 	}
+	if (mock && readOnly) log({ localRequests: mock.inputs.length });
 	mock?.close();
 	rmSync(root, { recursive: true, force: true });
 }
