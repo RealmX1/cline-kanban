@@ -262,6 +262,20 @@ export async function readTaskInterruptionDetails(
 ): Promise<RuntimeTaskInterruptionDetails> {
 	let { kind, observedAtMs } = interruption;
 	const { exitCode } = interruption;
+	if (kind === "startup_exit" && summary.startupBlocker === "claude_workspace_trust") {
+		return {
+			label: interruption.label,
+			explanation: "Claude 在完成目录信任前停止，未能确认首条需求已提交。请核对原始需求和会话记录。",
+			phase: "启动",
+			exitCode,
+			observedAtMs,
+			signal: null,
+			raw: null,
+			truncated: false,
+			source: "目录信任提示",
+			unavailableReason: null,
+		};
+	}
 	let raw: string | null = null;
 	let source: string | null = null;
 	let signal: string | null = null;

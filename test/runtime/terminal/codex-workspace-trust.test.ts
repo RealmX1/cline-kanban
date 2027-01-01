@@ -3,9 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-
+import { resolveTaskInterruption } from "../../../src/core/task-interruption";
+import { readTaskInterruptionDetails } from "../../../src/diagnostics/task-interruption-details";
 import {
+	hasClaudeTrustStartupEvidence,
 	hasClaudeWorkspaceTrustPrompt,
+	isClaudeTrustMenuVisible,
+	readClaudeTrustSelection,
 	shouldAutoConfirmClaudeWorkspaceTrust,
 	WORKSPACE_TRUST_CONFIRM_DELAY_MS,
 } from "../../../src/terminal/claude-workspace-trust";
@@ -14,7 +18,10 @@ import {
 	hasCodexWorkspaceTrustPrompt,
 	shouldAutoConfirmCodexWorkspaceTrust,
 } from "../../../src/terminal/codex-workspace-trust";
-import { TerminalSessionManager } from "../../../src/terminal/session-manager";
+import {
+	reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess,
+	TerminalSessionManager,
+} from "../../../src/terminal/session-manager";
 import type {
 	HostedTerminalPtyProcessSpawner,
 	TerminalPtyProcessHandle,
@@ -31,12 +38,15 @@ function setupTempHome(): string {
 }
 
 function createFakePtyEnvironment() {
+	let adoptionRecord: unknown;
+	const handles: TerminalPtyProcessHandle[] = [];
 	const spawned: Array<{
 		taskId: string;
 		args: string[];
 		writes: string[];
 		stopped: boolean;
 		emitOutput: (text: string) => void;
+		exit: () => void;
 	}> = [];
 	const spawner: HostedTerminalPtyProcessSpawner = {
 		async spawnHostedTerminalPtyProcess(options): Promise<TerminalPtyProcessHandle> {
@@ -47,10 +57,14 @@ function createFakePtyEnvironment() {
 				writes,
 				stopped: false,
 				emitOutput: (text: string) => options.onData(Buffer.from(text, "utf8")),
+				exit: () => options.onExit({ exitCode: 0 }),
 			};
 			spawned.push(record);
-			return {
+			const handle: TerminalPtyProcessHandle = {
 				pid: 50_000 + spawned.length,
+				publishTerminalSessionAdoptionRecordForRuntimeRestart: (value) => {
+					adoptionRecord = value;
+				},
 				write: (data: string | Buffer) => {
 					writes.push(typeof data === "string" ? data : data.toString("utf8"));
 				},
@@ -65,9 +79,11 @@ function createFakePtyEnvironment() {
 				hasExited: () => record.stopped,
 				wasInterrupted: () => false,
 			};
+			handles.push(handle);
+			return handle;
 		},
 	};
-	return { spawned, spawner };
+	return { spawned, spawner, handles, readRecord: () => adoptionRecord };
 }
 
 afterEach(() => {
@@ -87,6 +103,244 @@ afterEach(() => {
 });
 
 describe("codex and claude workspace trust helpers", () => {
+	const title = "Quick safety check: Is this a project you created or one you trust?";
+	const no = `${title}\r\n ❯ No, exit\r\n   Yes, I trust this folder`;
+	const yes = `${title}\r\n   No, exit\r\n ❯ Yes, I trust this folder`;
+	const clear = "\u001b[2J\u001b[H";
+	async function startClaude(trusted = true) {
+		vi.useFakeTimers();
+		const cwd = setupTempHome();
+		const { spawned, spawner, handles, readRecord } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+		await manager.startTaskSession({
+			taskId: "first",
+			agentId: "claude",
+			binary: "claude",
+			args: [],
+			cwd,
+			...(trusted ? { projectPath: cwd } : {}),
+			prompt: "original prompt",
+		});
+		return { manager, pty: spawned[0], summary: () => manager.getSummary("first"), handle: handles[0], readRecord };
+	}
+
+	it.each([true, false])("does not replay the confirmation key on hosted PTY adoption (record=%s)", async (record) => {
+		const { pty, summary, handle, readRecord } = await startClaude();
+		pty.emitOutput(yes);
+		await vi.advanceTimersByTimeAsync(150);
+		expect(pty.writes).toEqual(["\r"]);
+		const previous = summary();
+		if (!previous?.pid || !previous.startedAt) throw new Error("缺少会话身份");
+		// 接管会等终端镜像完成异步写入，不能冻结 xterm 的调度器。
+		vi.useRealTimers();
+		const adopted = new TerminalSessionManager();
+		managersToDispose.push(adopted);
+		adopted.hydrateFromRecord({ first: previous }, new Set(["first"]));
+		await adopted.adoptHostedTerminalPtySessionsAfterRuntimeRestart([
+			{
+				taskId: "first",
+				hostedSessionKind: "task_agent_session",
+				pid: previous.pid,
+				spawnedAtEpochMs: previous.startedAt,
+				cols: 100,
+				rows: 24,
+				exitedWhileRuntimeWasAbsent: false,
+				reclaimedByHostWhileRuntimeWasAbsent: false,
+				retainedOutputStartByteOffset: 0,
+				outputEndByteOffset: Buffer.byteLength(yes),
+				terminalSessionAdoptionRecord: record ? readRecord() : null,
+				async adoptHostedTerminalPtyProcess(callbacks) {
+					callbacks.onCatchUpOutput(Buffer.from(yes));
+					return handle;
+				},
+				terminateHostedTerminalPtyProcessAfterRefusedAdoption: () => handle.stop({ force: true }),
+			},
+		]);
+		await vi.waitFor(() => expect(adopted.getSummary("first")?.startupBlocker).toBe("claude_workspace_trust"));
+		expect(pty.writes).toEqual(["\r"]);
+	});
+
+	it("requires a unique selected option on the current Claude menu", () => {
+		expect(readClaudeTrustSelection(no)).toBe("down");
+		expect(readClaudeTrustSelection(yes)).toBe("yes");
+		expect(readClaudeTrustSelection(`${title}\r\n1. Yes, I trust this folder\r\n❯ 2. No, exit`)).toBe("up");
+		expect(readClaudeTrustSelection(`${yes}\r\n❯ No, exit`)).toBe("unknown");
+		expect(readClaudeTrustSelection("❯ Yes, I trust this folder")).toBe("unknown");
+		const wrapped = "│ Is this a project you │\r\n│ created or one you trust? │\r\n│ ❯ Yes, proceed │";
+		expect(hasClaudeTrustStartupEvidence(wrapped)).toBe(true);
+		expect(readClaudeTrustSelection(wrapped)).toBe("yes");
+		expect(isClaudeTrustMenuVisible(wrapped)).toBe(true);
+		expect(isClaudeTrustMenuVisible(`${wrapped}\r\n❯\u00a0`)).toBe(false);
+		expect(isClaudeTrustMenuVisible(`${wrapped}\r\n❯ Try a command`)).toBe(false);
+		expect(isClaudeTrustMenuVisible("❯\u00a0\r\nYes, proceed")).toBe(false);
+		expect(readClaudeTrustSelection("│ Do you trust this folder? │\n│ ❯ 1. Yes, proceed │\n│ 2. No, exit │")).toBe(
+			"yes",
+		);
+	});
+
+	it("waits for a split menu and does not misreport the cold-start banner or quoted prompt as unresolved trust", async () => {
+		const { pty, summary } = await startClaude();
+		pty.emitOutput("Is this a project you created or one you trust?\r\n❯ No, exit");
+		await vi.advanceTimersByTimeAsync(170);
+		expect(pty.writes).toEqual([]);
+		pty.emitOutput("\r\n  Yes, I trust this folder");
+		await vi.advanceTimersByTimeAsync(200);
+		expect(pty.writes).toEqual(["\u001b[B"]);
+		await vi.advanceTimersByTimeAsync(400);
+		pty.emitOutput(clear + yes);
+		await vi.advanceTimersByTimeAsync(250);
+		expect(pty.writes).toEqual(["\u001b[B", "\r"]);
+		pty.emitOutput(`${clear}Claude Code`);
+		await vi.advanceTimersByTimeAsync(2500);
+		expect(summary()?.turnOwner).toBe("agent");
+		pty.emitOutput("\r\n❯ Investigate Yes, I trust this folder");
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(summary()?.startupBlocker).toBeUndefined();
+		expect(pty.writes).toHaveLength(2);
+	});
+
+	it.each([true, false])(
+		"bounds programmatic input during trust (deferWhileUserTurn=%s)",
+		async (deferWhileUserTurn) => {
+			const { manager, pty } = await startClaude(false);
+			pty.emitOutput(yes);
+			await vi.advanceTimersByTimeAsync(300);
+			const reasons: (string | null)[] = [];
+			manager.submitTaskChatInputWhenReady("first", "new request", {
+				idempotencyKey: "trust-delivery",
+				deferWhileUserTurn,
+				onDeliveryOutcome: (outcome) => {
+					reasons.push(outcome.reason);
+				},
+			});
+			await vi.advanceTimersByTimeAsync(185_000);
+			expect(pty.writes).toEqual([]);
+			expect(reasons).toEqual([
+				deferWhileUserTurn ? "agent_awaiting_user_decision_timeout" : "terminal_prompt_readiness_timeout",
+			]);
+		},
+	);
+
+	it("retains the startup cause when the trust session is stopped or no longer recoverable", async () => {
+		const { manager, pty, summary } = await startClaude(false);
+		pty.emitOutput(yes);
+		await vi.advanceTimersByTimeAsync(250);
+		const pending = summary();
+		if (!pending) throw new Error("缺少会话");
+		const cold = reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(pending, {
+			logsReconciliation: false,
+		});
+		expect(resolveTaskInterruption(cold)).toMatchObject({
+			kind: "startup_exit",
+			label: "目录信任未完成",
+			observedAtMs: null,
+		});
+		manager.stopTaskSession("first");
+		const stopped = summary();
+		if (!stopped) throw new Error("缺少停止后的会话");
+		const interruption = resolveTaskInterruption(stopped);
+		if (!interruption) throw new Error("缺少启动中断");
+		expect(interruption).toMatchObject({
+			kind: "startup_exit",
+			label: "目录信任未完成",
+			observedAtMs: expect.any(Number),
+		});
+		const details = await readTaskInterruptionDetails(
+			"test",
+			{ ...interruption, taskId: "first", createdAt: 0 },
+			stopped,
+			interruption,
+		);
+		expect(details).toMatchObject({
+			label: interruption.label,
+			phase: "启动",
+			observedAtMs: interruption.observedAtMs,
+		});
+	});
+
+	it("keeps observing an unfinished question and a partial navigation repaint", async () => {
+		const { pty } = await startClaude();
+		pty.emitOutput("Do you trust this folder");
+		await vi.advanceTimersByTimeAsync(150);
+		pty.emitOutput("?\r\n❯ No, exit\r\n  Yes, I trust this folder");
+		await vi.advanceTimersByTimeAsync(200);
+		expect(pty.writes).toEqual(["\u001b[B"]);
+		pty.emitOutput(`${clear}Claude Code`);
+		await vi.advanceTimersByTimeAsync(400);
+		pty.emitOutput(clear + yes);
+		await vi.advanceTimersByTimeAsync(250);
+		expect(pty.writes).toEqual(["\u001b[B", "\r"]);
+	});
+
+	it("moves off No, verifies Yes before Enter, then leaves Claude's original argv prompt alone", async () => {
+		const { pty, summary } = await startClaude();
+		pty.emitOutput(no);
+		await vi.advanceTimersByTimeAsync(150);
+		expect(pty.writes).toEqual(["\u001b[B"]);
+		pty.emitOutput(clear + yes);
+		await vi.advanceTimersByTimeAsync(400);
+		expect(pty.writes).toEqual(["\u001b[B", "\r"]);
+		pty.emitOutput(`${clear}Claude Code\r\n❯ `);
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(summary()?.turnOwner).toBe("agent");
+		expect(summary()?.startupBlocker).toBeUndefined();
+		expect(pty.args).toContain("original prompt");
+		expect(pty.writes).toHaveLength(2);
+	});
+
+	it.each([true, false])(
+		"hands an unresolved trust dialog to the user without idle auto-review (trusted=%s)",
+		async (trusted) => {
+			const { manager, pty, summary } = await startClaude(trusted);
+			pty.emitOutput(yes);
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(pty.writes).toEqual(trusted ? ["\r"] : []);
+			expect(summary()).toMatchObject({
+				turnOwner: "user",
+				liveness: "live",
+				userTurnKind: "needs_input",
+				startupBlocker: "claude_workspace_trust",
+			});
+			pty.emitOutput(clear + yes);
+			await vi.advanceTimersByTimeAsync(330_000);
+			expect(summary()?.userTurnKind).toBe("needs_input");
+			expect(pty.writes).toEqual(trusted ? ["\r"] : []);
+			manager.writeInput("first", Buffer.from("\r"));
+			pty.emitOutput(`${clear}Claude Code\r\n❯ `);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(summary()?.startupBlocker).toBeUndefined();
+			expect(summary()?.turnOwner).toBe("agent");
+		},
+	);
+
+	it("does not confirm an unchanged No or race with manual keys", async () => {
+		const { manager, pty, summary } = await startClaude();
+		pty.emitOutput(no);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(pty.writes).toEqual(["\u001b[B"]);
+		expect(summary()?.userTurnKind).toBe("needs_input");
+		manager.writeInput("first", Buffer.from("\u001b[B"));
+		pty.emitOutput(clear + yes);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(pty.writes).toEqual(["\u001b[B", "\u001b[B"]);
+	});
+
+	it("cancels scheduled confirmation on human takeover and marks even a clean exit as startup interruption", async () => {
+		const { manager, pty, summary } = await startClaude();
+		pty.emitOutput(yes);
+		manager.writeInput("first", Buffer.from("\u001b[A"));
+		await vi.advanceTimersByTimeAsync(250);
+		pty.exit();
+		expect(pty.writes).toEqual(["\u001b[A"]);
+		expect(summary()).toMatchObject({
+			turnOwner: "user",
+			userTurnKind: "interrupted",
+			startupBlocker: "claude_workspace_trust",
+			interruptionEvidence: { kind: "startup_exit" },
+		});
+	});
+
 	it("detects Codex trust prompt", () => {
 		const codexPrompt = `
 You are in /Users/saoud/.cline/worktrees/6df3a/mcp-swift-sdk

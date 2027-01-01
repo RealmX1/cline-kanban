@@ -391,6 +391,7 @@ export function isCrossProjectTaskSwitcherEntryCountedAsLiveRunning(
 
 type InterruptionEntry = Pick<
 	RuntimeCrossProjectTaskSwitcherEntry,
+	| "startupBlocker"
 	| "interruption"
 	| "columnId"
 	| "taskShelvingState"
@@ -426,6 +427,17 @@ export function isCrossProjectTaskSwitcherEntryReclamationFailed(entry: Interrup
 
 function hasInterruptionNotice(entry: InterruptionEntry): boolean {
 	return canShowInterruptionNotice(entry) && isSessionInterruptedMidWork(entry);
+}
+
+// 仅借用 Interrupted 的展示位置，活着的信任弹窗仍是模态待答，不能被当作中断重启。
+export function isAwaitingWorkspaceTrust(entry: InterruptionEntry): boolean {
+	return (
+		entry.startupBlocker === "claude_workspace_trust" &&
+		entry.turnOwner === "user" &&
+		entry.liveness === "live" &&
+		entry.userTurnKind === "needs_input" &&
+		canShowInterruptionNotice(entry)
+	);
 }
 
 export function isCrossProjectTaskSwitcherEntryIdleReclaimed(entry: InterruptionEntry): boolean {
@@ -487,6 +499,7 @@ export function isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitin
 			(entry.liveness === "retrying" ||
 				isAutomaticAgentFailureContinuationWaiting(entry.automaticAgentFailureContinuation))) ||
 		Boolean(entry.ownedBackgroundWorkWaitingStatus) ||
+		isAwaitingWorkspaceTrust(entry) ||
 		hasInterruptionNotice(entry)
 	);
 }
@@ -696,6 +709,9 @@ export function resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(
 export function isTaskCardWithinCrossProjectTaskSwitcherActivityScope(
 	entry: Pick<
 		RuntimeCrossProjectTaskSwitcherEntry,
+		| "startupBlocker"
+		| "interruption"
+		| "agentProcessStartedAt"
 		| "taskShelvingState"
 		| "pinnedToTaskPinboardAt"
 		| "columnId"
@@ -724,6 +740,16 @@ export function isTaskCardWithinCrossProjectTaskSwitcherActivityScope(
 		return true;
 	}
 	if (entry.taskEditorCreationAgentStartupProgress) return true;
+	if (
+		entry.startupBlocker === "claude_workspace_trust" &&
+		(entry.columnId === "in_progress" || entry.columnId === "review")
+	) {
+		if (
+			!entry.interruption ||
+			(entry.interruption.observedAtMs ?? entry.agentProcessStartedAt ?? 0) >= activityHorizonStartAt
+		)
+			return true;
+	}
 	return resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry) >= activityHorizonStartAt;
 }
 
@@ -944,7 +970,7 @@ export function assignCrossProjectTaskSwitcherSections(
 			runningEntries.push(entryInProject);
 			continue;
 		}
-		if (isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry)) {
+		if (isAwaitingWorkspaceTrust(entry) || isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry)) {
 			interruptedEntries.push(entryInProject);
 			continue;
 		}

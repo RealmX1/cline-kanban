@@ -50,6 +50,7 @@ export function RelatedTaskPreviewFullTaskCard({
 			broadcastEntry?.liveness,
 			broadcastEntry?.userTurnKind,
 			broadcastEntry?.interruption,
+			broadcastEntry?.startupBlocker,
 			broadcastEntry?.taskConversationSessionActivityObservations,
 			completedCommandCount,
 		]),
@@ -192,7 +193,8 @@ export function RelatedTaskPreviewFullTaskCard({
 							snapshot.taskSessionSummaryLiveInRuntimeProcessMemory === null &&
 							!load.isLoading &&
 							!load.error &&
-							broadcastEntry?.turnOwner !== "agent"
+							broadcastEntry?.turnOwner !== "agent" &&
+							!(broadcastEntry?.startupBlocker && broadcastEntry.liveness === "live")
 						}
 						taskCardOwnedByOtherProjectWorkspaceId={workspaceId}
 						relatedTaskPreviewWorktreeGitMetadataSnapshot={

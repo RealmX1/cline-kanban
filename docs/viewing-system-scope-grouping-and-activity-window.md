@@ -57,7 +57,7 @@
 - **Initiative 是跨 project 的单父结构容器**，不是可执行 Task：卡片可选 `taskInitiativeId`，无独立 Stage、会话或 worktree。runtime 级 registry 支持创建、改名、目标描述、归档 / 恢复；归档保留归属且不能接新分配。首版只组织 Pinned，不给 Initiative 独立置顶或向成员继承关注；其他实例只读所属 runtime 给出的摘要。
 - **Shelved 独占**，优先于原 Stage 与 Pinned；保留真实 Stage（`docs/task-shelving-state-and-display-groups.md`）。
 - **已迁出**（`peer_moved_out`）是独立的独占分区，排在 Shelved 之后，默认收起，空时隐藏。「接续卡已激活时，来源卡按已迁出处理」的判据（`collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey`）在 core，三种分组共用。这个分区里的行都按只读墓碑显示与打开（不显示运行与未读角标、不给置顶），包括卡上还没写 released 的推断来源卡：行点击、Alt+↑/↓ 与移入 Validation 后的邻项接续都经 `openViewingSystemRowAsFocusedTask` 以 `read_only_task_detail` 意图打开详情；不带意图的入口（访问历史、搜索）由打开入口查 App 算出的「只以已迁出出现」代次集合，同样打开只读详情，不按整板上的 Backlog 卡开编辑器。
-- Action 分组包装原有的 `assignCrossProjectTaskSwitcherSections`，各分区语义不变（`docs/context-cross-project-recently-active-task-switcher.md`）。
+- Action 分组使用 `assignCrossProjectTaskSwitcherSections`（`docs/context-cross-project-recently-active-task-switcher.md`）。Claude 首启时若需人工确认目录信任，主卡在 Interrupted 显示「等待目录信任确认」。会话仍在线，打开终端即可处理，确认后随实际会话进展恢复分组。确认前退出则提示目录信任未完成。普通待输入任务不受影响。
 
 分组纯函数与渲染器保持完全正交（不含范围 × 分组分支）；仅分组偏好按项目范围分别记忆（All projects 默认 `action_grouping`，单项目默认 `task_stage_grouping`，对应键 `ViewingSystemGroupingModeAllProjects` / `ViewingSystemGroupingModeSingleProject`，各自在 sessionStorage 按标签页独立持久化，localStorage 作新标签页默认值，并兼容旧键 `ViewingSystemGroupingMode` 的迁移读入）。
 

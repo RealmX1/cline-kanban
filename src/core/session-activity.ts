@@ -498,6 +498,18 @@ export function mergeSummaryWithFacets(
 	delete result.agentResponseGenerationStopped;
 	const finalFacets = resolveSessionFacets(result);
 	if (
+		result.startupBlocker &&
+		(result.agentId !== "claude" ||
+			finalFacets.turnOwner !== "user" ||
+			(!(finalFacets.liveness === "live" && finalFacets.userTurnKind === "needs_input") &&
+				!(
+					finalFacets.userTurnKind === "interrupted" &&
+					(!result.interruptionEvidence || result.interruptionEvidence.kind === "startup_exit")
+				)))
+	) {
+		delete result.startupBlocker;
+	}
+	if (
 		result.interruptionEvidence &&
 		(!isSessionInterruptedMidWork(finalFacets) || !currentTaskInterruptionEvidence(result))
 	) {

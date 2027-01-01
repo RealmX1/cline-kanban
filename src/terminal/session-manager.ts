@@ -329,8 +329,10 @@ import {
 	CLAUDE_STARTUP_READINESS_TIMEOUT_MS as STARTUP_READINESS_TIMEOUT_MS,
 } from "./claude-readiness";
 import {
-	hasClaudeWorkspaceTrustPrompt,
+	hasClaudeTrustStartupEvidence,
 	isClaudeOutputPastWorkspaceTrustPrompt,
+	isClaudeTrustMenuVisible,
+	readClaudeTrustSelection,
 	shouldAutoConfirmClaudeWorkspaceTrust,
 	stopWorkspaceTrustTimers,
 	WORKSPACE_TRUST_CONFIRM_DELAY_MS,
@@ -1223,7 +1225,8 @@ function reconcileSummaryWithUnrecoverableRunningAgentProcessClaim(
 		return summary;
 	}
 	const facets = resolveSessionFacets(summary);
-	if (facets.turnOwner === "agent") {
+	const trustLost = summary.startupBlocker === "claude_workspace_trust";
+	if (facets.turnOwner === "agent" || trustLost) {
 		if (logsReconciliation) {
 			logTuiFreezeWarning(
 				`[session-hydrate-reconcile] taskId=${summary.taskId} agentId=${summary.agentId ?? "unknown"} pid=${summary.pid} 重建会话无法认领活跃 agent 进程，标记为 interrupted`,
@@ -1239,7 +1242,13 @@ function reconcileSummaryWithUnrecoverableRunningAgentProcessClaim(
 			reviewReason: "interrupted",
 			// 只有实际加载时确认本进程无法认领，跨项目只读投影不能制造新的中断时刻。
 			...(runtimeLossObservedAtMs !== undefined
-				? { interruptionEvidence: buildTaskInterruptionEvidence(summary, "runtime_lost", runtimeLossObservedAtMs) }
+				? {
+						interruptionEvidence: buildTaskInterruptionEvidence(
+							summary,
+							trustLost ? "startup_exit" : "runtime_lost",
+							runtimeLossObservedAtMs,
+						),
+					}
 				: {}),
 			exitCode: null,
 			connectionRetry: null,
@@ -2036,6 +2045,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 	>();
 	private readonly antigravityStartupEvidenceScheduled = new WeakSet<ActiveProcessState>();
 	private readonly antigravityWorkspaceTrustAttentionReported = new WeakSet<ActiveProcessState>();
+	// 每代最多一次方向键和一次回车。接管时沿用已尝试标记，不能重放不确定的按键。
+	private readonly claudeTrustStep = new WeakMap<ActiveProcessState, "inspect" | "navigate" | "confirm" | "manual">();
 	private readonly claudeInboxByProcess = new WeakMap<
 		ActiveProcessState,
 		{ nativeSessionId: string; inbox: NonNullable<RuntimeAgentNativeConversationSessionIdentity["claudeInbox"]> }
@@ -2299,8 +2310,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const trustPromptVisible =
 			active.workspaceTrustBuffer !== null &&
 			((entry.summary.agentId === "codex" && hasCodexWorkspaceTrustPrompt(active.workspaceTrustBuffer)) ||
-				(entry.summary.agentId === "claude" && hasClaudeWorkspaceTrustPrompt(active.workspaceTrustBuffer)));
-		if (trustPromptVisible) {
+				(entry.summary.agentId === "claude" && hasClaudeTrustStartupEvidence(active.workspaceTrustBuffer)));
+		if (trustPromptVisible || this.claudeTrustStep.has(active)) {
 			return false;
 		}
 		if (entry.summary.agentId === "codex") {
@@ -3866,6 +3877,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (this.settleProgrammaticDeliveryRefusedByTaskExecutionFence(taskId, currentActive)) return;
 		if (
 			currentEntry.summary.agentId === "claude" &&
+			!this.claudeTrustStep.has(currentActive) &&
 			plan.allowClaudeInbox &&
 			deferWhileUserTurn &&
 			currentActive.deferredStartupPromptText === null &&
@@ -3883,7 +3895,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return;
 		// deferred-startup 仍待发 ⇒ 这条会话连启动 prompt 都还没送出去，绝不能插到它前面：与「尚未就绪」
 		// 同等对待（旧实现把它混在 A1 让路里，语义上一直是「还不能写」而不是「在给人让路」）。
-		const readyToWriteIntoInputBox = readiness !== null && currentActive.deferredStartupPromptText === null;
+		const readyToWriteIntoInputBox =
+			readiness !== null &&
+			currentActive.deferredStartupPromptText === null &&
+			!this.claudeTrustStep.has(currentActive);
 		const pastDeadline = now() >= deadlineAt;
 		if (!readyToWriteIntoInputBox && !pastDeadline) {
 			// 尚未就绪且未过 deadline：隔 RECHECK_MS 再探（纯轮询，不消耗额外语义）。
@@ -5463,6 +5478,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				? "prompt"
 				: null;
 		}
+		if (this.claudeTrustStep.has(active)) return null;
 		if (entry.summary.agentId === "antigravity") {
 			return this.isAntigravityActiveProcessReadyForInteractiveInput(active) ? "prompt" : null;
 		}
@@ -6228,7 +6244,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 					? `${carriedFields?.workspaceTrustBuffer ?? ""}${kimiStartupCatchUpOutputText}`.slice(
 							-MAX_WORKSPACE_TRUST_BUFFER_CHARS,
 						)
-					: (carriedFields?.workspaceTrustBuffer ?? null),
+					: (carriedFields?.workspaceTrustBuffer ??
+						(agentId === "claude" &&
+						(summaryChoice.summary.startupBlocker ||
+							(!carriedFields && hasClaudeTrustStartupEvidence(screenTextAfterCatchUp)))
+							? ""
+							: null)),
 			cols: adoptionCandidate.cols,
 			rows: adoptionCandidate.rows,
 			// 追赶末尾的未完成序列必须由实时输出续接。
@@ -6329,6 +6350,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		};
 		entry.summary = cloneSummary(summaryChoice.summary);
 		entry.active = active;
+		if (agentId === "claude" && entry.summary.startupBlocker) {
+			this.claudeTrustStep.set(active, "manual");
+			active.autoConfirmWorkspaceTrustAllowed = false;
+		}
 		if (agentId === "kimi") {
 			// 追赶末尾可能只有省略号的前几个字节，必须由实时输出接续同一个解码器。
 			this.agentOutputUtf8StreamDecoderByActiveProcess.set(active, kimiCatchUpOutputUtf8StreamDecoder);
@@ -6375,6 +6400,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		const deferredExitEvent = exitEventArrivedBeforeInstall;
 		if (deferredExitEvent !== null) {
+			if (
+				agentId === "claude" &&
+				active.workspaceTrustBuffer !== null &&
+				hasClaudeTrustStartupEvidence(screenTextAfterCatchUp)
+			) {
+				this.claudeTrustStep.set(active, "manual");
+			}
 			handleAdoptedExit(deferredExitEvent);
 			return {
 				taskId,
@@ -8760,7 +8792,103 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return cloneSummary(entry.summary);
 	}
 
-	// 工作区信任提示（Claude / Codex 首次进入目录时的「是否信任」）的自动确认：滚动缓冲里出现提示即延时回车。
+	private finishClaudeWorkspaceTrust(active: ActiveProcessState): void {
+		stopWorkspaceTrustTimers(active);
+		this.claudeTrustStep.delete(active);
+		active.workspaceTrustBuffer = null;
+		active.autoConfirmWorkspaceTrustAllowed = false;
+	}
+
+	private inspectClaudeWorkspaceTrust(entry: SessionEntry, active: ActiveProcessState, retries = 2): void {
+		if (active.workspaceTrustConfirmTimer !== null || active.workspaceTrustBuffer === null) return;
+		const taskId = entry.summary.taskId;
+		const step = this.claudeTrustStep.get(active) ?? (active.autoConfirmedWorkspaceTrust ? "manual" : "inspect");
+		this.claudeTrustStep.set(active, step);
+		// 只重试读屏，绝不重发按键。允许首屏分段和方向键后延迟重绘。
+		const delay =
+			retries < 2 ? 200 : step === "confirm" ? 1200 : step === "navigate" ? 350 : WORKSPACE_TRUST_CONFIRM_DELAY_MS;
+		const timer = setTimeout(async () => {
+			const sequence = active.ptyOutputChunkArrivalSequenceNumber;
+			const screen = await entry.terminalStateMirror?.getScreenSnapshot().catch(() => null);
+			if (
+				this.entries.get(taskId)?.active !== active ||
+				active.workspaceTrustConfirmTimer !== timer ||
+				active.workspaceTrustBuffer === null
+			)
+				return;
+			active.workspaceTrustConfirmTimer = null;
+			const text = screen?.lines.map((line) => (line.isWrapped ? "" : "\n") + line.text).join("");
+			const stable = sequence === active.ptyOutputChunkArrivalSequenceNumber;
+			const menu = text !== undefined && isClaudeTrustMenuVisible(text);
+			if (text !== undefined && stable && !menu) {
+				// 确认前，残缺的标题或方向键后的半屏重绘都不能证明信任菜单已结束。
+				if ((step === "inspect" || step === "navigate") && !isClaudeOutputPastWorkspaceTrustPrompt(text)) {
+					if (retries > 0) return this.inspectClaudeWorkspaceTrust(entry, active, retries - 1);
+					if (!hasClaudeTrustStartupEvidence(text)) return;
+				} else {
+					// 冷启动时即使输入框尚未出现，信任菜单已消失也不能误报待答。空帧继续等待后续输出。
+					if (!text.trim()) return;
+					this.finishClaudeWorkspaceTrust(active);
+					if (entry.summary.startupBlocker) {
+						this.applySessionEvent(entry, { type: "agent.prompt-ready" });
+						for (const listener of entry.listeners.values()) listener.onState?.(cloneSummary(entry.summary));
+						this.emitSummary(entry.summary);
+					}
+					this.publishTerminalSessionAdoptionRecordForRuntimeRestart(taskId);
+					if (active.deferredStartupPromptText !== null && isClaudeOutputPastWorkspaceTrustPrompt(text))
+						void this.trySubmitDeferredStartupPrompt(taskId).catch(() => {});
+					return;
+				}
+			}
+			const selection =
+				text && active.autoConfirmWorkspaceTrustAllowed && stable && (step === "inspect" || step === "navigate")
+					? readClaudeTrustSelection(text)
+					: "unknown";
+			if (selection === "yes" || (step === "inspect" && selection !== "unknown")) {
+				const confirm = selection === "yes";
+				active.autoConfirmedWorkspaceTrust = true;
+				this.claudeTrustStep.set(active, confirm ? "confirm" : "navigate");
+				this.publishTerminalSessionAdoptionRecordForRuntimeRestart(taskId);
+				this.writeAdmittedTaskTerminalBytes(
+					taskId,
+					active,
+					"admitted_operation_continuation",
+					confirm ? "\r" : selection === "up" ? "\u001b[A" : "\u001b[B",
+				);
+				this.inspectClaudeWorkspaceTrust(entry, active);
+				return;
+			}
+			if (
+				retries > 0 &&
+				(!stable ||
+					!screen ||
+					(active.autoConfirmWorkspaceTrustAllowed && (step === "inspect" || step === "navigate")))
+			) {
+				this.inspectClaudeWorkspaceTrust(entry, active, retries - 1);
+				return;
+			}
+			this.claudeTrustStep.set(active, "manual");
+			active.autoConfirmWorkspaceTrustAllowed = false;
+			if (
+				resolveSessionFacets(entry.summary).turnOwner !== "agent" ||
+				isParkedAwaitingDispatchedBackgroundWork(entry.summary)
+			)
+				return;
+			const pending = active.deferredStartupPromptText;
+			this.applySessionEvent(entry, {
+				type: "agent.terminal-status-user-turn",
+				reviewReason: "attention",
+				startupBlocker: "claude_workspace_trust",
+			});
+			active.deferredStartupPromptText = pending;
+			this.publishTerminalSessionAdoptionRecordForRuntimeRestart(taskId);
+			for (const listener of entry.listeners.values()) listener.onState?.(cloneSummary(entry.summary));
+			this.emitSummary(entry.summary);
+		}, delay);
+		active.workspaceTrustConfirmTimer = timer;
+	}
+
+	// 工作区信任提示的观察与自动确认。
 	// 输出链路每段输出调用一次；热重启接管后对追赶完的屏幕补判一次（窗口内出现的提示不经过字节流检测）。
 	private appendWorkspaceTrustBufferAndArmAutoConfirmationWhenTrustPromptIsVisible(
 		taskId: string,
@@ -8777,6 +8905,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// Kimi 的工作树信任通过原生进程环境声明；其他目录只观察，不能替用户确认原生模态。
 		const entry = this.entries.get(taskId);
 		if (entry?.summary.agentId === "kimi") return;
+		if (entry?.summary.agentId === "claude") {
+			if (this.claudeTrustStep.has(active) || hasClaudeTrustStartupEvidence(active.workspaceTrustBuffer)) {
+				this.inspectClaudeWorkspaceTrust(entry, active);
+			} else if (isClaudeOutputPastWorkspaceTrustPrompt(active.workspaceTrustBuffer)) {
+				this.finishClaudeWorkspaceTrust(active);
+			}
+			return;
+		}
 		if (entry?.summary.agentId === "antigravity") {
 			// Antigravity 受信任目录已通过单次 --settings trustedWorkspaces 跳过信任弹窗；
 			// 未受信任目录绝不自动确认，但出现信任弹窗时标为 attention 提醒用户操作。
@@ -8805,17 +8941,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (active.autoConfirmedWorkspaceTrust || active.workspaceTrustConfirmTimer !== null) {
 			return;
 		}
-		const hasClaudePrompt = hasClaudeWorkspaceTrustPrompt(active.workspaceTrustBuffer);
 		const hasCodexPrompt = hasCodexWorkspaceTrustPrompt(active.workspaceTrustBuffer);
-		if (!hasClaudePrompt && !hasCodexPrompt) {
-			// 一旦 Claude / Codex 在无信任弹窗的前提下已进入正常交互界面，立刻撤防自动确认缓冲，
-			// 防止后续正文或用户输入回显里出现信任相关文案时误发回车。
-			// Codex 必须检查当前新输出块 `decodedOutputText`（不能用含已清屏旧 `model: loading` 的累积缓冲）。
-			if (
-				(entry?.summary.agentId === "claude" &&
-					isClaudeOutputPastWorkspaceTrustPrompt(active.workspaceTrustBuffer)) ||
-				(entry?.summary.agentId === "codex" && hasCodexStartupPromptReady(decodedOutputText))
-			) {
+		if (!hasCodexPrompt) {
+			// Codex 必须检查当前新输出块，不能用含已清屏旧 model: loading 的累积缓冲。
+			if (entry?.summary.agentId === "codex" && hasCodexStartupPromptReady(decodedOutputText)) {
 				active.workspaceTrustBuffer = null;
 				active.autoConfirmWorkspaceTrustAllowed = false;
 			}
@@ -8869,6 +8998,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 							? hasKimiStartupPromptReady(text, "")
 							: grammar !== null && locateTerminalInputBox(screen, grammar) !== null;
 				if (!ready) return;
+				if (entry.summary.agentId === "claude" && this.claudeTrustStep.has(active)) return;
 				if (entry.summary.agentId === "codex" || entry.summary.agentId === "claude") {
 					active.workspaceTrustBuffer = null;
 					active.autoConfirmWorkspaceTrustAllowed = false;
@@ -9528,22 +9658,27 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const observedAtMs = now();
 		const requestedStop = this.terminalProcessesWithStopRequested.get(currentActive);
 		const stopWasRequested = requestedStop !== undefined;
-		const interrupted = currentActive.session.wasInterrupted();
+		const trustExit =
+			this.claudeTrustStep.has(currentActive) || currentEntry.summary.startupBlocker === "claude_workspace_trust";
+		const interrupted = currentActive.session.wasInterrupted() || trustExit;
 		const priorInterruption = currentTaskInterruptionEvidence(currentEntry.summary);
-		const interruptionKind = interrupted
-			? (requestedStop ?? "interrupted")
-			: event.exitCode !== 0 && !stopWasRequested
-				? classifyUnexpectedPtyExit(
-						currentActive,
-						event.exitCode,
-						observedAtMs - currentActive.terminalSessionIncarnationSpawnedAtEpochMs,
-					)
-				: null;
+		const interruptionKind = trustExit
+			? "startup_exit"
+			: interrupted
+				? (requestedStop ?? "interrupted")
+				: event.exitCode !== 0 && !stopWasRequested
+					? classifyUnexpectedPtyExit(
+							currentActive,
+							event.exitCode,
+							observedAtMs - currentActive.terminalSessionIncarnationSpawnedAtEpochMs,
+						)
+					: null;
 		discardPendingOutputAnalysis(currentActive);
 		const summary = this.applySessionEvent(currentEntry, {
 			type: "process.exit",
 			exitCode: event.exitCode,
 			interrupted,
+			...(trustExit ? { startupBlocker: "claude_workspace_trust" as const } : {}),
 			preserveExistingUserTurn: stopWasRequested,
 			...(interruptionKind && (interrupted || !priorInterruption)
 				? {
@@ -9601,6 +9736,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					if (
 						!terminalTailText ||
 						!evidence ||
+						trustExit ||
 						(evidence.kind !== "startup_exit" && evidence.kind !== "process_exit") ||
 						currentActive.establishedProgressInThisIncarnation ||
 						!isImmediateStartupErrorExitCode(event.exitCode) ||
@@ -9640,7 +9776,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		// 本代活了多久——熔断器判「健康启动 vs 秒退」的唯一依据，必须在 currentActive 被置空之前算出来。
 		const previousIncarnationLifetimeMs = now() - currentActive.terminalSessionIncarnationSpawnedAtEpochMs;
-		const isEligibleForAutoRestart = this.isTaskSessionEligibleForAutoRestart(currentEntry);
+		const isEligibleForAutoRestart = !trustExit && this.isTaskSessionEligibleForAutoRestart(currentEntry);
 		const undispatchedAntigravitySeededStartup = this.captureAntigravityStartupAtExit(
 			currentEntry,
 			currentActive,
@@ -10228,6 +10364,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		this.maintenanceIdleCompactionInFlightByActiveProcess.delete(entry.active);
 		this.cancelRequestedTaskSessionResumeWaitingForNativeConversationIdentity(entry);
+		if (entry.summary.agentId === "claude" && entry.active.workspaceTrustBuffer !== null) {
+			entry.active.autoConfirmWorkspaceTrustAllowed = false;
+			this.publishTerminalSessionAdoptionRecordForRuntimeRestart(taskId);
+			if (this.claudeTrustStep.has(entry.active)) {
+				stopWorkspaceTrustTimers(entry.active);
+				this.claudeTrustStep.set(entry.active, "manual");
+				this.inspectClaudeWorkspaceTrust(entry, entry.active);
+				entry.active.lastUserInputAt = now();
+				entry.active.lastUserPresenceAt = entry.active.lastUserInputAt;
+				this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
+				return cloneSummary(entry.summary);
+			}
+		}
 		const { deferredStartupPromptText: pending, submitConfirmGeneration } = entry.active;
 		if (
 			((pending != null && !(entry.summary.agentId === "codex" && pending === "/plan")) ||
@@ -10262,11 +10411,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return cloneSummary(entry.summary);
 		}
 		if (
-			(entry.summary.agentId === "codex" || entry.summary.agentId === "claude") &&
+			entry.summary.agentId === "codex" &&
 			typeof entry.active.workspaceTrustBuffer === "string" &&
 			entry.active.workspaceTrustBuffer.length > 0 &&
-			((entry.summary.agentId === "codex" && hasCodexWorkspaceTrustPrompt(entry.active.workspaceTrustBuffer)) ||
-				(entry.summary.agentId === "claude" && hasClaudeWorkspaceTrustPrompt(entry.active.workspaceTrustBuffer))) &&
+			hasCodexWorkspaceTrustPrompt(entry.active.workspaceTrustBuffer) &&
 			isKimiWorkspaceTrustNavigationOrConfirmationInput(data.toString("utf8"))
 		) {
 			// 人工在未受信任目录确认信任弹窗时保留 deferredStartupPromptText，并在确认回车后清掉旧弹窗文本。
@@ -14963,11 +15111,20 @@ export class TerminalSessionManager implements TerminalSessionService {
 		domainEventTiming?: SummaryWriteDomainEventTiming,
 		preserveHistoricalUserHandoff = false,
 	): RuntimeTaskSessionSummary {
+		let completedClaudeTrust = false;
+		if (entry.active && entry.summary.agentId === "claude") {
+			if (event.type === "agent.prompt-ready" && this.claudeTrustStep.has(entry.active)) return entry.summary;
+			if (event.type === "hook.to_in_progress" || event.type === "hook.to_review") {
+				completedClaudeTrust = this.claudeTrustStep.has(entry.active);
+				this.finishClaudeWorkspaceTrust(entry.active);
+			}
+		}
 		const transition = reduceSessionTransition(entry.summary, event);
 		if (!transition.changed) {
+			if (completedClaudeTrust) this.publishTerminalSessionAdoptionRecordForRuntimeRestart(entry.summary.taskId);
 			return entry.summary;
 		}
-		if (transition.clearAttentionBuffer && entry.active) {
+		if (transition.clearAttentionBuffer && entry.active && !this.claudeTrustStep.has(entry.active)) {
 			if (entry.active.workspaceTrustBuffer !== null) {
 				entry.active.workspaceTrustBuffer = "";
 			}
@@ -15047,6 +15204,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (entry.active && transition.patch.turnOwner === "agent") {
 			this.syncActiveBackgroundWorkSummary(entry, false);
 		}
+		if (completedClaudeTrust) this.publishTerminalSessionAdoptionRecordForRuntimeRestart(entry.summary.taskId);
 		return updatedSummary;
 	}
 
@@ -15272,6 +15430,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			!current ||
 			current !== entry ||
 			!current.active ||
+			this.claudeTrustStep.has(current.active) ||
 			resolveSessionFacets(current.summary).turnOwner !== "agent" ||
 			isParkedAwaitingDispatchedBackgroundWork(current.summary) ||
 			hasActiveBackgroundWorkEvidence(current.summary.activeBackgroundWork) ||
