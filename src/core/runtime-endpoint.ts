@@ -188,8 +188,8 @@ export function getRuntimeFetch(): Promise<typeof globalThis.fetch> {
 					ca: [...rootCertificates, runtimeTlsCa].join("\n"),
 				},
 			});
-			baseFetch = ((url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
-				globalThis.fetch(url, { ...init, dispatcher } as RequestInit)) as typeof globalThis.fetch;
+			// Node 22 和 26 内置的 fetch 接受不同代的 dispatcher。仅在本次请求上附加兼容两者的 Agent。
+			baseFetch = (url, init) => globalThis.fetch(url, Object.assign({}, init, { dispatcher }));
 		}
 
 		// Wrap the base fetch to inject the internal CLI auth bearer token

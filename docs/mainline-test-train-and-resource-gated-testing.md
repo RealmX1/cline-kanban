@@ -91,7 +91,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 4. **Monitor AI 2/2 排抖、多源归因、选项 A 自动处置调度与冷却补派（`src/mainline-test-train/mainline-failure-triage-and-attribution.ts`、`src/mainline-test-train/mainline-train-alert-remediation-dispatcher.ts`、`.codex/skills/cline-kanban-mainline-test-monitor/SKILL.md`）**：
    - 隔离复跑失败文件 2 次：`0/2` 判定疑似抖动/跨文件污染（若位于 `runtime-integration-parallel` 给出迁入 `test/runtime-integration-serial-files.ts` 建议，禁止错怪无辜提交）、`1/2` 判定偶发抖动、`2/2` 进入隔离 worktree `git bisect` 二分定位 `firstBadCommitSha`；
    - 责任归因按「跨机 `Kanban-Origin-*` commit trailer → 本机 `task-commit-integration-provenance.json`（先精确 SHA 再 `stablePatchId`）→ 本机本工作区任务写下的部署影响声明（git notes）→ `commit_only`」依次解析；首坏提交带入的全部声明写进归因报告旁的 `<runId>.deploy-impact.json` 与修复任务，认定条件见 `docs/cross-device-git-sync.md`；
-   - **选项 A 处置路由与外部自动调度**：严格保持外部 local producer 边界（所有写动作仅经 Kanban CLI 调用，不侵入运行时核心、不直写 `~/.cline/kanban/` JSON；派生 CLI 子进程前自动剥离 `KANBAN_TASK_*` 与各 Harness 会话身份环境变量防污染只追加关系账本），CLI 路径按 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH` → 主仓库 `dist/cli.js`（配已验证 Node 22）→ `PATH` 中 `kanban` 依次解析，不可用时 fail-closed 记录 `failed`：
+   - **选项 A 处置路由与外部自动调度**：严格保持外部 local producer 边界（所有写动作仅经 Kanban CLI 调用，不侵入运行时核心、不直写 `~/.cline/kanban/` JSON；派生 CLI 子进程前自动剥离 `KANBAN_TASK_*` 与各 Harness 会话身份环境变量防污染只追加关系账本），CLI 路径按 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH` → 主仓库 `dist/cli.js`（配已验证的 Node）→ `PATH` 中 `kanban` 依次解析，不可用时 fail-closed 记录 `failed`：
      - `dispatch_back_to_active_task`：本机活跃非 `Stop` 原卡的深层业务回归，先经只读资格预检实时核验权威 `Stop`/跨机围栏/列状态/搁置态，再经 `kanban task message --source cli --deliver-when-agent-idle --max-wait-for-agent-idle-ms 3600000 --idempotency-key <key>` 幂等回派；严格区分已确认送达（`delivered_*`）、排队待确认（`accepted_pending_submit_confirmation`，按冷却期幂等对账直至终态收敛）与拒绝/失败（`delivery_failed` 或缺失状态 fail-closed）；
      - `auto_fix_in_isolated_worktree`：浅层确定性故障或原卡已 `Done`/迁出/无活跃卡，先经只读 `kanban task list --include-moved-out` 按失败快照指纹去重（含已迁出对端实例的未结案卡，命中直接返回 `reused_existing` 绝不重复建卡；若上次建卡/启动半途失败滞留在 `backlog`/`in_progress` 且从未成功启动则仅补调 `task start`），未命中时按 `task create --preview` 取 `resolvedSettingsFingerprint` → `task create --expect-resolved-settings-fingerprint` 幂等创建 1 张 Monitor 修复卡，并按策略 `autoStartMonitorFixTask` 决定是否随即调用 `task start` 唤醒；
      - `escalate_to_user`：显式 `Stop` 卡、搁置/非活跃列卡、跨机远端深层回归、跨文件污染/抖动或状态不可读时，不自动建卡或派修，落盘清晰 `escalated` 升级回执防静默丢失与风暴。
@@ -111,11 +111,11 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 独立拆分 `webTypecheckAffected` 与 `webRuntimeAffected`（基于 `web-ui/vitest.config.ts` 真实运行时值引用别名与相对导入，严格排除纯类型 `@runtime-trpc`），消除纯后端契约卡陪跑 `web:test:full` 与 `check:task` 后重复 `web:typecheck`。
    - 如实报告 `checkTaskEntersHeavyTestPool` 及命中的 `RUNTIME_INTEGRATION_SERIAL_FILES`；落入 `inline_full_before_handback` 时默认优先推荐带稳定 `--ledger` 的 `npm run check:full:incremental`（纯后端附 `--skip-web`），与 `base-branch-sync` 漂移 Fail-Fast 配合消除快路径活锁。
 3. **原生运行时 ABI 实探护栏（`src/mainline-test-train/native-runtime-abi-guard.ts`）**：
-   - `sync:plan-validation`、`train:run`、`train:triage`、`train:trigger` 启动前统一校验 `engines.node >= 22` 并通过 `new Database(":memory:")` 实探 `better-sqlite3`（不硬编码 ABI 127），错配即以退出码 `2` fail-closed 并提示本机可用 Node 22 路径；`train:status` 只读不阻断并输出 `runtimeCompatibility` 与跨平台水位提示。
+   - `sync:plan-validation`、`train:run`、`train:triage`、`train:trigger` 启动前统一校验 `engines.node >= 22` 并通过 `new Database(":memory:")` 实探 `better-sqlite3`（不硬编码 ABI 127），错配即以退出码 `2` fail-closed 并提示本机候选 Node 路径；`train:status` 只读不阻断并输出 `runtimeCompatibility` 与跨平台水位提示。
 4. **防抖基线测试列车触发器与 `launchd` 运维（`npm run train:trigger` / `npm run train:launchd`）**：
    - `src/mainline-test-train/run-mainline-test-train-with-auto-triage.ts` 抽离共享执行入口，供 CLI 与防抖触发器共用（完整保留 `onFailureInsideLock` 2/2 排抖、provenance 与 fail-closed Stop 核验）。
    - `src/mainline-test-train/mainline-test-train-debounced-trigger.ts` 复用 `acquireSqliteKernelLock`（`.lock.sqlite` OS 内核锁 + 只读 `.owner.json` 侧车）、入口 含 `environmentKeySha256` 的 `already_green` 短路、90s 静默 / 300s 封顶防抖、`already_running` 有界退避跟进、`requestGeneration` + 释锁后双重复检防关闭窗口 TOCTOU、以及按 `<baseRefHash>-<platformKey>` 隔离的 `latest-alert` 持久化（含向下兼容的可选 `remediationDispatch` 派单回执）。列车失败写入 `open` 告警并在释锁后以独立 `alert-dispatch` 单飞锁执行一次选项 A 幂等自动处置并将回执原子写回 `latest-alert`（失败不影响列车状态落盘）；后续 `launchd` 巡检命中 `already_failed_recorded` 时，对已终态（`dispatched`/`reused_existing`/`escalated`/`skipped_disabled`）告警短路，仅对上次 `failed`（如 Kanban 运行时临时离线）且满足 `attemptCount < maxRetryAttempts` 并超过 `retryCooldownMinutes` 冷却期的告警执行一次轻量补派（不重跑昂贵列车），由 `test/mainline-test-train-policy.json` 的 `alertRemediationDispatch` 统一控制；`npm run train:status` 同步输出只读 `latestAlert` 字段便于运维秒级观测。
-   - `scripts/install-mainline-test-train-launchd.ts` 提供 `render | install | uninstall | status`，生成含 `--import tsx`、`WorkingDirectory`、Node 22 优先且保留 `/opt/homebrew/bin` 的 `PATH`、`WatchPaths`（含 `packed-refs`）与默认 `StartInterval=300`（每 5 分钟检查待验目标和恢复条件，可经策略 `idleDispatchPolicy.launchdStartIntervalSeconds` 或 `--start-interval` 覆盖）的 LaunchAgent plist。
+   - `scripts/install-mainline-test-train-launchd.ts` 提供 `render | install | uninstall | status`，生成含 `--import tsx`、`WorkingDirectory`、显式指定的 Node 优先且保留 `/opt/homebrew/bin` 的 `PATH`、`WatchPaths`（含 `packed-refs`）与默认 `StartInterval=300`（每 5 分钟检查待验目标和恢复条件，可经策略 `idleDispatchPolicy.launchdStartIntervalSeconds` 或 `--start-interval` 覆盖）的 LaunchAgent plist。
 
 ## 5. 发车、并发和中断恢复
 
@@ -131,7 +131,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 
 ### 主线专机
 
-在专机的主仓启用。先确认当前主仓已包含专机实现，已登记为运行实例的项目，已启用 Remote-first 并开启自动刷新，私有协调仓已逐机核验。对齐其他设备的 Node 22 精确版本、根和 Web 依赖，检查 Python 3.11+、tmux、Chromium。主机需保持用户登录且运行时和 LaunchAgent 可用。切换配置前等在途列车退出，避免测试期间修改 Git 配置。
+在专机的主仓启用。先确认当前主仓已包含专机实现，已登记为运行实例的项目，已启用 Remote-first 并开启自动刷新，私有协调仓已逐机核验。对齐其他设备的 Node 26 精确版本、根和 Web 依赖，检查 Python 3.11+、tmux、Chromium。主机需保持用户登录且运行时和 LaunchAgent 可用。切换配置前等在途列车退出，避免测试期间修改 Git 配置。
 
 ```sh
 git config --local kanban.mainlineTestTrain.dedicated true
@@ -193,7 +193,7 @@ npm run train:trigger -- --dry-run
 
 ### 使用前提
 
-- 仅支持两端 **darwin-arm64-node22**。先核实设备身份与容量，取得源码传输及设备执行授权。设备登记、远端安装及常驻配置均由使用者在另行授权后完成。不能从别名推定硬件。不要在存有生产数据或凭据的账户执行不可信候选。临时 HOME 只隔离运行状态，无法提供操作系统级访问控制。
+- 仅支持两端使用同一平台 **darwin-arm64-node26** 或 **darwin-arm64-node22**。先核实设备身份与容量，取得源码传输及设备执行授权。设备登记、远端安装及常驻配置均由使用者在另行授权后完成。不能从别名推定硬件。不要在存有生产数据或凭据的账户执行不可信候选。临时 HOME 只隔离运行状态，无法提供操作系统级访问控制。
 - 两端由可信操作员预置相同版本的本仓执行工具及依赖、相同 Node 补丁及原生 ABI、npm、Git、Python 3.11+、tmux、lsof 和独立 Playwright Chromium 目录。使用专用低权限账户，限制网络及文件权限，确保可无凭据安装锁定依赖。宿主闸门按 UID 工作，跨账户须在宿主另行隔离资源。
 - 本机从干净的已审核工作树执行，HEAD 必须等于指定 SHA。双方预置仓库须已有共同远端基线的完整历史与可信的本地 origin/main 跟踪引用。工具不刷新远端。尚未推送的提交按交回历史检查规则审查整个增量，再用最多 32 MiB 的单引用 bundle 交付。敏感或无法检查的内容、缺少公共祖先、树或策略漂移均阻断。远端候选仅发送身份与计划。
 
