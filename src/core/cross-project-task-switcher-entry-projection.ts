@@ -68,6 +68,7 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 		taskShelvingState: card.taskShelvingState,
 		userTurnKind: sessionFacts?.userTurnKind ?? null,
 		...(sessionFacts?.interruption ? { interruption: sessionFacts.interruption } : {}),
+		...(sessionFacts?.startupBlocker ? { startupBlocker: sessionFacts.startupBlocker } : {}),
 		...(sessionFacts?.agentTurnFailureType ? { agentTurnFailureType: sessionFacts.agentTurnFailureType } : {}),
 		isParkedAwaitingDispatchedBackgroundWork: sessionFacts?.isParkedAwaitingDispatchedBackgroundWork ?? false,
 		...(sessionFacts?.activeBackgroundWork ? { activeBackgroundWork: sessionFacts.activeBackgroundWork } : {}),
@@ -265,13 +266,15 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 						autoCont.phase === "sending" ||
 						autoCont.phase === "reconciling_acceptance"),
 			);
+			// 目录信任由卡片专门提示，不再叠一条通用的等待用户输入。
+			const needsInput = mainSessionFacts?.userTurnKind === "needs_input" && !mainSessionFacts.startupBlocker;
 			const blockingSeverity =
 				autoContBlocked || mainSessionFacts?.userTurnKind === "permission"
 					? "blocked"
 					: autoContRetrying ||
 							mainSessionFacts?.userTurnKind === "question" ||
 							mainSessionFacts?.userTurnKind === "plan_review" ||
-							mainSessionFacts?.userTurnKind === "needs_input"
+							needsInput
 						? "warning"
 						: ownedBackgroundWorkWaitingStatus === "waiting_for_machine_evidence"
 							? "waiting"
@@ -287,7 +290,7 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 							? "等待人工答复"
 							: mainSessionFacts?.userTurnKind === "plan_review"
 								? "等待计划确认"
-								: mainSessionFacts?.userTurnKind === "needs_input"
+								: needsInput
 									? "等待用户输入"
 									: (primary?.blockingReason ??
 										primary?.waitingOn ??

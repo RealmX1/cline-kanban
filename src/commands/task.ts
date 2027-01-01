@@ -588,6 +588,7 @@ function formatTaskRecordWithSessionSummary(
 						turnOwner: sessionFacets.turnOwner,
 						liveness: sessionFacets.liveness,
 						userTurnKind: sessionFacets.userTurnKind,
+						startupBlocker: session.startupBlocker,
 						agentId: session.agentId,
 						conversationSessionId: session.taskId,
 						runtimeSessionIncarnationId: session.runtimeSessionIncarnationId,

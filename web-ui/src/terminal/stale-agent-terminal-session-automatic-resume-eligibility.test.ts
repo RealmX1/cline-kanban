@@ -51,6 +51,21 @@ function buildExitedUserTurnSummary(overrides: Partial<RuntimeTaskSessionSummary
 }
 
 describe("decideStaleAgentTerminalSessionAutomaticResumeEligibility", () => {
+	it.each([true, false])("Claude 信任未完成时不因镜像丢失或回收而静默续跑（镜像丢失 %s）", (lost) => {
+		expect(
+			decideStaleAgentTerminalSessionAutomaticResumeEligibility({
+				summary: buildExitedUserTurnSummary({
+					turnOwner: "user",
+					liveness: "interrupted",
+					userTurnKind: "interrupted",
+					startupBlocker: "claude_workspace_trust",
+					agentSessionRuntimeReclamationOutcome: lost ? null : buildReclamationOutcome(),
+				}),
+				latestRestoreSnapshotTrustedAsEvidenceOfServerTerminalMirrorLoss: lost,
+			}),
+		).toEqual({ kind: "ineligible", reason: "agent_session_failed_to_start" });
+	});
+
 	it("Codex 无身份首退及路由熔断在丢失镜像后仍需人工恢复，正常回收仍可续接", () => {
 		const check = (overrides: Partial<RuntimeTaskSessionSummary>) =>
 			decideStaleAgentTerminalSessionAutomaticResumeEligibility({

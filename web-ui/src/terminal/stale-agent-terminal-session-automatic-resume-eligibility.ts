@@ -79,7 +79,8 @@ export function decideStaleAgentTerminalSessionAutomaticResumeEligibility({
 	if (summary.pid !== null || liveness === "starting" || liveness === "live" || liveness === "retrying") {
 		return { kind: "ineligible", reason: "agent_session_process_still_live_or_starting" };
 	}
-	if (liveness === "failed") {
+	// 信任前退出时目录下不一定有本次对话，不能因镜像丢失或空闲回收而静默 --continue。
+	if (liveness === "failed" || summary.startupBlocker === "claude_workspace_trust") {
 		return { kind: "ineligible", reason: "agent_session_failed_to_start" };
 	}
 	// 主会话交接已水合未启动的目标摘要（带 agentId 但尚未首次 spawn）：不得在 200ms 后按旧对话静默 `--continue` 续跑。

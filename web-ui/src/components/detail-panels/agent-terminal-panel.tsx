@@ -219,6 +219,9 @@ export function describeState(summary: RuntimeTaskSessionSummary | null): string
 		return "No session yet";
 	}
 	const facets = resolveSessionFacets(summary);
+	if (summary.startupBlocker === "claude_workspace_trust") {
+		return facets.liveness === "live" ? "等待目录信任确认" : "目录信任未完成";
+	}
 	if (facets.turnOwner === "agent") {
 		return "Running";
 	}
@@ -286,6 +289,7 @@ const statusTagColors: Record<StatusTagStyle, string> = {
 //      「启动」与「续跑」都给：把未知压成任何一边都会在另一边造成实伤（重发 prompt 起新对话 / 空 prompt 续跑）；
 //   6. 其余 → 确有启动史、会话随运行时没了（原解释）。
 type EmptyTerminalSessionCause =
+	| { kind: "workspace_trust_incomplete" }
 	| { kind: "agent_session_start_request_in_flight"; phase: TaskAgentSessionStartRequestInFlightPhase }
 	| { kind: "agent_session_automatic_resume_in_flight" }
 	| { kind: "agent_session_failed_to_start" }
@@ -329,6 +333,9 @@ export function classifyEmptyTerminalSessionCause({
 	if (automaticStaleSessionResumePhase !== null) {
 		return { kind: "agent_session_automatic_resume_in_flight" };
 	}
+	if (summary?.startupBlocker === "claude_workspace_trust" && resolveSessionFacets(summary).liveness !== "live") {
+		return { kind: "workspace_trust_incomplete" };
+	}
 	const reclamationOutcome = summary?.agentSessionRuntimeReclamationOutcome;
 	if (reclamationOutcome) {
 		return { kind: "agent_session_reclaimed", reclamationTrigger: reclamationOutcome.reclamationTrigger };
@@ -348,6 +355,11 @@ function describeEmptyTerminalSessionCause(cause: EmptyTerminalSessionCause): {
 	detail: string;
 } {
 	switch (cause.kind) {
+		case "workspace_trust_incomplete":
+			return {
+				headline: "Claude 在完成目录信任前退出。",
+				detail: "可能尚未建立对话。请先核对原始需求和会话记录，重启不会自动重发需求。",
+			};
 		case "agent_session_start_request_in_flight":
 			return {
 				headline:
@@ -412,6 +424,9 @@ function describeEmptyTerminalSessionCause(cause: EmptyTerminalSessionCause): {
 // 自动续跑（见 stale-agent-terminal-session-automatic-resume-eligibility.ts），措辞要说清这一点。
 // 判据直接复用资格模块的同一个函数：回收失败 / 演练记录不触发自动续跑，横幅也就不能承诺。
 function describeTerminalStreamClosedBanner(summary: RuntimeTaskSessionSummary | null): string {
+	if (summary?.startupBlocker === "claude_workspace_trust") {
+		return "目录信任未完成，Claude 已退出。请先核对原始需求和会话记录。";
+	}
 	if (summary && wasCurrentRuntimeSessionIncarnationEndedByKanbanInactivityReclamation(summary)) {
 		return "This session was reclaimed after sitting idle. It resumes when you open the task; Restart resumes it now.";
 	}
@@ -955,7 +970,9 @@ function AgentTerminalPanelLayout({
 	const canStop = sessionFacets ? isSessionInActiveTurn(sessionFacets) : false;
 	// channel B（distinction ②）：终端 agent 进程已退、任务仍等你审 → liveness==="exited"。面板顶端给一条
 	// muted 提示，解释「终端为何不再更新/冻结」。Cline SDK 在进程内运行、恒 live，永不进此分支。
-	const isStreamClosed = sessionFacets?.liveness === "exited";
+	const isStreamClosed =
+		sessionFacets?.liveness === "exited" ||
+		(sessionFacets?.liveness === "interrupted" && summary?.startupBlocker === "claude_workspace_trust");
 	const isSyntheticHomeSession = taskId.startsWith("__home_");
 	// 合成 shell 终端（home / detail shell）不是 agent TUI，不需要代按 Ctrl+C / 方向键 / double-ESC。
 	const isSyntheticShellSession = isSyntheticHomeSession || taskId.startsWith("__detail_terminal__:");
