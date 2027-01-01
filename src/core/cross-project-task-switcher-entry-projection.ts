@@ -67,6 +67,8 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 		agentId: backlogTaskHasLaunchHistory === false ? (card.agentId ?? null) : activity.agentId,
 		taskShelvingState: card.taskShelvingState,
 		userTurnKind: sessionFacts?.userTurnKind ?? null,
+		...(sessionFacts?.nativeChatInactive ? { nativeChatInactive: sessionFacts.nativeChatInactive } : {}),
+		...(sessionFacts?.nativePlanDecisionId ? { nativePlanDecisionId: sessionFacts.nativePlanDecisionId } : {}),
 		...(sessionFacts?.interruption ? { interruption: sessionFacts.interruption } : {}),
 		...(sessionFacts?.agentTurnFailureType ? { agentTurnFailureType: sessionFacts.agentTurnFailureType } : {}),
 		isParkedAwaitingDispatchedBackgroundWork: sessionFacts?.isParkedAwaitingDispatchedBackgroundWork ?? false,

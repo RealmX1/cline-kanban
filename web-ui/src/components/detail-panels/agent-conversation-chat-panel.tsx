@@ -36,6 +36,7 @@ import { useAgentConversationChatPanelController } from "@/hooks/use-agent-conve
 import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conversation-chat-runtime-actions";
 import type { AgentConversationChatMessage } from "@/hooks/use-agent-conversation-chat-session";
 import { useSharedMobileFocusViewCollapsibleControls } from "@/hooks/use-mobile-focus-view-collapsible-controls";
+import { useNativeChatControls } from "@/hooks/use-native-chat-controls";
 import type { TaskMessageDraftTarget } from "@/hooks/use-task-message-draft";
 import { useWindowedAgentChatMessageList } from "@/hooks/use-windowed-agent-chat-message-list";
 import type {
@@ -74,6 +75,7 @@ export interface AgentConversationChatPanelProps {
 	onCancelTurn?: (taskId: string) => Promise<{ ok: boolean; message?: string }>;
 	refreshKey?: number | string;
 	isRuntimeDisconnected?: boolean;
+	onNativeSummary?: (summary: RuntimeTaskSessionSummary) => void;
 	sessionControl?: {
 		action: "stop" | "restart" | "start";
 		originalPromptToResend?: string;
@@ -137,6 +139,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		onCancelTurn,
 		refreshKey,
 		isRuntimeDisconnected = false,
+		onNativeSummary,
 		sessionControl,
 		onResolveUserDecision,
 		onLoadMessages,
@@ -164,6 +167,35 @@ export const AgentConversationChatPanel = React.forwardRef<
 	},
 	ref,
 ): ReactElement {
+	const disconnectedKey = useRef<number | string | undefined>(undefined);
+	useEffect(() => {
+		if (isRuntimeDisconnected) disconnectedKey.current = refreshKey;
+	}, [isRuntimeDisconnected, refreshKey]);
+	const offline = isRuntimeDisconnected || (refreshKey !== undefined && disconnectedKey.current === refreshKey);
+	const controls = useNativeChatControls({
+		taskId,
+		workspaceId,
+		summary,
+		onSummary: onNativeSummary,
+		readOnly: isReadOnly,
+		offline,
+		refreshKey,
+	});
+	const native = controls.status;
+	const [focusRevision, setFocusRevision] = useState(0);
+	useEffect(() => {
+		if (!workspaceId || !onNativeSummary || isReadOnly) return;
+		const focus = (event: Event) => {
+			if (
+				event instanceof CustomEvent &&
+				event.detail?.workspaceId === workspaceId &&
+				event.detail?.taskId === taskId
+			)
+				setFocusRevision((n) => n + 1);
+		};
+		window.addEventListener("kanban:edit-native-plan", focus);
+		return () => window.removeEventListener("kanban:edit-native-plan", focus);
+	}, [workspaceId, onNativeSummary, isReadOnly, taskId]);
 	const composerShortcutInputFocusHandleRef = useRef<AgentInputShortcutInsertionFocusHandle>(null);
 	const {
 		draft,
@@ -185,7 +217,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		handleSendDraft,
 		handleCancelTurn,
 	} = useAgentConversationChatPanelController({
-		refreshKey,
+		refreshKey: controls.revision ? JSON.stringify([refreshKey, controls.revision]) : refreshKey,
 		taskId,
 		messageDraftTarget,
 		summary,
@@ -254,32 +286,43 @@ export const AgentConversationChatPanel = React.forwardRef<
 	const modeByTaskIdRef = useRef<Map<string, RuntimeTaskSessionMode>>(new Map());
 	const [composerError, setComposerError] = useState<string | null>(null);
 	const [isAutoScrollEnabled, setIsAutoScrollEnabled] = useState(true);
-	const [mode, setMode] = useState<RuntimeTaskSessionMode>(() => {
+	const [draftMode, setMode] = useState<RuntimeTaskSessionMode>(() => {
 		const persistedMode = modeByTaskIdRef.current.get(taskId);
 		return persistedMode ?? summary?.mode ?? defaultMode;
 	});
+	const mode = native ? (summary?.mode ?? defaultMode) : draftMode;
 	const [draftImages, setDraftImages] = useState<TaskImage[]>([]);
 	const [isControlling, setIsControlling] = useState(false);
 	const [promptPreview, setPromptPreview] = useState<string | null>(null);
 	const originalPrompt = sessionControl?.originalPromptToResend;
 	useEffect(() => setPromptPreview(null), [originalPrompt, summary?.runtimeSessionIncarnationId]);
-	const disconnectedKey = useRef<number | string | undefined>(undefined);
-	useEffect(() => {
-		if (isRuntimeDisconnected) disconnectedKey.current = refreshKey;
-	}, [isRuntimeDisconnected, refreshKey]);
-	// WebSocket 的 open 早于首帧。继续保留待答和草稿，直到新快照核实同一请求。
-	const offline = isRuntimeDisconnected || (refreshKey !== undefined && disconnectedKey.current === refreshKey);
 	const decisionDisabledReason = offline
 		? "连接恢复后重新核验"
-		: isControlling
+		: isControlling || controls.pending
 			? "正在更新会话状态"
 			: retrySnapshot
 				? "核验失败，暂不能发送或答复。"
 				: !isSnapshotVerified
 					? "正在重新核验待答请求"
-					: (externalSendBlockedReason ?? undefined);
+					: (externalSendBlockedReason ?? (native && !native.live ? (native.block ?? native.label) : undefined));
+	const canChooseMode = native && (summary?.agentId === "codex" || summary?.agentId === "antigravity");
+	const modeBlocked =
+		controls.error ??
+		decisionDisabledReason ??
+		native?.block ??
+		(showAgentProgressIndicator
+			? "回合结束后可切换模式"
+			: isSending
+				? "正在发送"
+				: !summary?.mode
+					? "模式待核实"
+					: null);
+	const [recoveryUncertain, setRecoveryUncertain] = useState(false);
 	const sendBlockedReason =
 		decisionDisabledReason ??
+		controls.error ??
+		(recoveryUncertain ? "已保留草稿，请核对原生消息和队列回执，再点击重新检查。" : null) ??
+		native?.block ??
 		(isNativeChatTransport(summary?.agentId, summary?.sessionTransport) &&
 		showAgentProgressIndicator &&
 		draftImages.length > 0
@@ -359,9 +402,11 @@ export const AgentConversationChatPanel = React.forwardRef<
 		const nextMode = persistedMode ?? summary?.mode ?? defaultMode;
 		modeByTaskIdRef.current.set(taskId, nextMode);
 		setMode(nextMode);
-		setDraftImages([]);
 	}, [defaultMode, summary?.mode, taskId]);
 
+	useEffect(() => {
+		setDraftImages([]);
+	}, [taskId]);
 	const handleModeChange = useCallback(
 		(nextMode: RuntimeTaskSessionMode) => {
 			modeByTaskIdRef.current.set(taskId, nextMode);
@@ -422,6 +467,11 @@ export const AgentConversationChatPanel = React.forwardRef<
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+			{native && (isReadOnly || !sessionControl || originalPrompt) && (
+				<div role="status" className="border-b border-border px-3 py-1 text-xs text-text-secondary">
+					{native.label} · {native.detail}
+				</div>
+			)}
 			{isReadOnly && readOnlyNotice ? (
 				<div
 					role="status"
@@ -476,11 +526,17 @@ export const AgentConversationChatPanel = React.forwardRef<
 				sessionControl && (
 					<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs text-text-secondary">
 						<span>
-							{agentLabel} · {summary?.mode === "plan" ? "计划" : "对话"}
+							{agentLabel} · {native ? native.label : summary?.mode === "plan" ? "计划" : "对话"}
+							{native && <span className="ml-2 text-text-secondary">{native.detail}</span>}
 						</span>
 						<Button
 							size="sm"
-							disabled={offline || isControlling}
+							disabled={
+								offline ||
+								isControlling ||
+								controls.pending ||
+								(sessionControl.action === "restart" && native != null && !native.canResume)
+							}
 							onClick={() => void controlSession()}
 							icon={
 								sessionControl.action === "stop" ? (
@@ -495,7 +551,9 @@ export const AgentConversationChatPanel = React.forwardRef<
 							{sessionControl.action === "stop"
 								? "停止任务（含侧会话）"
 								: sessionControl.action === "restart"
-									? "重新启动主会话"
+									? isControlling
+										? "正在恢复…"
+										: "恢复原会话"
 									: "启动任务"}
 						</Button>
 					</div>
@@ -545,7 +603,18 @@ export const AgentConversationChatPanel = React.forwardRef<
 						className="space-y-2"
 						reasoningLabel="Reasoning"
 						taskId={taskId}
-						onResolveUserDecision={isReadOnly ? undefined : onResolveUserDecision}
+						onResolveUserDecision={
+							isReadOnly
+								? undefined
+								: !native || !onResolveUserDecision
+									? onResolveUserDecision
+									: async (id, decisionId, option, answers) => {
+											const result = await onResolveUserDecision(id, decisionId, option, answers);
+											if (result.ok && option === "plan" && summary?.nativePlanDecisionId === decisionId)
+												setFocusRevision((n) => n + 1);
+											return result;
+										}
+						}
 						userDecisionDisabledReason={decisionDisabledReason}
 						resolveConversationAnchor={resolveConversationAnchor}
 						onConversationAnchorClick={onConversationAnchorClick}
@@ -608,6 +677,86 @@ export const AgentConversationChatPanel = React.forwardRef<
 				</div>
 			) : (
 				<div className="px-2 py-3">
+					{native && (
+						<div className="mb-1 flex flex-wrap items-center gap-2 px-1 text-xs text-text-secondary">
+							<span>{isControlling ? "正在更新会话…" : controls.pending ? "正在核验…" : native.label}</span>
+							{showAgentProgressIndicator && native.live && <span>文字消息将排队</span>}
+							{native.live && summary?.mode === "act" && summary.nativePlanDecisionId && (
+								<span>已切换，未开始执行</span>
+							)}
+							{native.live &&
+								summary?.mode === "act" &&
+								summary.agentConversationPromptSubmissionAcceptance?.runtimeSessionIncarnationId ===
+									summary.runtimeSessionIncarnationId &&
+								summary.agentConversationPromptSubmissionAcceptance?.eventId?.startsWith("plan-execution-") && (
+									<span>
+										{summary.agentConversationPromptSubmissionAcceptance.status === "accepted"
+											? "已批准 · 原生已接受执行"
+											: summary.agentConversationPromptSubmissionAcceptance.status === "pending"
+												? "已批准 · 等待原生接收"
+												: "已批准 · 执行待核实"}
+									</span>
+								)}
+							{summary?.agentId === "claude" && (
+								<span>{summary.mode === "plan" ? "Plan" : "Act"} · 模式由 Claude SDK 控制</span>
+							)}
+							{controls.error && <span role="alert">{controls.error}</span>}
+							{native.modal && native.live && (
+								<Button
+									size="sm"
+									onClick={() =>
+										scrollContainerRef.current
+											?.querySelector<HTMLElement>("[data-pending-decision]")
+											?.scrollIntoView({ block: "nearest" })
+									}
+								>
+									查看待办
+								</Button>
+							)}
+							{controls.canWake && (draft.trim() || draftImages.length > 0) && (
+								<Button
+									size="sm"
+									disabled={
+										recoveryUncertain ||
+										!!controls.error ||
+										!!externalSendBlockedReason ||
+										isSending ||
+										isControlling ||
+										controls.pending ||
+										offline ||
+										!isSnapshotVerified ||
+										messageDraft.conflictingText !== null
+									}
+									onClick={async () => {
+										setIsControlling(true);
+										try {
+											if (!(await controls.inspect())?.canWake)
+												throw new Error("恢复资格已变化，请重新检查。");
+											if (await handleSendDraft(mode, draftImages, true)) setDraftImages([]);
+											else setRecoveryUncertain(true);
+										} catch (e) {
+											notifyError(e instanceof Error ? e.message : "恢复失败，草稿已保留。");
+										} finally {
+											setIsControlling(false);
+										}
+									}}
+								>
+									恢复并发送
+								</Button>
+							)}
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={offline || isControlling || controls.pending}
+								onClick={async () => {
+									if (await controls.recheck()) setRecoveryUncertain(false);
+								}}
+							>
+								重新检查
+							</Button>
+							{modeBlocked && !sendBlockedReason && <span>{modeBlocked}</span>}
+						</div>
+					)}
 					<TaskMessageDraftStatus
 						draft={messageDraft}
 						sendBlockedReason={sendBlockedReason}
@@ -625,23 +774,34 @@ export const AgentConversationChatPanel = React.forwardRef<
 						onVoiceChange={messageDraft.setText}
 						taskId={taskId}
 						shortcutInputFocusHandleRef={composerShortcutInputFocusHandleRef}
-						agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
+						agentEntryKeyboardFocusRequestKey={
+							focusRevision
+								? (agentEntryKeyboardFocusRequestKey ?? 0) + focusRevision
+								: agentEntryKeyboardFocusRequestKey
+						}
 						draft={draft}
 						onDraftChange={setDraft}
 						images={draftImages}
 						onImagesChange={setDraftImages}
 						placeholder={composerPlaceholderText}
 						mode={mode}
-						onModeChange={handleModeChange}
-						showModeToggle={showComposerModeToggle}
+						onModeChange={
+							native
+								? (next) => {
+										if (!modeBlocked) void controls.changeMode(next);
+									}
+								: handleModeChange
+						}
+						modeDisabledReason={native ? modeBlocked : null}
+						showModeToggle={native ? !!canChooseMode && Boolean(summary?.mode) : showComposerModeToggle}
 						canSend={canSend && sendBlockedReason === null && messageDraft.conflictingText === null}
-						canEdit={canEdit}
+						canEdit={canEdit && !isControlling}
 						onSendAfterAgentTurn={
 							sendBlockedReason === null && messageDraft.conflictingText === null
 								? handleSendDraftAfterAgentTurn
 								: undefined
 						}
-						canCancel={canCancel && !offline && !isControlling}
+						canCancel={canCancel && !offline && !isControlling && (!native || native.live)}
 						onSend={handleComposerSend}
 						onCancel={handleCancelTurn}
 						isSending={isSending}

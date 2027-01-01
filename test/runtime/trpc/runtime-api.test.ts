@@ -3444,6 +3444,106 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).not.toHaveBeenCalled();
 	});
 
+	it.each([false, true])("GUI 恢复并发送在启动前跳过同线程空壳，不能跳过已换代执行者 · %s", async (changed) => {
+		const taskId = "task-1";
+		const sessionTransport = "codex_app_server_subprocess" as const;
+		const identity = {
+			sourceAgentId: "codex" as const,
+			nativeSessionId: "original",
+			transcriptPath: null,
+			observedAt: 1,
+		};
+		const persisted = createSummary({
+			agentId: "codex",
+			sessionTransport,
+			pid: null,
+			startedAt: 1,
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+			runtimeSessionIncarnationId: "before",
+			agentNativeConversationSessionIdentity: identity,
+			agentSessionRuntimeReclamationOutcome: {
+				runtimeSessionIncarnationId: "before",
+				sessionTransport,
+				reclamationTrigger: "response_generation_grace_period_expired",
+				attemptedAt: 1,
+				completedAt: 2,
+				rootProcessExitConfirmed: true,
+				descendantProcessesExitConfirmed: true,
+				survivingDescendantPids: [],
+				usedForcefulEscalation: false,
+				releasedResources: [],
+				failureReason: null,
+				nextRetryAt: null,
+			},
+		});
+		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
+			columns: [
+				{ id: "review", cards: [{ id: taskId, agentId: "codex", initialSessionTransport: sessionTransport }] },
+			],
+		});
+		let current: RuntimeTaskSessionSummary | null = null;
+		const launch = vi.fn();
+		const acp = {
+			getSummary: () => current,
+			listSummaries: () => [],
+			listMessages: () => [],
+			resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery: async (
+				_id: string,
+				_cause: string,
+				verify: () => Promise<void>,
+			) => {
+				current = createSummary({
+					agentId: "codex",
+					sessionTransport: "acp_stdio_subprocess",
+					pid: null,
+					startedAt: null,
+					turnOwner: null,
+					liveness: "none",
+					userTurnKind: null,
+					runtimeSessionIncarnationId: changed ? "another" : undefined,
+					agentNativeConversationSessionIdentity: identity,
+				});
+				await verify();
+				launch();
+				current = { ...persisted, pid: 42, liveness: "live", runtimeSessionIncarnationId: "after" };
+				return true;
+			},
+			sendTaskSessionInput: vi.fn(
+				async (_id: string, _text: string, _images: unknown, accept: (ok: boolean) => void) => {
+					accept(true);
+					return current;
+				},
+			),
+		};
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: () => "workspace-1",
+			loadScopedRuntimeConfig: async () => createRuntimeConfigState(),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: async () =>
+				({ getSummary: () => persisted, listSummaries: () => [persisted] }) as never,
+			getScopedAcpTaskSessionService: async () => acp as never,
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+		await api.recordExplicitTaskConversationSessionStart(scope, taskId);
+		const result = await api.sendTaskChatMessage(
+			scope,
+			{
+				taskId,
+				targetTaskConversationSessionId: taskId,
+				text: "继续",
+				deliveryRequestId: "recovery-test",
+				expectedRecovery: { sessionTransport, runtimeSessionIncarnationId: "before", nativeSessionId: "original" },
+			},
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+		);
+		expect(result.ok, result.error).toBe(!changed);
+		expect(launch).toHaveBeenCalledTimes(changed ? 0 : 1);
+		expect(acp.sendTaskSessionInput).toHaveBeenCalledTimes(changed ? 0 : 1);
+	});
 	// 4c0ba：用户在任务页点发送、普通主会话却已不在跑。点发送就是要它收到，所以先唤醒再投递；
 	// 手动停止、已结案和从没启动过的会话仍不唤醒，并把原因直接告诉用户。
 	it.each([

@@ -5,6 +5,7 @@ import {
 	AgentConversationChatPanel,
 	type AgentConversationChatPanelHandle,
 } from "@/components/detail-panels/agent-conversation-chat-panel";
+import { nativeChatSessionStatus } from "@/components/native-chat-session-status";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { AgentConversationChatMessage } from "@/hooks/use-agent-conversation-chat-session";
 import type { RuntimeTaskHookActivity, RuntimeTaskSessionSummary } from "@/runtime/types";
@@ -128,6 +129,94 @@ describe("AgentConversationChatPanel", () => {
 		}
 	});
 
+	const reclaimed = () =>
+		createSummary("awaiting_review", null, {
+			agentId: "codex",
+			sessionTransport: "codex_app_server_subprocess",
+			runtimeSessionIncarnationId: "g1",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "codex",
+				nativeSessionId: "thread",
+				transcriptPath: null,
+				observedAt: 1,
+			},
+			mode: "plan",
+			turnOwner: "user",
+			userTurnKind: "review",
+			liveness: "exited",
+			agentSessionRuntimeReclamationOutcome: {
+				runtimeSessionIncarnationId: "g1",
+				sessionTransport: "codex_app_server_subprocess",
+				reclamationTrigger: "response_generation_grace_period_expired",
+				attemptedAt: 3,
+				completedAt: 4,
+				rootProcessExitConfirmed: true,
+				descendantProcessesExitConfirmed: true,
+				survivingDescendantPids: [],
+				usedForcefulEscalation: false,
+				releasedResources: [],
+				failureReason: null,
+				nextRetryAt: null,
+			},
+		});
+	it("仅同代同通道且退出证据完整的会话标为已回收，停止和断线不能唤醒", () => {
+		const summary = reclaimed();
+		const view = (s: RuntimeTaskSessionSummary) => nativeChatSessionStatus(s, 99999);
+		expect(view(summary)).toMatchObject({ label: "等待你回复 · 已回收", canCheckWake: true });
+		expect(view({ ...summary, runtimeSessionIncarnationId: "g2" })?.label).toBe("等待你回复 · 已退出");
+		expect(view({ ...summary, sessionTransport: "pty_terminal" })).toBeNull();
+		expect(view({ ...summary, userTurnKind: "plan_review" })?.canCheckWake).toBe(false);
+		expect(
+			view({
+				...summary,
+				liveness: "live",
+				agentConversationPromptSubmissionAcceptance: {
+					status: "unconfirmed",
+					eventId: "test",
+					attemptedAtMs: 123,
+					runtimeSessionIncarnationId: "g1",
+					nativeSessionId: "thread",
+				},
+			})?.block,
+		).toContain("核对");
+		expect(view({ ...summary, liveness: "interrupted" })?.canCheckWake).toBe(false);
+		expect(nativeChatSessionStatus(summary, 99999, true)).toMatchObject({ label: "连接中断", canResume: false });
+		const outcome = summary.agentSessionRuntimeReclamationOutcome;
+		if (!outcome) throw new Error("缺少回收记录");
+		expect(
+			view({ ...summary, agentSessionRuntimeReclamationOutcome: { ...outcome, survivingDescendantPids: [42] } }),
+		).toMatchObject({ label: "正在核验退出", canResume: false });
+	});
+	it("原生会话回收后保留编辑，显式恢复不发送，待审批时锁定手动模式切换", async () => {
+		const run = vi.fn().mockResolvedValue({ ok: true });
+		const send = vi.fn();
+		const render = async (summary: RuntimeTaskSessionSummary) =>
+			act(async () =>
+				renderPanel(
+					root,
+					<AgentConversationChatPanel
+						taskId="task-1"
+						agentId="codex"
+						summary={summary}
+						onNativeSummary={vi.fn()}
+						onLoadMessages={async () => []}
+						onSendMessage={send}
+						sessionControl={{ action: "restart", run }}
+					/>,
+				),
+			);
+		await render(reclaimed());
+		expect(container.textContent).toContain("已回收");
+		const resume = Array.from(container.querySelectorAll("button")).find((el) => el.textContent === "恢复原会话");
+		expect(resume?.disabled).toBe(false);
+		expect(container.querySelector("textarea")?.disabled).toBe(false);
+		await act(async () => resume?.click());
+		expect(run).toHaveBeenCalledTimes(1);
+		expect(send).not.toHaveBeenCalled();
+		await render({ ...reclaimed(), liveness: "live", userTurnKind: "plan_review", nativePlanDecisionId: "current" });
+		expect(container.textContent).toContain("等待审批计划");
+		expect(container.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.disabled).toBe(true);
+	});
 	it.each([
 		["codex", "codex_app_server_subprocess"],
 		["claude", "claude_agent_sdk_subprocess"],

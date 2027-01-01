@@ -63,7 +63,7 @@ interface UseAgentConversationChatPanelControllerResult {
 	showAgentProgressIndicator: boolean;
 	showActionFooter: boolean;
 	handleSendText: (text: string, mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]) => Promise<boolean>;
-	handleSendDraft: (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]) => Promise<boolean>;
+	handleSendDraft: (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[], resume?: boolean) => Promise<boolean>;
 	handleCancelTurn: () => void;
 }
 
@@ -160,7 +160,33 @@ export function useAgentConversationChatPanelController({
 	);
 
 	const handleSendDraft = useCallback(
-		async (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]): Promise<boolean> => {
+		async (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[], resume = false): Promise<boolean> => {
+			if (resume) {
+				const nativeSessionId = summary?.agentNativeConversationSessionIdentity?.nativeSessionId;
+				if (!summary?.runtimeSessionIncarnationId || !summary.sessionTransport || !nativeSessionId || !localChat)
+					return false;
+				// 避开普通共享草稿的后台重试，保留同一次请求的标识，仅在明确受理后清除。
+				const sent = await sendMessage(draft, {
+					mode,
+					images,
+					expectedRecovery: {
+						nativeSessionId,
+						runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId,
+						sessionTransport: summary.sessionTransport,
+					},
+					...(messageDraft.voiceInput
+						? {
+								deliveryOrigin: {
+									messageType: "human_message",
+									sourceLabel: "语音",
+									voiceInput: messageDraft.voiceInput,
+								},
+							}
+						: {}),
+				});
+				if (sent) setDraft("");
+				return sent;
+			}
 			// 带图片的消息不进共享草稿（草稿不存附件），沿用面板自己的直接发送。
 			if (isDraftShared && !images?.length)
 				return messageDraft.send(isAgentTurn && localChat ? "after_agent_turn" : "immediate");
@@ -181,7 +207,18 @@ export function useAgentConversationChatPanelController({
 			}
 			return sent;
 		},
-		[draft, isAgentTurn, localChat, handleSendText, isDraftShared, localDraft, messageDraft, setDraft, sendMessage],
+		[
+			summary,
+			draft,
+			isAgentTurn,
+			localChat,
+			handleSendText,
+			isDraftShared,
+			localDraft,
+			messageDraft,
+			setDraft,
+			sendMessage,
+		],
 	);
 
 	const handleCancelTurn = useCallback(() => {

@@ -1,4 +1,4 @@
-import { usesStructuredConversationService } from "./agent-catalog";
+import { isLocalNativeChatSession, usesStructuredConversationService } from "./agent-catalog";
 import {
 	resolveLastAgentConversationPromptCacheReferenceObservation,
 	resolveLastAgentConversationUserHandoffObservation,
@@ -26,6 +26,7 @@ import {
 	hasActiveBackgroundWorkEvidence,
 	hasAgentSessionSummaryPriorConversationEvidence,
 	isParkedAwaitingDispatchedBackgroundWork,
+	nativeChatInactiveReason,
 	resolveSessionFacets,
 } from "./session-activity";
 import { resolveTaskInterruption } from "./task-interruption";
@@ -37,6 +38,8 @@ import { resolveMainTaskConversationSessionId } from "./task-main-conversation-s
 // 2.8 MB），每 150ms 一次的 projects_updated 广播不可能每次重新解析；workspace-registry 按文件 mtime 缓存，
 // 缓存里只留这几个字段（见 persisted-task-session-facts-cache-for-unloaded-projects.ts）。
 export interface TaskSessionFactsForCrossProjectTaskViews {
+	nativeChatInactive?: ReturnType<typeof nativeChatInactiveReason>;
+	nativePlanDecisionId?: string;
 	hasPriorConversation?: boolean;
 	contextUsage?: RuntimeTaskSessionSummary["contextUsage"];
 	agentSessionHasNoEstablishedAcpConnection?: boolean;
@@ -132,6 +135,13 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 		lastMainAgentConversationModelRequestDispatchObservation:
 			summary.lastMainAgentConversationModelRequestDispatchObservation ?? null,
 		agentProcessStartedAt: summary.startedAt,
+		...(isLocalNativeChatSession(summary)
+			? {
+					nativeChatInactive: nativeChatInactiveReason(summary),
+					nativePlanDecisionId:
+						facets.liveness === "live" ? (summary.nativePlanDecisionId ?? undefined) : undefined,
+				}
+			: {}),
 		hasPriorConversation: hasAgentSessionSummaryPriorConversationEvidence(summary),
 		turnOwner: facets.turnOwner,
 		liveness: facets.liveness,

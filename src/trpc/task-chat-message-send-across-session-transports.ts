@@ -317,8 +317,17 @@ async function sendTaskChatMessageThroughSelectedTransport(
 				injectionIdempotencyKey && transportPersistsProgrammaticTerminalDeliveryReceipt
 					? getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceScope.workspaceId))
 					: null;
+			// 恢复并发送保留附件与草稿直至原生接受。普通即时投递仍按原策略异步结算。
+			let settleRecovery: ((accepted: boolean) => void) | undefined;
+			const recoveryAccepted = body.expectedRecovery
+				? new Promise<boolean>((resolve) => {
+						settleRecovery = resolve;
+					})
+				: undefined;
 			const observesAcceptance =
-				injectionIdempotencyKey != null || deps.onProgrammaticTerminalDeliverySettled != null;
+				Boolean(recoveryAccepted) ||
+				injectionIdempotencyKey != null ||
+				deps.onProgrammaticTerminalDeliverySettled != null;
 			await deps.validateBeforeTerminalWrite?.("before_first_transport_write");
 			let notStartedReceipt: TerminalDeliveryReceipt | undefined;
 			let acceptedInput: NativeInputAcceptance | undefined;
@@ -330,6 +339,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 					body.images,
 					observesAcceptance
 						? (accepted, nativeInputAcceptance) => {
+								settleRecovery?.(accepted);
 								if (accepted) acceptedInput = nativeInputAcceptance;
 								const outcome = accepted
 									? {
@@ -363,7 +373,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 								deps.onProgrammaticTerminalDeliverySettled?.(outcome);
 							}
 						: undefined,
-					injectionIdempotencyKey ?? undefined,
+					injectionIdempotencyKey ?? (body.expectedRecovery ? body.deliveryRequestId : undefined),
 					(reason) => {
 						const nativeSessionId = acpCurrentSummary?.agentNativeConversationSessionIdentity?.nativeSessionId;
 						if (!injectionIdempotencyKey || !deps.programmaticSubmissionAttemptId || !nativeSessionId) return;
@@ -402,6 +412,23 @@ async function sendTaskChatMessageThroughSelectedTransport(
 				};
 			}
 			if (acpSummary) {
+				if (recoveryAccepted) {
+					const accepted = await recoveryAccepted;
+					const latest = acpTaskSessionService.getSummary(body.taskId);
+					if (
+						!accepted ||
+						latest?.runtimeSessionIncarnationId !== acpSummary.runtimeSessionIncarnationId ||
+						latest?.agentNativeConversationSessionIdentity?.nativeSessionId !==
+							body.expectedRecovery?.nativeSessionId
+					)
+						return {
+							ok: false,
+							summary: latest ?? null,
+							error: "未确认原生接收。已保留草稿和附件，请核对原会话后再操作。",
+							terminalDelivery: { status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" },
+						};
+					acpSummary = latest ?? acpSummary;
+				}
 				return {
 					ok: true,
 					summary: acpSummary,
@@ -411,6 +438,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 								terminalDelivery: {
 									...(acceptedInput ? { nativeInputAcceptance: acceptedInput } : {}),
 									status:
+										recoveryAccepted ||
 										acpSummary.agentConversationPromptSubmissionAcceptance?.status === "accepted"
 											? ("delivered_and_submit_confirmed" as const)
 											: ("accepted_pending_submit_confirmation" as const),

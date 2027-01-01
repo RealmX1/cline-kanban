@@ -7,6 +7,7 @@ const sockets = new WebSocketServer({ server });
 const socketPath = process.argv[process.argv.indexOf("--listen") + 1].replace("unix://", "");
 sockets.on("connection", (socket) => {
 	let currentTurnId = null;
+ let mode="plan";
 	let nativeSessionId = "native-test-thread";
 	let forkCreated = false;
 	let failAfterClaim = 0;
@@ -35,9 +36,12 @@ if (!request.method || request.id === undefined) return;
 		}
 else if (request.method === "thread/list") reply({ data: [{ id: "native-test-thread", forkedFromId: null, cwd: process.cwd() }, ...(forkCreated ? [{ id: "forked-test-thread", forkedFromId: "native-test-thread", cwd: process.cwd(), path: `${process.cwd()}/forked.jsonl` }] : [])], nextCursor: null });
 		else if (request.method === "thread/read") reply({ thread: { id: request.params.threadId, forkedFromId: request.params.threadId === "forked-test-thread" ? "native-test-thread" : null, cwd: process.cwd(), path: `${process.cwd()}/forked.jsonl` } });
-		else if (["thread/start", "thread/resume"].includes(request.method)) {
+		else if (request.method==="thread/settings/update") {
+ if (process.env.KANBAN_TEST_MODE_MISMATCH!=="1")mode=request.params.collaborationMode.mode;
+ reply({});
+ }else if (["thread/start", "thread/resume"].includes(request.method)) {
 			nativeSessionId = request.params.threadId ?? "native-test-thread";
-			reply({ thread: { id: nativeSessionId, cwd: process.cwd() }, model: "fixture-model",modelProvider:"openai",approvalPolicy:"on-request",approvalsReviewer:"user",sandbox:{type:process.env.KANBAN_COMPARISON_TEST_BAD_SANDBOX?"dangerFullAccess":"readOnly"} });
+			reply({ thread: { id: nativeSessionId, cwd: process.cwd(),status:{type:"idle"} },collaborationMode:{mode},reasoningEffort:null,model: "fixture-model",modelProvider:"openai",approvalPolicy:"on-request",approvalsReviewer:"user",sandbox:{type:process.env.KANBAN_COMPARISON_TEST_BAD_SANDBOX?"dangerFullAccess":"readOnly"} });
 		}
 		else if (request.method === "thread/turns/list") {
 			const history = [{ id: process.env.KANBAN_COMPARISON_TEST_RECEIPT ? "new-test-turn":"historical-turn", status: "completed", items: [{ id: "historical-user", type: "userMessage",clientId:process.env.KANBAN_COMPARISON_TEST_RECEIPT, content: [{ type: "text", text: "历史输入" }] }, { id: "historical-assistant", type: "agentMessage", text: "历史输出" }] }];
@@ -45,7 +49,11 @@ else if (request.method === "thread/list") reply({ data: [{ id: "native-test-thr
 				if (request.params.threadId === "forked-test-thread") history[0].id = "unexpected-prefix";
 				else history.push({ id: "removed-boundary-turn", status: "completed", items: [] });
 			}
-			if (process.env.KANBAN_COMPARISON_TEST_FORK_PREFIX_VALID === "1" && request.params.threadId !== "forked-test-thread") history.push({ id: "removed-boundary-turn", status: "completed", items: [] });
+			if (process.env.KANBAN_TEST_PLAN_HISTORY) {
+ history[0].id="new-test-turn";
+ history[0].items.push({id:"plan-item",type:"plan",text:process.env.KANBAN_TEST_PLAN_HISTORY});
+ }
+ if (process.env.KANBAN_COMPARISON_TEST_FORK_PREFIX_VALID === "1" && request.params.threadId !== "forked-test-thread") history.push({ id: "removed-boundary-turn", status: "completed", items: [] });
 			if (process.env.KANBAN_COMPARISON_TEST_FOREIGN_TURN === "1")
 				history.push({ id: "foreign-turn", status: "completed", items: [] });
 			reply({ data: history, nextCursor: null });
@@ -101,8 +109,17 @@ if(text==="permission" || text?.endsWith("permission_success") || text?.endsWith
  socket.send(JSON.stringify({id:"permission",method:"item/commandExecution/requestApproval",params:{threadId:nativeSessionId,turnId:currentTurnId,command:"pwd",availableDecisions:["accept","decline"]}}));
  return;
 }
-if(text==="plan"){
- notify("item/completed",{item:{id:"plan-item",type:"plan",text:"先检查"}});
+if(text?.endsWith("multi_plan")){
+ for(const [itemId,text] of [["p1","第一段"],["p2","第二段"]]){
+ notify("item/plan/delta",{turnId:currentTurnId,itemId,delta:text[0]});
+ notify("item/completed",{turnId:currentTurnId,item:{id:itemId,type:"plan",text}});
+ }
+ notify("turn/completed",{turn:{id:currentTurnId,status:"completed"}});
+ return;
+}
+if(text?.endsWith("plan") && text!=="not_a_plan"){
+ notify("item/plan/delta",{turnId:currentTurnId,itemId:"plan-item",delta:"先"});
+ notify("item/completed",{turnId:text==="foreign_plan"?"old-turn":currentTurnId,item:{id:"plan-item",type:"plan",text:"先检查"}});
  notify("turn/completed",{turn:{id:currentTurnId,status:"completed"}});
  return;
 }
@@ -120,4 +137,5 @@ if (text !== "wait_for_interrupt") {
 		} else socket.send(JSON.stringify({ id: request.id, error: { message: "测试不支持该方法" } }));
 	});
 });
-server.listen(socketPath);
+// 发布套接字路径时已经完成 listen，避免测试宿主在 bind 与 listen 间抢连。
+server.listen(socketPath + ".tmp", () => require("node:fs").renameSync(socketPath + ".tmp",socketPath));

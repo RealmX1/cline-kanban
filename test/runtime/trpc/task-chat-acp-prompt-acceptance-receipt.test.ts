@@ -44,6 +44,60 @@ const pendingSummary: RuntimeTaskSessionSummary = {
 };
 
 describe("ACP 统一发送出口使用真实接受回执", () => {
+	it.each([true, false])("恢复并发送等原生回执后再告知是否可清草稿 · %s", async (accepted) => {
+		const current: RuntimeTaskSessionSummary = {
+			...pendingSummary,
+			agentId: "codex",
+			sessionTransport: "codex_app_server_subprocess",
+			runtimeSessionIncarnationId: "new",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "codex",
+				nativeSessionId: "native",
+				observedAt: 123,
+				transcriptPath: null,
+			},
+		};
+		let receipt: ((ok: boolean) => void) | undefined;
+		const sendTaskSessionInput: AcpTaskSessionService["sendTaskSessionInput"] = async (
+			_id,
+			_text,
+			_images,
+			onAccept,
+		) => {
+			receipt = onAccept;
+			return current;
+		};
+		const completed = vi.fn();
+		const response = sendTaskChatMessageAcrossSessionTransports(
+			{
+				getScopedAcpTaskSessionService: async () =>
+					({ getSummary: () => current, listMessages: () => [], sendTaskSessionInput }) as never,
+				getScopedTerminalManager: vi.fn(),
+				loadScopedRuntimeConfig: vi.fn(),
+			},
+			{ workspaceId: "workspace" } as RuntimeTrpcWorkspaceScope,
+			{
+				taskId: "task-1",
+				text: "恢复测试",
+				deliveryRequestId: "one",
+				expectedRecovery: {
+					nativeSessionId: "native",
+					sessionTransport: "codex_app_server_subprocess",
+					runtimeSessionIncarnationId: "old",
+				},
+			},
+		).then((r) => {
+			completed();
+			return r;
+		});
+		await vi.waitFor(() => expect(receipt).toBeTypeOf("function"));
+		expect(completed).not.toHaveBeenCalled();
+		receipt?.(accepted);
+		expect(await response).toMatchObject({
+			ok: accepted,
+			terminalDelivery: { status: accepted ? "delivered_and_submit_confirmed" : "delivery_failed" },
+		});
+	});
 	it.each([
 		["设备 · pr", "main", "branch", false, false],
 		["设备 · commit", "main", "branch", true, true],

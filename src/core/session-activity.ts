@@ -1267,6 +1267,33 @@ export function isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(
 	);
 }
 
+/** 仅供状态展示。是否可唤醒还需核对任务资格、主动 Stop 与模态待答。 */
+export function nativeChatInactiveReason(summary: RuntimeTaskSessionSummary) {
+	const { liveness } = resolveSessionFacets(summary);
+	if (liveness === "live" || liveness === "starting" || liveness === "retrying" || liveness === "none") return;
+	const outcome = summary.agentSessionRuntimeReclamationOutcome;
+	const same =
+		outcome &&
+		summary.runtimeSessionIncarnationId &&
+		outcome.runtimeSessionIncarnationId === summary.runtimeSessionIncarnationId &&
+		outcome.sessionTransport === summary.sessionTransport
+			? outcome
+			: null;
+	if (
+		summary.pid != null ||
+		(same &&
+			(same.completedAt === null ||
+				!same.rootProcessExitConfirmed ||
+				!same.descendantProcessesExitConfirmed ||
+				same.survivingDescendantPids.length ||
+				same.failureReason !== null))
+	)
+		return "verifying" as const;
+	if (liveness === "interrupted") return "stopped" as const;
+	if (liveness === "failed") return "failed" as const;
+	return same ? ("reclaimed" as const) : ("exited" as const);
+}
+
 export function resolveInactivityReclaimedAgentSessionWakeEligibility(
 	summary: RuntimeTaskSessionSummary,
 	mode: ProgrammaticMessageDeliveryWakeSessionEligibilityMode = "clean_inactivity_reclamation",

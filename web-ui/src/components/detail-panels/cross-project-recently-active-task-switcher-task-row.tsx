@@ -412,6 +412,22 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								taskId={entry.taskId}
 								taskCreatedAtEpochMs={entry.createdAt}
 							/>
+							{!movedOutTransfer &&
+								entry.columnId !== "trash" &&
+								entry.nativeChatInactive &&
+								!entry.interruption && (
+									<span>
+										{
+											{
+												reclaimed: "已回收",
+												verifying: "正在核验退出",
+												stopped: "已停止",
+												failed: "会话失败",
+												exited: "已退出",
+											}[entry.nativeChatInactive]
+										}
+									</span>
+								)}
 							{movedOutTransfer ? (
 								<CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice transfer={movedOutTransfer} />
 							) : null}

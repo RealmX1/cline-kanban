@@ -39,6 +39,7 @@ export interface AcpUserDecisionResolution {
 
 export interface NativeDecision {
 	local?: boolean;
+	nativePlan?: RuntimeTaskAgentUserDecision["nativePlan"];
 	replyWritten?: Promise<boolean>;
 	requestId: string;
 	options: RuntimeTaskAgentUserDecisionOption[];
@@ -58,7 +59,7 @@ interface PendingDecisionRecord {
 
 function isLocalReceipt(record: PendingDecisionRecord | undefined) {
 	const native = record?.native;
-	return native?.local === true && !native.questions && !native.options.some((option) => option.optionId === "act");
+	return native?.local === true && !native.questions && !native.nativePlan;
 }
 
 export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
@@ -71,6 +72,10 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 			if (pending.taskId === taskId && pending.native?.requestId === requestId)
 				this.resolvePendingDecision(taskId, id, { outcome: "cancelled", optionId: null });
 		}
+	}
+	plan(taskId: string, decisionId: string) {
+		const pending = this.pendingByDecisionId.get(decisionId);
+		return pending?.taskId === taskId ? pending.native?.nativePlan : undefined;
 	}
 	isLocal(decisionId: string) {
 		return this.pendingByDecisionId.get(decisionId)?.native?.local === true;
@@ -225,6 +230,7 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 					decisionId,
 					kind: input.kind,
 					options: input.options,
+					...(input.native?.nativePlan ? { nativePlan: input.native.nativePlan } : {}),
 					...(input.native?.questions ? { questions: input.native.questions } : {}),
 					resolvedOutcome: null,
 					resolvedOptionId: null,

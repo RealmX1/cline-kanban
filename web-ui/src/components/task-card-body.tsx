@@ -68,6 +68,8 @@ import {
 	useIsTaskOwnedByAnotherKanbanInstance,
 	useIsTaskOwnedByReadOnlyOrDisconnectedPeerInstance,
 } from "@/components/kanban-instance-device-label";
+import { nativeChatSessionStatus } from "@/components/native-chat-session-status";
+import { NativePlanReviewButton } from "@/components/native-plan-review-button";
 import {
 	ClaimTaskToThisInstanceToolbarButton,
 	TaskCardPeerInstanceOwnershipTransferNotice,
@@ -887,8 +889,36 @@ export const TaskCardBody = memo(function TaskCardBody(
 			) : null}
 		</>
 	);
+	const chatStatus = historicalContext || isTrashCard ? null : nativeChatSessionStatus(runtimeSummary, activityNowMs);
 	const submissionStatusNotices = (
 		<>
+			{chatStatus &&
+			runtimeSummary?.nativePlanDecisionId &&
+			runtimeSummary.runtimeSessionIncarnationId &&
+			chatStatus.live &&
+			onClick &&
+			owningWorkspaceIdOfTaskCard &&
+			!card.sessionTransportSwitch &&
+			!card.taskShelvingState?.isShelved &&
+			!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card) &&
+			!isOwnedByAnotherKanbanInstance &&
+			!isOwnedByReadOnlyOrDisconnectedPeerInstance &&
+			!isPassiveFocusedTaskCardCopy &&
+			!isMobileDetailHeaderCopy &&
+			!isPassiveRowWithoutActivation ? (
+				<NativePlanReviewButton
+					key={runtimeSummary.nativePlanDecisionId}
+					workspaceId={owningWorkspaceIdOfTaskCard}
+					taskId={runtimeSummary.taskId}
+					generation={runtimeSummary.runtimeSessionIncarnationId}
+					decisionId={runtimeSummary.nativePlanDecisionId}
+					onEdit={() => onClick(card)}
+				/>
+			) : chatStatus && (!chatStatus.live || chatStatus.modal || chatStatus.quiet) ? (
+				<span className="text-xs text-status-orange" title={chatStatus.detail}>
+					{chatStatus.label}
+				</span>
+			) : null}
 			<TaskPromptSubmissionAcceptanceNotice
 				acceptance={sessionSummary?.agentConversationPromptSubmissionAcceptance}
 			/>
