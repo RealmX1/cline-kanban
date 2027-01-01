@@ -7,6 +7,7 @@ import type {
 	RuntimeTaskConversationHistoryPageResponse,
 } from "../../../src/core/api-contract";
 import type { WorkspaceEvidence } from "../../../src/core/task-evidence-search-contract";
+import { sessionDeliveryRevision } from "../../../src/state/session-delivery-records";
 import {
 	listWorkspaceIndexEntries,
 	readRegisteredWorkspaceBoardAndSessionsReadOnly,
@@ -22,6 +23,7 @@ vi.mock("../../../src/state/workspace-state", () => ({
 vi.mock("../../../src/agent-session-history/task-conversation-history-page", () => ({
 	loadTaskConversationHistoryPage: vi.fn(),
 }));
+vi.mock("../../../src/state/session-delivery-records", () => ({ sessionDeliveryRevision: vi.fn() }));
 vi.mock("../../../src/task-indexing-support/workspace-decision-evidence", () => ({
 	createDecisionReader: () => async () => null,
 	mergeWorkspaceDecisions: async (
@@ -46,6 +48,7 @@ function page(
 		nextCursor,
 		notice: null,
 		snapshotHeadCursor: "head",
+		provenanceRevision: "initial",
 		deltaMode: "full_page",
 	};
 }
@@ -71,6 +74,7 @@ function workspace(count = 1) {
 const evidence = page([{ id: "prompt", content: query.query, role: "user", createdAt: 1 }]);
 let search: ReturnType<typeof createWorkspaceEvidenceSearch>;
 beforeEach(() => {
+	vi.mocked(sessionDeliveryRevision).mockReset().mockResolvedValue("initial");
 	vi.mocked(listWorkspaceIndexEntries).mockResolvedValue(
 		ids.map((workspaceId) => ({ workspaceId, repoPath: "/repo" })),
 	);
@@ -83,6 +87,39 @@ afterEach(async () => {
 });
 
 describe("项目会话证据索引", () => {
+	it("不能把临时降级页当作下一次健康搜索的增量基线", async () => {
+		workspace();
+		read.mockResolvedValueOnce({ ...evidence, provenanceRevision: "degraded:initial" });
+		await search("a", query);
+		await search("a", query);
+		expect(read.mock.calls[1]?.[0].request.afterSnapshotCursor).toBeUndefined();
+	});
+	it("只补来源也废弃该会话的旧游标，其他会话仍可复用", async () => {
+		workspace(2);
+		await search("a", query);
+		vi.mocked(sessionDeliveryRevision).mockImplementation(async (_, id) => (id === "abc12" ? "late" : "initial"));
+		read.mockImplementation(async ({ request }) => {
+			if (request.taskConversationSessionId !== "abc12") return { ...page([]), deltaMode: "unchanged" };
+			expect(request.afterSnapshotCursor).toBeUndefined();
+			return page([
+				{
+					...evidence.messages[0],
+					meta: {
+						provenance: {
+							author: "agent",
+							initiator: "agent",
+							method: "immediate",
+							evidence: "resolved_agent",
+						},
+					},
+				},
+			]);
+		});
+		const result = await search("a", query);
+		expect(result.reusedSessions).toBe(1);
+		expect(result.hits.find((hit) => hit.taskId === "abc12")).toMatchObject({ kind: "discussion", author: "agent" });
+		expect(result.hits.find((hit) => hit.taskId === "bcd23")).toMatchObject({ kind: "user_prompt" });
+	});
 	it("卡号筛选在读取原文与截取前生效，不清除其他会话缓存或混入已排除的命中", async () => {
 		workspace(3);
 		const one = await search("a", { ...query, taskFilter: { mode: "only", taskId: "bcd23" } });

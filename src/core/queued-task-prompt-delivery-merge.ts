@@ -22,22 +22,16 @@ import {
 export function collectQueuedTaskPromptDeliveryChainFromHead(
 	entriesInDeliveryOrder: readonly QueuedTaskPromptDeliveryEntry[],
 ): QueuedTaskPromptDeliveryEntry[] {
-	if (entriesInDeliveryOrder.length === 0) {
-		return [];
-	}
 	const head = entriesInDeliveryOrder[0];
+	if (!head) return [];
 	const chain: QueuedTaskPromptDeliveryEntry[] = [head];
 	if (head.programmaticInjectionLedgerReceiptLink != null) {
 		return chain;
 	}
-	for (let index = 0; index < entriesInDeliveryOrder.length - 1; index += 1) {
-		const next = entriesInDeliveryOrder[index + 1];
-		if (
-			!entriesInDeliveryOrder[index].deliverTogetherWithNextQueuedEntry ||
-			next.programmaticInjectionLedgerReceiptLink != null
-		) {
+	for (let index = 1; index < entriesInDeliveryOrder.length; index += 1) {
+		const next = entriesInDeliveryOrder[index];
+		if (!chain.at(-1)?.deliverTogetherWithNextQueuedEntry || !next || next.programmaticInjectionLedgerReceiptLink)
 			break;
-		}
 		chain.push(next);
 	}
 	return chain;
@@ -45,19 +39,33 @@ export function collectQueuedTaskPromptDeliveryChainFromHead(
 
 // 把一条链拼成一条投递正文。
 //
-// **刻意不加任何分隔标记**（没有 `---`、没有「第 N 条」、没有任何机器生成的抬头）：用户打开合并开关的
-// 意思是「把这几条当成我写的同一条消息发出去」，而 agent 读到的每一个字节都会被当成用户说的话。
-// 插一行「--- queued item 2 ---」等于替用户说了一句他没说过的话，而且是一句会被当成指令读的话。
+// 普通人工合并不加任何标记。若链中有 Agent 或程序来信，保留各段的来源行，并标出后续真人段的起点。
 //
 // 用空行连接（而不是单个换行）是 markdown 语义下的最小正确做法：单换行会把上一条末尾的列表项 /
 // 代码围栏与下一条的开头黏成同一个块。各段先去掉首尾空白，于是「用户自己末尾多敲了两个回车」
 // 不会让拼出来的正文出现三四个空行。
+export function queuedDeliveryTextParts(chain: readonly QueuedTaskPromptDeliveryEntry[]) {
+	let tagged = false;
+	return chain.flatMap((entry) => {
+		const text = chain.length === 1 && entry.programmaticInjectionLedgerReceiptLink ? entry.text : entry.text.trim();
+		if (!text) return [];
+		// 远端与会话回报已有独立来源行，不重复标记，但必须为后续真人输入结束它的作者范围。
+		const embedded =
+			entry.provenance?.evidence === "forwarded" ||
+			(entry.provenance?.author === "agent" &&
+				text.startsWith("来自会话 ") &&
+				text.includes("的 Agent 回报（程序化消息，不代表真人批准）："));
+		const prefix =
+			entry.contextPrefix ??
+			(tagged && !embedded ? (entry.provenance?.author === "human" ? "[Human]\n" : "[Unknown]\n") : "");
+		if (prefix || embedded) tagged = true;
+		return [{ entry, prefix, text }];
+	});
+}
+
 export function buildMergedQueuedTaskPromptDeliveryText(chain: readonly QueuedTaskPromptDeliveryEntry[]): string {
-	// 程序消息独占一条，使用账本冻结的原文，不能让合并格式化改变摘要。
-	if (chain.length === 1 && chain[0].programmaticInjectionLedgerReceiptLink) return chain[0].text;
-	return chain
-		.map((entry) => entry.text.trim())
-		.filter((text) => text.length > 0)
+	return queuedDeliveryTextParts(chain)
+		.map(({ prefix, text }) => prefix + text)
 		.join("\n\n");
 }
 

@@ -11,6 +11,7 @@ import {
 	inspectLegacyNativeHistoryTranscript,
 	requestLegacyNativeHistorySourceScan,
 } from "../../../src/agent-session-history/legacy-native-history-source-scan";
+import * as sources from "../../../src/agent-session-history/session-provenance";
 import {
 	loadTaskConversationHistoryMessageBodies,
 	loadTaskConversationHistoryPage,
@@ -753,6 +754,154 @@ describe("Done 任务只读会话历史", () => {
 		expect(page.messages.map(({ role, content }) => ({ role, content }))).toEqual([
 			{ role: "reasoning", content: "只有推理，没有正式回答" },
 		]);
+	});
+
+	it.each(["增量连写", "单条页尾"])("Codex 已配对或完成的信封不能借给下一次同文输入（%s）", async (kind) => {
+		const time = (ms: number) => new Date(1800000000000 + ms).toISOString();
+		const event = (ms: number) => ({
+			type: "event_msg",
+			timestamp: time(ms),
+			payload: { type: "user_message", message: "继续" },
+		});
+		const message = (ms: number, id: string) => ({
+			type: "response_item",
+			timestamp: time(ms),
+			payload: { id, type: "message", role: "user", turn_id: id, content: [{ type: "input_text", text: "继续" }] },
+		});
+		const acceptance = (ms: number, turn: string) => ({
+			type: "event_msg",
+			timestamp: time(ms),
+			payload: {
+				type: "item_completed",
+				thread_id: "native",
+				turn_id: turn,
+				item: { id: turn, type: "UserMessage", content: [{ type: "text", text: "继续" }] },
+			},
+		});
+		const initial = kind === "单条页尾" ? [message(1, "t1"), event(1), acceptance(1, "t1")] : [];
+		const { input, path } = await fixture("codex", [
+			{ type: "session_meta", payload: { id: "native", source: "cli" } },
+			...initial,
+		]);
+		const resolve = vi.fn(
+			sources.indexSessionProvenance(
+				{ agentId: "codex", sessionId: "task", taskId: "task", nativeSessionId: "native" },
+				[],
+			).resolve,
+		);
+		const mock = vi.spyOn(sources, "loadSessionProvenance").mockResolvedValue({ revision: "same", resolve });
+		try {
+			const scoped = {
+				...input,
+				nativeHistoryScope: { workspaceId: "test-workspace", workspacePath: dirname(path) },
+			};
+			const request = { ...input.request, detailLevel: "skeleton" as const, primaryMessageLimit: 1 };
+			const first = await loadTaskConversationHistoryPage({ ...scoped, request });
+			expect(first.snapshotHeadCursor).toBeTruthy();
+			const appended =
+				kind === "单条页尾" ? [message(50, "t2")] : [event(1), message(1, "t1"), event(50), acceptance(51, "t2")];
+			await appendFile(path, `${appended.map((e) => JSON.stringify(e)).join("\n")}\n`);
+			const delta = await loadTaskConversationHistoryPage({
+				...scoped,
+				request: { ...request, afterSnapshotCursor: first.snapshotHeadCursor },
+			});
+			expect(delta.deltaMode).toBe("incremental_append");
+			expect(delta.messages.map((m) => m.content)).toEqual(kind === "单条页尾" ? ["继续"] : ["继续", "继续"]);
+			if (kind === "增量连写") {
+				const current = resolve.mock.calls.find(([prompt]) => prompt.codexAcceptance?.id === "t2")?.[0]
+					.codexAcceptance;
+				expect(current?.turn).toBe("t2");
+				expect(current?.envelopeId).toBeUndefined();
+			}
+		} finally {
+			mock.mockRestore();
+		}
+	});
+	it.each(["只剩完成事件", "剩下另一种信封和完成事件"])("Codex 读取后补写接受证据时刷新旧行（%s）", async (kind) => {
+		const timestamp = "2026-12-20T10:20:30.000Z";
+		const text = "仅显示一次的输入";
+		const event = { type: "event_msg", timestamp, payload: { type: "user_message", message: text } };
+		const message = {
+			type: "response_item",
+			timestamp,
+			payload: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+		};
+		const completed = {
+			type: "event_msg",
+			timestamp,
+			payload: {
+				type: "item_completed",
+				thread_id: "native",
+				turn_id: "turn",
+				item: { type: "UserMessage", id: "accepted", content: [{ type: "text", text }] },
+			},
+		};
+		const first = kind === "只剩完成事件";
+		const { input, path } = await fixture("codex", [
+			{ type: "session_meta", payload: { id: "native", source: "cli" } },
+			event,
+			...(first ? [message] : []),
+		]);
+		const mock = vi.spyOn(sources, "loadSessionProvenance").mockResolvedValue({
+			revision: "same",
+			resolve: (prompt) => sources.nativeOrigin(prompt.codexAcceptance?.id === "accepted" ? "human" : "unknown"),
+		});
+		try {
+			const scoped = {
+				...input,
+				nativeHistoryScope: { workspaceId: "test-workspace", workspacePath: dirname(path) },
+			};
+			const request = { ...input.request, detailLevel: "skeleton" as const };
+			const old = await loadTaskConversationHistoryPage({ ...scoped, request });
+			expect(old.messages.map((m) => m.meta?.provenance?.author)).toEqual(["unknown"]);
+			await appendFile(
+				path,
+				`${[...(first ? [] : [message]), completed].map((row) => JSON.stringify(row)).join("\n")}\n`,
+			);
+			const newer = await loadTaskConversationHistoryPage({
+				...scoped,
+				request: { ...request, afterSnapshotCursor: old.snapshotHeadCursor },
+			});
+			expect(newer.deltaMode).toBe("reset_required");
+			expect(newer.messages.map((m) => m.meta?.provenance?.author)).toEqual(["human"]);
+		} finally {
+			mock.mockRestore();
+		}
+	});
+
+	it("Claude 队中附件只在可核对投递证据的历史读取中展示", async () => {
+		const { input, path } = await fixture("claude", [
+			claudeMessage("a", null, "assistant", "正在执行"),
+			{
+				type: "attachment",
+				uuid: "q",
+				parentUuid: "a",
+				sessionId: "native",
+				timestamp: "2026-10-23T10:00:01Z",
+				attachment: {
+					type: "queued_command",
+					prompt: "短消息",
+					commandMode: "prompt",
+					humanTurn: true,
+					origin: { kind: "human" },
+					source_uuid: "cmd-1",
+				},
+			},
+		]);
+		expect((await loadTaskConversationHistoryPage(input)).messages.map((m) => m.content)).toEqual(["正在执行"]);
+		const mock = vi.spyOn(sources, "loadSessionProvenance").mockResolvedValue({
+			revision: "r",
+			resolve: () => sources.nativeOrigin("programmatic", "delivery_history"),
+		});
+		try {
+			const page = await loadTaskConversationHistoryPage({
+				...input,
+				nativeHistoryScope: { workspaceId: "test-workspace", workspacePath: dirname(path) },
+			});
+			expect(page.messages.find((m) => m.content === "短消息")?.meta?.provenance?.author).toBe("programmatic");
+		} finally {
+			mock.mockRestore();
+		}
 	});
 
 	it("Codex 重复 envelope 不重复显示，但真人重复提交仍保留", async () => {
@@ -1950,6 +2099,114 @@ describe("骨架模式、主对话无上限分页、增量推进与 O(1) 正文�
 		expect(nativeSkeleton.taskIncarnationCreatedAtEpochMs).toBe(card.createdAt);
 	});
 
+	it.each([1, 5])("Codex 倒扫双写同时保留较早信封的 ID 与回合，单页上限 %d", async (limit) => {
+		const timestamp = "2026-12-20T10:20:30.000Z";
+		const text = "本轮输入";
+		const { input, path } = await fixture("codex", [
+			{ type: "session_meta", payload: { id: "native", source: "cli" } },
+			{
+				type: "response_item",
+				timestamp,
+				payload: {
+					type: "message",
+					id: "msg_body",
+					role: "user",
+					turn_id: "other-turn",
+					content: [{ type: "input_text", text }],
+				},
+			},
+			{ type: "event_msg", timestamp, payload: { type: "user_message", message: text } },
+			{
+				type: "event_msg",
+				timestamp,
+				payload: {
+					type: "item_completed",
+					thread_id: "native",
+					turn_id: "t",
+					item: { type: "UserMessage", id: "accepted", content: [{ type: "text", text }] },
+				},
+			},
+		]);
+		const resolve = vi.fn(
+			sources.indexSessionProvenance(
+				{ agentId: "codex", nativeSessionId: "native", taskId: "task", sessionId: "task" },
+				[],
+			).resolve,
+		);
+		const mock = vi.spyOn(sources, "loadSessionProvenance").mockResolvedValue({ revision: "same", resolve });
+		try {
+			const page = await loadTaskConversationHistoryPage({
+				...input,
+				nativeHistoryScope: { workspaceId: "test-workspace", workspacePath: dirname(path) },
+				request: { ...input.request, primaryMessageLimit: limit },
+			});
+			expect(page.messages).toHaveLength(1);
+			expect(resolve).toHaveBeenCalledWith(
+				expect.objectContaining({
+					codexAcceptance: expect.objectContaining({
+						id: "accepted",
+						envelopeId: "msg_body",
+						envelopeTurn: "other-turn",
+					}),
+				}),
+			);
+			expect(page.messages[0]?.meta?.provenance?.evidence).toBe("ambiguous");
+		} finally {
+			mock.mockRestore();
+		}
+	});
+	it("Codex 单页体积截断时，翻回上一页仍能读取紧邻正文的接受证据", async () => {
+		const timestamp = "2026-12-20T10:20:30.000Z";
+		const text = "收到并确认";
+		const { input, path } = await fixture("codex", [
+			{ type: "session_meta", payload: { id: "native", source: "cli" } },
+			{
+				type: "response_item",
+				timestamp,
+				payload: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+			},
+			{
+				type: "event_msg",
+				timestamp,
+				payload: {
+					type: "item_completed",
+					thread_id: "native",
+					turn_id: "t",
+					item: { type: "UserMessage", id: "accepted", content: [{ type: "text", text }] },
+				},
+			},
+			{
+				type: "response_item",
+				timestamp,
+				payload: {
+					type: "message",
+					role: "assistant",
+					content: [{ type: "output_text", text: "ok. ".repeat(1024 * 1024) }],
+				},
+			},
+		]);
+		const mock = vi.spyOn(sources, "loadSessionProvenance").mockResolvedValue({
+			revision: "same",
+			resolve: (prompt) => sources.nativeOrigin(prompt.codexAcceptance?.id === "accepted" ? "human" : "unknown"),
+		});
+		try {
+			const scoped = {
+				...input,
+				nativeHistoryScope: { workspaceId: "test-workspace", workspacePath: dirname(path) },
+				request: { ...input.request, primaryMessageLimit: 4, detailLevel: "full" as const },
+			};
+			const current = await loadTaskConversationHistoryPage(scoped);
+			expect(current.messages.map((m) => m.role)).toEqual(["assistant"]);
+			expect(current.nextCursor).toBeTruthy();
+			const older = await loadTaskConversationHistoryPage({
+				...scoped,
+				request: { ...scoped.request, cursor: current.nextCursor },
+			});
+			expect(older.messages.map((m) => [m.content, m.meta?.provenance?.author])).toEqual([[text, "human"]]);
+		} finally {
+			mock.mockRestore();
+		}
+	});
 	it("Codex 尾记录已在首读配对抵消时清空 tailEnvelope，后续同文新回合不被误吞", async () => {
 		const f = await fixture("codex", [
 			{ type: "session_meta", payload: { id: "native", source: "cli" } },

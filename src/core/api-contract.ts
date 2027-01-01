@@ -3839,6 +3839,8 @@ export type CodexNativePromptAcceptanceHistoryQueryProgress = z.infer<
 >;
 
 export const codexNativePromptDeliveryOperationSchema = z.object({
+	// 有模型可见的来源行时，promptSha256 对应实发正文，另存关联到投递意图的原文摘要。
+	originalPromptSha256: z.string().length(64).optional(),
 	requestOriginRuntimeProcessInstanceId: z.string().optional(),
 	lastAcceptanceReconciliationRuntimeProcessInstanceId: z.string().optional(),
 	clientUserMessageId: z.string().min(1),
@@ -3894,6 +3896,13 @@ export const terminalDeliveryReceiptSchema = z.object({
 });
 export type TerminalDeliveryReceipt = z.infer<typeof terminalDeliveryReceiptSchema>;
 
+// 仅原生观察器在核验前驱、会话和提交之后填写。不能用投递请求 ID 代替原生接受事件。
+const nativeInputAcceptanceSchema = z.object({
+	nativeSessionId: z.string().min(1),
+	eventId: z.string().min(1),
+});
+export type NativeInputAcceptance = z.infer<typeof nativeInputAcceptanceSchema>;
+
 // 注入账本（跨仓契约）里能出现的失败原因全集 = 终端投递回执能报的那些 + agent 空闲门（排队层）自己判的两个。
 // 后两个**永远不会**由终端投递产生——终端门不认识「agent 有没有空闲」——所以不进上面那个 transport 枚举，
 // 免得 session-manager 的回执类型凭空多出两个它不可能产生的取值。唯一真相仍是 task-message-injection-ledger.ts。
@@ -3909,6 +3918,7 @@ export type InjectionLedgerTerminalDeliveryFailureReason = z.infer<
 >;
 
 export const injectionLedgerTerminalDeliveryReceiptSchema = z.object({
+	nativeInputAcceptance: nativeInputAcceptanceSchema.optional(),
 	status: terminalDeliveryStatusSchema,
 	reason: injectionLedgerTerminalDeliveryFailureReasonSchema.nullable(),
 	submissionMayHaveStarted: z.boolean().optional(),
@@ -3995,6 +4005,54 @@ export const managedTaskPromptDeliveryMessageTypeSchema = z.enum([
 ]);
 export type ManagedTaskPromptDeliveryMessageType = z.infer<typeof managedTaskPromptDeliveryMessageTypeSchema>;
 
+// 运行时独立记录，绝不作为 send / enqueue 请求字段。作者和发起者分别回答「谁写的」「谁触发的」。
+const messageActorSchema = z.enum(["human", "agent", "programmatic", "unknown"]);
+export const messageProvenanceSchema = z.object({
+	author: messageActorSchema.or(z.literal("mixed")),
+	initiator: messageActorSchema,
+	method: z.enum(["native", "immediate", "after_agent_turn", "session_startup"]),
+	transport: runtimeAgentSessionTransportSchema.optional(),
+	// 重排沿用原作者，新投递单独计次。绑定方式只能在回读时据实际回执计算。
+	retryOf: z.string().optional(),
+	deliveryAttemptCount: z.number().int().nonnegative().optional(),
+	binding: z.enum(["native_event", "delivery_window"]).optional(),
+	purpose: managedTaskPromptDeliveryMessageTypeSchema.optional(),
+	evidence: z.enum([
+		"verified_browser",
+		"resolved_agent",
+		"task_creation",
+		"runtime",
+		"forwarded",
+		"native",
+		"delivery_history",
+		"legacy_marker",
+		"ambiguous",
+		"missing",
+	]),
+	source: z
+		.object({
+			instanceId: z.string().optional(),
+			workspaceId: z.string().optional(),
+			taskId: z.string().optional(),
+			taskCreatedAt: z.number().optional(),
+			sessionId: z.string().optional(),
+		})
+		.optional(),
+	// 消费端只引用投递，不复制正文。区间以传输文本的 UTF-16 偏移计，左闭右开。
+	deliveryIds: z.array(z.string()).optional(),
+	segments: z
+		.array(
+			z.object({
+				start: z.number().int().nonnegative(),
+				end: z.number().int().positive(),
+				author: messageActorSchema,
+				deliveryId: z.string().optional(),
+			}),
+		)
+		.optional(),
+});
+export type MessageProvenance = z.infer<typeof messageProvenanceSchema>;
+
 // 显示来源与 source 的后台让位语义独立，人工消息的标签不改变投递权限。
 export const managedTaskPromptDeliveryOriginSchema = z.object({
 	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
@@ -4050,6 +4108,14 @@ export const taskConversationSessionReportDeliveryOriginSchema = z.object({
 });
 
 export const queuedTaskPromptDeliveryEntrySchema = z.object({
+	// 与原文、调度 source 分开。即时、首发和两类排队投递共享，旧条目按已有证据投影。
+	provenance: messageProvenanceSchema.optional(),
+	targetTaskCreatedAt: z.number().optional(),
+	targetNativeSessionId: z.string().optional(),
+	contextPrefix: z.string().optional(),
+	// ACP 首发可能拼入很长的系统指导，只保存实发文本摘要，不把它再抄入队列。
+	startupWireSha256: z.string().length(64).optional(),
+	mergedDeliveryIds: z.array(z.string()).optional(),
 	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	taskConversationSessionReportOrigin: taskConversationSessionReportDeliveryOriginSchema.optional(),
 	// 旧条目缺省是等待队列，即时及启动消息不进入 idle 调度。
@@ -6436,6 +6502,7 @@ export const runtimeTaskChatMessageSchema = z.object({
 			planLifecycle: runtimeTaskChatMessagePlanLifecycleSchema.nullable().optional(),
 			toolRejection: runtimeTaskChatMessageToolRejectionSchema.nullable().optional(),
 			messageAuthorship: runtimeTaskChatMessageAuthorshipSchema.nullable().optional(),
+			provenance: messageProvenanceSchema.optional(),
 			noiseFlags: z.array(runtimeTaskChatMessageNoiseFlagSchema).optional(),
 			assistantTier: runtimeTaskChatMessageAssistantTierSchema.nullable().optional(),
 			intentEvidenceSignals: z.array(runtimeTaskChatMessageIntentEvidenceSignalSchema).optional(),
@@ -6547,6 +6614,7 @@ export const runtimeTaskConversationHistoryPageRequestSchema = z.object({
 });
 export type RuntimeTaskConversationHistoryPageRequest = z.infer<typeof runtimeTaskConversationHistoryPageRequestSchema>;
 export const runtimeTaskConversationHistoryPageResponseSchema = z.object({
+	provenanceRevision: z.string().optional(),
 	availability: z.enum(["available", "partially_available", "unavailable"]),
 	messages: z.array(runtimeTaskChatMessageSchema),
 	nextCursor: z.string().nullable(),
@@ -6619,6 +6687,7 @@ export type RuntimeTaskConversationHistoryCacheCompleteness = z.infer<
 >;
 
 export const runtimeCachedTaskConversationHistorySessionSchema = z.object({
+	provenanceRevision: z.string().optional(),
 	workspaceId: z.string().min(1),
 	workspaceTaskId: z.string().min(1),
 	taskIncarnationCreatedAtEpochMs: z.number().int().nonnegative().nullable(),

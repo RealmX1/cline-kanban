@@ -47,6 +47,7 @@ import { readFile, rename } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import {
+	type MessageProvenance,
 	type QueuedTaskPromptDeliveryEntry,
 	type QueuedTaskPromptDeliveryMutation,
 	queuedTaskPromptDeliveryEntrySchema,
@@ -54,7 +55,9 @@ import {
 	type WorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../core/api-contract";
 import {
+	deliveredOrigin,
 	isManagedTaskPromptDeliveryScheduledAfterAgentTurn,
+	messageContextPrefix,
 	resolveManagedTaskPromptDeliveryMetadata,
 } from "../core/managed-task-prompt-delivery";
 import { hasNoQueuedTransportAttempt } from "../core/queued-programmatic-injection-ledger-receipt-mirroring";
@@ -565,6 +568,8 @@ export function applyQueuedTaskPromptDeliveryMutation(
 	snapshotAsRead: WorkspaceQueuedTaskPromptDeliverySnapshot,
 	mutation: QueuedTaskPromptDeliveryMutation,
 	nowEpochMs: number,
+	provenance?: MessageProvenance,
+	targetTaskCreatedAt?: number,
 ): WorkspaceQueuedTaskPromptDeliverySnapshot {
 	if (
 		isHomeAgentSessionId(mutation.taskId) ||
@@ -593,7 +598,14 @@ export function applyQueuedTaskPromptDeliveryMutation(
 			return snapshot;
 		}
 		return withExpiredAndOverflowingEntriesPruned(
-			withTaskEntries(snapshot, mutation.taskId, [...entries, buildEnqueuedEntry(mutation, nowEpochMs)]),
+			withTaskEntries(snapshot, mutation.taskId, [
+				...entries,
+				{
+					...buildEnqueuedEntry(mutation, nowEpochMs),
+					...(provenance ? { provenance, contextPrefix: messageContextPrefix(mutation.text, provenance) } : {}),
+					...(targetTaskCreatedAt !== undefined ? { targetTaskCreatedAt } : {}),
+				},
+			]),
 			nowEpochMs,
 		);
 	}
@@ -638,7 +650,7 @@ export function applyQueuedTaskPromptDeliveryMutation(
 		return withTaskEntries(
 			snapshot,
 			mutation.taskId,
-			entries.map((entry) => (isReadOnlyHistoricalQueuedDelivery(entry) ? entry : reordered[index++])),
+			entries.map((entry) => (isReadOnlyHistoricalQueuedDelivery(entry) ? entry : (reordered[index++] ?? entry))),
 		);
 	}
 
@@ -695,8 +707,25 @@ export function applyQueuedTaskPromptDeliveryMutation(
 		}
 		// 换新 queueEntryId、清空全部尝试痕迹、重新起算保质期：这是一条**新的意图**，不是旧那条的续命。
 		// 保留原条目（已 settled）供用户对照「上次为什么失败」。
+		const retriedOrigin: MessageProvenance = {
+			...deliveredOrigin(failedEntry),
+			initiator: provenance?.initiator ?? "unknown",
+			method: "after_agent_turn",
+			retryOf: failedEntry.queueEntryId,
+			transport: undefined,
+		};
 		const requeued: QueuedTaskPromptDeliveryEntry = {
 			...failedEntry,
+			provenance: retriedOrigin,
+			// 原条目可能有意省略短行。只从旧记录继承，不能按新的发起者重新生成。
+			contextPrefix: failedEntry.contextPrefix,
+			startupWireSha256: undefined,
+			targetTaskCreatedAt:
+				failedEntry.targetTaskCreatedAt ??
+				failedEntry.programmaticInjectionLedgerReceiptLink?.waitTarget?.taskCreatedAt ??
+				targetTaskCreatedAt,
+			mergedDeliveryIds: undefined,
+			targetNativeSessionId: undefined,
 			managedDelivery: undefined,
 			// 新的人类意图不能继承旧自动投递的零写入证明或二次查询等待。
 			nativeIndependentUserTurnSubmissionProgress: undefined,
@@ -876,6 +905,8 @@ export async function mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCre
 	workspaceId: string,
 	mutation: QueuedTaskPromptDeliveryMutation,
 	nowEpochMs: number = Date.now(),
+	provenance?: MessageProvenance,
+	targetTaskCreatedAt?: number,
 ): Promise<{
 	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot;
 	newlyCreatedQueueEntries: QueuedTaskPromptDeliveryEntry[];
@@ -902,7 +933,13 @@ export async function mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCre
 				isReplayOfArchivedQueueEntry = true;
 				return { next: current, result: [] };
 			}
-			const next = applyQueuedTaskPromptDeliveryMutation(current, mutation, nowEpochMs);
+			const next = applyQueuedTaskPromptDeliveryMutation(
+				current,
+				mutation,
+				nowEpochMs,
+				provenance,
+				targetTaskCreatedAt,
+			);
 			const queueEntryIdsBeforeMutation = new Set(
 				(current.entriesByTaskId[mutation.taskId] ?? []).map((entry) => entry.queueEntryId),
 			);
@@ -965,7 +1002,7 @@ export async function claimNextQueuedTaskPromptDeliveryRunForDispatch(input: {
 			if (
 				dispatchable.length === 0 ||
 				(input.expectedCustodianRuntimeProcessInstanceId !== undefined &&
-					(dispatchable[0].custodianRuntimeProcessInstanceId ?? null) !==
+					(dispatchable[0]?.custodianRuntimeProcessInstanceId ?? null) !==
 						input.expectedCustodianRuntimeProcessInstanceId) ||
 				(input.expectedQueueHeadEntryId !== undefined &&
 					dispatchable[0]?.queueEntryId !== input.expectedQueueHeadEntryId)
@@ -1000,6 +1037,8 @@ export async function claimNextQueuedTaskPromptDeliveryRunForDispatch(input: {
 // 认领 → 即将 send。这一步的写盘**必须发生在 send 之前**：崩溃后 claimed_for_dispatch 与
 // handed_to_transport 的区别正是「一个字节都没写出去（安全释放）」与「语义暧昧（绝不自动重投）」。
 export async function markQueuedTaskPromptDeliveryHandedToTransport(input: {
+	targetNativeSessionId?: string;
+	transport?: MessageProvenance["transport"];
 	expectedCustodianRuntimeProcessInstanceId?: string | null;
 	predecessorNativeTurnId?: string;
 	workspaceId: string;
@@ -1027,6 +1066,9 @@ export async function markQueuedTaskPromptDeliveryHandedToTransport(input: {
 									...entry,
 									deliveryState: "handed_to_transport" as const,
 									dispatchIdempotencyKey: input.dispatchIdempotencyKey,
+									targetNativeSessionId: input.targetNativeSessionId,
+									provenance: entry.provenance && { ...entry.provenance, transport: input.transport },
+									mergedDeliveryIds: input.queueEntryIds.length > 1 ? [...input.queueEntryIds] : undefined,
 									deliveryAttemptCount: entry.deliveryAttemptCount + 1,
 									lastAttemptedAt: nowEpochMs,
 									...(input.predecessorNativeTurnId && entry.requiredNativeIndependentUserTurnSessionId
@@ -1296,6 +1338,9 @@ export async function settleQueuedTaskPromptDelivery(input: {
 					if (input.settlement.outcome === "delivered") {
 						return {
 							...withReceipt,
+							...(input.settlement.startupWireSha256 && entry.queueEntryId === input.queueEntryIds[0]
+								? { startupWireSha256: input.settlement.startupWireSha256 }
+								: {}),
 							deliveryState: "settled_delivered" as const,
 							settledAt: nowEpochMs,
 							lastDeliveryFailureNote: null,

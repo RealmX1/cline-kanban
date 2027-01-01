@@ -27,6 +27,8 @@ export const taskEvidenceSearchSchema = evidenceQuerySchema
 	);
 
 export const evidenceHitSchema = z.object({
+	// 只投影作者类别。跨实例查询结果不附带投递回执和原生身份。
+	author: z.enum(["human", "agent", "programmatic", "mixed", "unknown"]).optional(),
 	taskId: z.string(),
 	createdAt: z.number(),
 	title: z.string(),

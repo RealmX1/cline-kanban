@@ -54,6 +54,7 @@ export interface HostTranscriptStat {
 }
 
 export interface HostDeliveryRecord {
+	contextOnly?: boolean;
 	voice?: boolean;
 	voiceComposed?: boolean;
 	/** 投给了哪个看板会话。 */
@@ -66,6 +67,8 @@ export interface HostDeliveryRecord {
 }
 
 export interface HostDeliveryRead {
+	/** 使用和历史阅读相同的接受回执与原生事件。解析结束后仅保留分级所需的区间。 */
+	bindSession?: (session: HostSession) => UserIntentHostAccess["parseTranscript"] | undefined;
 	deliveries: HostDeliveryRecord[];
 	/** 登记读不出来（文件在但坏了）。此时不能把「对不上登记」当成「不是程序发的」。 */
 	unreadableReason: string | null;
@@ -101,6 +104,8 @@ export interface HostMessageDeliveryReport {
 }
 
 export interface UserIntentHostAccess {
+	/** 不依赖转录 mtime。历史补证、投递归档也会改变来源判定。 */
+	deliveryRevision?(workspaceId: string, sessionId: string): Promise<string>;
 	/** 本机的名字，写进每条原话的出处。不含空白。 */
 	deviceLabel(): Promise<string>;
 	listWorkspaces(): Promise<HostWorkspace[]>;

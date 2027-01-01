@@ -4,6 +4,7 @@
 // 正文严格相等（调用方已还原 harness 包装），时间落在最后一次尝试之后的观察期内，目标代际与原生会话一致；
 // 多条同样可能对应时保持未知——宁可漏认，也不能把一次真实送达记到另一条投递上。
 import type { QueuedTaskPromptDeliveryEntry } from "./api-contract";
+import { deliveredMessageText } from "./managed-task-prompt-delivery";
 import { isReadOnlyHistoricalQueuedDelivery } from "./retired-message-delivery-history";
 import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "./submitted-prompt-text-receipt-equality";
 
@@ -43,9 +44,13 @@ export function selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptan
 			acceptance.acceptedAtMs > attemptedAtMs + confirmationObservationBudgetMs
 		)
 			return false;
-		return areSubmittedPromptTextsEqualForReceiptConfirmation(acceptance.submittedPromptText, entry.text, {
-			agentId: acceptance.agentId,
-		});
+		return areSubmittedPromptTextsEqualForReceiptConfirmation(
+			acceptance.submittedPromptText,
+			deliveredMessageText(entry),
+			{
+				agentId: acceptance.agentId,
+			},
+		);
 	});
 	return candidates.length === 1 ? (candidates[0] ?? null) : null;
 }

@@ -16,7 +16,7 @@ import {
 	detectNoiseFlagsForChannelText,
 	type HarnessKind,
 	type ProjectionOptions,
-	parseProgrammaticPromptInjectionProvenanceBlock,
+	projectStrictIntentEvidence,
 	redactSecrets,
 	type SessionExtractionTrace,
 	type StrictIntentEvidenceSignal,
@@ -24,6 +24,7 @@ import {
 } from "deterministic-session-context-core/core";
 import { computeStableIntentEvidenceSignalId } from "../agent-conversation/agent-conversation-timeline-grouping";
 import type {
+	MessageProvenance,
 	RuntimeTaskChatMessage,
 	RuntimeTaskChatMessageIntentEvidenceSignal,
 	RuntimeTaskChatMessageNoiseFlag,
@@ -32,6 +33,15 @@ import type {
 	RuntimeTaskChatMessageStructuredDecisionQuestion,
 	RuntimeTaskChatMessageToolRejection,
 } from "../core/api-contract";
+import { humanMessageContent } from "../core/managed-task-prompt-delivery";
+import { isKanbanProgramMessage } from "../user-intent-records/programmatic-message-markers";
+import { parseTranscriptJsonRecord } from "./bounded-agent-transcript-reader";
+import {
+	adjacentCodexAcceptance,
+	type CodexUserMessageAcceptance,
+	codexPromptTurnId,
+} from "./codex-user-message-acceptance";
+import { nativeOrigin, type SessionPrompt, type SessionProvenance, unboundOrigin } from "./session-provenance";
 
 const MAX_INTENT_SIGNAL_TEXT_PREVIEW_BYTES = 512;
 
@@ -218,6 +228,14 @@ export function isAbortedCodexDecisionResultRecord(record: Record<string, unknow
 }
 
 export function parseTranscriptToSessionExtractionTrace(input: {
+	provenance?: SessionProvenance;
+	/** 仅拼接文件的读取者知道真实分段，单一文件可重复写入 session_meta。 */
+	inheritedLineCount?: number;
+	onPromptProvenance?: (line: number, provenance: MessageProvenance, prompt: SessionPrompt) => void;
+	/** 原话收录还要区分键入、粘贴、用户选项。只观察来源，保留原生证据供它独立分级。 */
+	observeProvenanceOnly?: boolean;
+	segmentAtLine?: (line: number) => string | null | undefined;
+	completionAtLine?: (line: number) => CodexUserMessageAcceptance | undefined;
 	jsonlText: string;
 	agentId: string;
 	sourceFile?: string;
@@ -231,7 +249,7 @@ export function parseTranscriptToSessionExtractionTrace(input: {
 	const sanitizedJsonl = sanitizeTranscriptJsonlForSessionContextCore(
 		input.jsonlText,
 		harness,
-		input.sanitizationOptions,
+		input.sanitizationOptions ?? (input.provenance ? { keepClaudeMidTurnQueuedCommands: true } : undefined),
 	);
 	const sourceFile = input.sourceFile ?? `<${harness}-transcript.jsonl>`;
 	let parsed: ReturnType<typeof parseClaudeTranscript>;
@@ -252,15 +270,124 @@ export function parseTranscriptToSessionExtractionTrace(input: {
 			parsed = parseOmpTranscript(sanitizedJsonl, sourceFile);
 			break;
 	}
-	return buildSessionExtractionTrace(parsed, {
+	// 先归因再构建时间线，避免普通用户角色把后台通知提升为严格意图证据。
+	const raw = input.provenance ? input.jsonlText.split(/\r?\n/u) : [];
+	const inheritedLineCount = input.inheritedLineCount ?? 0;
+	const duplicate = new Set<string>();
+	const observed = new Set<string>();
+	const humanSegments = new Map<number, string>();
+	const codexInputLines = new Set<number>();
+	for (const draft of parsed.draftItems) {
+		if (harness === "codex" && input.provenance && !input.completionAtLine && draft.kind === "user_prompt")
+			codexInputLines.add(draft.sourceSpan.startLine);
+		if (
+			!input.provenance ||
+			draft.kind !== "user_prompt" ||
+			draft.nativeMessageId ||
+			draft.sourceSpan.startLine <= inheritedLineCount
+		)
+			continue;
+		const key = JSON.stringify([draft.timestampIso, draft.text]);
+		if (observed.has(key)) duplicate.add(key);
+		observed.add(key);
+	}
+	for (const draft of parsed.draftItems) {
+		if (draft.kind !== "user_prompt") continue;
+		const line = draft.sourceSpan.startLine;
+		const serializedRecord = raw[line - 1];
+		const record = serializedRecord ? parseTranscriptJsonRecord(serializedRecord) : null;
+		const id = draft.nativeMessageId ?? record?.uuid ?? record?.id;
+		const completion =
+			harness === "codex" && record
+				? input.completionAtLine
+					? input.completionAtLine(line)
+					: adjacentCodexAcceptance(
+							record,
+							parseTranscriptJsonRecord(raw[line] ?? ""),
+							() => (codexInputLines.has(line + 1) ? undefined : parseTranscriptJsonRecord(raw[line + 1] ?? "")),
+							() => {
+								// DSCC 保留 event_msg，双写的 response_item 可能已配给上一个同文输入。
+								// 两个输入夹着一条回显时，仅采信 DSCC 明确配给当前输入的 ID。
+								if (line <= inheritedLineCount + 1 || codexInputLines.has(line - 1)) return;
+								const previous = parseTranscriptJsonRecord(raw[line - 2] ?? "");
+								const echoId = asPlainRecord(previous?.payload)?.id;
+								if (
+									codexInputLines.has(line - 2) &&
+									(!draft.nativeMessageId || draft.nativeMessageId !== echoId)
+								)
+									return;
+								return previous;
+							},
+						)
+				: undefined;
+		const prompt: SessionPrompt | undefined = input.provenance
+			? {
+					text: draft.text,
+					ambiguous: !id && duplicate.has(JSON.stringify([draft.timestampIso, draft.text])),
+					codexAcceptance: completion,
+					turnId: harness === "codex" ? codexPromptTurnId(record) : undefined,
+					wrappedText: draft.rawTextBeforeUnwrap,
+					explicitInput:
+						(harness === "claude" &&
+							draft.promptSource === "typed" &&
+							(!draft.inputSegments?.length ||
+								draft.inputSegments.some((part) => part.origin === "typed" && part.text.trim()))) ||
+						(harness === "antigravity" && draft.promptSource === "USER_EXPLICIT") ||
+						(harness === "codex" && (Boolean(id) || Boolean(completion))) ||
+						(harness === "omp" && draft.promptSource === "user") ||
+						(harness === "kimi" && record?.agentId === "main"),
+					timestamp: draft.timestampIso ? Date.parse(draft.timestampIso) : null,
+					segmentThreadId: input.segmentAtLine?.(line),
+					nativeMessageId: typeof id === "string" ? id : undefined,
+					serializedRecord,
+					forceProgrammatic: draft.forceProgrammatic || draft.promptSource === "codex_skill_expansion",
+				}
+			: undefined;
+		const origin =
+			line <= inheritedLineCount
+				? unboundOrigin(draft.text, draft.forceProgrammatic)
+				: prompt
+					? input.provenance?.resolve(prompt)
+					: undefined;
+		if (origin && prompt) input.onPromptProvenance?.(line, origin, prompt);
+		if (origin && input.observeProvenanceOnly) continue;
+		if (origin?.author === "mixed" && !draft.forceProgrammatic) {
+			const human = humanMessageContent(draft.text, origin);
+			if (human.trim()) humanSegments.set(line, human);
+		}
+		if (origin ? origin.author !== "human" : isKanbanProgramMessage(draft.text)) {
+			draft.forceProgrammatic = true;
+			draft.forceProgrammaticReason = `kanban_${origin?.author ?? "programmatic"}`;
+		}
+	}
+	const trace = buildSessionExtractionTrace(parsed, {
 		redactSecrets: true,
 		keepSubstantiveMidTurnInLevel0: true,
 		hideProgrammaticInjectionsInCondensed: false,
 		...input.projectionOptions,
 	});
+	if (humanSegments.size) {
+		// 时间线始终保留完整协作上下文，只重投严格意图中的真人片段。按片段重新脱敏，不能复用整段偏移。
+		trace.strictIntent = projectStrictIntentEvidence(
+			trace.canonicalItems.map((item) => {
+				const part = humanSegments.get(item.sourceSpan.startLine);
+				if (item.kind !== "user_prompt" || !part || item.redactionHits.length) return item;
+				const clean = redactSecrets(part).text;
+				return {
+					...item,
+					authorship: "human_typed" as const,
+					text: clean,
+					noiseFlags: detectNoiseFlagsForChannelText("typed_user_prompt", clean),
+				};
+			}),
+			trace.metadata,
+		);
+	}
+	return trace;
 }
 
 export interface ProjectedHistoryRawLineEntry {
+	codexAcceptance?: CodexUserMessageAcceptance;
 	rawLine: string;
 	record: Record<string, unknown>;
 	segmentThreadId: string | null;
@@ -920,20 +1047,38 @@ function attachOrphanPlanVerdicts(
 	}
 }
 
-function attachFallbackSemantics(entries: readonly ProjectedHistoryRawLineEntry[]): void {
+function attachFallbackSemantics(
+	entries: readonly ProjectedHistoryRawLineEntry[],
+	provenance?: SessionProvenance,
+): void {
 	const flatMessages = entries.flatMap((entry) => entry.messages);
+	const sourceByMessage = new Map(
+		entries.flatMap((entry) => entry.messages.map((message) => [message, entry] as const)),
+	);
 	for (let i = 0; i < flatMessages.length; i += 1) {
 		const msg = flatMessages[i];
 		if (!msg) continue;
 		if (msg.role === "user") {
-			const declared = parseProgrammaticPromptInjectionProvenanceBlock(msg.content);
+			const source = sourceByMessage.get(msg);
+			const origin =
+				provenance?.resolve({
+					serializedRecord: source?.rawLine,
+					segmentThreadId: source?.segmentThreadId,
+					codexAcceptance: source?.codexAcceptance,
+					turnId: codexPromptTurnId(source?.record),
+					text: msg.content,
+					timestamp: msg.createdAt,
+					nativeMessageId: msg.meta?.nativeMessageIdentity?.replace(/^native-(?:id|record):/u, ""),
+				}) ?? unboundOrigin(msg.content);
+			const declared = origin.author !== "human";
 			const noiseFlags = detectNoiseFlagsForChannelText(
 				declared ? "programmatic_prompt_injection_declared_by_delivery_layer" : "typed_user_prompt",
 				msg.content,
 			);
 			msg.meta = {
 				...msg.meta,
-				messageAuthorship: declared ? "programmatic_injection" : "human_typed",
+				messageAuthorship: compatibilityAuthorship(origin),
+				provenance: origin,
 				...(noiseFlags.length > 0 ? { noiseFlags: toNoiseFlags(noiseFlags) } : {}),
 			};
 		} else if (msg.role === "assistant") {
@@ -1070,6 +1215,13 @@ function attachIntentEvidenceSignalsToEntries(
 	}
 }
 
+export function compatibilityAuthorship(origin: MessageProvenance) {
+	if (origin.author === "human") return "human_typed" as const;
+	if (origin.author === "agent") return "agent_authored" as const;
+	if (origin.author === "programmatic") return "programmatic_injection" as const;
+	return null;
+}
+
 /**
  * 利用 deterministic-session-context-core 对单页按时间正序排列的原生历史记录进行确定性语义增强：
  * 1. 提升三端结构化问答、计划生命周期与工具拒绝为一等公民元数据；
@@ -1080,6 +1232,7 @@ function attachIntentEvidenceSignalsToEntries(
 export function enrichProjectedHistoryPageEntries(input: {
 	entries: readonly ProjectedHistoryRawLineEntry[];
 	agentId: string;
+	provenance?: SessionProvenance;
 	sourceFile?: string;
 }): void {
 	const { entries, agentId } = input;
@@ -1087,24 +1240,30 @@ export function enrichProjectedHistoryPageEntries(input: {
 
 	const harness = toSessionContextCoreHarnessKind(agentId);
 	if (!harness) {
-		attachFallbackSemantics(entries);
+		attachFallbackSemantics(entries, input.provenance);
 		return;
 	}
 
 	const jsonlText = entries.map((entry) => entry.rawLine.replace(/\r?\n/g, " ")).join("\n");
 	let trace: SessionExtractionTrace | null = null;
+	// 原文只在本页解析时使用。脱敏可能改变长度，不能拿脱敏后的正文去判定前言位置。
+	const origins = new Map<number, { origin: MessageProvenance; prompt: SessionPrompt }>();
 	try {
 		trace = parseTranscriptToSessionExtractionTrace({
 			jsonlText,
 			agentId,
 			sourceFile: input.sourceFile,
+			provenance: input.provenance,
+			onPromptProvenance: (line, origin, prompt) => origins.set(line, { origin, prompt }),
+			segmentAtLine: (line) => entries[line - 1]?.segmentThreadId,
+			completionAtLine: (line) => entries[line - 1]?.codexAcceptance,
 		});
 	} catch {
 		trace = null;
 	}
 
 	if (!trace) {
-		attachFallbackSemantics(entries);
+		attachFallbackSemantics(entries, input.provenance);
 		return;
 	}
 
@@ -1206,6 +1365,7 @@ export function enrichProjectedHistoryPageEntries(input: {
 								...msg.meta,
 								assistantTier: assistantItem.tier,
 								messageAuthorship: assistantItem.authorship,
+								provenance: nativeOrigin("agent"),
 							};
 						}
 					}
@@ -1218,9 +1378,19 @@ export function enrichProjectedHistoryPageEntries(input: {
 				if (!entry) break;
 				const userMsg = entry.messages.find((msg) => msg.role === "user");
 				if (userMsg) {
+					const parsed = origins.get(userItem.sourceSpan.startLine);
+					const origin =
+						parsed?.origin.deliveryIds?.length && userMsg.content !== parsed.prompt.text
+							? input.provenance?.resolve({
+									...parsed.prompt,
+									text: userMsg.content,
+									wrappedText: parsed.prompt.text,
+								})
+							: parsed?.origin;
 					userMsg.meta = {
 						...userMsg.meta,
-						messageAuthorship: userItem.authorship,
+						messageAuthorship: origin ? compatibilityAuthorship(origin) : userItem.authorship,
+						...(origin ? { provenance: origin } : {}),
 						...(userItem.noiseFlags.length > 0 ? { noiseFlags: toNoiseFlags(userItem.noiseFlags) } : {}),
 					};
 				}

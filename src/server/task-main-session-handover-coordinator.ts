@@ -9,6 +9,7 @@ import {
 	materializeSessionProgressiveContextBundleFromJsonl,
 	readCanonicalSessionTranscriptJsonlFromPaths,
 } from "../agent-session-history/session-progressive-context-bundle";
+import { loadSessionProvenance } from "../agent-session-history/session-provenance";
 import {
 	collectTaskMainSessionHandoverMaterial,
 	type TaskMainSessionHandoverUserIntentContextProvider,
@@ -721,7 +722,16 @@ async function persistHandoverMaterial(
 			});
 			if (transcript) {
 				const bundle = await materializeSessionProgressiveContextBundleFromJsonl({
+					provenance: await loadSessionProvenance({
+						workspaceId,
+						taskId,
+						sessionId: record.sourceTaskConversationSessionId,
+						taskCreatedAt: material.userIntentContext?.workUnitReference.taskIncarnationCreatedAtEpochMs,
+						agentId: transcript.agentId,
+						nativeSessionId: transcript.nativeSessionId ?? undefined,
+					}),
 					jsonlText: transcript.jsonlText,
+					inheritedLineCount: transcript.inheritedLineCount,
 					agentId: transcript.agentId,
 					sourceFile: copiedTranscriptSnapshotPaths[0],
 					outputDirectoryPath: directory,

@@ -430,6 +430,104 @@ describe("只读历史分页、SWR 缓存与离线按需加载", () => {
 		},
 	);
 
+	it("离线读取时旧版默认键入标记不算真人证据，保留正文与结构化决定", async () => {
+		readCached.mockResolvedValueOnce({
+			...page("旧消息"),
+			messages: [
+				{ id: "m1", role: "user", content: "旧消息", createdAt: 1, meta: { messageAuthorship: "human_typed" } },
+				{
+					id: "m2",
+					role: "user",
+					content: "决定",
+					createdAt: 2,
+					meta: { messageAuthorship: "human_decision_selection" },
+				},
+			],
+			cachedDeferredBodyCount: 0,
+			snapshotHeadCursor: "legacy",
+			capturedAtEpochMs: 5,
+			lastSyncedAtEpochMs: 5,
+		});
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" offlineOnly />));
+		expect(container.textContent).toBe("旧消息|决定");
+		expect(captured.page?.messages[0]?.meta?.provenance?.author).toBe("unknown");
+		expect(captured.page?.messages[1]?.meta?.messageAuthorship).toBe("human_decision_selection");
+		expect(fetchPage).not.toHaveBeenCalled();
+	});
+
+	it("在线加载旧对端首屏与更早页都不能依赖协议默认作者", async () => {
+		const old = (id: string, next: string | null) => ({
+			...page(id, next),
+			messages: [
+				{
+					id,
+					role: "user" as const,
+					createdAt: 4,
+					content: id,
+					meta: { messageAuthorship: "human_typed" as const },
+				},
+			],
+		});
+		fetchPage.mockResolvedValueOnce(old("first", "next")).mockResolvedValueOnce(old("more", null));
+		await act(async () => root.render(<Harness workspaceId="peer12345678~remote" stable detailLevel="skeleton" />));
+		await act(async () => captured.loadOlder());
+		expect(captured.page?.messages.map((m) => m.meta?.provenance?.author)).toEqual(["unknown", "unknown"]);
+	});
+	it("重开旧版本的内存缓存时也不把默认键入标记作为证据", async () => {
+		const legacy = {
+			...page("旧记录"),
+			messages: [
+				{
+					id: "u",
+					content: "旧记录",
+					role: "user" as const,
+					createdAt: 1,
+					meta: { messageAuthorship: "human_typed" as const },
+				},
+			],
+		};
+		fetchPage.mockResolvedValueOnce(legacy);
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" />));
+		await act(async () => root.render(null));
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" offlineOnly />));
+		expect(captured.cacheSource).toBe("memory_l1");
+		expect(captured.page?.messages[0]?.meta?.provenance?.author).toBe("unknown");
+	});
+	it("跨版本旧游标返回不同来源修订时不会拼接两代页面", async () => {
+		fetchPage
+			.mockResolvedValueOnce({ ...page("新页", "old"), provenanceRevision: "r1" })
+			.mockResolvedValueOnce({ ...page("迟到页"), provenanceRevision: "r2" })
+			.mockResolvedValueOnce({ ...page("新快照"), provenanceRevision: "r2" });
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" />));
+		await act(async () => captured.loadOlder());
+		expect(container.textContent).toBe("新快照");
+		expect(captured.page?.provenanceRevision).toBe("r2");
+	});
+	it("补证后消息 ID 不变也应替换旧来源和旧分页游标", async () => {
+		const last = { id: "last", role: "user", content: "相同正文", createdAt: 2 };
+		readCached.mockResolvedValueOnce({
+			...page("相同正文", "old-page"),
+			messages: [{ ...last, id: "earlier", createdAt: 1, content: "旧来源的前一页" }, last],
+			provenanceRevision: "before",
+			snapshotHeadCursor: null,
+			cachedDeferredBodyCount: 0,
+			capturedAtEpochMs: 10,
+			lastSyncedAtEpochMs: 10,
+		});
+		fetchPage.mockResolvedValueOnce({
+			...page("相同正文", "new-page"),
+			messages: [last],
+			provenanceRevision: "after",
+			snapshotHeadCursor: "new-head",
+			detailLevel: "skeleton",
+			deltaMode: "full_page",
+		});
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" />));
+		expect(container.textContent).toBe("相同正文");
+		expect(captured.page?.nextCursor).toBe("new-page");
+		expect(captured.page?.provenanceRevision).toBe("after");
+	});
+
 	it("支持单飞按需加载正文与断点续传式增量下载完整离线缓存", async () => {
 		const locator1 = { messageId: "t1", segmentThreadId: null, byteOffset: 100, subIndex: 0 };
 		const locator2 = { messageId: "t2", segmentThreadId: null, byteOffset: 200, subIndex: 0 };

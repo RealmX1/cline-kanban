@@ -24,6 +24,8 @@ import {
 import type { RuntimeConfigState } from "../config/runtime-config";
 import { isStructuredConversationSession } from "../core/agent-catalog";
 import type {
+	MessageProvenance,
+	NativeInputAcceptance,
 	RuntimeTaskChatMessage,
 	RuntimeTaskChatSendRequest,
 	RuntimeTaskChatSendResponse,
@@ -31,6 +33,7 @@ import type {
 } from "../core/api-contract";
 import { terminalDeliveryReceiptSchema } from "../core/api-contract";
 import { parseTaskChatSendRequest } from "../core/api-validation";
+import { deliveredMessageText, messageContextPrefix } from "../core/managed-task-prompt-delivery";
 import {
 	getTaskMessageInjectionLedgerPath,
 	recordTaskMessageTerminalDeliveryOutcome,
@@ -52,6 +55,10 @@ import type { RuntimeTrpcWorkspaceScope } from "./app-router";
 export interface SendTaskChatMessageAcrossSessionTransportsDependencies {
 	// 真实 runtime 启用；裸 transport 单测不读写用户的持久工作区。
 	recordManagedTaskPromptDeliveries?: boolean;
+	onStartupWireSha256?: (digest: string) => void;
+	provenance?: MessageProvenance;
+	contextPrefix?: string;
+	targetTaskCreatedAt?: number;
 	managedTerminalDeliveryCancellationKey?: string;
 	getScopedTerminalManager: (scope: RuntimeTrpcWorkspaceScope) => Promise<TerminalSessionManager>;
 	getScopedAcpTaskSessionService: (scope: RuntimeTrpcWorkspaceScope) => Promise<AcpTaskSessionService>;
@@ -223,6 +230,9 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 			workspaceTaskId: summary?.taskConversationSessionMetadata?.workspaceTaskId,
 			text: input.text,
 			origin: buildManagedTaskPromptDeliveryOrigin(input),
+			provenance: deps.provenance,
+			targetTaskCreatedAt: deps.targetTaskCreatedAt,
+			contextPrefix: deps.provenance && messageContextPrefix(input.text, deps.provenance),
 			deliveryRequestId: input.deliveryRequestId,
 			idempotencyKey: input.idempotencyKey,
 			injectionLedgerTaskId: deps.programmaticInjectionLedgerTaskId,
@@ -251,6 +261,13 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 			{
 				...deps,
 				managedTerminalDeliveryCancellationKey: input.idempotencyKey ?? handle.deliveryId,
+				contextPrefix: entry.contextPrefix,
+				onStartupWireSha256: handle.onStartupWireSha256,
+				provenance: entry.provenance && {
+					...entry.provenance,
+					deliveryIds: [entry.queueEntryId],
+					deliveryAttemptCount: entry.deliveryAttemptCount,
+				},
 				onProgrammaticTerminalDeliverySettled: (outcome) => {
 					try {
 						deps.onProgrammaticTerminalDeliverySettled?.(outcome);
@@ -260,7 +277,7 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 				},
 			},
 			workspaceScope,
-			input,
+			entry.contextPrefix ? { ...input, text: deliveredMessageText(entry) } : input,
 		);
 		if (response.terminalDelivery && response.terminalDelivery.status !== "accepted_pending_submit_confirmation")
 			await handle.settle(response.terminalDelivery).catch(() => undefined);
@@ -304,6 +321,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 				injectionIdempotencyKey != null || deps.onProgrammaticTerminalDeliverySettled != null;
 			await deps.validateBeforeTerminalWrite?.("before_first_transport_write");
 			let notStartedReceipt: TerminalDeliveryReceipt | undefined;
+			let acceptedInput: NativeInputAcceptance | undefined;
 			let acpSummary: RuntimeTaskChatSendResponse["summary"];
 			try {
 				acpSummary = await acpTaskSessionService.sendTaskSessionInput(
@@ -311,9 +329,14 @@ async function sendTaskChatMessageThroughSelectedTransport(
 					body.text,
 					body.images,
 					observesAcceptance
-						? (accepted) => {
+						? (accepted, nativeInputAcceptance) => {
+								if (accepted) acceptedInput = nativeInputAcceptance;
 								const outcome = accepted
-									? { status: "delivered_and_submit_confirmed" as const, reason: null }
+									? {
+											status: "delivered_and_submit_confirmed" as const,
+											reason: null,
+											...(nativeInputAcceptance ? { nativeInputAcceptance } : {}),
+										}
 									: {
 											status: "delivery_failed" as const,
 											reason: "submit_confirmation_budget_exhausted" as const,
@@ -357,9 +380,11 @@ async function sendTaskChatMessageThroughSelectedTransport(
 						};
 					},
 					deps.owningCommandExecutionId,
-					...(isLocalNativeChatSession(acpCurrentSummary)
+					...(isLocalNativeChatSession(acpCurrentSummary) || deps.provenance || deps.onStartupWireSha256
 						? [
 								{
+									...(deps.provenance ? { provenance: deps.provenance } : {}),
+									...(deps.onStartupWireSha256 ? { onStartupWireSha256: deps.onStartupWireSha256 } : {}),
 									humanQueuedAt: deps.humanQueuedAt,
 									programmatic: body.source != null && deps.humanQueuedAt == null,
 								},
@@ -384,6 +409,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 					...(observesAcceptance
 						? {
 								terminalDelivery: {
+									...(acceptedInput ? { nativeInputAcceptance: acceptedInput } : {}),
 									status:
 										acpSummary.agentConversationPromptSubmissionAcceptance?.status === "accepted"
 											? ("delivered_and_submit_confirmed" as const)
@@ -499,6 +525,7 @@ async function sendTaskChatMessageThroughSelectedTransport(
 			...(injectionLedgerPath && injectionIdempotencyKey
 				? {
 						codexNativeDeliveryLedgerBinding: {
+							...(deps.contextPrefix ? { contextPrefix: deps.contextPrefix } : {}),
 							requestOriginRuntimeProcessInstanceId: getThisRuntimeProcessInstanceId(),
 							ledgerPath: injectionLedgerPath,
 							ledgerTaskId: deps.programmaticInjectionLedgerTaskId ?? body.taskId,

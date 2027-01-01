@@ -47,6 +47,52 @@ function skeletonToolMessage(id: string, byteLength: number): RuntimeTaskChatMes
 }
 
 describe("TaskConversationHistoryCacheStore (L2 disk cache)", () => {
+	it("补证时替换旧页和游标，忽略返回较晚的旧修订分页", async () => {
+		const rootDir = createTestRoot();
+		const store = createTaskConversationHistoryCacheStore({ storageDirectoryPath: () => rootDir });
+		const request = { workspaceTaskId: "card", taskConversationSessionId: "main", detailLevel: "skeleton" as const };
+		const key = { ...request, workspaceId: "test", taskIncarnationCreatedAtEpochMs: 10 };
+		const last: RuntimeTaskChatMessage = { id: "m2", role: "user", createdAt: 2, content: "同一条输入" };
+		const earlier: RuntimeTaskChatMessage = { ...last, id: "m1", createdAt: 1 };
+		const initial: RuntimeTaskConversationHistoryPageResponse = {
+			availability: "available",
+			messages: [earlier, last],
+			nextCursor: "old-page",
+			notice: null,
+			snapshotHeadCursor: "old-head",
+			deltaMode: "full_page",
+			detailLevel: "skeleton",
+			provenanceRevision: "r1",
+		};
+		store.mergeHistoryPage(key, request, initial, 0);
+		await store.flush();
+		expect((await store.read(key))?.messages).toHaveLength(2);
+		store.mergeHistoryPage(
+			key,
+			request,
+			{
+				...initial,
+				messages: [last],
+				nextCursor: "new-page",
+				snapshotHeadCursor: "new-head",
+				provenanceRevision: "r2",
+			},
+			0,
+		);
+		await store.flush();
+		store.mergeHistoryPage(
+			key,
+			{ ...request, cursor: "old-page" },
+			{ ...initial, messages: [earlier], nextCursor: null },
+			0,
+		);
+		await store.flush();
+		const page = await store.read(key);
+		expect(page?.messages.map((m) => m.id)).toEqual(["m2"]);
+		expect(page?.provenanceRevision).toBe("r2");
+		expect(page?.nextCursor).toBe("new-page");
+	});
+
 	it("persists skeleton pages, prepends older pages, appends incremental deltas, hydrates bodies, and updates completeness", async () => {
 		const rootDir = createTestRoot();
 		const store = createTaskConversationHistoryCacheStore({ storageDirectoryPath: () => rootDir });

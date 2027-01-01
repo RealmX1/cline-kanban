@@ -1,21 +1,15 @@
 import Database from "better-sqlite3";
-import { redactSecrets } from "deterministic-session-context-core/core";
 import { classifyConversationTurnBoundaryMessage } from "../conversation-tree/conversation-turn-projection";
 import type { RuntimeBoardCard, RuntimeTaskChatMessage } from "../core/api-contract";
-import {
-	isTaskLookupTextSafeForAgent,
-	scanOutboundWorkingAgentPromptForQuotaLeakage,
-} from "../core/quota-blind-prompt-egress-firewall";
 import type { EvidenceHit, EvidenceQuery } from "../core/task-evidence-search-contract";
-import {
-	containsQuotaPercentage,
-	containsQuotaStatusFragment,
-	questionAndAnswerTalkAboutQuotaRemainingStatus,
-	talksAboutQuotaRemainingStatus,
-} from "../user-intent-records/quota-status-talk";
+import { questionAndAnswerTalkAboutQuotaRemainingStatus } from "../user-intent-records/quota-status-talk";
+import { isEvidenceTextSafe, safeText } from "./safe-evidence-text";
+
+export { retainSafeFields, safeText } from "./safe-evidence-text";
+
 import { projectTaskSessionIntentMessages } from "./read-task-session-intent-material";
 
-type Passage = Pick<EvidenceHit, "timestamp" | "kind" | "messageId"> & {
+type Passage = Pick<EvidenceHit, "timestamp" | "kind" | "messageId" | "author"> & {
 	text: string;
 	decision?: { reference: string; status: string };
 };
@@ -106,7 +100,15 @@ export function extractSearchPassages(
 		used.add(source.id);
 		const callId = questionOf.get(source.id);
 		if (callId && withheld.has(callId)) continue;
-		entries.push({ timestamp: source.createdAt, kind: item.kind, messageId: source.id, text: item.text });
+		entries.push({
+			timestamp: source.createdAt,
+			kind: item.kind,
+			messageId: source.id,
+			text: item.text,
+			...(source.role === "user" && source.meta?.provenance
+				? { author: item.kind === "user_prompt" ? ("human" as const) : source.meta.provenance.author }
+				: {}),
+		});
 	}
 	for (const [i, m] of eligible.entries()) {
 		const callId = questionOf.get(m.id);
@@ -138,6 +140,16 @@ export function extractSearchPassages(
 		if (meta?.toolRejection)
 			add("rejection", ["拒绝", meta.toolRejection.toolName, meta.toolRejection.reasonText].join(" "));
 		if (used.has(m.id) || callId) continue;
+		if (m.role === "user" && meta?.provenance && meta.provenance.author !== "human") {
+			entries.push({
+				timestamp: m.createdAt,
+				kind: "discussion",
+				messageId: m.id,
+				text: m.content,
+				author: meta.provenance.author,
+			});
+			continue;
+		}
 		if (
 			m.role === "assistant" &&
 			(meta?.assistantTier === "pre_decision_context" ||
@@ -154,36 +166,6 @@ export function extractSearchPassages(
 
 function unsafeDecision(parts: string[]) {
 	return questionAndAnswerTalkAboutQuotaRemainingStatus(parts) || !isEvidenceTextSafe(parts.join(" "));
-}
-
-function isEvidenceTextSafe(text: string) {
-	return (
-		isTaskLookupTextSafeForAgent(text) &&
-		!containsQuotaPercentage(text) &&
-		!talksAboutQuotaRemainingStatus(text.replace(/\s+/gu, " "))
-	);
-}
-
-export function safeText(text: string): string {
-	// 完整脱敏先于分段，避免拆散跨行凭据或结构化用量读数。
-	const clean = redactSecrets(text).text;
-	if (isEvidenceTextSafe(clean)) return clean;
-	const scan = scanOutboundWorkingAgentPromptForQuotaLeakage(clean.replace(/\s+/gu, " "));
-	if (scan.violations.some((v) => v.ruleId.endsWith("_payload"))) return "";
-	// 单个换行可能拆开主题与读数。按完整语句和段落过滤，最后复核保留内容。
-	return retainSafeFields(clean.split(/(?<=[。！？!?；;])|(?<=\.)\s+|\n{2,}/u), clean).join("\n");
-}
-
-/** 同组字段要联合核对，也要保留无关的独立内容。疑似拆开的百分比不单独展示。 */
-export function retainSafeFields(fields: string[], combined = fields.join("\n")) {
-	if (isEvidenceTextSafe(combined)) return fields;
-	const containsReading = containsQuotaPercentage(combined);
-	const kept = fields.map((part) =>
-		isEvidenceTextSafe(part) && !(containsReading && /\d\s*[%％]/u.test(part)) ? part : "",
-	);
-	if (isEvidenceTextSafe(kept.join("\n"))) return kept;
-	const neutral = kept.map((part) => (part && !containsQuotaStatusFragment(part) ? part : ""));
-	return isEvidenceTextSafe(neutral.join("\n")) ? neutral : fields.map(() => "");
 }
 
 // 字面倒排只记三字组出现在哪个块中。首、中、尾取交集后还需回正文核对完整字面。
@@ -408,7 +390,7 @@ export class TaskEvidenceIndex {
 				b.hit.timestamp - a.hit.timestamp,
 		);
 		for (const { hit } of sorted) {
-			const key = JSON.stringify([hit.taskId, hit.kind, hit.excerpt]);
+			const key = JSON.stringify([hit.taskId, hit.kind, hit.author, hit.excerpt]);
 			if (seen.has(key)) continue;
 			seen.add(key);
 			hits.push(hit);

@@ -1100,6 +1100,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 									const bundle = await materializeSessionProgressiveContextBundleFromSummary({
 										workspaceId: scope.workspaceId,
 										taskId: creation.progress.taskId,
+										taskCreatedAt: creation.progress.taskIncarnationCreatedAt,
 										sourceSummary,
 										bundleId: creation.progress.taskConversationSessionId,
 										makeReadOnly: true,
@@ -1783,6 +1784,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 							const extractedBundle = await materializeSessionProgressiveContextBundleFromSummary({
 								workspaceId: scope.workspaceId,
 								taskId: card.id,
+								taskCreatedAt: card.createdAt,
 								sourceSummary: source,
 								bundleId: record.progress.taskConversationSessionId,
 								makeReadOnly: true,

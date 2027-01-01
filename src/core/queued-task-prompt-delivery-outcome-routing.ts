@@ -17,6 +17,8 @@ import type {
 } from "./api-contract";
 
 export interface QueuedTaskPromptDeliverySettlement {
+	// 只供本次协议尝试结算时记录首条输入的实发摘要，不进入用户请求或注入账本。
+	startupWireSha256?: string;
 	// 同 key 的零写入等待可跨 runtime 接管；旧尝试不得结算新托管者的队列条目。
 	expectedHandedToTransportAttemptOwnership?: {
 		dispatchIdempotencyKey: string;

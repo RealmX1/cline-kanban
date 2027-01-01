@@ -14,16 +14,19 @@ import {
 	isZstdCompressedFile,
 	readTranscriptTailMaybeCompressed,
 } from "../agent-session-history/session-progressive-context-bundle";
+import type { SessionProvenance } from "../agent-session-history/session-provenance";
 import { extractSubmittedUserPromptFromTranscriptRecord } from "../agent-session-history/task-user-prompt-history-for-draft-usage";
+import type { MessageProvenance } from "../core/api-contract";
 
 export interface IndependentTaskCreationContextMessage {
+	provenance?: MessageProvenance;
 	role: "user" | "assistant" | "tool_reference";
 	text: string;
 	reference: string;
 	submittedAt: number | null;
 	nativeMessageId: string | null;
 }
-type ContextMessageInput = Pick<IndependentTaskCreationContextMessage, "role" | "text" | "reference">;
+type ContextMessageInput = Pick<IndependentTaskCreationContextMessage, "role" | "text" | "reference" | "provenance">;
 
 function textBlocks(value: unknown): string {
 	if (typeof value === "string") return value;
@@ -137,13 +140,16 @@ export function projectIndependentTaskCreationTranscript(
 	records: readonly Record<string, unknown>[],
 	referencePrefix = "transcript",
 	sourceLineNumbers?: readonly number[],
+	provenance?: SessionProvenance,
+	sourceLines?: readonly string[],
 ): IndependentTaskCreationContextMessage[] {
-	const keptEntries: Array<{ record: Record<string, unknown>; originalLineNumber: number }> = [];
+	const keptEntries: Array<{ record: Record<string, unknown>; originalLineNumber: number; rawLine: string }> = [];
 	for (let index = 0; index < records.length; index += 1) {
 		const record = records[index];
 		if (!record || record.isSidechain === true) continue;
 		keptEntries.push({
 			record,
+			rawLine: sourceLines?.[index] ?? JSON.stringify(record),
 			originalLineNumber: sourceLineNumbers?.[index] ?? index + 1,
 		});
 	}
@@ -185,8 +191,11 @@ export function projectIndependentTaskCreationTranscript(
 
 	const harness = toSessionContextCoreHarnessKind(agentId);
 	if (harness) {
-		const jsonlText = keptEntries.map(({ record }) => JSON.stringify(record)).join("\n");
+		const origins = new Map<number, MessageProvenance>();
+		const jsonlText = keptEntries.map(({ rawLine }) => rawLine).join("\n");
 		const trace = parseTranscriptToSessionExtractionTrace({
+			provenance,
+			onPromptProvenance: (line, origin) => origins.set(line, origin),
 			jsonlText,
 			agentId,
 			sourceFile: `${referencePrefix}.jsonl`,
@@ -219,6 +228,9 @@ export function projectIndependentTaskCreationTranscript(
 					sortLine: keptLineOneBased,
 					sortSub: seq,
 					message: {
+						...(role === "user" && origins.has(keptLineOneBased)
+							? { provenance: origins.get(keptLineOneBased) }
+							: {}),
 						role,
 						text,
 						...meta,
@@ -405,13 +417,23 @@ export function projectIndependentTaskCreationTranscript(
 
 	// Cursor 等非核心包方言的最小回退投影。
 	const fallbackMessages: IndependentTaskCreationContextMessage[] = [];
-	for (const { record, originalLineNumber } of keptEntries) {
+	for (const { record, originalLineNumber, rawLine } of keptEntries) {
 		const payload = readTranscriptRecord(record.payload) ?? record;
 		const message = readTranscriptRecord(payload.message) ?? payload;
 		const meta = recordMetadataAt(agentId, record, referencePrefix, originalLineNumber);
 		const user = extractSubmittedUserPromptFromTranscriptRecord(agentId, record);
 		if (user?.text.trim()) {
-			fallbackMessages.push({ role: "user", text: user.text, ...meta });
+			fallbackMessages.push({
+				role: "user",
+				text: user.text,
+				...meta,
+				provenance: provenance?.resolve({
+					serializedRecord: rawLine,
+					text: user.text,
+					timestamp: meta.submittedAt,
+					nativeMessageId: meta.nativeMessageId ?? undefined,
+				}),
+			});
 		}
 		if (message.role === "assistant") {
 			const text = textBlocks(message.content);
@@ -423,9 +445,14 @@ export function projectIndependentTaskCreationTranscript(
 	return fallbackMessages;
 }
 
-export async function readIndependentTaskCreationTranscript(path: string, agentId: string) {
+export async function readIndependentTaskCreationTranscript(
+	path: string,
+	agentId: string,
+	provenance?: SessionProvenance,
+) {
 	const records: Record<string, unknown>[] = [];
 	const lineNumbers: number[] = [];
+	const sourceLines: string[] = [];
 	let lineNumber = 0;
 	if (path.endsWith(".zst") || (await isZstdCompressedFile(path))) {
 		const decoded = await readTranscriptTailMaybeCompressed({
@@ -439,10 +466,11 @@ export async function readIndependentTaskCreationTranscript(path: string, agentI
 				const record = parseTranscriptJsonRecord(line);
 				if (!record) throw new Error("来源转录含不完整或损坏记录，请等当前回答完成后重试。");
 				records.push(record);
+				sourceLines.push(line);
 				lineNumbers.push(lineNumber);
 			}
 		}
-		return projectIndependentTaskCreationTranscript(agentId, records, path, lineNumbers);
+		return projectIndependentTaskCreationTranscript(agentId, records, path, lineNumbers, provenance, sourceLines);
 	}
 	const reader = createInterface({ input: createReadStream(path), crlfDelay: Number.POSITIVE_INFINITY });
 	for await (const line of reader) {
@@ -451,9 +479,10 @@ export async function readIndependentTaskCreationTranscript(path: string, agentI
 		const record = parseTranscriptJsonRecord(line);
 		if (!record) throw new Error("来源转录含不完整或损坏记录，请等当前回答完成后重试。");
 		records.push(record);
+		sourceLines.push(line);
 		lineNumbers.push(lineNumber);
 	}
-	return projectIndependentTaskCreationTranscript(agentId, records, path, lineNumbers);
+	return projectIndependentTaskCreationTranscript(agentId, records, path, lineNumbers, provenance, sourceLines);
 }
 
 // 前段提供接口将来可由 Intention System 替换；后段始终保留逐条正文。
@@ -464,6 +493,13 @@ export function projectIndependentTaskContextBeforeSideSession(messages: readonl
 }
 
 export function renderIndependentTaskCreationContextSegment(messages: readonly ContextMessageInput[]) {
+	const authors = {
+		human: "真人输入",
+		agent: "Agent 来信",
+		programmatic: "程序通知",
+		unknown: "来源未确认",
+		mixed: "混合来源",
+	};
 	const sourceRoleDescriptions = {
 		user: "用户角色记录（须核对实际来源）",
 		assistant: "Agent 回答或建议",
@@ -472,7 +508,7 @@ export function renderIndependentTaskCreationContextSegment(messages: readonly C
 	return messages
 		.map(
 			(message, index) =>
-				`### 来源记录 ${index + 1}：${sourceRoleDescriptions[message.role]}\n\n来源引用：${message.reference}\n\n${message.text}`,
+				`### 来源记录 ${index + 1}：${message.provenance ? authors[message.provenance.author] : sourceRoleDescriptions[message.role]}\n\n来源引用：${message.reference}\n\n${message.text}`,
 		)
 		.join("\n\n");
 }

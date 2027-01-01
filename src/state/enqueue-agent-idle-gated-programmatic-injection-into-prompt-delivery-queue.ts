@@ -6,10 +6,12 @@
 // 排（见 src/trpc/agent-idle-gated-programmatic-task-chat-message-enqueue.ts）。
 
 import type {
+	MessageProvenance,
 	QueuedTaskPromptDeliveryEntry,
 	QueuedTaskPromptDeliveryProgrammaticInjectionLedgerReceiptLink,
 	WorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../core/api-contract";
+import { messageContextPrefix } from "../core/managed-task-prompt-delivery";
 import {
 	getTaskEntries,
 	isQueuedTaskPromptDeliveryQueueCapacityExhaustedForTask,
@@ -27,6 +29,7 @@ export type AgentIdleGatedProgrammaticInjectionEnqueueOutcome =
 	| "refused_queue_capacity_exhausted";
 
 export interface AgentIdleGatedProgrammaticInjectionEnqueueInput {
+	provenance?: MessageProvenance;
 	waitTarget?: QueuedTaskPromptDeliveryProgrammaticInjectionLedgerReceiptLink["waitTarget"];
 	taskConversationSessionReportOrigin?: QueuedTaskPromptDeliveryEntry["taskConversationSessionReportOrigin"];
 	taskId: string;
@@ -60,6 +63,9 @@ export function applyAgentIdleGatedProgrammaticInjectionEnqueue(
 		return { next: snapshot, outcome: "refused_queue_capacity_exhausted" };
 	}
 	const enqueued: QueuedTaskPromptDeliveryEntry = {
+		provenance: input.provenance,
+		contextPrefix: input.provenance && messageContextPrefix(input.text, input.provenance),
+		targetTaskCreatedAt: input.waitTarget?.taskCreatedAt,
 		taskConversationSessionReportOrigin: input.taskConversationSessionReportOrigin,
 		queueEntryId: input.queueEntryId,
 		taskId: input.taskId,
