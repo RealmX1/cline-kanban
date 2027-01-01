@@ -89,6 +89,7 @@ type DeliveryInput = {
 	isCurrent: () => boolean;
 	validate: () => Promise<boolean>;
 	onWrite: () => void;
+	onAccepted?: (eventId: string) => void;
 };
 
 // Socket 没有可靠回包。写前固定原生转录文件和偏移，写后只读新增的完整行。
@@ -121,7 +122,11 @@ export async function deliverClaudeInboxMessage(
 		file = await openTranscript();
 		let offset = file ? (await file.stat()).size : 0;
 		if (!input.isCurrent()) return "cancelled";
-		const promptSha256 = createHash("sha256").update(input.text).digest("hex");
+		const original =
+			binding.contextPrefix && input.text.startsWith(binding.contextPrefix)
+				? input.text.slice(binding.contextPrefix.length)
+				: input.text;
+		const promptSha256 = createHash("sha256").update(original).digest("hex");
 		const update = async (accepted?: { nativeEventId: string; queuedBehindTurn: boolean }) =>
 			withTaskMessageInjectionLedgerLock(binding.ledgerPath, async (records) => {
 				const entry = findTaskMessageInjectionRecord(records, binding.ledgerTaskId, binding.idempotencyKey);
@@ -180,8 +185,10 @@ export async function deliverClaudeInboxMessage(
 				if (line.includes(messageId)) {
 					const record = parseTranscriptJsonRecord(line);
 					const match = record && matchClaudeInboxAcceptance(record, nativeSessionId, wireText, process.pid);
-					if (match && input.isCurrent() && (await update(match)))
+					if (match && input.isCurrent() && (await update(match))) {
+						input.onAccepted?.(match.nativeEventId);
 						return match.queuedBehindTurn ? "queued" : "accepted";
+					}
 				}
 				newline = rest.indexOf(10);
 			}

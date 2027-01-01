@@ -847,6 +847,9 @@ function settleProgrammaticDeliveryReceipt(
 	}
 	receipt.settled = true;
 	receipt.observer({
+		...(receipt.nativeInputAcceptance && status.startsWith("delivered_")
+			? { nativeInputAcceptance: receipt.nativeInputAcceptance }
+			: {}),
 		status,
 		reason,
 		...(failureNote ? { failureNote } : {}),
@@ -4129,6 +4132,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId === identity.nativeSessionId &&
 			entry.summary.agentNativeConversationSessionIdentity.transcriptPath === identity.transcriptPath;
 		const result = await deliverClaudeInboxMessage({
+			onAccepted: (eventId) => {
+				receipt.nativeInputAcceptance = { eventId, nativeSessionId: endpoint.nativeSessionId };
+			},
 			binding,
 			inbox: endpoint.inbox,
 			taskId: plan.taskId,
@@ -9415,6 +9421,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				});
 				if (awaitingStartupPasteConfirmation) {
 					this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, eventId);
+					pasteStartup.nativeInputAcceptance = { nativeSessionId, eventId };
 					clearSubmitConfirmTimer(active);
 					active.submitConfirmGeneration++;
 					settleOwnedProgrammaticDeliveryReceipt(active, pasteStartup, "delivered_and_submit_confirmed", null);
@@ -13310,6 +13317,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 				);
 			this.managedArgumentStartupDeliveryByTaskId.delete(taskId);
 			settleManagedTaskPromptDeliveryWithoutBlocking(managedStartup.handle, {
+				...(startupAcceptance
+					? {
+							nativeInputAcceptance: {
+								nativeSessionId: input.nativeSessionId,
+								eventId: startupAcceptance.eventId,
+							},
+						}
+					: {}),
 				status: "delivered_and_submit_confirmed",
 				reason: null,
 			});
@@ -13363,6 +13378,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 					);
 				});
 				if (matchingReceiptAcceptance) {
+					pendingReceipt.nativeInputAcceptance = {
+						nativeSessionId: input.nativeSessionId,
+						eventId: matchingReceiptAcceptance.eventId,
+					};
 					this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(
 						taskId,
 						matchingReceiptAcceptance.eventId,
@@ -13606,6 +13625,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, input.eventId);
 			this.managedArgumentStartupDeliveryByTaskId.delete(taskId);
 			settleManagedTaskPromptDeliveryWithoutBlocking(managedStartup.handle, {
+				nativeInputAcceptance: { nativeSessionId: input.nativeSessionId, eventId: input.eventId },
 				status: "delivered_and_submit_confirmed",
 				reason: null,
 			});
@@ -13786,6 +13806,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.invalidateCurrentWorkPhaseGoalAfterDeliveredUserPrompt(taskId, input.observedAtMs);
 		}
 		if (inputMatchesPendingProgrammaticReceipt && receipt) {
+			receipt.nativeInputAcceptance = { nativeSessionId: input.nativeSessionId, eventId: input.eventId };
 			this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, input.eventId);
 			clearSubmitConfirmTimer(entry.active);
 			entry.active.submitConfirmGeneration += 1;

@@ -15,6 +15,8 @@ import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "./
 // CLI 声明头（1a.2）与页面加载 nonce（1a.3）都已接入；会话归属登记（第 2 步的原生 id 查登记）在 1b 接入。
 
 export interface KanbanRequestOriginActorEvidence {
+	// 仅发消息的服务端入口填入。普通页面 nonce 或正文来源标签均不足以判定为真人。
+	messageInitiator?: "verified_browser" | "runtime" | "session_report";
 	// 只在所属运行时验过主持授权后注入，绝不从来访声明推导。
 	verifiedChairOperation?: string;
 	decodedCliActorClaimsRequestHeader: DecodedKanbanCliInvocationEnvironmentActorClaimsRequestHeader;

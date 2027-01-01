@@ -108,6 +108,26 @@ function utf8ByteLength(text: string): number {
 	return new TextEncoder().encode(text).byteLength;
 }
 
+/** 旧端的普通 user 角色曾默认被标为键入。实时响应、离线下载和旧缓存均不能沿用这个高置信结论。 */
+function normalizeLegacyPage(
+	page: RuntimeTaskConversationHistoryPageResponse,
+): RuntimeTaskConversationHistoryPageResponse {
+	if (page.provenanceRevision) return page;
+	const messages = page.messages.map((message): RuntimeTaskChatMessage => {
+		if (message.role !== "user" || message.meta?.provenance || message.meta?.messageAuthorship !== "human_typed")
+			return message;
+		return {
+			...message,
+			meta: {
+				...message.meta,
+				messageAuthorship: null,
+				provenance: { author: "unknown", initiator: "unknown", method: "native", evidence: "missing" },
+			},
+		};
+	});
+	return { ...page, messages };
+}
+
 function isCompatibleMessageOverlap(existing: RuntimeTaskChatMessage, incoming: RuntimeTaskChatMessage): boolean {
 	if (existing.id !== incoming.id || existing.role !== incoming.role || existing.createdAt !== incoming.createdAt) {
 		return false;
@@ -259,7 +279,7 @@ function createInitialState(
 		return {
 			identity,
 			snapshotLineageId: 0,
-			page: cached.page,
+			page: normalizeLegacyPage(cached.page),
 			isLoading: false,
 			isRefreshing: !offlineOnly,
 			error: null,
@@ -565,7 +585,23 @@ export function useTaskConversationHistory(input: {
 					if (!isCurrentRequest()) return false;
 				}
 				if (!page || !isCurrentRequest()) return false;
-				const receivedPage = page;
+				// 跨版本对端可能未识别旧游标。只重读一次最新完整页，绝不把两代来源信息拼到一起。
+				const requestedBase = stateRef.current.identity === identity ? stateRef.current.page : null;
+				if (
+					requestedBase &&
+					page.availability !== "unavailable" &&
+					(cursor || page.deltaMode === "unchanged" || page.deltaMode === "incremental_append") &&
+					requestedBase.provenanceRevision !== page.provenanceRevision
+				) {
+					const fresh = await fetchTaskConversationHistoryPage(input.workspaceId, buildPageRequestPayload(null), {
+						signal: controller.signal,
+					});
+					if (!isCurrentRequest()) return false;
+					if (fresh.deltaMode === "incremental_append" || fresh.deltaMode === "unchanged")
+						throw new Error("消息来源已变化，请刷新历史。");
+					page = { ...fresh, deltaMode: "reset_required" };
+				}
+				const receivedPage = normalizeLegacyPage(page);
 				if (receivedPage.nativeHistoryLookup?.status !== "scanning") pendingNativeHistoryScanReadRef.current = null;
 				const now = Date.now();
 				setState((current) => {
@@ -627,7 +663,7 @@ export function useTaskConversationHistory(input: {
 							detailLevel: receivedPage.detailLevel ?? basePage.detailLevel,
 						};
 						nextCapturedAt = now;
-					} else if (cursor && basePage) {
+					} else if (cursor && basePage && receivedPage.deltaMode !== "reset_required") {
 						const hydratedOlder = hydrateIncomingFromExisting(receivedPage.messages, basePage.messages, true);
 						nextPage = {
 							...receivedPage,
@@ -648,7 +684,8 @@ export function useTaskConversationHistory(input: {
 							!isReset && basePage && firstIncoming
 								? basePage.messages.findIndex((msg) => isCompatibleMessageOverlap(msg, firstIncoming))
 								: -1;
-						const canReuseExisting = !isReset && overlapIndex >= 0;
+						const canReuseExisting =
+							!isReset && overlapIndex >= 0 && basePage?.provenanceRevision === receivedPage.provenanceRevision;
 						const hydratedFresh = hydrateIncomingFromExisting(
 							receivedPage.messages,
 							basePage?.messages ?? [],
@@ -785,14 +822,15 @@ export function useTaskConversationHistory(input: {
 						)
 							return;
 						if (cached && cached.availability !== "unavailable") {
-							const l2Page: RuntimeTaskConversationHistoryPageResponse = {
+							const l2Page = normalizeLegacyPage({
 								availability: cached.availability,
 								messages: cached.messages,
 								nextCursor: cached.nextCursor,
 								notice: cached.notice,
 								nativeHistorySource: cached.nativeHistorySource,
+								provenanceRevision: cached.provenanceRevision,
 								snapshotHeadCursor: cached.snapshotHeadCursor,
-							};
+							});
 							const hydratedState: TaskConversationHistoryReadState = {
 								identity,
 								snapshotLineageId: 0,
@@ -1135,9 +1173,11 @@ export function useTaskConversationHistory(input: {
 					estimatedTotalBytes: 0,
 					error: null,
 				});
-				const firstPage = await fetchTaskConversationHistoryPage(input.workspaceId, buildPageRequestPayload(null), {
-					signal: controller.signal,
-				});
+				const firstPage = normalizeLegacyPage(
+					await fetchTaskConversationHistoryPage(input.workspaceId, buildPageRequestPayload(null), {
+						signal: controller.signal,
+					}),
+				);
 				if (controller.signal.aborted || identityRef.current !== startIdentity) return false;
 				if (firstPage.availability === "unavailable") {
 					throw new Error(firstPage.notice ?? "无法读取会话骨架页。");
@@ -1197,10 +1237,10 @@ export function useTaskConversationHistory(input: {
 					status: "fetching_skeleton",
 					error: null,
 				}));
-				const olderPage = await fetchTaskConversationHistoryPage(
-					input.workspaceId,
-					buildPageRequestPayload(nextOlderCursor),
-					{ signal: controller.signal },
+				const olderPage = normalizeLegacyPage(
+					await fetchTaskConversationHistoryPage(input.workspaceId, buildPageRequestPayload(nextOlderCursor), {
+						signal: controller.signal,
+					}),
 				);
 				if (identityRef.current !== startIdentity) {
 					return false;
@@ -1220,6 +1260,8 @@ export function useTaskConversationHistory(input: {
 				if (olderPage.availability === "unavailable") {
 					throw new Error(olderPage.notice ?? "读取更早历史页失败。");
 				}
+				if (workingPage.provenanceRevision !== olderPage.provenanceRevision)
+					throw new Error("下载期间消息来源已变化，请刷新后重试。");
 				const hydratedOlder = hydrateIncomingFromExisting(olderPage.messages, workingPage.messages, true);
 				workingPage = {
 					...workingPage,

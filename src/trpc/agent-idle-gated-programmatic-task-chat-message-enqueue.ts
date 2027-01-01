@@ -17,6 +17,7 @@ import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-deli
 // **不**靠同 key 重发补排（理由见下面 already_existed 分支）。
 
 import type {
+	MessageProvenance,
 	RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest,
 	RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponse,
 	RuntimeTaskSessionSummary,
@@ -72,7 +73,11 @@ export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 	workspaceId: string,
 	request: RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest & { expectedTaskCreatedAt?: number },
 	// 只供 runtime 进程内的调用方使用，不在 tRPC 契约上。
-	serverInternalOptions: { queueDisplaySourceLabel?: string } = {},
+	serverInternalOptions: {
+		queueDisplaySourceLabel?: string;
+		provenance?: MessageProvenance;
+		sessionReport?: boolean;
+	} = {},
 ): Promise<RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponse> {
 	const taskId = request.taskId.trim();
 	const source = request.source.trim();
@@ -230,6 +235,22 @@ export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 		const { snapshot, outcome } = await enqueueAgentIdleGatedProgrammaticInjectionIntoQueue({
 			workspaceId,
 			enqueue: {
+				provenance:
+					serverInternalOptions.sessionReport && request.taskConversationSessionReportOrigin
+						? {
+								author: "agent",
+								initiator: "programmatic",
+								evidence: "resolved_agent",
+								method: "after_agent_turn",
+								purpose: "programmatic_injection",
+								source: {
+									workspaceId,
+									taskId: request.taskConversationSessionReportOrigin.workspaceTaskId,
+									taskCreatedAt: request.taskConversationSessionReportOrigin.taskIncarnationCreatedAt,
+									sessionId: request.taskConversationSessionReportOrigin.sourceTaskConversationSessionId,
+								},
+							}
+						: serverInternalOptions.provenance,
 				taskId: destinationSessionId,
 				waitTarget: {
 					taskCreatedAt: card?.createdAt,

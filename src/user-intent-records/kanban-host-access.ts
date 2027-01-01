@@ -17,14 +17,15 @@ import {
 } from "../agent-session-history/codex-transcript-read-source";
 import { isClaudeCodeUserInterruptionMarkerRecord } from "../agent-session-history/native-agent-conversation-transcript-activity";
 import { parseTranscriptToSessionExtractionTrace } from "../agent-session-history/session-context-core-transcript-bridge";
+import { indexSessionProvenance, type SessionProvenance } from "../agent-session-history/session-provenance";
 import {
 	handlingDirectory,
 	listConfirmedCockpitRecords,
 	readCockpitEvidenceByRecordId,
 	withRecordLock,
 } from "../cockpit/records";
-import type { QueuedTaskPromptDeliveryEntry } from "../core/api-contract";
-import { resolveManagedTaskPromptDeliveryMetadata } from "../core/managed-task-prompt-delivery";
+import type { MessageProvenance, QueuedTaskPromptDeliveryEntry } from "../core/api-contract";
+import { deliveredMessageText, resolveManagedTaskPromptDeliveryMetadata } from "../core/managed-task-prompt-delivery";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
 import { resolveSessionFacets } from "../core/session-activity";
@@ -40,9 +41,8 @@ import {
 import { readDailyWorkProgressStatisticsStore } from "../daily-work-progress-statistics/daily-work-progress-statistics-store";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
-import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
-import { readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus } from "../state/queued-task-prompt-delivery-store";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
+import { readSessionDeliveryRecords, sessionDeliveryRevision } from "../state/session-delivery-records";
 import {
 	getWorkspaceDirectoryPath,
 	listWorkspaceIndexEntries,
@@ -155,8 +155,6 @@ function promptLocator(agent: string, locator: string, line: number) {
 }
 
 const MAXIMUM_TRANSCRIPT_BYTES = 256 * 1024 * 1024;
-const DELIVERY_HISTORY_PAGE_SIZE = 200;
-const MAXIMUM_DELIVERY_HISTORY_PAGES_PER_SESSION = 50;
 
 function describeError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -178,7 +176,17 @@ function toHostDeliveryRecord(entry: QueuedTaskPromptDeliveryEntry): HostDeliver
 		kanbanSessionId: entry.taskId,
 		messageType: toMessageType(metadata.messageType),
 		sourceLabel: metadata.sourceLabel,
-		text: entry.text,
+		text: deliveredMessageText(entry),
+		contextOnly:
+			entry.provenance !== undefined &&
+			metadata.messageType !== "session_startup" &&
+			(entry.provenance.author === "programmatic" ||
+				entry.provenance.author === "agent" ||
+				entry.provenance.evidence === "forwarded" ||
+				entry.provenance.evidence === "missing" ||
+				(metadata.messageType === "human_message" &&
+					entry.provenance.author !== "human" &&
+					entry.provenance.initiator !== "human")),
 		...(entry.voiceInput ? { voice: true, voiceComposed: entry.voiceInput.composed } : {}),
 		registeredAt: toIso(entry.enqueuedAt),
 	};
@@ -192,11 +200,16 @@ export function parseUserInputsWithSessionContextCore(
 	agent: string,
 	jsonlText: string,
 	transcriptPath: string,
+	provenance?: SessionProvenance,
 ): HostParsedTranscript | null {
 	if (!AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES.includes(agent)) return null;
+	const origins = new Map<number, MessageProvenance>();
 	const trace = parseTranscriptToSessionExtractionTrace({
 		jsonlText,
 		agentId: agent,
+		provenance,
+		observeProvenanceOnly: true,
+		onPromptProvenance: (line, origin) => origins.set(line, origin),
 		sourceFile: transcriptPath,
 		// 回合中途的排队消息只有这里要：下面每一条都会对着投递登记比对。
 		sanitizationOptions: { keepClaudeMidTurnQueuedCommands: true },
@@ -210,11 +223,18 @@ export function parseUserInputsWithSessionContextCore(
 	for (const item of trace.canonicalItems) {
 		if (item.kind === "user_prompt") {
 			const { startLine, endLine } = item.sourceSpan;
+			const origin = origins.get(startLine);
 			const systemInput = agent === "antigravity" && recordAt(startLine)?.source === "SYSTEM_SDK";
 			const sourceUnknown =
-				agent === "antigravity" &&
-				!systemInput &&
-				!verifiedAntigravityInput(recordAt, startLine, endLine, "prompt");
+				origin?.evidence === "ambiguous" ||
+				(origin?.evidence === "delivery_history" &&
+					origin.author === "unknown" &&
+					origin.purpose === "human_message") ||
+				(agent === "antigravity" &&
+					!systemInput &&
+					!verifiedAntigravityInput(recordAt, startLine, endLine, "prompt"));
+			const managedContext =
+				origin?.author === "agent" || origin?.author === "programmatic" || origin?.evidence === "forwarded";
 			// Codex 的异步提问：作答是一条用户消息，正文是程序包的；拆成逐题的回答，与同步提问一个样子。
 			if (item.asyncQuestionReplies) {
 				item.asyncQuestionReplies.forEach((reply, index) => {
@@ -223,6 +243,7 @@ export function parseUserInputsWithSessionContextCore(
 					const pickedOffered = offered.includes(reply.answerText);
 					inputs.push({
 						kind: "option_answer",
+						...(sourceUnknown || managedContext || origin?.author === "mixed" ? { sourceUnknown: true } : {}),
 						messageId:
 							reply.toolCallId !== null && reply.questionIndex !== null
 								? `${reply.toolCallId}/q${reply.questionIndex + 1}`
@@ -245,9 +266,35 @@ export function parseUserInputsWithSessionContextCore(
 				});
 				continue;
 			}
+			const humanParts =
+				origin?.author === "mixed" && !systemInput && !item.redactionHits.length
+					? (origin.segments?.filter(
+							(part) =>
+								part.author === "human" &&
+								part.start >= 0 &&
+								part.end > part.start &&
+								part.end <= item.text.length,
+						) ?? [])
+					: [];
+			const onlyDeliveryId = origin?.deliveryIds?.length === 1 ? origin.deliveryIds[0] : undefined;
+			const voice =
+				humanParts.length > 0 &&
+				humanParts.every((part) => {
+					const deliveryId = part.deliveryId ?? onlyDeliveryId;
+					return deliveryId && provenance?.isVoiceDelivery?.(deliveryId);
+				});
 			inputs.push({
 				kind: "prompt",
 				variant: "typed",
+				...(origin?.author === "mixed"
+					? {
+							verifiedDelivery: {
+								startup: origin.purpose === "session_startup",
+								humanRanges: humanParts.map(({ start, end }) => ({ start, end })),
+								...(voice ? { voice: true } : {}),
+							},
+						}
+					: {}),
 				messageId: promptLocator(agent, item.nativeMessageId ?? item.sourceSpan.sourceLocator, startLine),
 				...(sourceUnknown ? { sourceUnknown: true } : {}),
 				...(agent === "codex" && item.text === "Implement the plan."
@@ -258,7 +305,10 @@ export function parseUserInputsWithSessionContextCore(
 				segments: item.inputSegments ?? null,
 				midTurn: item.promptSource === "mid_turn_queued_command",
 				declaredProgrammatic:
-					systemInput || item.authorship !== "human_typed" || item.programmaticDeclarationSource !== null,
+					systemInput ||
+					managedContext ||
+					item.authorship !== "human_typed" ||
+					item.programmaticDeclarationSource !== null,
 				harnessExpanded: item.promptSource === "codex_skill_expansion",
 				startLine: item.sourceSpan.startLine,
 			});
@@ -553,39 +603,34 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 
 		normalizeDeliveryBody: normalizeDeliveryBodyLikeParsedUtterance,
 
+		deliveryRevision: sessionDeliveryRevision,
 		async listDeliveries(workspaceId, kanbanSessionIds) {
-			const wanted = new Set(kanbanSessionIds);
-			const byQueueEntryId = new Map<string, HostDeliveryRecord>();
-			let unreadableReason: string | null = null;
-			try {
-				const hot = await readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus(workspaceId);
-				if (hot.filePresentButUnreadable) unreadableReason = "看板的投递登记文件在，但读不出来";
-				for (const [sessionId, entries] of Object.entries(hot.snapshot.entriesByTaskId)) {
-					if (!wanted.has(sessionId)) continue;
-					for (const entry of entries) byQueueEntryId.set(entry.queueEntryId, toHostDeliveryRecord(entry));
-				}
-				// 终态条目只在登记文件里留一天，之后移进按会话分的归档；两处都要读。
-				for (const sessionId of wanted) {
-					let cursor: { beforeSettledAt: number; beforeQueueEntryId: string } | null = null;
-					for (let page = 0; page < MAXIMUM_DELIVERY_HISTORY_PAGES_PER_SESSION; page += 1) {
-						const history = await readQueuedTaskPromptDeliveryHistoryPage({
-							workspaceId,
-							taskId: sessionId,
-							limit: DELIVERY_HISTORY_PAGE_SIZE,
-							cursor,
-						});
-						for (const record of history.records)
-							if (!byQueueEntryId.has(record.entry.queueEntryId))
-								byQueueEntryId.set(record.entry.queueEntryId, toHostDeliveryRecord(record.entry));
-						cursor = history.nextCursor;
-						if (!cursor) break;
-					}
-					if (cursor) unreadableReason = unreadableReason ?? "投递归档太长，没有读完";
-				}
-			} catch (error) {
-				unreadableReason = `读投递登记出错：${describeError(error)}`;
+			const { entries, unreadableReason } = await readSessionDeliveryRecords(workspaceId, kanbanSessionIds);
+			const sessions = new Map<string, QueuedTaskPromptDeliveryEntry[]>();
+			for (const entry of entries) {
+				const bucket = sessions.get(entry.taskId) ?? [];
+				bucket.push(entry);
+				sessions.set(entry.taskId, bucket);
 			}
-			return { deliveries: [...byQueueEntryId.values()], unreadableReason };
+			return {
+				deliveries: entries.map(toHostDeliveryRecord),
+				unreadableReason,
+				bindSession(session) {
+					if (!session.kanbanSessionId || !session.task || session.workspaceId !== workspaceId) return;
+					const rows = sessions.get(session.kanbanSessionId);
+					if (!rows?.length) return;
+					const index = indexSessionProvenance(
+						{
+							...session.task,
+							sessionId: session.kanbanSessionId,
+							nativeSessionId: session.nativeSessionId,
+							agentId: session.agent,
+						},
+						rows,
+					);
+					return (agent, jsonlText, path) => parseUserInputsWithSessionContextCore(agent, jsonlText, path, index);
+				},
+			};
 		},
 
 		async readProgramMessageDelivery(input) {

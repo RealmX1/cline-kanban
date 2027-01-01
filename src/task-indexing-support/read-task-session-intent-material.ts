@@ -1,6 +1,7 @@
 import { loadTaskConversationHistoryPage } from "../agent-session-history/task-conversation-history-page";
 import { classifyConversationTurnBoundaryMessage } from "../conversation-tree/conversation-turn-projection";
 import type { RuntimeBoardCard, RuntimeTaskChatMessage, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { humanMessageContent } from "../core/managed-task-prompt-delivery";
 import { isAgentAwaitingModalUserDecision, resolveSessionFacets } from "../core/session-activity";
 import type { TaskSessionIntentMaterial } from "../core/task-indexing-support-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
@@ -171,11 +172,22 @@ export function projectTaskSessionIntentMessages(
 			pendingAntigravityRawQuestionId = null;
 			pendingAntigravityAbsorbedAnswer = false;
 			turnUserMessageId = message.id;
+			// 机器投递也能开启回合，但不能因此纳入用户意图。
+			const text = message.meta?.provenance
+				? humanMessageContent(message.content, message.meta.provenance)
+				: message.content;
+			if (
+				!text.trim() ||
+				message.meta?.messageAuthorship === "agent_authored" ||
+				message.meta?.messageAuthorship === "programmatic_injection" ||
+				message.meta?.messageAuthorship === "system_generated"
+			)
+				continue;
 			intentMessages.push({
 				kind: "user_prompt",
 				sourceMessageId: message.id,
 				turnUserMessageId,
-				text: message.content,
+				text,
 			});
 		} else if (
 			message.role === "assistant" &&
@@ -257,6 +269,7 @@ export function projectTaskSessionIntentMessages(
 }
 
 export async function readTaskSessionIntentMaterial(input: {
+	nativeHistoryScope?: { workspaceId: string; workspacePath: string };
 	card: RuntimeBoardCard;
 	sessions: Record<string, RuntimeTaskSessionSummary>;
 	abortSignal?: AbortSignal;
@@ -270,6 +283,7 @@ export async function readTaskSessionIntentMaterial(input: {
 	for (let pageNumber = 0; pageNumber < 64; pageNumber++) {
 		input.abortSignal?.throwIfAborted();
 		const page = await loadTaskConversationHistoryPage({
+			nativeHistoryScope: input.nativeHistoryScope,
 			card: input.card,
 			sessions: input.sessions,
 			request: {

@@ -13,6 +13,8 @@ import {
 } from "./task-message-injection-ledger";
 
 export interface CodexNativePromptDeliveryLedgerBinding {
+	// 只接受进程内登记时冻结的来源行。外部请求不能自报前缀。
+	contextPrefix?: string;
 	requestOriginRuntimeProcessInstanceId?: string;
 	ledgerPath: string;
 	ledgerTaskId: string;
@@ -200,14 +202,21 @@ export function createCodexNativePromptDeliveryJournal(
 			mutate((current, settled, record) => {
 				const promptSha256 =
 					identity.historicalPromptSha256 ?? createHash("sha256").update(identity.text).digest("hex");
+				const originalPromptSha256 = identity.historicalPromptSha256
+					? current?.originalPromptSha256
+					: binding.contextPrefix && identity.text.startsWith(binding.contextPrefix)
+						? createHash("sha256").update(identity.text.slice(binding.contextPrefix.length)).digest("hex")
+						: undefined;
 				if (
-					record.prompt_sha256 !== promptSha256 ||
+					record.prompt_sha256 !== (originalPromptSha256 ?? promptSha256) ||
+					(identity.historicalPromptSha256 !== undefined && !current) ||
 					(record.attempt_id ?? record.task_id) !== identity.conversationSessionId
 				)
 					throw new Error("原生投递正文或目标会话与原始意图不一致");
 				if (
 					current &&
 					(current.promptSha256 !== promptSha256 ||
+						current.originalPromptSha256 !== originalPromptSha256 ||
 						current.nativeSessionId !== identity.nativeSessionId ||
 						current.workspaceId !== identity.workspaceId ||
 						current.conversationSessionId !== identity.conversationSessionId ||
@@ -228,6 +237,7 @@ export function createCodexNativePromptDeliveryJournal(
 					nativeSessionId: identity.nativeSessionId,
 					workingDirectoryPath: identity.workingDirectoryPath,
 					promptSha256,
+					...(originalPromptSha256 ? { originalPromptSha256 } : {}),
 					sendPhase: "registered",
 					actualSendAttemptCount: 0,
 					previousTurnId: null,

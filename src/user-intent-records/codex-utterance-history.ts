@@ -203,6 +203,7 @@ export async function readCodexUtteranceHistory(
 	session: HostSession,
 	inventory: CodexInventory,
 	lineSources: ReadonlyMap<string, string>,
+	parseCurrentThread?: UserIntentHostAccess["parseTranscript"],
 ) {
 	const access = host.codexTranscripts;
 	if (!access) return { parts: [], gap: "无法核验 Codex 分片身份" };
@@ -218,7 +219,10 @@ export async function readCodexUtteranceHistory(
 		}
 		try {
 			const segment = inspectSegment(access, path, session.nativeSessionId, read.jsonlText);
-			const parsed = host.parseTranscript("codex", read.jsonlText, path);
+			const parsed =
+				parseCurrentThread && segment.threadId === session.nativeSessionId
+					? parseCurrentThread("codex", read.jsonlText, path)
+					: host.parseTranscript("codex", read.jsonlText, path);
 			if (!parsed || parsed.nativeSessionId !== session.nativeSessionId) throw new Error("Codex 分片解析身份不匹配");
 			file.stat = { sizeBytes: read.sizeBytes, modifiedAtMs: read.modifiedAtMs };
 			gap ??= read.incompleteReason ?? null;

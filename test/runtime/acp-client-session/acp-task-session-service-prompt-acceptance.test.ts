@@ -8,11 +8,13 @@ import type {
 	AcpTaskConnectionStartInput,
 } from "../../../src/acp-client-session/acp-client-connection-runtime";
 import type { AcpPromptResponse, AcpSessionNotification } from "../../../src/acp-client-session/acp-protocol-boundary";
+import { submittedPromptSha256 } from "../../../src/agent-session-history/codex-prompt-submission-acceptance-reconciliation";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { saveSystemPromptSetting } from "../../../src/prompts/agent-system-prompt-settings";
 import * as managedTaskPromptDeliveryCoordinator from "../../../src/state/managed-task-prompt-delivery-coordinator";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../../../src/state/queued-task-prompt-delivery-store";
 import { persistHandedToHarnessSystemPromptSnapshot } from "../../../src/state/workspace-state";
+import { sendTaskChatMessageAcrossSessionTransports } from "../../../src/trpc/task-chat-message-send-across-session-transports";
 
 const isolatedManagedDeliveryRuntimeHome = vi.hoisted(() => ({
 	path: "",
@@ -392,9 +394,13 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 		nextTurn.resolve({ stopReason: "end_turn" });
 		service.disposeAllTaskSessions();
 	});
-	it.each([false, true])(
-		"空创建 Plan=%s 不发请求，随后首个真实请求包含指导且原文只显示一次",
-		async (startInPlanMode) => {
+	it.each([
+		[false, false],
+		[true, false],
+		[true, true],
+	] as const)(
+		"空创建 Plan=%s 不发请求，随后首个真实请求包含指导且原文只显示一次，统一登记=%s",
+		async (startInPlanMode, managed) => {
 			const { service, connection, turn } = await startAwaitingUserSession({ initialPromptText: "" });
 			service.disposeAllTaskSessions();
 			runtime.state.connectionForStart = connection;
@@ -425,8 +431,27 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 			});
 			expect(service.getSummary(TASK_ID)?.agentResponseGenerationTurnSequence ?? 0).toBe(0);
 			expect(service.getSummary(TASK_ID)?.lastAgentConversationUserHandoffObservation ?? null).toBeNull();
-			const firstText = "  第一条真实输入  ";
-			service.sendTaskSessionInput(TASK_ID, firstText);
+			const firstText = managed ? "首条受管输入" : "  第一条真实输入  ";
+			if (managed) {
+				const result = await sendTaskChatMessageAcrossSessionTransports(
+					{
+						recordManagedTaskPromptDeliveries: true,
+						getScopedAcpTaskSessionService: async () => service,
+						getScopedTerminalManager: vi.fn(),
+						loadScopedRuntimeConfig: vi.fn(),
+						provenance: {
+							author: "human",
+							initiator: "human",
+							method: "immediate",
+							purpose: "human_message",
+							evidence: "verified_browser",
+						},
+					},
+					{ workspaceId: MANAGED_DELIVERY_WORKSPACE_ID, workspacePath: "/workspace/task" },
+					{ taskId: TASK_ID, text: firstText },
+				);
+				expect(result.ok).toBe(true);
+			} else service.sendTaskSessionInput(TASK_ID, firstText);
 			expect(connection.prompt).toHaveBeenCalledExactlyOnceWith([
 				{ type: "text", text: expect.stringContaining("协作会话的责任边界") },
 			]);
@@ -443,6 +468,23 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 			await vi.waitFor(() =>
 				expect(service.getSummary(TASK_ID)?.agentConversationPromptSubmissionAcceptance?.status).toBe("accepted"),
 			);
+			if (managed) {
+				const sent = vi.mocked(connection.prompt).mock.calls[0][0][0];
+				if (sent.type !== "text") throw Error("expected text");
+				await vi.waitFor(async () =>
+					expect(await readManagedInitialPromptEntry()).toMatchObject({
+						text: firstText,
+						startupWireSha256: submittedPromptSha256(sent.text),
+						deliveryState: "settled_delivered",
+						provenance: { author: "human", purpose: "human_message" },
+					}),
+				);
+				expect(
+					(await readWorkspaceQueuedTaskPromptDeliverySnapshot(MANAGED_DELIVERY_WORKSPACE_ID)).entriesByTaskId[
+						TASK_ID
+					],
+				).toHaveLength(1);
+			}
 			service.sendTaskSessionInput(TASK_ID, "第二条真实输入");
 			expect(connection.prompt).toHaveBeenLastCalledWith([{ type: "text", text: "第二条真实输入" }]);
 			service.disposeAllTaskSessions();

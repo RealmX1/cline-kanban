@@ -28,7 +28,7 @@ export type NativeAgentConversationTranscriptActivityObservation =
 // Claude Code 2.1.332 把回合进行中提交的输入记成 attachment（queued_command），不是 user 记录，且之后不再
 // 补写同正文的 user 记录；Kanban 的即时投递撞上 agent 回合时，接受证据只有这一条。只认真人提交的 prompt，
 // task-notification 等 harness 注入仍不算。仅用于实时接受核验：历史页与草稿用量照旧只读 user 记录。
-function extractClaudeCodeQueuedHumanPromptFromTranscriptRecord(
+export function extractClaudeCodeQueuedHumanPromptFromTranscriptRecord(
 	record: Record<string, unknown>,
 ): { text: string; messageId: string | null } | null {
 	if (record.type !== "attachment" || record.isSidechain === true) return null;

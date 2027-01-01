@@ -1,7 +1,14 @@
 // 收录：把看板登记过的会话（和手动指定的会话）里的用户原话收进索引，并记下每个会话看到了哪里、没看的为什么没看。
 // 查询之前会先跑一遍带时间预算的收录，新近变动的会话先看，所以刚说完的话也查得到；预算用完就如实说「没追平」。
 import { type CodexInventory, createCodexInventoryReader, readCodexUtteranceHistory } from "./codex-utterance-history";
-import type { HostDeliveryRecord, HostSession, HostTaskCard, HostWorkspace, UserIntentHostAccess } from "./host-access";
+import type {
+	HostDeliveryRead,
+	HostDeliveryRecord,
+	HostSession,
+	HostTaskCard,
+	HostWorkspace,
+	UserIntentHostAccess,
+} from "./host-access";
 import {
 	ensureRecordsRoot,
 	isPlainRecord,
@@ -37,6 +44,7 @@ export interface CodexFile {
 }
 
 export interface SessionCoverage {
+	deliveryRevision?: string | null;
 	agent: string;
 	nativeSessionId: string;
 	workspaceId: string | null;
@@ -128,6 +136,7 @@ export interface CollectionReport {
 }
 
 interface WorkItem {
+	deliveryRevision?: string | null;
 	codex?: CodexInventory;
 	session: HostSession;
 	workspace: HostWorkspace | null;
@@ -148,6 +157,7 @@ function toClassificationDelivery(
 	// 别的设备转来的消息，标签前面多一段设备名；看最后一段。
 	const label = delivery.sourceLabel?.split(" · ").at(-1) ?? null;
 	return {
+		contextOnly: delivery.contextOnly,
 		messageType: delivery.messageType,
 		voice: delivery.voice && delivery.messageType === "human_message",
 		voiceComposed: delivery.voiceComposed,
@@ -238,8 +248,14 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 					)
 				: undefined;
 		const stats = codex ? inventoryStats(codex) : await host.statTranscript(session);
+		const deliveryRevision =
+			session.workspaceId && session.kanbanSessionId && host.deliveryRevision
+				? await host.deliveryRevision(session.workspaceId, session.kanbanSessionId).catch(() => null)
+				: undefined;
 		const unchanged =
 			previous?.status === "collected" &&
+			deliveryRevision !== null &&
+			deliveryRevision === previous.deliveryRevision &&
 			!previous.needsRecheck &&
 			!codex?.gap &&
 			(!codex || JSON.stringify(previous.codexFiles) === JSON.stringify(codex.files)) &&
@@ -274,6 +290,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			return;
 		}
 		workItems.push({
+			deliveryRevision,
 			codex,
 			session,
 			workspace,
@@ -326,6 +343,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		string,
 		{
 			bySessionId: Map<string, HostDeliveryRecord[]>;
+			bindSession: HostDeliveryRead["bindSession"];
 			earliestRegisteredAt: string | null;
 			unreadableReason: string | null;
 			indexDeliveriesOfOtherSessions: (
@@ -372,6 +390,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			return index;
 		};
 		const loaded = {
+			bindSession: read.bindSession,
 			bySessionId,
 			earliestRegisteredAt,
 			unreadableReason: read.unreadableReason,
@@ -436,12 +455,38 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			});
 		};
 
+		let deliveries: DeliveryRecordForClassification[] = [];
+		let parseForSession: ReturnType<NonNullable<HostDeliveryRead["bindSession"]>>;
+		let otherSessionDeliveriesByBody: ReadonlyMap<string, readonly DeliveryRecordForClassification[]> | undefined;
+		let earliestDeliveryRegisteredAt: string | null = null;
+		if (item.session.workspaceId) {
+			const loaded = await loadWorkspaceDeliveries(item.session.workspaceId, [
+				...(knownKanbanSessionIdsByWorkspaceId.get(item.session.workspaceId) ?? []),
+			]);
+			if (loaded.unreadableReason) {
+				// 登记读不出来时分不清哪些是程序发的，宁可这次不收。
+				markNotRead("delivery_registry_unreadable", loaded.unreadableReason);
+				continue;
+			}
+			earliestDeliveryRegisteredAt = loaded.earliestRegisteredAt;
+			parseForSession = loaded.bindSession?.(item.session);
+			deliveries = (
+				item.session.kanbanSessionId ? (loaded.bySessionId.get(item.session.kanbanSessionId) ?? []) : []
+			).map((delivery) => toClassificationDelivery(delivery, host.normalizeDeliveryBody));
+			otherSessionDeliveriesByBody = loaded.indexDeliveriesOfOtherSessions(item.session.kanbanSessionId);
+		}
 		let gap: string | null = null;
 		let nativeSessionId = item.session.nativeSessionId;
 		let hasOpening = true;
 		let parts: { path: string; inputs: ParsedUserInput[] }[];
 		if (item.codex) {
-			const history = await readCodexUtteranceHistory(host, item.session, item.codex, index.codexLineSources);
+			const history = await readCodexUtteranceHistory(
+				host,
+				item.session,
+				item.codex,
+				index.codexLineSources,
+				parseForSession,
+			);
 			const stats = inventoryStats(item.codex);
 			item.sizeBytes = stats?.sizeBytes ?? null;
 			item.modifiedAtMs = stats?.modifiedAtMs ?? null;
@@ -461,7 +506,9 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			gap = read.incompleteReason ?? null;
 			const path = read.sourcePath ?? item.session.transcriptPath ?? "";
 			try {
-				const parsed = host.parseTranscript(item.session.agent, read.jsonlText, path);
+				const parsed = parseForSession
+					? parseForSession(item.session.agent, read.jsonlText, path)
+					: host.parseTranscript(item.session.agent, read.jsonlText, path);
 				if (item.session.agent === "antigravity" && (!parsed || parsed.nativeSessionId !== nativeSessionId))
 					throw new Error("Antigravity 会话身份无法核验");
 				nativeSessionId ||= parsed?.nativeSessionId ?? "";
@@ -472,24 +519,6 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			}
 			item.sizeBytes = read.sizeBytes;
 			item.modifiedAtMs = read.modifiedAtMs;
-		}
-		let deliveries: DeliveryRecordForClassification[] = [];
-		let otherSessionDeliveriesByBody: ReadonlyMap<string, readonly DeliveryRecordForClassification[]> | undefined;
-		let earliestDeliveryRegisteredAt: string | null = null;
-		if (item.session.workspaceId) {
-			const loaded = await loadWorkspaceDeliveries(item.session.workspaceId, [
-				...(knownKanbanSessionIdsByWorkspaceId.get(item.session.workspaceId) ?? []),
-			]);
-			if (loaded.unreadableReason) {
-				// 登记读不出来时分不清哪些是程序发的，宁可这次不收。
-				markNotRead("delivery_registry_unreadable", loaded.unreadableReason);
-				continue;
-			}
-			earliestDeliveryRegisteredAt = loaded.earliestRegisteredAt;
-			deliveries = (
-				item.session.kanbanSessionId ? (loaded.bySessionId.get(item.session.kanbanSessionId) ?? []) : []
-			).map((delivery) => toClassificationDelivery(delivery, host.normalizeDeliveryBody));
-			otherSessionDeliveriesByBody = loaded.indexDeliveriesOfOtherSessions(item.session.kanbanSessionId);
 		}
 		// 这个会话自己的开场登记时间：转录里早于它的消息只能是从别的会话带过来的历史。
 		const sessionStartedAt =
@@ -645,6 +674,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			parserVersion: versions.parserVersion,
 			redactionPolicyVersion: versions.redactionPolicyVersion,
 			classifierVersion: UTTERANCE_CLASSIFIER_VERSION,
+			deliveryRevision: item.deliveryRevision,
 			utteranceCount: producedIds.size,
 			duplicateOfOtherSessionCount,
 			excludedCounts: classified.excludedCounts,

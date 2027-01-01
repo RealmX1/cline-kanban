@@ -11,6 +11,7 @@ const MAXIMUM_HANDOVER_HISTORY_PAGES = 32;
 const MAXIMUM_HANDOVER_HISTORY_TEXT_BYTES = 8 * 1024 * 1024;
 
 export async function collectNativeHistoryMainSessionHandoverMaterial(input: {
+	workspaceId?: string;
 	card: RuntimeBoardCard;
 	sourceSummary: RuntimeTaskSessionSummary;
 	workspacePath: string;
@@ -31,6 +32,9 @@ export async function collectNativeHistoryMainSessionHandoverMaterial(input: {
 	const seenCursors = new Set<string>();
 	for (let pageIndex = 0; pageIndex < MAXIMUM_HANDOVER_HISTORY_PAGES; pageIndex++) {
 		const page = await loadTaskConversationHistoryPage({
+			nativeHistoryScope: input.workspaceId
+				? { workspaceId: input.workspaceId, workspacePath: input.workspacePath }
+				: undefined,
 			card,
 			retainedMessages: input.retainedMessages ? [...input.retainedMessages] : undefined,
 			sessions: { [sourceSummary.taskId]: sourceSummary },

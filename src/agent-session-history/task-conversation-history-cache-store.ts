@@ -637,6 +637,12 @@ export function createTaskConversationHistoryCacheStore(
 					existingDoc.session.taskIncarnationCreatedAtEpochMs !== null &&
 					existingDoc.session.taskIncarnationCreatedAtEpochMs !== incomingIncarnation;
 				const activeExisting = incarnationChanged ? null : existingDoc;
+				if (
+					activeExisting &&
+					(request.cursor || response.deltaMode === "incremental_append" || response.deltaMode === "unchanged") &&
+					activeExisting.session.provenanceRevision !== response.provenanceRevision
+				)
+					return;
 
 				let nextMessages: RuntimeTaskChatMessage[];
 				let nextCursor: string | null;
@@ -777,7 +783,10 @@ export function createTaskConversationHistoryCacheStore(
 									isCompatibleMessageOverlap(msg, firstIncoming),
 								)
 							: -1;
-					const canReuseExisting = !isReset && overlapIndex >= 0;
+					const canReuseExisting =
+						!isReset &&
+						overlapIndex >= 0 &&
+						activeExisting?.session.provenanceRevision === response.provenanceRevision;
 
 					if (!canReuseExisting) {
 						cachedDeferredIds.clear();
@@ -836,6 +845,7 @@ export function createTaskConversationHistoryCacheStore(
 						cachedDeferredBodyCount: metrics.cachedDeferredBodyCount,
 						estimatedRemainingBodyBytes: metrics.estimatedRemainingBodyBytes,
 						snapshotHeadCursor: nextSnapshotHeadCursor,
+						provenanceRevision: response.provenanceRevision,
 						nextCursor,
 						availability,
 						notice,

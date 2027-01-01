@@ -103,6 +103,7 @@ function isProgrammaticNoiseMessage(message: RuntimeTaskChatMessage): boolean {
 	if (hasFirstClassUserInteractionMeta(message)) {
 		return false;
 	}
+	if (message.meta?.provenance?.author === "programmatic" && message.role === "user") return true;
 	if (message.meta?.messageAuthorship === "programmatic_injection") {
 		return true;
 	}

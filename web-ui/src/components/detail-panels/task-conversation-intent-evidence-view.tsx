@@ -1,7 +1,7 @@
 import { coalesceDecisionAndPlanMessages } from "@runtime-agent-conversation-timeline-grouping";
 import { ArrowUpRight, Bot, CheckCircle2, Filter, Info, ShieldAlert, Sparkles, UserCheck } from "lucide-react";
 import { useMemo, useState } from "react";
-
+import { authorLabels, inputAuthor, type MessageAuthor } from "@/components/message-origin";
 import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import type {
@@ -13,6 +13,7 @@ import type {
 export type IntentEvidenceFilterMode = "all" | "human_high" | "decisions_and_plans";
 
 export interface ResolvedIntentEvidenceEntry {
+	author?: MessageAuthor;
 	signalId: string;
 	messageId: string;
 	createdAt: number;
@@ -85,6 +86,22 @@ function hasRecommendedRemovalNoiseFlag(
 		signalFlags?.some((flag) => flag.recommendedForRemovalByDefault) ||
 			messageFlags?.some((flag) => flag.recommendedForRemovalByDefault),
 	);
+}
+
+// 整条消息仍显示为混合来源。只有服务端已按真人区间独立生成的意图预览才可进入高置信视图。
+function isHumanSegmentSignal(message: RuntimeTaskChatMessage, signal: RuntimeTaskChatMessageIntentEvidenceSignal) {
+	const origin = message.meta?.provenance;
+	const preview = signal.textPreview?.trim();
+	if (message.role !== "user" || origin?.author !== "mixed" || signal.channel !== "typed_user_prompt" || !preview)
+		return false;
+	const humanText = origin.segments
+		?.filter(
+			(part) =>
+				part.author === "human" && part.start >= 0 && part.end > part.start && part.end <= message.content.length,
+		)
+		.map((part) => message.content.slice(part.start, part.end))
+		.join("\n\n");
+	return !!humanText?.trimStart().replace(/\r\n?/gu, "\n").startsWith(preview.replace(/\r\n?/gu, "\n"));
 }
 
 function appendDecisionFallbackEntries(
@@ -331,13 +348,15 @@ function appendFallbackEntriesForMessage(
 		if (!content) {
 			return false;
 		}
-		const isProgrammatic = meta?.messageAuthorship === "programmatic_injection";
+		const author = inputAuthor(message);
+		const isProgrammatic = author === "programmatic" || author === "agent";
 		pushEntry({
+			author,
 			signalId: `fallback:${message.id}:user`,
 			messageId: message.id,
 			createdAt: message.createdAt,
 			channel: isProgrammatic ? "programmatic_prompt_injection_declared_by_delivery_layer" : "typed_user_prompt",
-			channelConfidence: isProgrammatic ? "low" : "high",
+			channelConfidence: author === "human" ? "high" : "low",
 			isAgentAuthoredChannel: false,
 			isPureAcknowledgement: !isProgrammatic && PURE_ACK_PATTERN.test(content),
 			isRecommendedForRemovalByDefault: isProgrammatic || messageNoiseRemoval,
@@ -433,9 +452,11 @@ export function extractIntentEvidenceEntries(
 				seenSignalIds.add(signal.signalId);
 				const preview =
 					signal.textPreview?.trim() || message.meta?.contentSummary?.trim() || message.content.trim();
+				const humanSegment = isHumanSegmentSignal(message, signal);
+				const messageFlags = humanSegment ? undefined : message.meta?.noiseFlags;
 				const isRecommendedForRemovalByDefault =
 					signal.channel === "programmatic_prompt_injection_declared_by_delivery_layer" ||
-					hasRecommendedRemovalNoiseFlag(signal.noiseFlags, message.meta?.noiseFlags);
+					hasRecommendedRemovalNoiseFlag(signal.noiseFlags, messageFlags);
 				const mergedLookupKey = toolCallId
 					? JSON.stringify([toolCallId, signal.channel, signal.textPreview ?? ""])
 					: null;
@@ -445,6 +466,14 @@ export function extractIntentEvidenceEntries(
 					signal.channel === "structured_question_selected_option" ||
 					signal.channel === "structured_question_free_text_note" ||
 					signal.channel === "tool_use_rejection";
+				const author =
+					message.role === "user" &&
+					(signal.channel === "typed_user_prompt" ||
+						signal.channel === "programmatic_prompt_injection_declared_by_delivery_layer")
+						? humanSegment
+							? "human"
+							: inputAuthor(message)
+						: undefined;
 				const rawMeta =
 					rawSignalChronology.get(signal.signalId) ??
 					(mergedLookupKey ? rawMergedSignalChronology.get(mergedLookupKey) : undefined) ??
@@ -454,15 +483,16 @@ export function extractIntentEvidenceEntries(
 					entry: {
 						signalId: signal.signalId,
 						messageId: message.id,
+						author,
 						createdAt: rawMeta?.createdAt ?? message.createdAt,
 						channel: signal.channel,
-						channelConfidence: signal.channelConfidence,
+						channelConfidence: author && author !== "human" ? "low" : signal.channelConfidence,
 						isAgentAuthoredChannel: signal.isAgentAuthoredChannel,
 						isPureAcknowledgement: signal.isPureAcknowledgement,
 						isRecommendedForRemovalByDefault,
 						textPreview: truncatePreview(preview || CHANNEL_LABELS[signal.channel]),
 						sourceLocator: signal.sourceLocator ?? null,
-						noiseFlagCount: signal.noiseFlags?.length ?? message.meta?.noiseFlags?.length ?? 0,
+						noiseFlagCount: signal.noiseFlags?.length ?? messageFlags?.length ?? 0,
 						isFallbackDerived: false,
 					},
 				});
@@ -532,6 +562,7 @@ export function filterIntentEvidenceEntries(
 		if (filterMode === "human_high") {
 			if (
 				entry.isAgentAuthoredChannel ||
+				(entry.author && entry.author !== "human") ||
 				entry.channel === "programmatic_prompt_injection_declared_by_delivery_layer" ||
 				entry.channel === "plan_acceptance_sidelong_endorsement" ||
 				entry.isRecommendedForRemovalByDefault ||
@@ -575,6 +606,13 @@ function renderConfidenceBadge(confidence: ResolvedIntentEvidenceEntry["channelC
 }
 
 function renderAuthorshipBadge(entry: ResolvedIntentEvidenceEntry, agentId?: string | null) {
+	if (entry.author && entry.author !== "human" && entry.author !== "programmatic") {
+		return (
+			<span data-intent-authorship={entry.author} className="text-xs text-text-secondary">
+				{authorLabels[entry.author]}
+			</span>
+		);
+	}
 	if (
 		entry.channel === "programmatic_prompt_injection_declared_by_delivery_layer" ||
 		entry.isRecommendedForRemovalByDefault
@@ -753,7 +791,9 @@ export function TaskConversationIntentEvidenceView({
 								<span className="font-mono text-[10px] text-text-tertiary">#{index + 1}</span>
 								{renderAuthorshipBadge(entry, agentId)}
 								<span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-text-primary">
-									{CHANNEL_LABELS[entry.channel]}
+									{entry.author && entry.author !== "human" && entry.author !== "programmatic"
+										? "会话上下文"
+										: CHANNEL_LABELS[entry.channel]}
 								</span>
 								{renderConfidenceBadge(entry.channelConfidence)}
 								{entry.isPureAcknowledgement ? (

@@ -13,6 +13,7 @@ import {
 	independentTaskWorktreeSourceSchema,
 	type RuntimeAgentId,
 	type RuntimeTaskAgentPermissionMode,
+	type RuntimeTaskChatMessage,
 	type RuntimeTaskConversationSessionGetResponse,
 	type RuntimeTaskTerminalAgentModelOverrideSettings,
 	type RuntimeWorkspaceStateResponse,
@@ -26,6 +27,7 @@ import {
 import { assertCreationPlanModeWasExplicitlySelected } from "../core/creation-startup-settings";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { resolveRegisteredWorkspaceScopeByIdWithoutGitProbe } from "../state/workspace-state";
+import { safeText } from "../task-indexing-support/safe-evidence-text";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 import {
 	addTaskEstimatedCostCliOptions,
@@ -84,6 +86,34 @@ interface TaskConversationSessionCommandOptions extends TaskEstimatedCostCliFlag
 	search?: string;
 	allowIncompleteContext?: boolean;
 	prepareOnly?: boolean;
+}
+
+/** 只出分析所需字段，不导出整份 meta、附件、隐藏推理或投递凭据。 */
+export function exportConversationTrajectory(messages: readonly RuntimeTaskChatMessage[]) {
+	return messages
+		.filter((message) => message.role !== "reasoning")
+		.map(({ id, role, createdAt, content, meta }) => {
+			const body = safeText(content);
+			const author = role === "assistant" ? "agent" : role === "user" ? "unknown" : "programmatic";
+			const origin = meta?.provenance ?? {
+				author,
+				initiator: author,
+				method: "native",
+				evidence: author === "unknown" ? "missing" : "native",
+			};
+			return {
+				id,
+				role,
+				createdAt,
+				content: body,
+				provenance: body === content ? origin : { ...origin, segments: undefined },
+				...(body !== content ? { redacted: true } : {}),
+				...(meta?.toolName ? { toolName: safeText(meta.toolName) } : {}),
+				...(meta?.toolRole ? { toolRole: meta.toolRole } : {}),
+				...(meta?.toolCallId ? { toolCallId: meta.toolCallId } : {}),
+				...(meta?.assistantTier ? { assistantTier: meta.assistantTier } : {}),
+			};
+		});
 }
 
 function deriveDeterministicRequestUuidFromIdempotencyKey(
@@ -963,7 +993,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 	)
 		.requiredOption("--session-id <id>", "同一任务内的精确会话 ID。")
 		.option("--workspace-id <id>", "task lookup 返回的本机项目 ID，与 --project-path 互斥。")
-		.option("--level <level>", "展示层级（condensed | full，默认 condensed）。", "condensed")
+		.option("--level <level>", "condensed 缩略（默认）、full 全文或 trajectory 带来源的脱敏分析轨迹。", "condensed")
 		.option("--group <groupId>", "展开指定过程组 Level 1（如 ag-001）。")
 		.option("--item <itemId>", "按需 O(1) 读取指定单项 Level 2 原文（如 item-001）。")
 		.option("--search <query>", "在会话历史中检索关键字（含延迟加载的 L2 正文）。")
@@ -971,9 +1001,11 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			deps.run(async () => {
 				if (!options.taskId || !options.sessionId) throw new Error("需要任务与会话 ID。");
 				const level = options.level ?? "condensed";
-				if (level !== "condensed" && level !== "full") {
-					throw new Error(`--level 仅支持 condensed 或 full，收到无效值：${level}`);
+				if (level !== "condensed" && level !== "full" && level !== "trajectory") {
+					throw new Error(`--level 仅支持 condensed、full 或 trajectory，收到无效值：${level}`);
 				}
+				if (level === "trajectory" && (options.group || options.item || options.search))
+					throw new Error("轨迹导出不能与 --group、--item 或 --search 同时使用。");
 				if (options.search !== undefined && !options.search.trim()) {
 					throw new Error("--search 关键字不能为空。");
 				}
@@ -1001,7 +1033,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						cursor,
 						transcriptReadConsistency: "stable_snapshot",
 						detailLevel:
-							level === "full" && !options.item && !options.group && !options.search ? "full" : "skeleton",
+							level !== "condensed" && !options.item && !options.group && !options.search ? "full" : "skeleton",
 						primaryMessageLimit: 50,
 					});
 					if (pageNo === 0 && page.snapshotHeadCursor) {
@@ -1037,6 +1069,18 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				}
 				const truncationReason = truncationReasons.length > 0 ? truncationReasons.join(" ") : null;
 				const allMessages = pages.reverse().flatMap((page) => page.messages);
+				if (level === "trajectory") {
+					return {
+						ok: true,
+						mode: "trajectory",
+						version: 1,
+						taskId: options.taskId,
+						sessionId: options.sessionId,
+						truncated,
+						truncationReason,
+						messages: exportConversationTrajectory(allMessages),
+					};
+				}
 				const index = buildProgressiveHistoryInspectIndex(allMessages);
 
 				if (options.item) {

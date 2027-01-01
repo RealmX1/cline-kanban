@@ -2,6 +2,7 @@ import type { AntigravityPendingAskQuestionStep } from "../agent-session-history
 import type { NativeAgentConversationActivityReadCursor } from "../agent-session-history/native-agent-conversation-activity-reader";
 import type {
 	CodexNativePromptDeliveryEvidence,
+	NativeInputAcceptance,
 	TerminalDeliveryFailureReason,
 	TerminalDeliveryStatus,
 } from "../core/api-contract";
@@ -243,9 +244,11 @@ export interface PendingProgrammaticDeliveryReceipt {
 	// 这一道防同一进程内重复上报，那一道防跨进程（CLI 与 runtime）竞争。
 	settled: boolean;
 	observer: TaskChatInputDeliveryOutcomeObserver;
+	nativeInputAcceptance?: NativeInputAcceptance;
 }
 
 export interface TaskChatInputDeliveryOutcome {
+	nativeInputAcceptance?: NativeInputAcceptance;
 	status: TerminalDeliveryStatus;
 	reason: TerminalDeliveryFailureReason | null;
 	submissionMayHaveStarted?: boolean;

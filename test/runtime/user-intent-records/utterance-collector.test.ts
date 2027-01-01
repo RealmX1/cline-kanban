@@ -467,6 +467,30 @@ it("分叉出的会话带着父会话消息的副本：同一条只收一次", a
 	});
 });
 
+it("转录未变但投递补证时重算一次，协作内容不再作为真人原话", async () => {
+	const state = newState();
+	const host = fakeHost(state);
+	let revision = "initial";
+	host.deliveryRevision = async () => revision;
+	const run = () => collectUtterances({ storage, host, timeBudgetMs: null });
+	await run();
+	expect(await run()).toMatchObject({ sessionsLookedAt: 0 });
+	state.deliveries = [
+		...MAIN_DELIVERIES,
+		{
+			...deliveryRecord({
+				messageType: "human_message",
+				text: "表名改用复数。",
+				registeredAt: "2026-11-20T10:00:59.000Z",
+			}),
+			contextOnly: true,
+		},
+	];
+	revision = "confirmed";
+	expect(await run()).toMatchObject({ sessionsLookedAt: 1, utterancesRetracted: 1 });
+	expect(await run()).toMatchObject({ sessionsLookedAt: 0, utterancesRetracted: 0 });
+});
+
 it("解析器版本变了就全部重看；重看后不再算亲手输入的追加撤销，正文不改", async () => {
 	const state = newState();
 	await collect(state);

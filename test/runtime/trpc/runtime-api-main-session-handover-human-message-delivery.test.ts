@@ -579,6 +579,10 @@ describe("真人消息确认提交后才解除主会话交接 hold", () => {
 				{
 					status: activeAgentTurn ? "delivered_queued_behind_active_agent_turn" : "delivered_and_submit_confirmed",
 					reason: null,
+					nativeInputAcceptance: {
+						eventId: "native-codex-main-session:new-user-message",
+						nativeSessionId: "native-codex-main-session",
+					},
 				},
 			]);
 			expect(currentCard().taskMainSessionHandover?.status).toBe("completed");
@@ -713,7 +717,16 @@ describe("真人消息确认提交后才解除主会话交接 hold", () => {
 			};
 		confirmTestNativeUserInputAcceptance({ manager, taskId: targetSessionId, promptText: humanPrompt });
 		await vi.advanceTimersByTimeAsync(2_500);
-		expect(outcomes).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: {
+					eventId: "native-codex-main-session:new-user-message",
+					nativeSessionId: "native-codex-main-session",
+				},
+			},
+		]);
 		expect(currentCard().taskMainSessionHandover?.updatedAt).toBe(completedAt);
 		expect(persistedState.revision).toBe(revisionAfterHook);
 		expect(appliedMetadata).toHaveBeenCalledTimes(metadataApplicationsAfterHook);

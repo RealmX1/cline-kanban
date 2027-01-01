@@ -5,6 +5,7 @@ import type {
 	InjectionLedgerTerminalDeliveryReceipt,
 	ManagedTaskPromptDeliveryMetadata,
 	ManagedTaskPromptDeliveryOrigin,
+	MessageProvenance,
 	QueuedTaskPromptDeliveryEntry,
 	RuntimeTaskImage,
 	RuntimeTaskSessionSummary,
@@ -33,6 +34,7 @@ import {
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
 import { recordLatency } from "../diagnostics/performance-window";
 import { readTaskCommandExecutionsForObservation } from "../task-command-execution/task-command-execution-store";
+import { resolveStartupRegistration, runtimeMessageProvenance } from "./message-provenance";
 import {
 	appendQueuedTaskPromptDeliveryHistoryRecords,
 	findQueuedTaskPromptDeliveryHistoryRecord,
@@ -55,6 +57,7 @@ import { getWorkspaceDirectoryPath } from "./workspace-state";
 export const MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS = 5 * 60_000;
 
 interface ManagedDeliveryRecoveryEvidence {
+	startupWireSha256?: string;
 	ownedCommandResultReadinessTimeoutReceipt?: InjectionLedgerTerminalDeliveryReceipt;
 	ownedToolOutput?: CodexNativePromptDeliveryOperation["ownedToolOutput"];
 	acceptedAtEpochMs?: number;
@@ -85,6 +88,10 @@ export interface ManagedTaskPromptDeliveryRegistration {
 	text: string;
 	deliveryRequestId?: string;
 	origin: ManagedTaskPromptDeliveryOrigin;
+	provenance?: MessageProvenance;
+	contextPrefix?: string;
+	startupWireSha256?: string;
+	targetTaskCreatedAt?: number;
 	deliveryStrategy?: "immediate" | "session_startup";
 	imageAttachments?: readonly Pick<RuntimeTaskImage, "data" | "mimeType">[];
 	cancellationSupported?: boolean;
@@ -131,6 +138,11 @@ export async function registerManagedTaskPromptDeliveryBeforeDispatch(
 			throw new Error(formatQuotaBlindPromptEgressRejectionMessage(egressScan.violations));
 		}
 	}
+	const startup =
+		input.origin.messageType === "session_startup" &&
+		(!input.workspaceTaskId || input.workspaceTaskId === input.taskId)
+			? await resolveStartupRegistration(input.workspaceId, input.taskId, input.text)
+			: undefined;
 	const nowEpochMs = Date.now();
 	const deliveryId = input.deliveryRequestId ?? randomUUID();
 	const imageAttachmentCount = input.imageAttachments?.length ?? 0;
@@ -160,6 +172,15 @@ export async function registerManagedTaskPromptDeliveryBeforeDispatch(
 				return { next: current, result: { entry: existing, newlyRegistered: false } };
 			}
 			const entry: QueuedTaskPromptDeliveryEntry = {
+				provenance: {
+					...(input.provenance ??
+						startup?.provenance ??
+						runtimeMessageProvenance(input.origin.messageType, input.deliveryStrategy ?? "immediate")),
+					transport: input.summary?.sessionTransport,
+				},
+				targetTaskCreatedAt: input.targetTaskCreatedAt ?? startup?.targetTaskCreatedAt,
+				contextPrefix: input.contextPrefix,
+				startupWireSha256: input.startupWireSha256,
 				queueEntryId: deliveryId,
 				taskId: input.taskId,
 				workspaceTaskId: input.workspaceTaskId ?? input.taskId,
@@ -229,6 +250,26 @@ function applyManagedTaskPromptDeliveryTerminalReceipt(
 	const delivered = receipt.status !== "delivery_failed";
 	const cancelled = receipt.reason === "cancelled_before_delivery";
 	const previousReceipt = managedDelivery.terminalDeliveryReceipt;
+	// ACP 同步返回与接受回调可能乱序。相同成功状态下只补原生身份，绝不改动已结算的时间或结果。
+	if (
+		entry.deliveryState === "settled_delivered" &&
+		previousReceipt?.status === receipt.status &&
+		receipt.nativeInputAcceptance &&
+		!previousReceipt.nativeInputAcceptance &&
+		(!managedDelivery.targetNativeSessionId ||
+			managedDelivery.targetNativeSessionId === receipt.nativeInputAcceptance.nativeSessionId)
+	) {
+		return {
+			...entry,
+			managedDelivery: {
+				...managedDelivery,
+				terminalDeliveryReceipt: {
+					...previousReceipt,
+					nativeInputAcceptance: receipt.nativeInputAcceptance,
+				},
+			},
+		};
+	}
 	const nonTerminal = isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState);
 	const awaitingLateConfirmation = isManagedTaskPromptDeliveryAwaitingLateConfirmation(entry, recovery);
 	const recoversOwnedReadinessTimeout =
@@ -253,6 +294,7 @@ function applyManagedTaskPromptDeliveryTerminalReceipt(
 					},
 				}
 			: {}),
+		...(recovery.startupWireSha256 ? { startupWireSha256: recovery.startupWireSha256 } : {}),
 		deliveryState: delivered ? "settled_delivered" : cancelled ? "cancelled" : "settled_failed",
 		settledAt: nowEpochMs,
 		lastDeliveryFailureNote: delivered
@@ -377,6 +419,7 @@ export async function settleManagedTaskPromptDelivery(
 }
 
 export interface ManagedTaskPromptDeliveryHandle {
+	onStartupWireSha256?: (digest: string) => void;
 	deliveryId: string;
 	settle: (receipt: InjectionLedgerTerminalDeliveryReceipt, failureNote?: string) => Promise<void>;
 }
@@ -395,13 +438,18 @@ export async function beginManagedTaskPromptDelivery(input: ManagedTaskPromptDel
 				? `managed-delivery-${computeQueuedTaskPromptDeliveryTextSha256(`${input.taskId}\0${input.idempotencyKey}`)}`
 				: undefined),
 	});
+	let startupWireSha256: string | undefined;
 	const handle: ManagedTaskPromptDeliveryHandle = {
+		onStartupWireSha256: (digest) => {
+			startupWireSha256 = digest;
+		},
 		deliveryId: registration.entry.queueEntryId,
 		settle: async (receipt, failureNote) => {
 			await settleManagedTaskPromptDelivery({
 				workspaceId: input.workspaceId,
 				taskId: input.taskId,
 				deliveryId: registration.entry.queueEntryId,
+				startupWireSha256,
 				receipt,
 				failureNote,
 			});
@@ -434,6 +482,11 @@ function buildManagedTaskPromptDeliveryReceiptReconciliationIdentity(entry: Queu
 	return JSON.stringify([
 		entry.taskId,
 		entry.workspaceTaskId,
+		entry.targetTaskCreatedAt,
+		entry.targetNativeSessionId,
+		entry.contextPrefix,
+		entry.startupWireSha256,
+		entry.mergedDeliveryIds,
 		entry.queueEntryId,
 		computeQueuedTaskPromptDeliveryTextSha256(entry.text),
 		entry.dispatchIdempotencyKey,
