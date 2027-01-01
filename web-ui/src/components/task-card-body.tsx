@@ -45,7 +45,7 @@ import {
 	Undo2,
 } from "lucide-react";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import { AutomaticAgentFailureContinuationNotice } from "@/components/automatic-agent-failure-continuation-notice";
@@ -573,14 +573,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 		setIsEditingTitle(true);
 	};
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (!isEditingTitle) {
 			return;
 		}
-		window.requestAnimationFrame(() => {
-			titleInputRef.current?.focus();
-			titleInputRef.current?.select();
-		});
+		// 输入框挂载后立即聚焦，避免延迟回调覆盖用户随后选中的副标题。
+		titleInputRef.current?.focus();
+		titleInputRef.current?.select();
 	}, [isEditingTitle]);
 
 	const stopEvent = (event: MouseEvent<HTMLElement>) => {

@@ -2241,6 +2241,11 @@ describe("TaskCardBody 卡体行为", () => {
 			subtitle.focus();
 			setControlledTextareaValue(subtitle, "新发现");
 		});
+		// 进入编辑后立即切换到副标题，下一帧也不能被默认焦点抢走。
+		await act(async () => {
+			await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+		});
+		expect(document.activeElement).toBe(subtitle);
 		expect(onSaveTitle).not.toHaveBeenCalled();
 		await act(async () => {
 			subtitle.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
