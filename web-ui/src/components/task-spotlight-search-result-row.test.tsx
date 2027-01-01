@@ -132,6 +132,20 @@ describe("TaskSpotlightSearchResultRow", () => {
 		expect(boldedTaskIdFragments).toEqual(["f21"]);
 	});
 
+	it("长标题下方独立高亮副标题的匹配词", () => {
+		const title = "问题".repeat(25);
+		renderRow(
+			createResult({
+				title: `${title}
+本地缓存`,
+				titleMatchCharacterPositions: new Set([title.length + 3, title.length + 4]),
+			}),
+		);
+		const row = container.querySelector('span[title="本地缓存"]');
+		expect(row?.textContent).toBe("本地缓存");
+		expect(row?.lastElementChild?.textContent).toBe("缓存");
+		expect(row?.lastElementChild?.getAttribute("style")).toContain("font-weight: 600");
+	});
 	it("still renders the task id badge on a plain text match, but muted", () => {
 		renderRow(createResult({ matchSources: ["title"], titleMatchCharacterPositions: new Set([0]) }));
 

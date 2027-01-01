@@ -41,6 +41,38 @@ async function openWorkbench(page: Page, width: number, height: number, scenario
 	return () => terminalConnections;
 }
 
+test("录音快捷键从收起状态开录，不把按键传给终端", async ({ page }) => {
+	await openWorkbench(page, 1440, 950, "compact&column=review");
+	const terminal = page.locator(".kb-terminal-container textarea").first();
+	const composer = page.getByTestId("task-message-composer");
+	const editor = composer.getByRole("textbox");
+	await editor.fill("保留草稿");
+	await editor.press("Escape");
+	await expect(editor).toHaveCount(0);
+	await expect(composer.getByRole("button", { name: "写长消息" })).toBeFocused();
+	await terminal.evaluate((element) => {
+		element.addEventListener("keydown", (event) => {
+			if (event instanceof KeyboardEvent && event.code === "KeyM") element.setAttribute("data-leaked", "");
+		});
+		// 模拟权限弹窗等待，确保键盘也可以取消。
+		navigator.mediaDevices.getUserMedia = () => new Promise<MediaStream>(() => {});
+	});
+	await terminal.press("Control+Alt+m");
+	await expect(composer.getByRole("button", { name: "取消录音" })).toBeVisible();
+	await expect(terminal).not.toHaveAttribute("data-leaked", "");
+	await expect(editor).toBeFocused();
+	await expect(editor).toHaveValue("保留草稿");
+	expect(await editor.evaluate((field: HTMLTextAreaElement) => field.selectionStart)).toBe("保留草稿".length);
+	await page.keyboard.press("Control+Alt+m");
+	await expect(composer.getByRole("button", { name: "开始录音" })).toBeVisible();
+	await expect(editor).toHaveValue("保留草稿");
+	await composer.getByRole("button", { name: "收起输入栏" }).click();
+	await page.keyboard.press("Control+Alt+m");
+	await expect(composer.getByRole("button", { name: "取消录音" })).toBeVisible();
+	await page.keyboard.press("Control+Alt+m");
+	await expect(composer.getByRole("button", { name: "开始录音" })).toBeVisible();
+});
+
 test("矮屏下长消息编辑区和空终端恢复操作均可点击", async ({ page }) => {
 	await openWorkbench(page, 390, 400, "empty_terminal&column=review");
 	const restart = page.getByRole("button", { name: "Restart terminal session", exact: true });
@@ -54,7 +86,6 @@ test("矮屏下长消息编辑区和空终端恢复操作均可点击", async ({
 		await restart.click({ trial: true });
 	};
 	await assertRecoveryIsAccessible();
-	await composer.hover();
 	await composer.getByRole("button", { name: "放大输入区" }).click();
 	await assertRecoveryIsAccessible();
 });
@@ -67,12 +98,10 @@ test("手机分屏长消息让出滚动目标按钮，切到仅摘要再返回�
 	const toggle = page.locator("[data-mobile-split-scroll-target-toggle]");
 	await expect(toggle).toBeVisible();
 	await page.locator("[data-context-pane-close-button]").click({ trial: true });
-	await composer.hover();
 	await composer.getByRole("button", { name: "放大输入区" }).click();
 	const box = (await composer.boundingBox())!;
 	expect(box.x + box.width).toBeLessThanOrEqual((await toggle.boundingBox())!.x);
 	await toggle.click();
-	await composer.hover();
 	await composer.getByRole("button", { name: "收起输入栏" }).click();
 	await page.locator("[data-context-pane-solo-button]").click();
 	await expect(page.locator('[data-terminal-pane-view-mode="context_only"]')).toBeVisible();
@@ -90,7 +119,9 @@ test("草稿栏分布局记忆高度，支持微调、双击、Home 和重置布
 	const editor = page.getByRole("textbox", { name: "给这个会话写消息" });
 	await handle.press("ArrowUp");
 	await expect(editor).toHaveCSS("height", "104px");
+	await editor.press("Escape");
 	await page.setViewportSize({ width: 390, height: 850 });
+	await page.getByRole("button", { name: "写长消息" }).click();
 	await expect(editor).toHaveCSS("height", "120px");
 	await handle.press("ArrowDown");
 	await expect(editor).toHaveCSS("height", "112px");
@@ -163,6 +194,11 @@ test("分屏调高草稿栏只保存可见高度，状态提示与收起按钮�
 	await editor.fill("保留草稿");
 	await composer.getByRole("button", { name: "放大输入区" }).click();
 	await expect(composer.getByText(/浏览器存储已满/)).toBeInViewport({ ratio: 1 });
+	const top = (await composer.boundingBox())!.y;
+	const edgeHandle = (await handle.boundingBox())!;
+	expect(edgeHandle.y).toBeGreaterThanOrEqual((await page.locator(".kb-terminal-container").boundingBox())!.y - 3);
+	expect(edgeHandle.y).toBeLessThan(top);
+	expect(edgeHandle.y + edgeHandle.height).toBeGreaterThan(top);
 	await expect(composer.getByRole("button", { name: "收起输入栏" })).toBeInViewport({ ratio: 1 });
 	await composer.getByRole("button", { name: "缩小输入区" }).click();
 	await page.setViewportSize({ width: 390, height: 1450 });
@@ -217,8 +253,9 @@ for (const width of [320, 390, 1440]) {
 		expect(textBox.height).toBe(width < 769 ? 120 : 96);
 		expect(box.y).toBeGreaterThanOrEqual(before.rect!.y);
 		expect(box.y + box.height).toBeLessThanOrEqual(before.rect!.y + before.rect!.height + 1);
-		expect(textBox.width).toBeGreaterThan(box.width - 12);
-		await editor.hover();
+		expect(textBox.width).toBeGreaterThan(90);
+		expect(textBox.y - box.y).toBeLessThanOrEqual(4);
+		expect(box.height - textBox.height).toBeLessThanOrEqual(8);
 		const checkStatusLine = async () => {
 			const screen = (await page.locator(".xterm-screen").boundingBox())!;
 			for (const offset of [8, 36, 80]) {
@@ -231,11 +268,26 @@ for (const width of [320, 390, 1440]) {
 			}
 		};
 		await checkStatusLine();
-		for (const name of ["收起输入栏", "放大输入区", "本轮结束后发", "发送"]) {
-			const button = (await composer.getByRole("button", { name, exact: true }).boundingBox())!;
-			expect(button.x).toBeGreaterThanOrEqual(box.x);
-			expect(button.y + button.height).toBeLessThanOrEqual(textBox.y);
+		const sizes = composer.getByRole("group", { name: "输入栏大小" });
+		const delivery = composer.getByRole("group", { name: "录音与发送" });
+		for (const [group, names] of [
+			[sizes, ["收起输入栏", "放大输入区"]],
+			[delivery, ["开始录音", "录音历史", "本轮结束后发", "发送"]],
+		] as const) {
+			for (const name of names) {
+				const control = group.getByRole("button", { name, exact: true });
+				await expect(control).toBeVisible();
+				const button = (await control.boundingBox())!;
+				expect(button.x).toBeGreaterThanOrEqual(textBox.x + textBox.width);
+				expect(button.x + button.width).toBeLessThanOrEqual(box.x + box.width);
+				expect(button.y).toBeGreaterThanOrEqual(textBox.y);
+				expect(button.y + button.height).toBeLessThanOrEqual(textBox.y + textBox.height);
+			}
 		}
+		expect((await sizes.boundingBox())!.y).toBe(textBox.y);
+		const bottom = (await delivery.boundingBox())!;
+		expect(bottom.y + bottom.height).toBe(textBox.y + textBox.height);
+		await composer.getByRole("button", { name: "开始录音" }).click({ trial: true });
 		const actions = page.getByRole("button", { name: "任务操作", exact: true });
 		await expect(actions).toHaveText("");
 		expect((await actions.boundingBox())!.y).toBeLessThan(box.y);
@@ -244,32 +296,31 @@ for (const width of [320, 390, 1440]) {
 			const controls = page.getByRole("button", { name: "展开下方按键栏" });
 			expect(box.x + box.width).toBeLessThanOrEqual((await controls.boundingBox())!.x);
 		}
-		await editor.fill("保留未发送的草稿");
-		const sync = composer.getByRole("status");
-		await expect(sync).toBeVisible();
-		expect(
-			await sync.evaluate((label) => {
-				const rect = label.getBoundingClientRect();
-				return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)?.tagName;
-			}),
-		).toBe("TEXTAREA");
-		await page.screenshot({ path: test.info().outputPath(`composer-${width}.png`) });
 		await composer.getByRole("button", { name: "放大输入区" }).click();
 		expect((await editor.boundingBox())!.height).toBeGreaterThan(textBox.height);
 		expect(await geometry()).toEqual(before);
 		await composer.getByRole("button", { name: "缩小输入区" }).click();
 		const dragHandle = composer.getByRole("separator", { name: "调整草稿栏高度" });
 		const handleBox = (await dragHandle.boundingBox())!;
+		const edge = (await composer.boundingBox())!.y;
 		expect(handleBox.height).toBeGreaterThanOrEqual(12);
-		await page.mouse.move(handleBox.x + 10, handleBox.y + 4);
+		expect(handleBox.y).toBeLessThan(edge);
+		expect(handleBox.y + handleBox.height).toBeLessThanOrEqual(textBox.y + 1);
+		await page.mouse.move(handleBox.x + 10, edge);
 		await page.mouse.down();
-		await page.mouse.move(handleBox.x + 10, handleBox.y - 36, { steps: 5 });
+		await page.mouse.move(handleBox.x + 10, edge - 40, { steps: 5 });
 		await page.mouse.up();
 		await expect(editor).toHaveCSS("height", `${textBox.height + 40}px`);
 		expect(await geometry()).toEqual(before);
 		await composer.getByRole("button", { name: "放大输入区" }).click();
 		await composer.getByRole("button", { name: "缩小输入区" }).click();
 		await expect(editor).toHaveCSS("height", `${textBox.height + 40}px`);
+		// 隔离工作台的保存请求会进入离线状态，提示出现后上边缘会移动。先测量拖动，再输入草稿。
+		await editor.fill("保留未发送的草稿");
+		const sync = composer.getByRole("status");
+		await expect(sync).toBeVisible();
+		expect((await sync.boundingBox())!.x).toBeGreaterThanOrEqual(textBox.x + textBox.width);
+		await page.screenshot({ path: test.info().outputPath(`composer-${width}.png`) });
 		await editor.press("Escape");
 		await expect(editor).toHaveCount(0);
 		await checkStatusLine();
@@ -305,7 +356,6 @@ for (const width of [320, 390, 1440]) {
 			(window as unknown as { readWorkbenchTerminalGeometry(): [number, number] }).readWorkbenchTerminalGeometry(),
 		);
 		for (const tall of [false, true]) {
-			await composer.hover();
 			if (tall) await composer.getByRole("button", { name: "放大输入区" }).click();
 			const collapse = composer.getByRole("button", { name: "收起输入栏" });
 			await expect(collapse).toBeInViewport({ ratio: 1 });
@@ -583,7 +633,6 @@ test("窄屏放大草稿时仍可回到终端底部", async ({ page }) => {
 	await openWorkbench(page, 390, 650, "compact&column=review");
 	await page.locator("[data-terminal-context-split-toggle]").click();
 	const composer = page.getByTestId("task-message-composer");
-	await composer.hover();
 	await composer.getByRole("button", { name: "放大输入区" }).click();
 	await page.evaluate(() => (window as unknown as { scrollWorkbenchAway: () => Promise<void> }).scrollWorkbenchAway());
 	const latest = page.getByRole("button", { name: "Scroll to latest output" });

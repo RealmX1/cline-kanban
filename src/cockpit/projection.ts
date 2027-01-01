@@ -92,6 +92,8 @@ export function row(item: CockpitItem): CockpitRow {
 		conflictId: item.conflictId,
 		eventAt: item.eventAt,
 		askedAt: item.askedAt,
+		questionPurpose: item.questionPurpose,
+		pendingReturn: item.pendingReturn,
 		headline: headline.slice(0, 160),
 		waitingOn,
 		deliveryOutcome,
@@ -311,7 +313,7 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 			(!confirmed && original?.handlingVersion) || identity(decision.status, decision.answer?.answeredAt),
 		evidence: [
 			{ partId: "asked", label: "提问时间", text: new Date(askedAt).toISOString() },
-			{ partId: "type", label: "类型", text: decisionKind === "ordinary_user_question" ? "任务提问" : "工具许可" },
+			{ partId: "type", label: "类型", text: decisionKind === "ordinary_user_question" ? "原生提问" : "工具许可" },
 		],
 	};
 }

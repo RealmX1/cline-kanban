@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
-import { lstat, readdir, realpath } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
 	type MainlineTrainStageName,
@@ -15,6 +16,7 @@ import {
 	lookupLatestConclusiveSharedValidationReceipt,
 	resolveGitCommonDirectory,
 	resolveSharedValidationReceiptStoreRoot,
+	rootTestExecutionEnvironment,
 	type VerifiedSharedValidationReceiptMatch,
 	verifySharedValidationReceiptFile,
 } from "../validation-cache/shared-validation-receipt-store";
@@ -26,9 +28,11 @@ import {
 	LocalRedeploymentQualityFailure,
 	localRedeploymentSha256,
 	readBoundPreviousLocalRedeployment,
+	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
 	resolveLocalRedeploymentCurrentOwner,
 } from "./local-redeployment-preparation";
+import { createLocalRedeploymentValidationPlans } from "./local-redeployment-validation";
 
 // 旧执行按 Error.toString() 留存原件，保持历史 name 和文案。仅构建前的失败走此接续。
 export class LocalRedeploymentFullValidationFailure extends LocalRedeploymentQualityFailure {
@@ -54,6 +58,7 @@ export async function completedTrainChecks(
 	suite: MainlineTrainStageName = "root-tests",
 	allowReusedReceipt = false,
 	cancelledWait?: { commit: string; endedAt: number },
+	requireActualRun = false,
 ) {
 	const gitCommonDirectory = resolveGitCommonDirectory(repositoryPath);
 	const environment = computeValidationRuntimeEnvironment(repositoryPath, { dependencyScope: "root" });
@@ -115,7 +120,12 @@ export async function completedTrainChecks(
 		)
 			continue;
 		const checked = run.stages.find((entry) => entry.stage === suite);
-		if (!checked?.receiptPath || checked.receiptPath !== run.receiptPaths[suite]) continue;
+		if (
+			(requireActualRun && checked?.status !== "passed") ||
+			!checked?.receiptPath ||
+			checked.receiptPath !== run.receiptPaths[suite]
+		)
+			continue;
 		const path = await realpath(checked.receiptPath).catch(() => null);
 		if (!path) continue;
 		checks.push({
@@ -148,6 +158,127 @@ function recoveryBinding({ request }: FrozenLocalRedeploymentRequest) {
 	});
 }
 
+// 完整前验只引用了旧根测试失败，没有执行任何检查。不得把实跑失败、混合失败或任意路径当作此情形。
+async function referencedFailure(
+	parent: string,
+	prior: FrozenLocalRedeploymentRequest,
+	error: string,
+	reservedAt: number,
+) {
+	const prefix = "LocalRedeploymentQualityFailure: 源码验证真实失败，读取 ";
+	const commandDirectory = error.slice(prefix.length);
+	if (
+		!error.startsWith(prefix) ||
+		dirname(commandDirectory) !== join(parent, "standard-command-originals") ||
+		!/^source-validation-[0-9a-f-]{36}$/u.test(basename(commandDirectory)) ||
+		(await realpath(commandDirectory)) !== commandDirectory
+	)
+		return null;
+	const checkout = join(parent, "candidate-source-checkout");
+	const output = join(parent, "source-validation");
+	const reportPath = join(output, "source-validation-evidence-reuse-report.json");
+	const commit = prior.request.candidateSourceCommit;
+	const hash = prior.sourceValidationPreparerSha256;
+	if (
+		!hash ||
+		!isDeepStrictEqual(
+			await readOriginal(join(parent, "frozen-source-validation-plan.json")),
+			createLocalRedeploymentValidationPlans(prior, { fast: false }).source,
+		)
+	)
+		return null;
+	const copy = join(output, `frozen-source-validation-preparer-${hash}.mjs`);
+	if (
+		(await realpath(copy)) !== copy ||
+		!(await lstat(copy)).isFile() ||
+		localRedeploymentSha256(await readFile(copy)) !== hash
+	)
+		return null;
+	const identity = z.object({
+		candidateSourceCommit: z.literal(commit),
+		treeOid: z.string().min(1),
+		status: z.literal("quality_validation_failed"),
+	});
+	const validation = identity
+		.extend({
+			kind: z.literal("local-deployment-source-validation-evidence-reuse"),
+			gitCommonDirectory: z.literal(resolveGitCommonDirectory(checkout)),
+			frozenSourceValidationPreparerSha256: z.literal(hash),
+			sourceCheckoutPath: z.literal(checkout),
+			contentManifestSha256: z.string().min(1),
+			sourceValidationCheckResults: z.tuple([
+				z.object({ name: z.literal("runtime-typecheck"), decision: z.literal("reused_source_evidence") }),
+				z.object({ name: z.literal("web-typecheck"), decision: z.literal("reused_source_evidence") }),
+				z.object({
+					name: z.literal("runtime-tests"),
+					decision: z.literal("quality_validation_failed"),
+					evidencePath: z.string().min(1),
+				}),
+			]),
+			availableSourceValidationChecks: z.array(
+				z.object({ status: z.string(), evidencePath: z.string(), evidenceSha256: z.string().nullable() }),
+			),
+		})
+		.parse(await readOriginal(reportPath));
+	const path = validation.sourceValidationCheckResults[2].evidencePath;
+	const red = validation.availableSourceValidationChecks.filter((item) => item.status === "failed");
+	if (red.length !== 1 || red[0]?.evidencePath !== path) return null;
+	z.object({ attempts: z.array(z.unknown()).length(0) }).parse(
+		await readOriginal(join(output, "source-validation-execution-state.json")),
+	);
+	const summary = identity
+		.extend({
+			ok: z.literal(false),
+			reportPath: z.literal(reportPath),
+			executedMissingSourceValidationCheckCount: z.literal(0),
+			unresolvedSourceValidationCheckCount: z.literal(1),
+		})
+		.parse(await readOriginal(join(commandDirectory, "stdout.txt")));
+	if (summary.treeOid !== validation.treeOid) return null;
+	const invocation = z.object({
+		cwd: z.literal(checkout),
+		command: z.array(z.string()),
+		requestSha256: z.literal(prior.requestSha256),
+		startedAtEpochMs: z.number().int().positive().min(reservedAt),
+	});
+	const intent = invocation.parse(await readOriginal(join(commandDirectory, "intent.json")));
+	const result = invocation
+		.extend({ exitCode: z.literal(1), finishedAtEpochMs: z.number().int().positive() })
+		.parse(await readOriginal(join(commandDirectory, "result.json")));
+	if (
+		JSON.stringify(intent) !== JSON.stringify(invocation.parse(result)) ||
+		result.finishedAtEpochMs < result.startedAtEpochMs
+	)
+		return null;
+	const args = result.command;
+	const expected = [
+		prior.request.deploymentNodeBinaryPath,
+		join(parent, "local-redeployment-source-validation-preparer.mjs"),
+		"--source-checkout-path",
+		checkout,
+		"--candidate-source-commit",
+		commit,
+		"--runtime-home-directory",
+		prior.request.runtimeIdentity.runtimeHomeDirectoryPath,
+		"--output-directory",
+		output,
+	];
+	if (
+		expected.some((value, i) => args[i] !== value) ||
+		args.at(-2) !== "--validation-plan" ||
+		args.at(-1) !== join(parent, "frozen-source-validation-plan.json")
+	)
+		return null;
+	const pairs = args.slice(expected.length, -2);
+	if (
+		pairs.length % 2 ||
+		pairs.some((v, i) => i % 2 === 0 && v !== "--source-validation-evidence-file-path") ||
+		!pairs.some((v, i) => i % 2 === 1 && v === path)
+	)
+		return null;
+	return { validation, path, finished: result.finishedAtEpochMs };
+}
+
 // 快验通过后、构建之前，恰好收到列车整树失败收据。仅在同一提交重新跑绿时允许重新准备。
 // 旧目录、报告和收据只读。新候选仍须独立通过所有部署门禁，隔离排抖不构成整树验证。
 export async function observeReverifiedTrain(
@@ -178,14 +309,25 @@ export async function observeReverifiedTrain(
 	const original = z
 		.object({ stage: z.literal(stage), error: z.string(), sourcePath: z.null() })
 		.parse(await readOriginal(failure.originalErrorReference));
-	if (!original.error.startsWith(String(new LocalRedeploymentFullValidationFailure(stage)))) return null;
+	const legacy = original.error.startsWith(String(new LocalRedeploymentFullValidationFailure(stage)));
 	const prior = await readBoundPreviousLocalRedeployment(directory, frozen);
 	if (
 		!prior ||
 		!prior.owner ||
 		!frozen.owner ||
 		prior.owner.conversationSessionId !== frozen.owner.conversationSessionId ||
-		prior.request.sourceValidationProfile !== "fast_then_background" ||
+		(legacy
+			? prior.request.sourceValidationProfile !== "fast_then_background"
+			: prior.request.sourceValidationProfile !== "full_before_publication" ||
+				frozen.request.sourceValidationProfile !== "full_before_publication" ||
+				frozen.request.candidateSourceCommit !== prior.request.candidateSourceCommit ||
+				!!prior.request.previousDeploymentExecution ||
+				!!prior.request.emergencyAuthorizationUtteranceId ||
+				[priorDirectory, directory].some((root) =>
+					["deployment-repair-continuation.json", "deployment-repair-continuations"].some((file) =>
+						existsSync(join(root, file)),
+					),
+				)) ||
 		recoveryBinding(prior) !== recoveryBinding(frozen)
 	)
 		return null;
@@ -193,9 +335,7 @@ export async function observeReverifiedTrain(
 	const repositoryPath = join(priorDirectory, "candidate-source-checkout");
 	const suiteScope = "root-tests";
 	// 仅为收据门禁剔除监督器的派发元数据，保留进程原环境中的撤销信号和所有测试开关。
-	const env = { ...process.env };
-	delete env.KANBAN_COMMAND_EXECUTION_ID;
-	delete env.KANBAN_COMMAND_EXECUTION_REVOCATION_FILE;
+	const env = rootTestExecutionEnvironment();
 	if (
 		(await realpath(repositoryPath)) !== repositoryPath ||
 		!evaluateSharedValidationReceiptSafetyGate({ repositoryPath, suiteScope, env }).allowed ||
@@ -215,41 +355,67 @@ export async function observeReverifiedTrain(
 		treeOid: z.string(),
 		contentManifestSha256: z.string(),
 	});
-	const fast = reportIdentity
-		.extend({ status: z.literal("passed") })
-		.parse(await readOriginal(join(priorDirectory, "source-validation", report)));
-	const full = reportIdentity
-		.extend({
-			status: z.literal("inspection_complete"),
-			sourceValidationCheckResults: z.tuple([
-				z.object({
-					name: z.literal("runtime-tests"),
-					decision: z.literal("quality_validation_failed"),
-					evidencePath: z.string().min(1),
-				}),
-			]),
-			availableSourceValidationChecks: z.array(
-				z.object({
-					status: z.string(),
-					evidencePath: z.string(),
-					evidenceSha256: z.string().nullable(),
-				}),
-			),
-		})
-		.parse(await readOriginal(join(priorDirectory, "full-runtime-validation", report)));
-	const receiptPath = full.sourceValidationCheckResults[0].evidencePath;
-	if (original.error !== String(new LocalRedeploymentFullValidationFailure(stage, receiptPath))) return null;
+	const referenced = legacy
+		? null
+		: await referencedFailure(priorDirectory, prior, original.error, attempt.reservedAtEpochMs).catch(() => null);
+	if (!legacy && !referenced) return null;
+	const fast =
+		referenced?.validation ??
+		reportIdentity
+			.extend({ status: z.literal("passed") })
+			.parse(await readOriginal(join(priorDirectory, "source-validation", report)));
+	const full =
+		referenced?.validation ??
+		reportIdentity
+			.extend({
+				status: z.literal("inspection_complete"),
+				sourceValidationCheckResults: z.tuple([
+					z.object({
+						name: z.literal("runtime-tests"),
+						decision: z.literal("quality_validation_failed"),
+						evidencePath: z.string().min(1),
+					}),
+				]),
+				availableSourceValidationChecks: z.array(
+					z.object({
+						status: z.string(),
+						evidencePath: z.string(),
+						evidenceSha256: z.string().nullable(),
+					}),
+				),
+			})
+			.parse(await readOriginal(join(priorDirectory, "full-runtime-validation", report)));
+	const receiptPath =
+		full.status === "inspection_complete"
+			? full.sourceValidationCheckResults[0].evidencePath
+			: full.sourceValidationCheckResults[2].evidencePath;
+	if (
+		!receiptPath ||
+		(legacy && original.error !== String(new LocalRedeploymentFullValidationFailure(stage, receiptPath)))
+	)
+		return null;
 	const latest = await lookupLatestConclusiveSharedValidationReceipt({
+		env,
 		repositoryPath,
 		commitRef: commit,
 		subtreeScope: "full-tree",
 		suiteScope,
-		acceptPassedReceipt: await completedTrainChecks(repositoryPath, commit, fast.treeOid),
+		acceptPassedReceipt: await completedTrainChecks(
+			repositoryPath,
+			commit,
+			fast.treeOid,
+			"root-tests",
+			false,
+			undefined,
+			!!referenced,
+		),
 	});
 	if (latest?.status !== "passed") return null;
 	const green = latest.match.receipt;
 	if (
 		green.commitSha !== commit ||
+		(referenced &&
+			(green.producerKind !== "mainline-test-train" || !(Date.parse(green.startedAtIso) > referenced.finished))) ||
 		[fast, full].some(
 			(row) => row.treeOid !== green.treeOid || row.contentManifestSha256 !== green.contentManifestSha256,
 		)
@@ -290,14 +456,30 @@ export async function observeReverifiedTrain(
 	]);
 	// 允许同一主会话在服务重启后以新运行时代际继续，仍按当前归属核对原会话的 Stop。
 	if (!(await resolveLocalRedeploymentCurrentOwner(directory, frozen))) return null;
+	const evidenceSha256 = localRedeploymentSha256(
+		JSON.stringify({
+			reverifiedTrain: prior.requestSha256,
+			failed: failed.receiptSha256,
+			passed: latest.match.receiptSha256,
+		}),
+	);
 	return {
-		evidenceSha256: localRedeploymentSha256(
-			JSON.stringify({
-				reverifiedTrain: prior.requestSha256,
-				failed: failed.receiptSha256,
-				passed: latest.match.receiptSha256,
-			}),
-		),
+		evidenceSha256,
 		recoveryEvidenceReady: true,
+		...(referenced
+			? {
+					async revalidateEvidence(): Promise<boolean> {
+						const reloaded = await readFrozenLocalRedeploymentRequest(directory).catch(() => null);
+						if (
+							!reloaded ||
+							!isDeepStrictEqual(reloaded, frozen) ||
+							existsSync(join(directory, "local-deployment-execution.json"))
+						)
+							return false;
+						const fresh = await observeReverifiedTrain(directory, reloaded, budget).catch(() => null);
+						return fresh?.evidenceSha256 === evidenceSha256;
+					},
+				}
+			: {}),
 	};
 }

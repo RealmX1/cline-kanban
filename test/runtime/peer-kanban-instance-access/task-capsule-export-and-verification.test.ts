@@ -170,6 +170,12 @@ describe("SQLite WAL 一致性快照与 Task Capsule v1 导出/校验", () => {
 			pid: null,
 			startedAt: null,
 			updatedAt: cardCreatedAt + 6_000,
+			interruptionEvidence: {
+				kind: "routing_failed",
+				observedAtMs: cardCreatedAt + 5_000,
+				runtimeSessionIncarnationId: null,
+				turnSequence: 2,
+			},
 			lastOutputAt: null,
 			reviewReason: "exit",
 			exitCode: 0,
@@ -223,6 +229,22 @@ describe("SQLite WAL 一致性快照与 Task Capsule v1 导出/校验", () => {
 			carrierFormat: "directory",
 		});
 		expect(dirExport.manifest.boardColumnId).toBe("review");
+		const sessionsBlob = dirExport.manifest.blobs.find((blob) => blob.kind === "task_session_summaries");
+		if (!sessionsBlob) throw new Error("胶囊缺少会话材料");
+		const serialized = await readFile(
+			join(dirOutput, TASK_CAPSULE_BLOBS_DIRECTORY_NAME, sessionsBlob.sha256),
+			"utf8",
+		);
+		expect(JSON.parse(serialized)).toContainEqual(
+			expect.objectContaining({
+				taskId,
+				interruptionEvidence: {
+					...summary.interruptionEvidence,
+					kind: "unknown",
+					peerReportedKind: "routing_failed",
+				},
+			}),
+		);
 		expect(dirExport.manifest.transferMode).toBe("git_worktree");
 		expect(dirExport.manifest.timestamps.originalTaskCreatedAtEpochMs).toBe(cardCreatedAt);
 		expect(dirExport.manifest.timestamps.lastEffectiveAgentConversationActivityObservation?.observedAtMs).toBe(

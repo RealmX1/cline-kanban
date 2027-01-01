@@ -39,6 +39,8 @@ import {
 	createAcpNdJsonStreamOverChildProcessStdio,
 	isAcpAuthenticationRequiredError,
 } from "./acp-protocol-boundary";
+import { AntigravityAcpError, verifyAntigravityHandshake } from "./antigravity-acp-identity";
+import { prepareAntigravitySession } from "./antigravity-acp-session";
 
 // agent 进程写到 stderr 的诊断信息保留最近这么多字符，用于把启动失败的真实原因带回给用户。
 const AGENT_STDERR_DIAGNOSTIC_BUFFER_CHARACTER_LIMIT = 8_000;
@@ -55,6 +57,16 @@ function readAgentSessionUpdatedAtMs(session: { updatedAt?: unknown }): number {
 }
 
 export interface AcpTaskConnectionStartInput {
+	// 由运行时在原生终端退出并核验归属后签发。浏览器和普通续跑不能提供该凭据。
+	transportSwitchSource?: {
+		nativeSessionId: string;
+		transcriptPath: string;
+		lastTurnId: string;
+		account: string;
+		mode: "plan" | "default";
+		model: string;
+		effort: string | null;
+	};
 	taskCreatedAt?: number;
 	reasoningEffort?: string;
 	assertWriteAllowed?: () => void;
@@ -173,6 +185,7 @@ export class AcpClientConnectionRuntime {
 		private readonly resolveLaunchDefinition: (
 			agentId: RuntimeAgentId,
 		) => AcpAgentLaunchDefinition = requireAcpAgentLaunchDefinition,
+		private readonly workspaceId?: string,
 	) {}
 
 	getConnection(taskId: string): AcpTaskConnection | null {
@@ -207,6 +220,16 @@ export class AcpClientConnectionRuntime {
 
 		const launchDefinition = this.resolveLaunchDefinition(input.agentId);
 		const spawnCommand = launchDefinition.buildSpawnCommand({ permissionMode: input.permissionMode });
+		const environment = scrubQuotaControlPlaneEnvironmentVariables({
+			...process.env,
+			...input.env,
+			...spawnCommand.env,
+		});
+		const antigravity =
+			input.agentId === "antigravity"
+				? await prepareAntigravitySession(input, this.workspaceId, environment, this.handlers)
+				: null;
+		if (antigravity) spawnCommand.binary = antigravity.binary;
 		if (!isBinaryAvailableOnPath(spawnCommand.binary)) {
 			throw new Error(
 				`"${spawnCommand.binary}" was not found on PATH, so the ${input.agentId} ACP session cannot start. ` +
@@ -221,24 +244,42 @@ export class AcpClientConnectionRuntime {
 		const establishedDuringLaunchChecks = this.connectionsByTaskId.get(input.taskId);
 		if (establishedDuringLaunchChecks) return establishedDuringLaunchChecks;
 		this.disposeStartingTaskConnection(input.taskId);
-		const child = spawn(spawnCommand.binary, [...spawnCommand.args, ...(input.systemPromptArguments ?? [])], {
-			cwd: input.cwd,
-			// Quota-Blind 防线 L2：严禁向 ACP Working Agent 子进程透传配额控制面环境变量。
-			env: scrubQuotaControlPlaneEnvironmentVariables({ ...process.env, ...input.env, ...spawnCommand.env }),
-			stdio: ["pipe", "pipe", "pipe"],
-			// 独立进程组（POSIX）：agent 自己还会派生子进程（工具执行、语言服务器…），只对直接 child
-			// 发信号会把这些后代留成孤儿。有了独立 pgid 就能像 PTY 侧一样 `process.kill(-pid, …)` 覆盖整棵树。
-			// 之所以安全：stdio 是 pipe 而非 inherit，故脱离进程组不改变本进程的终端信号语义；Kanban 退出时
-			// 由 disposeAllTaskConnections 显式拆连接，不依赖信号沿进程组传播。Windows 上 detached 语义不同
-			// （新建控制台），且该平台的树杀由 tree-kill 负责，故不开。
-			detached: process.platform !== "win32",
-		}) as ChildProcessByStdio<Writable, Readable, Readable>;
+		let child: ChildProcessByStdio<Writable, Readable, Readable>;
+		try {
+			if (antigravity) {
+				spawnCommand.args.push(...(await antigravity.prepareSpawn()));
+				if (
+					input.isRuntimeSessionIncarnationCurrent?.() === false ||
+					this.connectionsByTaskId.has(input.taskId) ||
+					this.startingConnectionsByTaskId.has(input.taskId)
+				)
+					throw new AntigravityAcpError("Antigravity 启动已停止或被替换。");
+				input.assertWriteAllowed?.();
+			}
+			child = spawn(spawnCommand.binary, [...spawnCommand.args, ...(input.systemPromptArguments ?? [])], {
+				cwd: input.cwd,
+				// Quota-Blind 防线 L2：严禁向 ACP Working Agent 子进程透传配额控制面环境变量。
+				env: environment,
+				stdio: ["pipe", "pipe", "pipe"],
+				// 独立进程组（POSIX）：agent 自己还会派生子进程（工具执行、语言服务器…），只对直接 child
+				// 发信号会把这些后代留成孤儿。有了独立 pgid 就能像 PTY 侧一样 `process.kill(-pid, …)` 覆盖整棵树。
+				// 之所以安全：stdio 是 pipe 而非 inherit，故脱离进程组不改变本进程的终端信号语义；Kanban 退出时
+				// 由 disposeAllTaskConnections 显式拆连接，不依赖信号沿进程组传播。Windows 上 detached 语义不同
+				// （新建控制台），且该平台的树杀由 tree-kill 负责，故不开。
+				detached: process.platform !== "win32",
+			}) as ChildProcessByStdio<Writable, Readable, Readable>;
+			if (antigravity) child.once("close", () => void antigravity.disposeSettings().catch(() => undefined));
+		} catch (error) {
+			await antigravity?.disposeSettings();
+			throw error;
+		}
 
 		// stdout 是 JSON-RPC 通道，诊断信息只可能出现在 stderr；留一段环形缓冲，
 		// 好在握手失败时把 agent 自己的报错原文带回给用户，而不是只报一句 "connection closed"。
 		let stderrDiagnostics = "";
 		child.stderr.setEncoding("utf8");
 		const appendDiagnostic = (chunk: string) => {
+			if (antigravity) return;
 			stderrDiagnostics = (stderrDiagnostics + chunk).slice(-AGENT_STDERR_DIAGNOSTIC_BUFFER_CHARACTER_LIMIT);
 		};
 		child.stderr.on("data", appendDiagnostic);
@@ -255,6 +296,12 @@ export class AcpClientConnectionRuntime {
 					// 或者会话已经关闭。丢弃比崩掉整条连接好。
 					return;
 				}
+				if (
+					antigravity &&
+					!this.replayingHistoryTaskIds.has(input.taskId) &&
+					!antigravity.acceptUpdate(notification)
+				)
+					return;
 				this.handlers.onSessionUpdate(input.taskId, notification);
 			},
 			handlePermissionRequest: async (request) => {
@@ -262,10 +309,11 @@ export class AcpClientConnectionRuntime {
 				if (this.sessionIdByConnection.get(connection) !== request.sessionId) {
 					return { outcome: { outcome: "cancelled" } };
 				}
+				if (antigravity) return await antigravity.permission(request);
 				return await this.handlers.onPermissionRequest(input.taskId, request);
 			},
 			handleElicitationRequest: async (request) => {
-				if (input.isRuntimeSessionIncarnationCurrent?.() === false) return { action: "cancel" };
+				if (antigravity || input.isRuntimeSessionIncarnationCurrent?.() === false) return { action: "cancel" };
 				// elicitation 可在会话创建前到达，始终归属于发起这条连接的任务。
 				return await this.handlers.onElicitationRequest(input.taskId, request);
 			},
@@ -279,14 +327,27 @@ export class AcpClientConnectionRuntime {
 				: null,
 		};
 		this.startingConnectionsByTaskId.set(input.taskId, startingConnection);
-
+		if (antigravity) child.once("exit", antigravity.close);
+		const startupTimeout = antigravity
+			? setTimeout(() => {
+					if (this.startingConnectionsByTaskId.get(input.taskId) === startingConnection)
+						this.disposeStartingTaskConnection(input.taskId);
+				}, 45000)
+			: null;
 		try {
 			// PATH 预检后仍可能启动失败。once 同时监听 error，让失败走下面的清理和报错路径。
 			await once(child, "spawn");
+			await antigravity?.acquire(child.pid, () => {
+				if (child.exitCode === null && child.signalCode === null) {
+					stderrDiagnostics = "Antigravity 运行模式、模型或思考强度与已核验设置不符，已停止本次进程。";
+					terminateAcpChildProcessTree(child, { force: true });
+				}
+			});
 			const initializeResponse = await connection.agent.request(ACP_AGENT_METHODS.initialize, {
 				protocolVersion: ACP_PROTOCOL_VERSION,
 				clientCapabilities: buildKanbanAcpClientCapabilities(),
 			});
+			if (antigravity) verifyAntigravityHandshake(initializeResponse, antigravity.version);
 			const newSessionResponse = await this.openAgentSession(connection, {
 				cwd: input.cwd,
 				initializeResponse,
@@ -338,7 +399,9 @@ export class AcpClientConnectionRuntime {
 				disposedByKanban: false,
 			};
 
-			if (input.modelId) {
+			if (antigravity) {
+				Object.assign(record, await antigravity.bind(connection, newSessionResponse));
+			} else if (input.modelId) {
 				// fork/load 会重建来源模型；在首条 prompt 前显式应用本次模型，并由原生服务持久化。
 				await connection.agent.request(ACP_AGENT_METHODS.session_set_config_option, {
 					sessionId: newSessionResponse.sessionId,
@@ -347,7 +410,7 @@ export class AcpClientConnectionRuntime {
 				});
 			}
 
-			if (input.startInPlanMode && launchDefinition.planModeSessionModeId) {
+			if (!antigravity && input.startInPlanMode && launchDefinition.planModeSessionModeId) {
 				// plan 起步与权限档正交：这里只切开局的 session mode，权限档已经由启动旗标独立表达。
 				// 切换失败一律让启动失败，绝不静默降级：用户勾了「先只读规划」却按默认 act 模式收到首个
 				// prompt 的话，agent 立刻就能改文件——那是权限语义被悄悄放宽，不是可以退化的装饰。
@@ -391,7 +454,17 @@ export class AcpClientConnectionRuntime {
 			if (this.startingConnectionsByTaskId.get(input.taskId) === startingConnection) {
 				this.disposeStartingTaskConnection(input.taskId);
 			}
+			if (antigravity) {
+				if (error instanceof AntigravityAcpError) throw error;
+				throw new AntigravityAcpError(
+					isAcpAuthenticationRequiredError(error)
+						? "Antigravity 未登录，请在终端使用 Google 个人订阅登录。"
+						: "Antigravity 对话启动或恢复失败，请检查本机订阅登录与会话归属。",
+				);
+			}
 			throw enrichAcpStartupError(error, spawnCommand.binary, stderrDiagnostics);
+		} finally {
+			if (startupTimeout) clearTimeout(startupTimeout);
 		}
 	}
 
@@ -412,6 +485,8 @@ export class AcpClientConnectionRuntime {
 		const openSession = async () => {
 			if (input.resumesPriorAgentConversation) {
 				await input.revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
+				if (input.agentId === "antigravity" && !input.observedAgentNativeSessionId)
+					throw new AntigravityAcpError("缺少原生会话 ID，未使用最近一次 Antigravity 会话。");
 				return input.observedAgentNativeSessionId
 					? await this.loadAgentSessionById(connection, input, input.observedAgentNativeSessionId)
 					: await this.loadMostRecentAgentSessionForWorkingDirectory(connection, input);
@@ -446,7 +521,7 @@ export class AcpClientConnectionRuntime {
 		try {
 			return await openSession();
 		} catch (error) {
-			if (!isAcpAuthenticationRequiredError(error)) throw error;
+			if (input.agentId === "antigravity" || !isAcpAuthenticationRequiredError(error)) throw error;
 			const authMethodId = input.initializeResponse.authMethods?.[0]?.id;
 			if (!authMethodId) throw error;
 			await connection.agent.request(ACP_AGENT_METHODS.authenticate, { methodId: authMethodId });
@@ -511,18 +586,20 @@ export class AcpClientConnectionRuntime {
 		this.sessionIdByConnection.set(connection, sessionId);
 		this.replayingHistoryTaskIds.add(input.taskId);
 		try {
-			await connection.agent.request(ACP_AGENT_METHODS.session_load, {
+			const loaded = await connection.agent.request(ACP_AGENT_METHODS.session_load, {
 				sessionId,
 				cwd: input.cwd,
 				mcpServers: [],
 			});
+			if (loaded && "sessionId" in loaded && loaded.sessionId !== sessionId)
+				throw new Error("ACP 恢复返回了不同的会话身份。");
+			return { ...loaded, sessionId };
 		} catch (error) {
 			this.sessionIdByConnection.delete(connection);
 			throw error;
 		} finally {
 			this.replayingHistoryTaskIds.delete(input.taskId);
 		}
-		return { sessionId };
 	}
 
 	// 只在账本仍指向同一条连接时才摘除：任务被 stop 之后立刻重启的话，旧子进程迟到的 exit 事件

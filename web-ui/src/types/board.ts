@@ -51,6 +51,7 @@ export type TaskCommentEntry = RuntimeTaskCommentEntry;
  */
 export interface NewTaskFieldsForOwningPeerKanbanInstanceCreation {
 	title: string;
+	taskSubtitle?: string;
 	taskDescription: string;
 	backlogTaskStartReadinessConditionsText: string;
 	prompt: string;
@@ -86,6 +87,7 @@ export interface TaskEditorSubmitOptions {
 	keepDialogOpen?: boolean;
 	promptOverride?: string;
 	taskNameOverride?: string;
+	taskSubtitleOverride?: string;
 	taskDescriptionOverride?: string;
 	backlogTaskStartReadinessConditionsTextOverride?: string;
 }
@@ -95,6 +97,7 @@ export interface BoardCard {
 	backlogTaskStartReadinessReview?: RuntimeBoardCard["backlogTaskStartReadinessReview"];
 	backlogTaskStartReadinessExecutionRevision?: RuntimeBoardCard["backlogTaskStartReadinessExecutionRevision"];
 	externalWorkflowRunBinding?: RuntimeExternalWorkflowRunBinding;
+	taskSubtitle?: string;
 	taskDescription?: string;
 	taskDeliveryObjectivePhases?: RuntimeBoardCard["taskDeliveryObjectivePhases"];
 	backlogTaskStartReadinessConditionsText?: string;
@@ -130,7 +133,9 @@ export interface BoardCard {
 	// 建卡那一刻固化的「这张卡下次启动该走哪条通道」（见 runtimeBoardCardSchema.ompAgentSessionTransport）。
 	// 浏览器侧必须声明它：详情视图在**没有活会话**时只能靠它预判该渲染 xterm 还是会话面板，
 	// 而 normalizeCard 是白名单式拷贝——字段不在类型里就既读不到、也会在水合时被丢掉并回写抹平。
-	initialSessionTransport?: "codex_app_server_subprocess";
+	initialSessionTransport?: RuntimeBoardCard["initialSessionTransport"];
+	resumeSessionTransport?: RuntimeBoardCard["resumeSessionTransport"];
+	sessionTransportSwitch?: RuntimeBoardCard["sessionTransportSwitch"];
 	ompAgentSessionTransport?: RuntimeAgentSessionTransport;
 	// 这张卡的会话模式声明（探索/操作，蓝图 §A.1）：建卡/编辑对话框里声明；缺省 = operational。
 	// 与 ompAgentSessionTransport 同因必须声明在前端类型里——normalizeCard 是白名单式拷贝，

@@ -58,6 +58,24 @@ it("容忍警告和跨行数组，且拒绝被拒动作的半截结果", () => {
 		),
 	).toThrow("拒绝");
 });
+it.each(["claude", "kimi"] as const)("失败的 %s 无尾换行，仍保留协议中的会话身份", async (agent) => {
+	const { cwd, owner, home } = setup();
+	const event =
+		agent === "claude"
+			? { type: "result", is_error: true, session_id: "session" }
+			: { role: "meta", error_message: "failed", sessionId: "session" };
+	writeFileSync(join(home, agent), `#!/bin/sh\nprintf '%s' '${JSON.stringify(event)}'\nexit 3\n`, { mode: 0o700 });
+	const onNativeId = vi.fn();
+	await expect(
+		runHost(
+			{ agent, available: true, models: [] },
+			{ owner, cwd, write: false, prompt: "test", onNativeId },
+			new AbortController().signal,
+		),
+	).rejects.toThrow();
+	expect(onNativeId).toHaveBeenCalledWith("session");
+});
+
 it.each(["agy", "kimi"] as const)("大材料不进入 %s argv，允许 realpath 但禁止越界", async (agent) => {
 	const { cwd, owner, home } = setup();
 	writeFileSync(

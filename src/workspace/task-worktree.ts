@@ -11,6 +11,10 @@ import { assertNotHomeAgentSession } from "../core/home-agent-session";
 import { refreshBaseBeforeTaskWorktreeCreation } from "../cross-device-sync/pre-creation-refresh";
 import { publicMainRef } from "../cross-device-sync/public-first";
 import { assertNoPendingPublication } from "../cross-device-sync/task-sync";
+import {
+	measureTaskSessionStartupPhase,
+	startTaskSessionPhaseTimer,
+} from "../diagnostics/task-session-start-diagnostics-logger";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import {
 	readSourceGitWorkingStateSnapshot,
@@ -45,6 +49,7 @@ const KANBAN_TRASHED_TASK_PATCHES_DIR_NAME = "trashed-task-patches";
 const KANBAN_TASK_WORKTREE_SETUP_LOCKFILE_NAME = "kanban-task-worktree-setup.lock";
 const TASK_PATCH_FILE_SUFFIX = ".patch";
 const PROJECT_LOCAL_AGENT_SKILLS_PATHS = [".codex/skills", ".claude/skills"];
+const KANBAN_BUILD_OUTPUTS = ["dist", "web-ui/dist"];
 
 const SYMLINK_PATH_SEGMENT_BLACKLIST = new Set([
 	".git",
@@ -137,10 +142,6 @@ export async function removeTaskWorktreeSetupLock(repoPath: string): Promise<boo
 	const existed = await pathExists(lockPath);
 	await rm(lockPath, { force: true, recursive: true });
 	return existed;
-}
-
-async function withTaskWorktreeSetupLock<T>(repoPath: string, operation: () => Promise<T>): Promise<T> {
-	return await lockedFileSystem.withLock(await getTaskWorktreeSetupLock(repoPath), operation);
 }
 
 export const TASK_WORKTREE_NOT_FOUND_ERROR_MESSAGE_PREFIX = "Task worktree not found for task ";
@@ -453,6 +454,19 @@ async function mirrorExistingPath(options: {
 	);
 }
 
+// 与发布入口一样按包名和 CLI 目标识别源码仓，不能改变其他项目对同名忽略目录的复用。
+async function isKanbanSourceCheckout(path: string): Promise<boolean> {
+	try {
+		const manifest = JSON.parse(await readFile(join(path, "package.json"), "utf8")) as {
+			name?: string;
+			bin?: { kanban?: string };
+		} | null;
+		return manifest?.name === "kanban" && manifest.bin?.kanban?.replace(/^\.\//, "") === "dist/cli.js";
+	} catch {
+		return false;
+	}
+}
+
 async function syncIgnoredPathsIntoWorktree(repoPath: string, worktreePath: string): Promise<void> {
 	const ignoredPaths = getUniquePaths(await listIgnoredPaths(repoPath)).filter(
 		(relativePath) => !shouldSkipSymlink(relativePath),
@@ -460,8 +474,19 @@ async function syncIgnoredPathsIntoWorktree(repoPath: string, worktreePath: stri
 	const turbopackNodeModulesSkipPaths = new Set(await listTurbopackNodeModulesSymlinkSkipPaths(repoPath));
 	const mirroredIgnoredPaths = ignoredPaths.filter((relativePath) => !turbopackNodeModulesSkipPaths.has(relativePath));
 
+	// info/exclude 由各工作树共用。保留目录型忽略规则对应的记录，避免旧软链突然出现在 git status。
 	await syncManagedIgnoredPathExcludes(repoPath, mirroredIgnoredPaths);
+	const isolateOutputs = (await isKanbanSourceCheckout(repoPath)) || (await isKanbanSourceCheckout(worktreePath));
 	for (const relativePath of mirroredIgnoredPaths) {
+		// 新建和后续补链走同一路径。忽略项可能是产物的子项，也可能整棵覆盖 web-ui。
+		if (
+			isolateOutputs &&
+			KANBAN_BUILD_OUTPUTS.some(
+				(output) => isPathWithinRoot(relativePath, output) || isPathWithinRoot(output, relativePath),
+			)
+		) {
+			continue;
+		}
 		await mirrorExistingPath({ repoPath, worktreePath, relativePath });
 	}
 }
@@ -604,23 +629,43 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 			}
 
 			// 在 setup 锁外刷新。锁内确认物化来源后再决定能否继续，避免刷新异常阻断已有工作树与独立恢复材料。
+			// 只记录阶段和结果，失败也不输出 Git 参数、目录或正文。各阶段已包含在 ensure_task_worktree 中。
+			const stage = (phase: string) => ({
+				workspaceId: context.workspaceId,
+				taskId,
+				requestedAgentId: null,
+				effectiveAgentId: null,
+				phase,
+			});
+			const measure = <T>(phase: string, run: () => Promise<T>, failed?: (value: T) => boolean) =>
+				measureTaskSessionStartupPhase(stage(phase), run, { omitErrorDetails: true, failed });
 			const publicRef = await publicMainRef(context.repoPath, options.baseRef.trim());
 			let refresh: Awaited<ReturnType<typeof refreshBaseBeforeTaskWorktreeCreation>> = null;
 			let refreshError: unknown;
 			if ((!isTaskWorktreeSetupInProgress(worktreePath) || publicRef) && options.baseRef.trim()) {
 				try {
-					refresh = await refreshBaseBeforeTaskWorktreeCreation({
-						repoPath: context.repoPath,
-						baseRef: options.baseRef.trim(),
-					});
+					refresh = await measure("resolve_worktree_base", () =>
+						refreshBaseBeforeTaskWorktreeCreation({
+							repoPath: context.repoPath,
+							baseRef: options.baseRef.trim(),
+						}),
+					);
 				} catch (error) {
 					refreshError = error;
 				}
 			}
 
 			markTaskWorktreeSetupInProgress(worktreePath);
+			let failLockWait: (() => void) | undefined;
 			try {
-				return await withTaskWorktreeSetupLock(context.repoPath, async () => {
+				const setupLock = await measure("resolve_worktree_setup_lock", () =>
+					getTaskWorktreeSetupLock(context.repoPath),
+				);
+				const finishWait = startTaskSessionPhaseTimer(stage("wait_for_worktree_setup_lock"));
+				failLockWait = () => finishWait(false);
+				return await lockedFileSystem.withLock(setupLock, async () => {
+					failLockWait = undefined;
+					finishWait(true);
 					const lockedExistingCommit = await tryRunGit(worktreePath, ["rev-parse", "HEAD"]);
 					if (lockedExistingCommit) {
 						await syncIgnoredPathsIntoWorktree(context.repoPath, worktreePath);
@@ -740,16 +785,18 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 					// Clean up stale worktree registrations that can linger when git
 					// worktree remove fails or the process is interrupted. Without this,
 					// git worktree add refuses with "missing but already registered".
-					await runGit(context.repoPath, ["worktree", "prune"]);
+					await measure(
+						"prune_task_worktrees",
+						() => runGit(context.repoPath, ["worktree", "prune"]),
+						(result) => !result.ok,
+					);
 
 					await mkdir(dirname(worktreePath), { recursive: true });
-					const addResult = await runGit(context.repoPath, [
-						"worktree",
-						"add",
-						"--detach",
-						worktreePath,
-						baseCommit,
-					]);
+					const addResult = await measure(
+						"add_task_worktree",
+						() => runGit(context.repoPath, ["worktree", "add", "--detach", worktreePath, baseCommit]),
+						(result) => !result.ok,
+					);
 					if (!addResult.ok) {
 						if (!storedPatch || !baseRefResult.ok) {
 							return {
@@ -764,7 +811,9 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 						baseCommit = requestedBaseCommit;
 						warning =
 							"Could not restore the saved task patch onto its original commit. Started from the task base ref instead.";
-						await getGitStdout(["worktree", "add", "--detach", worktreePath, baseCommit], context.repoPath);
+						await measure("retry_add_task_worktree", () =>
+							getGitStdout(["worktree", "add", "--detach", worktreePath, baseCommit], context.repoPath),
+						);
 					}
 					if (peerTaskClaimWorktreeSource) {
 						try {
@@ -778,7 +827,7 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 							throw error;
 						}
 					}
-					await prepareNewTaskWorktree(context.repoPath, worktreePath);
+					await measure("prepare_task_worktree", () => prepareNewTaskWorktree(context.repoPath, worktreePath));
 					if (inheritedSnapshotDirectory && !storedPatch) {
 						try {
 							await restoreSourceGitWorkingState(worktreePath, inheritedSnapshotDirectory);
@@ -828,6 +877,7 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 					};
 				});
 			} finally {
+				failLockWait?.();
 				clearTaskWorktreeSetupInProgress(worktreePath);
 			}
 		});

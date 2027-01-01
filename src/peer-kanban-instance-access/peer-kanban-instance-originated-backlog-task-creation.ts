@@ -254,6 +254,7 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 			requested: {
 				modelId: requested.modelId,
 				title: requested.title,
+				taskSubtitle: requested.taskSubtitle,
 				prompt: requested.prompt,
 				baseRef: requested.baseRef,
 				startInPlanMode: requested.startInPlanMode,
@@ -312,6 +313,7 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 					backlogTaskCardFieldValuesResolvedByKanbanCli: {
 						resolvedStartupSettings: effectiveSettings.resolvedSettings,
 						title: requested.title,
+						taskSubtitle: requested.taskSubtitle,
 						taskDescription: requested.taskDescription,
 						backlogTaskStartReadinessConditionsText: requested.backlogTaskStartReadinessConditionsText,
 						prompt: requested.prompt,

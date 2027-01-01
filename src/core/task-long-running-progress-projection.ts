@@ -516,7 +516,12 @@ export function resolveNativePlanSnapshotForDisplay(
 		};
 	}
 
-	const structuredPlanLabel = sessionTransport === "codex_app_server_subprocess" ? "Codex 原生计划" : "ACP 原生计划";
+	const structuredPlanLabel =
+		sessionTransport === "claude_agent_sdk_subprocess"
+			? "Claude Code 原生计划"
+			: sessionTransport === "codex_app_server_subprocess"
+				? "Codex 原生计划"
+				: "ACP 原生计划";
 	const protocolLabel =
 		snapshot?.source === "acp_structured_plan"
 			? structuredPlanLabel

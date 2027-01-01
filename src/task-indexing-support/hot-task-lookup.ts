@@ -17,11 +17,11 @@ type Host = Pick<Awaited<ReturnType<typeof startHotLookupCodex>>, "ask" | "injec
 };
 type Collect = (refs: Material["taskReference"][]) => Promise<{ materials: Material[]; missingContextParts: string[] }>;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-const keyOf = ({ taskReference: r }: Material) =>
+const keyOf = ({ taskReference: r }: Pick<Material, "taskReference">) =>
 	hash(JSON.stringify([r.workspaceId, r.taskId, r.taskIncarnationCreatedAtEpochMs])).slice(0, 12);
 // 本机冻结样本中前 1024 张覆盖 25/27 题，80 字题面和创建日期配置实测总输入约 94k token。
 const promptLength = 80;
-const sources = ["标题", "题面（作者未核）", "简介（作者未核）", "Agent 进展"];
+const sources = ["标题", "副标题", "题面（作者未核）", "简介（作者未核）", "Agent 进展"];
 function creationDay(m: Material) {
 	return new Date(m.taskReference.taskIncarnationCreatedAtEpochMs).toISOString().slice(0, 10);
 }
@@ -53,7 +53,7 @@ function lookupBoundary(
 	const cold: Array<{ m: Material; title: string; common: string[]; exact: boolean }> = [];
 	for (const m of materials) {
 		if (m.movedOut || m.taskReference.taskIncarnationCreatedAtEpochMs > askedAt) continue;
-		const title = m.title.slice(0, 64);
+		const title = lookupTitle(m);
 		const common = [...terms(title)].filter((word) => query.has(word));
 		for (const word of common) frequency.set(word, (frequency.get(word) ?? 0) + 1);
 		const exact = query.has(m.taskReference.taskId.toLowerCase());
@@ -75,7 +75,7 @@ function lookupBoundary(
 		// 追溯源头时，若更早的同项目冷卡也包含罕见主题词，仅凭后续卡不能断定最初来源。
 		ambiguousOrigin(item: Pick<Material, "taskReference" | "title">) {
 			if (!/\b(original|earliest|initial|first)\b|最早|最初|原先|原始|源头/iu.test(question)) return false;
-			const title = terms(item.title.slice(0, 64));
+			const title = terms(lookupTitle(cards.get(keyOf(item)) ?? item));
 			return cold.some(
 				({ m, common }) =>
 					item.taskReference.workspaceId === m.taskReference.workspaceId &&
@@ -88,6 +88,10 @@ function lookupBoundary(
 	};
 }
 
+function lookupTitle(m: Pick<Material, "title" | "taskSubtitle">) {
+	return [m.title.slice(0, 64), m.taskSubtitle?.slice(0, 64)].filter(Boolean).join(" · ");
+}
+
 function row(m: Material, cap: number) {
 	return [
 		keyOf(m),
@@ -98,6 +102,7 @@ function row(m: Material, cap: number) {
 		m.taskDescription?.slice(0, 64) ?? "",
 		m.latestTaskProgressSummaryText?.slice(0, 32) ?? "",
 		creationDay(m),
+		...(m.taskSubtitle ? [m.taskSubtitle.slice(0, 64)] : []),
 	];
 }
 export function hotLookupRows(materials: readonly Material[], limit = 1024, cap = promptLength) {
@@ -261,13 +266,19 @@ export function createHotTaskLookup(start: (signal: AbortSignal) => Promise<Host
 					}
 					for (const missing of m.missingContextParts)
 						gaps.push(`${m.taskReference.workspaceId}/${m.taskReference.taskId}:${missing}`);
-					const fields = [m.title, m.prompt, m.taskDescription ?? "", m.latestTaskProgressSummaryText ?? ""];
-					const pos = row(m, promptLength)
-						.slice(3, 7)
-						.findIndex(
-							(field, index) =>
-								field.includes(quote) && ([...quote.trim()].length >= 4 || (index === 0 && quote === m.title)),
-						);
+					const fields = [
+						m.title,
+						m.taskSubtitle ?? "",
+						m.prompt,
+						m.taskDescription ?? "",
+						m.latestTaskProgressSummaryText ?? "",
+					];
+					const visible = row(m, promptLength);
+					const pos = [visible[3] ?? "", visible[8] ?? "", ...visible.slice(4, 7)].findIndex(
+						(field, index) =>
+							field.includes(quote) &&
+							([...quote.trim()].length >= 4 || (index <= 1 && quote === fields[index])),
+					);
 					const intent = m.sessionIntent;
 					const original =
 						pos < 0

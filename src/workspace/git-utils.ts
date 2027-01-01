@@ -89,7 +89,12 @@ export async function runGit(cwd: string, args: string[], options: RunGitOptions
 			processLevelFailure === null
 				? ""
 				: `\n processLevelFailure=${processLevelFailure.kind} errorCode=${processLevelFailure.errorCode ?? "(none)"} signal=${processLevelFailure.signal ?? "(none)"}`;
-		const errorMessage = `Failed to run Git Command: \n Command: \n ${command} \n ${stderr || message}${processLevelFailureSuffix}`;
+		// execFile 因超时杀掉子进程时 killed 为真且没有退出码；maxBuffer 超限同样 killed，但带字符串 code，不会误判。
+		// 文案给界面直接展示，只写子命令（格式参数含控制字符）；完整参数由下方的进程层失败上报留痕。
+		const wasKilledByTimeout = (options.timeoutMs ?? 0) > 0 && candidate.killed === true && candidate.code == null;
+		const errorMessage = wasKilledByTimeout
+			? `Git command timed out after ${options.timeoutMs}ms: git ${args[0] ?? ""}`
+			: `Failed to run Git Command: \n Command: \n ${command} \n ${stderr || message}${processLevelFailureSuffix}`;
 		const exitCode = normalizeProcessExitCode(candidate.code);
 		if (processLevelFailure !== null && !(options.signal?.aborted && candidate.code === "ABORT_ERR")) {
 			reportGitCommandProcessLevelFailure(processLevelFailure, { cwd, args, message });

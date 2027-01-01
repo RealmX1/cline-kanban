@@ -64,6 +64,7 @@ import { readCodexNativeAgentTurnExecution } from "../agent-session-history/code
 import { inspectCodexNativeConversationTranscriptBeforeResume } from "../agent-session-history/codex-native-conversation-transcript-location-for-resume";
 import {
 	type CodexPromptSubmissionAcceptanceReconciliation,
+	reconcileCodexPromptSubmissionAcceptance,
 	requiresLegacyHookPromptTextNormalizationReconciliation,
 	submittedPromptSha256,
 } from "../agent-session-history/codex-prompt-submission-acceptance-reconciliation";
@@ -1962,6 +1963,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 	>();
 	// 仅本进程新开的空会话有一次机会证明转录尚未创建。接管、续跑和已有输入都不能继承。
 	private readonly freshClaudeSessionsBeforeFirstSubmission = new WeakSet<ActiveProcessState>();
+	// Codex 计划首发可能在 CR 后才绑定原生会话。只跟踪本次受管粘贴，转录游标不与卡片提交标记共享。
+	private readonly codexPlanStartupReceipts = new WeakMap<
+		PendingProgrammaticDeliveryReceipt,
+		{
+			submissionId?: string;
+			readOnly?: boolean;
+			firstModalInputAtMs?: number;
+			verification?: CodexPromptSubmissionAcceptanceReconciliation["verification"];
+		}
+	>();
 	// 写前游标、正文与完整身份确认后的原提交时间；只在对应原生输入已有真实响应时估计缓存。
 	private readonly promptCacheRequestSubmissionReferenceByActiveProcess = new WeakMap<
 		ActiveProcessState,
@@ -4851,6 +4862,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		if (automaticPasteSubmissionReceipt) {
 			automaticPasteSubmissionReceiptByActiveProcess.set(active, automaticPasteSubmissionReceipt);
+			if (entry?.summary.agentId === "codex" && options?.waitsForStartupCompletion && text.startsWith("/plan ")) {
+				// 从粘贴起钉住写入目标，覆盖异步读取首个 CR 的前驱期间到达的身份更新。
+				automaticPasteSubmissionReceipt.nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn =
+					buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(entry.summary);
+				this.codexPlanStartupReceipts.set(automaticPasteSubmissionReceipt, {});
+			}
 			if (entry?.summary.agentId === "antigravity" && options?.waitsForStartupCompletion)
 				this.antigravityStartupPasteReceipts.set(active, automaticPasteSubmissionReceipt);
 		}
@@ -4977,6 +4994,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return;
 		}
 		const receiptBeforeSubmit = resolveTerminalSubmissionProgrammaticDeliveryReceipt(active);
+		const planStartup = receiptBeforeSubmit && this.codexPlanStartupReceipts.get(receiptBeforeSubmit);
 		const firstClaudeSubmission = this.freshClaudeSessionsBeforeFirstSubmission.delete(active);
 		const nativeIdentityBeforeSubmit = buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(
 			entry.summary,
@@ -4988,7 +5006,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 				active.submitConfirmGeneration === generation &&
 				resolveTerminalSubmissionProgrammaticDeliveryReceipt(active) === receiptBeforeSubmit &&
 				buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(current.summary) ===
-					nativeIdentityBeforeSubmit
+					(planStartup
+						? receiptBeforeSubmit?.nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn
+						: nativeIdentityBeforeSubmit)
 			);
 		};
 		const rejectObsoleteSubmitTarget = () => {
@@ -5070,7 +5090,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			receiptBeforeSubmit.outputChunkArrivalSequenceNumberAtSubmitCarriageReturn =
 				active.ptyOutputChunkArrivalSequenceNumber;
 		}
-		this.markAgentConversationPromptSubmissionPending(
+		const marked = this.markAgentConversationPromptSubmissionPending(
 			taskId,
 			receiptBeforeSubmit?.firstSubmitCarriageReturnAtEpochMs ?? now(),
 			{
@@ -5078,6 +5098,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				submittedPromptText: receiptBeforeSubmit?.promptText,
 			},
 		);
+		if (planStartup) planStartup.submissionId = marked?.agentConversationPromptSubmissionAcceptance?.submissionId;
 		if (!isOriginalSubmitTargetStillCurrent()) {
 			rejectObsoleteSubmitTarget();
 			return;
@@ -5179,17 +5200,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.summary,
 		);
 		const confirmationReceipt = resolveTerminalSubmissionProgrammaticDeliveryReceipt(active);
+		const planStartup = confirmationReceipt && this.codexPlanStartupReceipts.get(confirmationReceipt);
 		const isOriginalConfirmationTargetStillCurrent = () => {
 			const current = this.entries.get(taskId);
+			// 只有绑定入口能给本条计划首发补齐原先缺失的 ID 或路径，跨 await 也要核对最新绑定。
+			if (current?.active !== active) return false;
+			const currentIdentity = buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(current.summary);
 			return (
-				current?.active === active &&
 				active.submitConfirmGeneration === generation &&
 				resolveTerminalSubmissionProgrammaticDeliveryReceipt(active) === confirmationReceipt &&
+				(Boolean(planStartup) || currentIdentity === nativeIdentityBeforeConfirmation) &&
 				(confirmationReceipt?.phase !== "awaiting_submit_confirmation" ||
 					confirmationReceipt.nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn ===
-						nativeIdentityBeforeConfirmation) &&
-				buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(current.summary) ===
-					nativeIdentityBeforeConfirmation
+						currentIdentity)
 			);
 		};
 		const rejectObsoleteConfirmationTarget = () => {
@@ -5208,6 +5231,59 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!isOriginalConfirmationTargetStillCurrent()) {
 			rejectObsoleteConfirmationTarget();
 			return;
+		}
+		// 首次读取 Codex 原生回合只建基线，不回放已有输入。用本次 CR 之后、同一转录内唯一的
+		// UserMessage 补证；不把身份、hook 或卡片上的 accepted 标记本身当作送达。
+		if (
+			planStartup &&
+			confirmationReceipt?.firstSubmitCarriageReturnAtEpochMs !== undefined &&
+			entry.summary.runtimeSessionIncarnationId &&
+			entry.summary.agentNativeConversationSessionIdentity?.sourceAgentId === "codex" &&
+			entry.summary.agentNativeConversationSessionIdentity.transcriptPath
+		) {
+			const result = await reconcileCodexPromptSubmissionAcceptance({
+				summary: {
+					...entry.summary,
+					agentConversationPromptSubmissionAcceptance: {
+						status: "pending",
+						attemptedAtMs: confirmationReceipt.firstSubmitCarriageReturnAtEpochMs,
+						submissionId: planStartup.submissionId,
+						runtimeSessionIncarnationId: entry.summary.runtimeSessionIncarnationId,
+						submittedPromptSha256: submittedPromptSha256(confirmationReceipt.promptText),
+						verification: planStartup.verification,
+					},
+				},
+				additionalSubmittedPromptSha256s: [
+					submittedPromptSha256(confirmationReceipt.promptText.slice("/plan ".length)),
+				],
+				observedAtMs: now(),
+				// 确认拍间隔 2.5 秒，单拍有界读取，给长首帧及已有父历史留出追平文件尾的预算。
+				maximumReadBytes: 2 * 1024 * 1024,
+				exclusiveAcceptedBeforeMs: planStartup.firstModalInputAtMs,
+				force: true,
+			});
+			if (!isOriginalConfirmationTargetStillCurrent()) {
+				rejectObsoleteConfirmationTarget();
+				return;
+			}
+			planStartup.verification = result?.verification;
+			const accepted = result?.accepted;
+			if (
+				accepted &&
+				accepted.acceptedAtMs < (planStartup.firstModalInputAtMs ?? Number.POSITIVE_INFINITY) &&
+				!confirmationReceipt.nativeConversationActivityCursorImmediatelyBeforeSubmit?.seenEventIds.includes(
+					accepted.eventId,
+				) &&
+				!this.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, accepted.eventId)
+			) {
+				this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, accepted.eventId);
+				active.submitConfirmGeneration += 1;
+				settleOwnedProgrammaticDeliveryReceipt(active, confirmationReceipt, "delivered_and_submit_confirmed", null);
+				// 只补证此次 CR 登记的候选，不覆盖后来的 hook 或人工提交，也不重开回合。
+				if (planStartup.submissionId && result)
+					this.reconcileAgentConversationPromptSubmissionAcceptance(taskId, result);
+				return;
+			}
 		}
 		let codexPromptStillInComposer = false;
 		let codexSubmissionBlockedByStartup = false;
@@ -5242,7 +5318,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		)
 			return;
 
-		if (!codexPromptStillInComposer && now() < convergenceDeadlineAt) {
+		if ((planStartup?.readOnly || !codexPromptStillInComposer) && now() < convergenceDeadlineAt) {
 			this.scheduleSubmitConfirmTick(
 				taskId,
 				active,
@@ -8516,6 +8592,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 新活体：每次真实 spawn 换一个 id。回收调度器据此判断「已落盘的期限说的还是不是同一个
 			// 活体」——同 taskId 重启出来的新会话绝不会被上一个活体留下的陈旧期限误杀。
 			runtimeSessionIncarnationId,
+			sessionTransport: "pty_terminal",
 			codexNativeSessionControlEndpoint: codexControlHost?.endpoint ?? null,
 			antigravityCliVersionAtLaunch,
 			taskConversationSessionNativeIdentityRecovery:
@@ -9986,10 +10063,23 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!active) return;
 		const antigravityStartup = this.antigravityStartupPasteReceipts.get(active);
 		const userTurnKind = resolveSessionFacets(entry.summary).userTurnKind;
+		const receipt = resolveTerminalSubmissionProgrammaticDeliveryReceipt(active);
+		const planStartup = receipt && this.codexPlanStartupReceipts.get(receipt);
+		const answeringModal = userTurnKind && MODAL_USER_DECISION_TURN_KINDS.has(userTurnKind);
+		if (
+			(modalDecisionObserved || answeringModal) &&
+			planStartup &&
+			receipt?.firstSubmitCarriageReturnAtEpochMs !== undefined
+		) {
+			// 首发刚提交就出现待答时，保留只读核验，绝不能补回车替用户作答。
+			planStartup.readOnly = true;
+			if (!modalDecisionObserved) planStartup.firstModalInputAtMs ??= now();
+			return;
+		}
 		if (
 			antigravityStartup?.firstSubmitCarriageReturnAtEpochMs != null &&
 			resolveTerminalSubmissionProgrammaticDeliveryReceipt(active) === antigravityStartup &&
-			(modalDecisionObserved || (userTurnKind && MODAL_USER_DECISION_TURN_KINDS.has(userTurnKind)))
+			(modalDecisionObserved || answeringModal)
 		)
 			return;
 		const prompt = active.deferredStartupPromptText;
@@ -12995,7 +13085,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 			context.source === "harness_submit_hook"
 				? (context.submittedPromptTextNormalization ?? "collapse_all_whitespace")
 				: "preserve_internal_whitespace";
-		const receipt = entry.active?.programmaticDeliveryReceipt;
+		const automatic = entry.active && automaticPasteSubmissionReceiptByActiveProcess.get(entry.active);
+		const receipt =
+			automatic && this.codexPlanStartupReceipts.has(automatic)
+				? automatic
+				: entry.active?.programmaticDeliveryReceipt;
 		if (
 			current?.status !== "accepted" &&
 			current?.submissionSource === "programmatic_submission" &&
@@ -13579,6 +13673,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					: receipt.firstSubmitCarriageReturnAtEpochMs;
 		const inputMatchesPendingProgrammaticReceipt =
 			receipt?.phase === "awaiting_submit_confirmation" &&
+			this.codexPlanStartupReceipts.get(receipt)?.firstModalInputAtMs === undefined &&
 			receipt.nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn ===
 				buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(entry.summary) &&
 			input.observedAtMs >= effectiveReceiptSubmitAtMs &&
@@ -13938,6 +14033,29 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (isNewlyEstablishedIdentityInThisNonResumedIncarnation && entry.active) {
 			entry.active.establishedProgressInThisIncarnation = true;
 		}
+		const receipt = entry.active && resolveTerminalSubmissionProgrammaticDeliveryReceipt(entry.active);
+		if (
+			receipt?.phase === "awaiting_submit_confirmation" &&
+			this.codexPlanStartupReceipts.has(receipt) &&
+			receipt.nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn ===
+				buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(entry.summary)
+		) {
+			// 只允许未绑定 → 首个本代 ID、同 ID → 首次补路径。真换目标后即使切回也不能再认领。
+			const sameTarget =
+				identity.sourceAgentId === "codex" &&
+				identity.nativeSessionId &&
+				identity.observedAt >= (entry.summary.startedAt ?? Number.POSITIVE_INFINITY) &&
+				(!previousIdentity ||
+					(previousIdentity.sourceAgentId === identity.sourceAgentId &&
+						previousIdentity.nativeSessionId === identity.nativeSessionId &&
+						(!previousIdentity.transcriptPath || previousIdentity.transcriptPath === identity.transcriptPath)));
+			receipt.nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn = sameTarget
+				? buildTerminalNativeConversationIdentityForAsynchronousWriteValidation({
+						...entry.summary,
+						agentNativeConversationSessionIdentity: identity,
+					})
+				: undefined;
+		}
 		const summary = updateSummary(
 			entry,
 			{
@@ -14077,7 +14195,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): Promise<{ summary: RuntimeTaskSessionSummary | null; processExitConfirmed: boolean }> {
 		const active = this.entries.get(taskId)?.active;
 		const stoppedRuntimeSessionIncarnationId = this.getSummary(taskId)?.runtimeSessionIncarnationId;
-		if (active) await this.forceStopTaskSession(taskId);
+		if (active) await this.forceStopTaskSession(taskId, 2000, false, { awaitCleanup: true });
 		else this.stopTaskSession(taskId);
 		const summary = this.getSummary(taskId);
 		return {
@@ -14097,7 +14215,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		taskId: string,
 		gracefulTimeoutMs = 2_000,
 		preservesPendingNativeIdentityRecovery = false,
-		options?: { exitReason?: RuntimeTerminalWsExitReason },
+		options?: { exitReason?: RuntimeTerminalWsExitReason; awaitCleanup?: boolean },
 	): Promise<void> {
 		const entry = this.entries.get(taskId);
 		if (!entry) {
@@ -14141,7 +14259,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		while (now() < gracefulDeadline) {
 			if (active.session.hasExited()) {
 				if (cleanupFn) {
-					cleanupFn().catch(() => undefined);
+					if (options?.awaitCleanup) await cleanupFn();
+					else cleanupFn().catch(() => undefined);
 				}
 				return;
 			}
@@ -14167,7 +14286,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 		}
 		if (cleanupFn) {
-			cleanupFn().catch(() => undefined);
+			if (options?.awaitCleanup) await cleanupFn();
+			else cleanupFn().catch(() => undefined);
 		}
 	}
 

@@ -5,11 +5,13 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { currentNativeChatSwitch } from "../agent-conversation/native-chat-switch-guard";
 import {
 	isDefaultCodexBinaryRequest,
 	readCodexLaunchVersion,
 	resolvePreferredCodexBinary,
 } from "../codex-conversation-storage/resolve-preferred-codex-binary";
+import { supportsCodexCompaction } from "../codex-native-session-protocol/codex-compaction-capabilities";
 import { codexNativeSessionControlEndpointSchema } from "../core/codex-native-session-control-endpoint-contract";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { hasCodexStartupArgumentsRequiringNativeCliParsing } from "../terminal/codex-additional-startup-arguments-for-restart";
@@ -169,6 +171,21 @@ export async function prepareCodexNativeSessionControlHostLaunch(input: {
 		input.workingDirectoryPath,
 	);
 
+	const transaction = currentNativeChatSwitch(input.workspaceId, input.conversationSessionId);
+	if (transaction?.target === "pty_terminal" && transaction.source) {
+		const source = transaction.source;
+		if (
+			remoteConversationLaunchPlan?.operation !== "resume" ||
+			remoteConversationLaunchPlan.sourceNativeSessionId !== source.nativeSessionId ||
+			remoteConversationLaunchPlan.startupPromptArguments.length > 0
+		)
+			throw new Error("界面切换必须按原生 ID 无输入恢复。");
+		remoteConversationLaunchPlan.verifiedSwitchSettings = {
+			mode: source.mode,
+			model: source.model,
+			effort: source.effort,
+		};
+	}
 	const endpointIdentity = codexNativeSessionControlEndpointSchema.omit({ socketPath: true }).parse({
 		workspaceId: input.workspaceId,
 		conversationSessionId: input.conversationSessionId,
@@ -207,14 +224,14 @@ export async function prepareCodexNativeSessionControlHostLaunch(input: {
 			...(configuredSocketPath ? { preserveDirectoryAfterNativeControlHostExit: true } : {}),
 		};
 		ownedDirectories.push(ownedSocketDirectory);
-		const cliVersion = await readCodexLaunchVersion(
-			resolvedBinary,
-			input.environment,
-			input.workingDirectoryPath,
-		).catch(() => undefined);
+		const [cliVersion, compaction] = await Promise.all([
+			readCodexLaunchVersion(resolvedBinary, input.environment, input.workingDirectoryPath).catch(() => undefined),
+			supportsCodexCompaction("revertBeforeTurn", resolvedBinary, input.environment, input.workingDirectoryPath),
+		]);
 		const endpoint = {
 			...endpointIdentity,
 			...(cliVersion ? { cliVersion } : {}),
+			...(compaction ? { compactionRecovery: "revert_before_turn" as const } : {}),
 			socketPath: configuredSocketPath ?? join(socketDirectory, "s"),
 		};
 		const specification: CodexNativeSessionControlHostLaunchSpecification = {

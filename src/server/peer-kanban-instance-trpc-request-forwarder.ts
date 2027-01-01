@@ -79,6 +79,7 @@ import {
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import { performPeerKanbanInstanceIngressHandshakeAsAccessor } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import { getPeerKanbanInstanceConfigurationGeneration } from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
 import {
 	buildPeerKanbanInstanceIngressAuthorizationHeaderValue,
@@ -745,6 +746,23 @@ function buildTrpcErrorEnvelope(code: ForwardingRejectionCode, message: string, 
 	};
 }
 
+function writesTaskSubtitle(path: string, data: unknown): boolean {
+	if (path === PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH)
+		return Boolean(readObjectField(readObjectField(data, "requested"), "taskSubtitle"));
+	if (path === "runtime.mutateWorkspaceTaskEditDrafts") {
+		const mutation = readObjectField(data, "mutation");
+		const drafts = readObjectField(mutation, "drafts");
+		return (Array.isArray(drafts) ? drafts : [readObjectField(mutation, "draft")]).some((draft) =>
+			Boolean(readObjectField(draft, "taskSubtitle")),
+		);
+	}
+	if (path !== "taskCardAction.updateTaskCardFieldValues") return false;
+	const update = readObjectField(data, "taskCardFieldUpdate");
+	return ["taskCardFieldValuePatch", "kanbanCliTaskCardFieldUpdateRawInput"].some(
+		(key) => readObjectField(readObjectField(update, key), "taskSubtitle") !== undefined,
+	);
+}
+
 function retiredAutomationRejection(path: string, data: unknown): string | null {
 	if (path === "runtime.sendTaskChatMessage") {
 		const chat = runtimeTaskChatSendRequestSchema.safeParse(data);
@@ -806,6 +824,9 @@ function parseJsonOrReject(text: string, description: string): unknown {
 }
 
 export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
+	probeTaskSubtitleSupport?: (
+		endpoint: ReturnType<typeof buildOutboundEndpointFromPairedPeerRecord>,
+	) => Promise<boolean>;
 	visualizationContent?: PeerVisualizationContent;
 	isVerifiedBrowserForPublicMainConfirmation?: (request: IncomingMessage) => Promise<boolean>;
 	isVerifiedBrowserForHandover?: (request: IncomingMessage) => Promise<boolean>;
@@ -1010,6 +1031,28 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 					return reject(
 						"BAD_REQUEST",
 						isBatch && procedurePaths.length > 1 ? `本批请求均未转发，请刷新后分别重试。${reason}` : reason,
+					);
+			}
+			// 旧端会静默丢弃副标题。只有确实写入或清空时才协商，一批请求只探测一次。
+			if (
+				procedurePaths.some((path, index) =>
+					writesTaskSubtitle(path, readProcedureInputAt(parsedBody, isBatch, index)),
+				)
+			) {
+				const probe =
+					dependencies.probeTaskSubtitleSupport ??
+					(async (endpoint: typeof effectiveEndpoint) => {
+						const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor(endpoint);
+						return (
+							handshake.owningPersistentKanbanInstanceId === peer.persistentKanbanInstanceId &&
+							handshake.grantId === peer.grantId &&
+							handshake.supportsTaskSubtitle === true
+						);
+					});
+				if (!(await probe(effectiveEndpoint).catch(() => false)))
+					return reject(
+						"PRECONDITION_FAILED",
+						"无法确认所属实例支持任务副标题，未提交更改。请检查连接或升级所属实例。",
 					);
 			}
 			upstreamBody =

@@ -9,6 +9,7 @@ import {
 } from "@runtime-peer-kanban-instance-terminal-websocket-close-codes";
 import { Terminal as HeadlessTerminal } from "@xterm/headless";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { browserPerformanceSnapshot } from "@/runtime/browser-performance";
 import { notifyPeerKanbanInstanceRecovered } from "@/runtime/peer-kanban-instance-recovery-events";
 import { SHELL_SESSION_TERMINAL_COLS, TASK_SESSION_TERMINAL_COLS } from "@/runtime/task-session-geometry";
 import * as runtimeTrpcClientQueryModule from "@/runtime/trpc-client";
@@ -39,6 +40,8 @@ const terminalScrollToBottomMock = vi.hoisted(() => vi.fn());
 const terminalResetMock = vi.hoisted(() => vi.fn());
 const terminalResizeMock = vi.hoisted(() => vi.fn());
 const terminalInputEventHandlers = vi.hoisted(() => ({
+	key: [] as Array<(data: { key: string }) => void>,
+	scroll: [] as Array<(viewportY: number) => void>,
 	data: [] as Array<(data: string) => void>,
 	binary: [] as Array<(data: string) => void>,
 }));
@@ -194,7 +197,12 @@ vi.mock("@xterm/xterm", () => ({
 			terminalInputEventHandlers.data.push(handler);
 		}
 
-		onScroll(_handler: (viewportY: number) => void): void {}
+		onKey(handler: (data: { key: string }) => void): void {
+			terminalInputEventHandlers.key.push(handler);
+		}
+		onScroll(handler: (viewportY: number) => void): void {
+			terminalInputEventHandlers.scroll.push(handler);
+		}
 
 		open(hostElement: HTMLElement): void {
 			this.element = hostElement;
@@ -588,6 +596,155 @@ describe("persistent-terminal-manager", () => {
 			terminal.dispose();
 		}
 	});
+	it("仅统计可见终端编辑键到下一帧，忽略焦点报告、泊车、静默过期与跨挂载的解析回调", async () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({ ...appearance, taskId: "task-measure", workspaceId: "workspace-1" });
+		const container = createContainer();
+		terminal.mount(container, appearance, { isVisible: true });
+		await completeTerminalRestoreHandshake();
+		const io = findNewestTerminalSocket("io");
+		const count = (name: string) => browserPerformanceSnapshot().operations[name]?.count ?? 0;
+		const inputs = () => count("terminal.inputToNextOutput");
+		const parses = () => count("terminal.outputToParsed");
+		const before = inputs();
+		const key = () => {
+			for (const handle of terminalInputEventHandlers.key) handle({ key: "a" });
+			for (const send of terminalInputEventHandlers.data) send("a");
+		};
+		for (const send of terminalInputEventHandlers.data) send("\x1b[O");
+		dispatchSocketMessage(io, "progress");
+		expect(inputs()).toBe(before);
+		key();
+		key();
+		dispatchSocketMessage(io, "aa");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(inputs()).toBe(before + 1);
+		key();
+		await vi.advanceTimersByTimeAsync(30001);
+		dispatchSocketMessage(io, "late");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(inputs()).toBe(before + 1);
+		const parsed = parses();
+		terminalWriteCallbackControl.suspended = true;
+		dispatchSocketMessage(io, "old");
+		await vi.advanceTimersByTimeAsync(0);
+		key();
+		terminal.unmount(container);
+		terminalWriteCallbackControl.suspended = false;
+		dispatchSocketMessage(io, "parked");
+		terminal.mount(container, appearance, { isVisible: true });
+		terminalWriteCallbackControl.swallowedWriteCompletionCallbacks.shift()?.();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(parses()).toBe(parsed);
+		dispatchSocketMessage(io, "new");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(inputs()).toBe(before + 1);
+		expect(parses()).toBe(parsed + 1);
+		terminal.dispose();
+	});
+
+	it("一批解析期间上滚，余下帧不会把用户拉回底部", async () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({ ...appearance, taskId: "task-scroll", workspaceId: "workspace-1" });
+		await completeTerminalRestoreHandshake();
+		const io = findNewestTerminalSocket("io");
+		terminalWriteCallbackControl.suspended = true;
+		dispatchSocketMessage(io, "one");
+		dispatchSocketMessage(io, "two");
+		await vi.advanceTimersByTimeAsync(0);
+		const callbacks = terminalWriteCallbackControl.swallowedWriteCompletionCallbacks;
+		expect(callbacks).toHaveLength(2);
+		const frames: FrameRequestCallback[] = [];
+		const frame = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+		terminalScrollToBottomMock.mockClear();
+		try {
+			callbacks.shift()?.();
+			expect(frames).toHaveLength(1);
+			terminalBuffer.baseY = 20;
+			for (const handle of terminalInputEventHandlers.scroll) handle(0);
+			callbacks.shift()?.();
+			for (const callback of frames) callback(0);
+			expect(terminalScrollToBottomMock).not.toHaveBeenCalled();
+		} finally {
+			frame.mockRestore();
+		}
+		terminal.dispose();
+	});
+
+	it("积压的小帧按原顺序交给 xterm，首帧不等凑批，逐帧解析后才确认", async () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({ ...appearance, taskId: "task-burst", workspaceId: "workspace-1" });
+		await completeTerminalRestoreHandshake();
+		const io = findNewestTerminalSocket("io");
+		const control = findNewestTerminalSocket("control");
+		const notices = vi.fn();
+		terminal.subscribe({ onOutputText: notices });
+		const writes = vi.fn();
+		terminalWriteSideEffect.current = writes;
+		terminalWriteCallbackControl.suspended = true;
+		const callbacks = terminalWriteCallbackControl.swallowedWriteCompletionCallbacks;
+		dispatchSocketMessage(io, "A");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(writes).toHaveBeenCalledTimes(1);
+		for (let i = 0; i < 65; i++) dispatchSocketMessage(io, String(i));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(callbacks).toHaveLength(1);
+		callbacks.shift()?.();
+		await vi.advanceTimersByTimeAsync(8);
+		expect(callbacks).toHaveLength(64);
+		expect(writes.mock.calls.slice(1).map(([text]) => text)).toEqual(Array.from({ length: 64 }, (_, i) => String(i)));
+		expect(notices).toHaveBeenCalledTimes(1);
+		expect(parseControlMessages(control).at(-1)).toEqual({ type: "output_ack", bytes: 1 });
+		for (const complete of callbacks.splice(0)) complete();
+		await vi.advanceTimersByTimeAsync(8);
+		expect(writes).toHaveBeenLastCalledWith("64");
+		expect(callbacks).toHaveLength(1);
+		expect(notices).toHaveBeenCalledTimes(65);
+		expect(parseControlMessages(control).at(-1)).toEqual({ type: "output_ack", bytes: 118 });
+		callbacks.shift()?.();
+		await vi.advanceTimersByTimeAsync(8);
+		expect(parseControlMessages(control).at(-1)).toEqual({ type: "output_ack", bytes: 2 });
+		terminal.dispose();
+	});
+
+	it("待解析实时帧不跨 16KiB、重置或同一连接的恢复序号", async () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({ ...appearance, taskId: "task-epoch", workspaceId: "workspace-1" });
+		await completeTerminalRestoreHandshake();
+		const io = findNewestTerminalSocket("io");
+		const control = findNewestTerminalSocket("control");
+		terminalWriteCallbackControl.suspended = true;
+		const callbacks = terminalWriteCallbackControl.swallowedWriteCompletionCallbacks;
+		dispatchSocketMessage(io, new Uint8Array(16 * 1024).buffer);
+		dispatchSocketMessage(io, "old");
+		terminal.reset();
+		dispatchSocketMessage(io, "prior");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(callbacks).toHaveLength(1);
+		dispatchSocketMessage(
+			control,
+			JSON.stringify({
+				type: "output_demand_state",
+				demand: "continuous_output",
+				restoreRequestSequenceNumber: 2,
+			}),
+		);
+		dispatchSocketMessage(io, "new");
+		for (let i = 0; i < 3; i++) {
+			expect(callbacks).toHaveLength(1);
+			callbacks.shift()?.();
+			await vi.advanceTimersByTimeAsync(8);
+		}
+		expect(parseControlMessages(control).filter((message) => message.type === "output_ack")).toEqual([]);
+		expect(callbacks).toHaveLength(1);
+		callbacks.shift()?.();
+		await vi.advanceTimersByTimeAsync(8);
+		expect(parseControlMessages(control).filter((message) => message.type === "output_ack")).toEqual([
+			{ type: "output_ack", bytes: 3 },
+		]);
+		terminal.dispose();
+	});
+
 	it("解析后的 ACK 累计 32KiB 或等待 8ms，连接淘汰时取消旧批次", async () => {
 		vi.useFakeTimers();
 		const terminal = ensurePersistentTerminal({ ...appearance, taskId: "task-a", workspaceId: "workspace-1" });
@@ -621,6 +778,8 @@ describe("persistent-terminal-manager", () => {
 		terminalScrollToBottomMock.mockReset();
 		terminalResetMock.mockReset();
 		terminalResizeMock.mockReset();
+		terminalInputEventHandlers.key.length = 0;
+		terminalInputEventHandlers.scroll.length = 0;
 		terminalInputEventHandlers.data.length = 0;
 		terminalInputEventHandlers.binary.length = 0;
 		terminalWriteSideEffect.current = null;

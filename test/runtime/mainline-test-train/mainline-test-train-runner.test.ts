@@ -144,6 +144,56 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		return report.sourceValidationCheckResults;
 	}
 
+	it("继承的旧部署目录不进入根测试，真正改变测试集合的开关仍禁止签发", async () => {
+		for (const optIn of [false, true]) {
+			const { fixture, root, stateRoot, receiptRoot } = createTrainRepoFixture();
+			const env = {
+				...defaultTrainEnv(fixture),
+				KANBAN_COMMAND_EXECUTION_REVOCATION_FILE: "previous-execution",
+				KANBAN_3484_SERVICE_RUNTIME_PORT: "3484",
+				KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: "previous-dist",
+				...(optIn ? { RUN_PACKAGED_TESTS: "1" } : {}),
+			};
+			const result = await runMainlineTestTrain({
+				repositoryPath: root,
+				baseRef: "main",
+				stages: ["root-tests"],
+				stateRootDirectory: stateRoot,
+				receiptStoreRootDirectory: receiptRoot,
+				env,
+				stageExecutor: async ({ env: child }) => {
+					expect(child.KANBAN_COMMAND_EXECUTION_REVOCATION_FILE).toBeUndefined();
+					expect(child.KANBAN_3484_SERVICE_RUNTIME_PORT).toBeUndefined();
+					expect(child.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY).toBeUndefined();
+					expect(child.RUN_PACKAGED_TESTS).toBe(optIn ? "1" : undefined);
+					return { exitCode: 0, stdout: "ok", stderr: "", durationMs: 5 };
+				},
+			});
+			expect(result.outcome).toBe("passed");
+			if (result.outcome === "passed") expect(Boolean(result.runRecord.receiptPaths["root-tests"])).toBe(!optIn);
+			expect(env.KANBAN_COMMAND_EXECUTION_REVOCATION_FILE).toBe("previous-execution");
+			if (!optIn) {
+				let count = 0;
+				for (const rerunRootTests of [false, true]) {
+					const rerun = await runMainlineTestTrain({
+						repositoryPath: root,
+						baseRef: "main",
+						stateRootDirectory: stateRoot,
+						receiptStoreRootDirectory: receiptRoot,
+						env,
+						stages: ["root-tests"],
+						rerunRootTests,
+						stageExecutor: async () => {
+							count++;
+							return { exitCode: 0, stdout: "rerun", stderr: "", durationMs: 5 };
+						},
+					});
+					expect(["passed", "already_green"]).toContain(rerun.outcome);
+					expect(count).toBe(rerunRootTests ? 1 : 0);
+				}
+			}
+		}
+	});
 	it.each([false, true])("列车实写性能记录，后段中断保留失败但排除稳定性样本（中断=%s）", async (interrupted) => {
 		const { fixture, root, stateRoot, receiptRoot } = createTrainRepoFixture();
 		const path = "test/runtime/observed.test.ts";
@@ -466,6 +516,50 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		expect(await run()).toBe(commit1);
 	});
 
+	it("固定部署复验隔离使用原候选安装，不混入新主仓依赖，不接受错版目录", async () => {
+		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const { worktreePath: candidate } = repo.createLinkedWorktree({
+			worktreeDirectoryName: "pinned",
+			branchName: "pinned",
+			startPoint: commit1,
+		});
+		for (const base of [root, candidate]) {
+			mkdirSync(join(base, "node_modules"), { recursive: true });
+			writeFileSync(
+				join(base, "node_modules", ".package-lock.json"),
+				JSON.stringify({ installed: base === candidate ? 1 : 2 }),
+			);
+		}
+		let rootSeen = false;
+		const rerun = (commit: string) =>
+			runMainlineTestTrain({
+				env: defaultTrainEnv(fixture),
+				repositoryPath: root,
+				baseRef: "main",
+				targetCommitRef: commit,
+				deploymentCandidateCheckoutPath: candidate,
+				rerunRootTests: true,
+				stateRootDirectory: stateRoot,
+				receiptStoreRootDirectory: receiptRoot,
+				stageExecutor: async ({ worktreePath, stage }) => {
+					expect(worktreePath).not.toBe(candidate);
+					expect(readFileSync(join(worktreePath, "node_modules", ".package-lock.json"), "utf8")).toBe(
+						'{"installed":1}',
+					);
+					if (stage === "root-tests") rootSeen = true;
+					return { exitCode: 0, stdout: "passed", stderr: "", durationMs: 1 };
+				},
+			});
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE=4;");
+		const tip = repo.commitAllRepositoryFilesAtDate({
+			message: "later",
+			authorAndCommitterIsoDate: "2026-12-10T02:04:00Z",
+		});
+		expect((await rerun(tip)).outcome).toBe("not_eligible");
+		expect((await rerun(commit1)).outcome).toBe("passed");
+		expect(rootSeen).toBe(true);
+		expect(readFileSync(join(root, "node_modules", ".package-lock.json"), "utf8")).toBe('{"installed":2}');
+	});
 	it("部署候选模式：收据用不上或不能推进水位时立即返回，不跑任何阶段", async () => {
 		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
 		mkdirSync(join(root, "node_modules"), { recursive: true });

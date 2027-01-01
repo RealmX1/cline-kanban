@@ -257,6 +257,7 @@ function ControlledFollowUpTaskEditor({ input }: { input: Props }) {
 function ControlledCreationRecoveryEditor({ input }: { input: Props }) {
 	const [prompt, setPrompt] = useState(input.prompt);
 	const [title, setTitle] = useState(input.creatingTaskName ?? "");
+	const [subtitle, setSubtitle] = useState(input.taskSubtitle ?? "");
 	const [images, setImages] = useState(input.images);
 	const [branchRef, setBranchRef] = useState(input.branchRef);
 	const [agentId, setAgentId] = useState(input.agentId);
@@ -266,6 +267,8 @@ function ControlledCreationRecoveryEditor({ input }: { input: Props }) {
 			{...input}
 			prompt={prompt}
 			creatingTaskName={title}
+			taskSubtitle={subtitle}
+			onTaskSubtitleChange={setSubtitle}
 			images={images}
 			branchRef={branchRef}
 			agentId={agentId}
@@ -377,6 +380,25 @@ describe("TaskEditorDialog interactions", () => {
 		expect(props.onCreate).toHaveBeenCalledWith(expect.objectContaining({ usesNativeChat: available }));
 	});
 
+	it.each(["claude", "antigravity"] as const)(
+		"本机 %s 能力独立探测，按已验收范围预选并允许手动更换",
+		async (agentId) => {
+			vi.stubGlobal("location", new URL("http://localhost:3484/"));
+			const probe = vi.spyOn(runtimeConfigQueries, "fetchNativeChatAvailability").mockResolvedValue(null);
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const onChange = vi.fn();
+			await render(makeProps({ defaultAgentId: agentId, onUsesNativeChatChange: onChange, prompt: "检查手选模式" }));
+			await act(async () => resolveDraftRead(null));
+			expect(probe).toHaveBeenCalledWith("project-1", agentId);
+			const radios = document.querySelectorAll<HTMLInputElement>(`input[name^="${agentId}-transport-"]`);
+			const auto = agentId === "antigravity";
+			expect(radios[0]?.checked).toBe(!auto);
+			expect(radios[1]?.checked).toBe(auto);
+			expect(radios[1]?.disabled).toBe(false);
+			await act(async () => radios[auto ? 0 : 1]?.click());
+			expect(onChange).toHaveBeenCalledWith(!auto);
+		},
+	);
 	it.each(["底栏", "会话模式"])("本机探测中可以从%s改用终端，迟到的成功结果不会覆盖手选", async (entry) => {
 		vi.stubGlobal("location", new URL("http://localhost:3484/"));
 		let finish!: () => void;
@@ -2591,9 +2613,9 @@ describe("TaskEditorDialog interactions", () => {
 			root.render(<ControlledCreationRecoveryEditor input={makeProps({ taskCreationDraftSeed: seed, onCreate })} />),
 		);
 
-		const titleInput = document.body.querySelector<HTMLInputElement>(
-			'input[placeholder="Leave empty to name this task from the description"]',
-		);
+		const titleInput = Array.from(document.querySelectorAll("label")).find(
+			(label) => label.textContent === "任务名称（可选）",
+		)?.control as HTMLInputElement | null;
 		expect(titleInput).not.toBeNull();
 		await act(async () => {
 			const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
@@ -3207,6 +3229,8 @@ describe("TaskEditorDialog interactions", () => {
 			prompt: "连续创建 A",
 			creatingTaskName: "A 的名称",
 			onCreatingTaskNameChange: vi.fn(),
+			taskSubtitle: "A 的发现",
+			onTaskSubtitleChange: vi.fn(),
 			taskDescription: "A 的独立简介",
 			onTaskDescriptionChange: vi.fn(),
 			backlogTaskStartReadinessConditionsText: "依赖完成后开启 A",
@@ -3224,6 +3248,7 @@ describe("TaskEditorDialog interactions", () => {
 		await act(async () => findButtonByText("创建任务")?.click());
 		expect(props.onOpenChange).not.toHaveBeenCalled();
 		expect(props.onCreatingTaskNameChange).toHaveBeenCalledWith("");
+		expect(props.onTaskSubtitleChange).toHaveBeenCalledWith("");
 		expect(props.onTaskDescriptionChange).toHaveBeenCalledWith("");
 		expect(props.onBacklogTaskStartReadinessConditionsTextChange).toHaveBeenCalledWith("");
 		expect(props.onImagesChange).toHaveBeenCalledWith([]);
@@ -3439,6 +3464,8 @@ describe("TaskEditorDialog interactions", () => {
 		const key = creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1");
 		const pending = creationBrowserRecovery.readPendingTaskEditorCreationSubmission(key);
 		if (!pending) throw new Error("缺少待确认镜像");
+		pending.request.newTaskCard.taskSubtitle = "冻结发现";
+		creationBrowserRecovery.savePendingTaskEditorCreationSubmission(key, pending);
 		await act(async () => root.unmount());
 		root = createRoot(container);
 		readDraft.mockResolvedValue(null);
@@ -3459,6 +3486,7 @@ describe("TaskEditorDialog interactions", () => {
 		);
 		await act(async () => window.dispatchEvent(new Event("online")));
 		expect(getPromptTextarea().value).toBe("刷新前的冻结正文");
+		expect(document.querySelector<HTMLInputElement>('input[aria-label="任务副标题"]')?.value).toBe("冻结发现");
 		if (native) {
 			expect(document.querySelectorAll<HTMLInputElement>('input[name^="codex-transport-"]')[1]?.checked).toBe(true);
 			expect(pending.request.newTaskCard.initialSessionTransport).toBe("codex_app_server_subprocess");

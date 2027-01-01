@@ -48,6 +48,7 @@ import {
 	readMainlineTrainRunTelemetrySidecar,
 	writeMainlineTrainRunTelemetrySidecar,
 } from "../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
+import { recordNativeProbe } from "../src/mainline-test-train/mainline-test-train-warning";
 import {
 	acquireMainlineTestTrainLock,
 	type MainlineTrainRunRecord,
@@ -81,10 +82,11 @@ import {
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
+	validationPlatformKey,
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { tryRunGit } from "../src/validation-cache/validation-cache-io";
 import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concurrency-gate";
-import { readControllerHealth, startTrainCommand } from "./train-controller.mjs";
+import { mainControllerGitDirectory, readControllerHealth, startTrainCommand } from "./train-controller.mjs";
 
 /** 宿主缺少测试必需工具，未形成质量结论；与测试失败的退出码 1 区分。 */
 const MAINLINE_TRAIN_ENVIRONMENT_BLOCKED_EXIT_CODE = 3;
@@ -97,6 +99,7 @@ interface TrainCliArgs {
 	runId: string | null;
 	workspaceId: string | null;
 	autoTriage: boolean;
+	rerunRootTests?: boolean;
 }
 
 /** 写错或漏写目标提交时必须报错退出，不能悄悄改为验证 baseRef 最新提交。 */
@@ -158,15 +161,19 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 			index += 1;
 		} else if (token.startsWith("--workspace-id=")) {
 			parsed.workspaceId = token.slice("--workspace-id=".length).trim() || null;
+		} else if (token === "--rerun-root-tests") {
+			parsed.rerunRootTests = true;
 		} else if (token === "--no-triage") {
 			parsed.autoTriage = false;
 		} else if (token === "--help" || token === "-h") {
 			process.stdout.write(
-				"用法：node --import tsx scripts/run-mainline-test-train.ts <run|status|triage> [--base-ref main] [--target-commit <40 位 SHA>] [--deployment-candidate-checkout <绝对路径>] [--run-id <id>] [--workspace-id <id>] [--no-triage]\n",
+				"用法：node --import tsx scripts/run-mainline-test-train.ts <run|status|triage> [--base-ref main] [--target-commit <40 位 SHA>] [--deployment-candidate-checkout <绝对路径>] [--run-id <id>] [--workspace-id <id>] [--no-triage] [--rerun-root-tests]\n",
 			);
 			process.exit(0);
 		}
 	}
+	if (parsed.rerunRootTests && (parsed.subcommand !== "run" || !parsed.targetCommit))
+		throw new Error("--rerun-root-tests 要求 run 和 --target-commit");
 	return parsed;
 }
 
@@ -408,14 +415,24 @@ export async function main(): Promise<void> {
 		process.exit(2);
 	}
 
+	const repoRoot = resolve(process.cwd());
+	const gitCommonDirectory = resolveGitCommonDirectory(repoRoot);
 	const abiProbe = probeNativeRuntimeAbiCompatibility();
+	if (
+		args.subcommand === "run" &&
+		args.baseRef === "main" &&
+		!args.targetCommit &&
+		mainControllerGitDirectory(repoRoot) === gitCommonDirectory
+	)
+		await recordNativeProbe(
+			{ gitCommonDirectory, baseRef: args.baseRef, platformKey: validationPlatformKey() },
+			abiProbe.compatible,
+		).catch(() => {});
 	if (args.subcommand !== "status" && !abiProbe.compatible) {
 		process.stderr.write(formatNativeRuntimeAbiFailureMessage(`train:${args.subcommand}`, abiProbe));
 		process.exit(2);
 	}
 
-	const repoRoot = resolve(process.cwd());
-	const gitCommonDirectory = resolveGitCommonDirectory(repoRoot);
 	// 与 trigger-mainline-test-train-debounced 一致，状态查询统一归口规范主仓库根，避免在任务 worktree 内读错锁文件或策略阈值
 	const canonicalRepoRoot = resolveCanonicalMainRepositoryRoot(repoRoot, gitCommonDirectory);
 	const runtimeEnv = computeValidationRuntimeEnvironment(canonicalRepoRoot, { dependencyScope: "root" });
@@ -775,6 +792,7 @@ export async function main(): Promise<void> {
 		repositoryPath: repoRoot,
 		baseRef: args.baseRef,
 		targetCommitRef: args.targetCommit ?? undefined,
+		rerunRootTests: args.rerunRootTests,
 		deploymentCandidateCheckoutPath: args.deploymentCandidateCheckout ?? undefined,
 		workspaceId: args.workspaceId,
 		autoTriage: args.autoTriage,
@@ -815,6 +833,7 @@ export async function main(): Promise<void> {
 		`${JSON.stringify(
 			{
 				outcome: result.outcome,
+				revalidationConfirmed: result.revalidationConfirmed,
 				...(followup && args.deploymentCandidateCheckout ? { requestDedicatedFollowup: true } : {}),
 				runId: result.runRecord.runId,
 				platformKey: result.runRecord.platformKey,
@@ -830,6 +849,10 @@ export async function main(): Promise<void> {
 		)}\n`,
 	);
 
+	if (result.revalidationConfirmed === false && (result.outcome === "passed" || result.outcome === "already_green")) {
+		process.stderr.write("复验过程完成，未能确认原验证环境的租约结论。\n");
+		process.exit(3);
+	}
 	if (result.outcome === "failed" || result.outcome === "aborted") {
 		process.exit(1);
 	}

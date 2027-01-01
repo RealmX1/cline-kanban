@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1108,6 +1108,201 @@ describe("session manager 的 Codex 原生投递", () => {
 		vi.useRealTimers();
 	});
 
+	async function submitPlanStartup(initialThread = false, bindDuringRead = false) {
+		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+		const { entry, active, write, setDraft } = installSession(manager, "");
+		if (!initialThread) {
+			entry.summary.agentNativeConversationSessionIdentity = null;
+			readNativeActivity.mockResolvedValueOnce(null);
+		}
+		Object.assign(entry.restartRequest.request, { startInPlanMode: true });
+		Object.assign(active, {
+			pendingOutputAnalysisText: "",
+			workspaceTrustBuffer: null,
+			deferredStartupPromptText: "/plan 计划  正文",
+		});
+		const handle = { deliveryId: "plan-startup", settle: vi.fn() };
+		managedRecording.begin.mockResolvedValue({ handle });
+		const terminal = manager as unknown as {
+			trySubmitDeferredStartupPrompt(taskId: string): Promise<boolean>;
+			runSubmitConfirmAttempt(
+				taskId: string,
+				generation: number,
+				retries: number,
+				deadline: number,
+				text: string,
+			): Promise<void>;
+		};
+		expect(await terminal.trySubmitDeferredStartupPrompt("conversation-1")).toBe(true);
+		const bind = (transcriptPath: string | null, nativeSessionId = "thread-1") =>
+			manager.applyAgentNativeConversationSessionIdentity("conversation-1", {
+				sourceAgentId: "codex",
+				nativeSessionId,
+				transcriptPath,
+				observedAt: Date.now(),
+			});
+		if (bindDuringRead)
+			readNativeActivity.mockImplementationOnce(async () => {
+				bind("/workspace/thread.jsonl");
+				return { events: [], cursor: { transport: "codex_control", predecessorTurnId: null, seenEventIds: [] } };
+			});
+		await vi.advanceTimersByTimeAsync(1600);
+		expect(write.mock.calls.filter(([text]) => text === "\r")).toHaveLength(1);
+		expect(managedRecording.settle).not.toHaveBeenCalled();
+		const confirm = () => {
+			if (active.submitConfirmTimer) clearTimeout(active.submitConfirmTimer);
+			return terminal.runSubmitConfirmAttempt(
+				"conversation-1",
+				active.submitConfirmGeneration,
+				3,
+				Date.now() + 30_000,
+				"/plan 计划  正文",
+			);
+		};
+		return { manager, entry, active, write, handle, bind, confirm, setDraft };
+	}
+
+	it.each(["baseline", "live", "hook", "modal", "after-modal-input", "ambiguous", "large"])(
+		"Codex 计划首发回车后才绑定会话，消费 /plan 后凭唯一转录确认且只提交一次（%s）",
+		async (scenario) => {
+			const { manager, entry, handle, bind, confirm, write, setDraft } = await submitPlanStartup();
+			const directory = await mkdtemp(join(tmpdir(), "codex-plan-startup-"));
+			try {
+				const path = join(directory, "thread.jsonl");
+				const message = (id: string, text: string, timestamp = Date.now()) => ({
+					type: "event_msg",
+					timestamp: new Date(timestamp).toISOString(),
+					payload: {
+						type: "item_completed",
+						thread_id: "thread-1",
+						turn_id: "turn",
+						item: { type: "UserMessage", id, content: [{ type: "text", text }] },
+					},
+				});
+				const records = [
+					{ type: "session_meta", payload: { id: "thread-1", cwd: "/workspace", source: "cli" } },
+					message("before-submit", "计划  正文", Date.now() - 1_000),
+					message("different", "计划 正文"),
+				];
+				await writeFile(path, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
+				bind(null);
+				if (scenario === "modal" || scenario === "after-modal-input") {
+					setDraft("/plan 计划  正文");
+					(
+						manager as unknown as {
+							stopAutomaticSubmissionAndSettleInterruptedDelivery(target: unknown, modal: boolean): void;
+						}
+					).stopAutomaticSubmissionAndSettleInterruptedDelivery(entry, true);
+				}
+				await confirm();
+				expect(managedRecording.settle).not.toHaveBeenCalled();
+				bind(path);
+				await confirm();
+				expect(managedRecording.settle).not.toHaveBeenCalled();
+				if (scenario !== "after-modal-input")
+					await appendFile(path, `${JSON.stringify(message("input", "计划  正文"))}\n`);
+				if (scenario === "hook")
+					manager.markAgentConversationPromptSubmissionPending("conversation-1", Date.now() + 1, {
+						source: "harness_submit_hook",
+						submittedPromptText: "计划  正文",
+						submittedPromptTextNormalization: "preserve_internal_whitespace",
+					});
+				if (scenario === "modal" || scenario === "after-modal-input") {
+					entry.summary = mergeSummaryWithFacets(entry.summary, {
+						turnOwner: "user",
+						liveness: "live",
+						userTurnKind: "question",
+					});
+					vi.setSystemTime(Date.now() + 10);
+					manager.writeInput("conversation-1", Buffer.from("1"));
+					expect(managedRecording.settle).not.toHaveBeenCalled();
+					if (scenario === "after-modal-input") {
+						await appendFile(path, `${JSON.stringify(message("manual", "计划  正文"))}\n`);
+						await confirm();
+						expect(managedRecording.settle).not.toHaveBeenCalled();
+						return;
+					}
+				}
+				if (scenario === "ambiguous") {
+					await appendFile(path, `${JSON.stringify(message("duplicate", "计划  正文"))}\n`);
+					await confirm();
+					expect(managedRecording.settle).not.toHaveBeenCalled();
+					return;
+				}
+				if (scenario === "large") {
+					await appendFile(path, `${JSON.stringify({ toolOutput: "x".repeat(300_000) })}\n`);
+				}
+				if (scenario === "live")
+					manager.confirmAcceptedAgentConversationInput("conversation-1", {
+						runtimeSessionIncarnationId: INCARNATION,
+						nativeSessionId: "thread-1",
+						eventId: "codex:thread-1:turn:input",
+						observedAtMs: Date.now(),
+						submittedPromptText: "计划  正文",
+					});
+				await confirm();
+				expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+					status: "delivered_and_submit_confirmed",
+					reason: null,
+				});
+				expect(write.mock.calls.filter(([text]) => text === "\r")).toHaveLength(1);
+				expect(entry.summary.agentConversationPromptSubmissionAcceptance).toMatchObject({
+					status: "accepted",
+					eventId: "codex:thread-1:turn:input",
+				});
+			} finally {
+				await rm(directory, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([true, false])(
+		"Codex 计划首发已有前驱，补齐同一会话路径后仍可用实时原生正文确认（读基线时=%s）",
+		async (duringRead) => {
+			const { manager, handle, bind } = await submitPlanStartup(true, duringRead);
+			if (!duringRead) bind("/workspace/thread.jsonl");
+			manager.confirmAcceptedAgentConversationInput("conversation-1", {
+				runtimeSessionIncarnationId: INCARNATION,
+				nativeSessionId: "thread-1",
+				eventId: "new-input",
+				observedAtMs: Date.now(),
+				submittedPromptText: "计划  正文",
+			});
+			expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+			});
+		},
+	);
+
+	it.each(["stop", "thread", "path", "endpoint", "incarnation", "timeout"])(
+		"Codex 计划首发缺少原生接受仍失败（%s）",
+		async (change) => {
+			const { manager, entry, active, handle, bind } = await submitPlanStartup();
+			bind(null);
+			if (change === "stop") {
+				Object.assign(active.session, { stop: vi.fn() });
+				manager.stopTaskSession("conversation-1");
+			}
+			if (change === "thread") {
+				bind(null, "another-thread");
+				bind(null);
+			}
+			if (change === "incarnation") entry.summary.runtimeSessionIncarnationId = "another-incarnation";
+			if (change === "path") {
+				bind("/workspace/thread.jsonl");
+				bind("/workspace/other.jsonl");
+			}
+			if (change === "endpoint")
+				Object.assign(entry.summary.codexNativeSessionControlEndpoint ?? {}, { socketPath: "/other" });
+			await vi.advanceTimersByTimeAsync(70_000);
+			expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+				status: "delivery_failed",
+				reason: change === "timeout" ? "submit_confirmation_budget_exhausted" : "session_ended_before_delivery",
+			});
+		},
+	);
+
 	it.each([true, false])("自动 PTY 投递 startup=%s：原生接受才释放确认回执", async (startup) => {
 		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
 		const { entry, active, write } = installSession(manager, "");
@@ -1836,7 +2031,7 @@ describe("session manager 的 Codex 原生投递", () => {
 	});
 });
 
-describe("session manager 的 Claude 启动首发与基线补证", () => {
+describe("session manager 的启动首发与基线补证", () => {
 	beforeEach(() => {
 		managedRecording.begin.mockReset();
 		managedRecording.settle.mockReset();
@@ -1848,12 +2043,12 @@ describe("session manager 的 Claude 启动首发与基线补证", () => {
 		vi.useRealTimers();
 	});
 
-	function installClaudeStartup(manager: TerminalSessionManager, startupText = "启动首发正文") {
+	function installArgumentStartup(manager: TerminalSessionManager, agentId: "claude" | "codex" = "claude") {
 		const installed = installSession(manager, "");
-		installed.entry.summary.agentId = "claude";
+		installed.entry.summary.agentId = agentId;
 		installed.entry.summary.startedAt = 500_000;
 		if (installed.entry.summary.agentNativeConversationSessionIdentity)
-			installed.entry.summary.agentNativeConversationSessionIdentity.sourceAgentId = "claude";
+			installed.entry.summary.agentNativeConversationSessionIdentity.sourceAgentId = agentId;
 		const handle = { deliveryId: "startup-delivery", settle: vi.fn() };
 		(
 			manager as unknown as {
@@ -1864,15 +2059,32 @@ describe("session manager 的 Claude 启动首发与基线补证", () => {
 			}
 		).managedArgumentStartupDeliveryByTaskId.set("conversation-1", {
 			handle,
-			text: startupText,
+			text: "启动首发正文",
 			runtimeSessionIncarnationId: INCARNATION,
 		});
 		return { ...installed, handle };
 	}
 
+	it("Codex 普通模式 argv 首发由实时原生输入确认，无需 PTY 粘贴或补证", () => {
+		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+		const { handle, write } = installArgumentStartup(manager, "codex");
+		manager.confirmAcceptedAgentConversationInput("conversation-1", {
+			runtimeSessionIncarnationId: INCARNATION,
+			nativeSessionId: "thread-1",
+			eventId: "codex:thread-1:turn:input",
+			observedAtMs: Date.now(),
+			submittedPromptText: "启动首发正文",
+		});
+		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+			status: "delivered_and_submit_confirmed",
+			reason: null,
+		});
+		expect(write).not.toHaveBeenCalled();
+	});
+
 	it("基线里已有本代首发正文时结算为已确认，早于本代启动的同正文不算", () => {
 		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
-		const { handle } = installClaudeStartup(manager);
+		const { handle } = installArgumentStartup(manager);
 		const reconcile = (observedAtMs: number) =>
 			manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(
 				"conversation-1",
@@ -1880,7 +2092,11 @@ describe("session manager 的 Claude 启动首发与基线补证", () => {
 					runtimeSessionIncarnationId: INCARNATION,
 					nativeSessionId: "thread-1",
 					acceptedUserInputs: [
-						{ eventId: `claude:thread-1:${observedAtMs}`, observedAtMs, submittedPromptText: "启动首发正文\n" },
+						{
+							eventId: `claude:thread-1:${observedAtMs}`,
+							observedAtMs,
+							submittedPromptText: "启动首发正文\n",
+						},
 					],
 				},
 			);
@@ -1902,7 +2118,7 @@ describe("session manager 的 Claude 启动首发与基线补证", () => {
 
 	it("人工按键不让 argv 首发判失败；进程退出前仍可由原生证据确认", () => {
 		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
-		const { handle } = installClaudeStartup(manager);
+		const { handle } = installArgumentStartup(manager);
 		manager.writeInput("conversation-1", Buffer.from("人工输入"));
 		expect(managedRecording.settle).not.toHaveBeenCalled();
 		manager.confirmAcceptedAgentConversationInput("conversation-1", {
@@ -1927,7 +2143,7 @@ describe("session manager 的 Claude 启动首发与基线补证", () => {
 		"基线补证卡片候选：同正文 $matchingCount 条、窗口覆盖整代=$baselineCoversWholeIncarnation 时接受=$accepted",
 		({ matchingCount, baselineCoversWholeIncarnation, accepted }) => {
 			const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
-			const { entry } = installClaudeStartup(manager);
+			const { entry } = installArgumentStartup(manager);
 			manager.markAgentConversationPromptSubmissionPending("conversation-1", 550_000, {
 				source: "harness_submit_hook",
 				submittedPromptText: "卡片候选正文",

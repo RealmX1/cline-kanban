@@ -4,6 +4,7 @@ import {
 	runtimeBoardCardSchema,
 	runtimeTaskAgentPermissionModeSchema,
 	runtimeTaskAutoReviewModeSchema,
+	runtimeTaskSubtitleSchema,
 	runtimeTaskWorktreeModeSchema,
 } from "./api-contract";
 import { webUiBoardMutationInitiatorSchema } from "./kanban-web-ui-page-load-request-origin-nonce";
@@ -20,6 +21,7 @@ export const peerKanbanInstanceOriginatedBacklogTaskCreationRequestSchema = z.ob
 	boardMutationInitiatorOfNewBacklogTaskCard: webUiBoardMutationInitiatorSchema.optional(),
 	requested: z.object({
 		title: z.string().optional(),
+		taskSubtitle: runtimeTaskSubtitleSchema.optional(),
 		taskDescription: z.string().optional(),
 		backlogTaskStartReadinessConditionsText: z.string().optional(),
 		prompt: z.string().min(1),

@@ -221,6 +221,7 @@ export function TaskCardSummaryMetadata({
 						taskId={task.id}
 						baseRef={snapshot?.effectiveBaseRef ?? task.baseRef ?? "main"}
 						summary={snapshot?.taskRetainedCommittedLineChangeSummary}
+						trackingStatus={snapshot?.taskCommitIntegrationTrackingStatus}
 					/>
 				) : null}
 			</span>

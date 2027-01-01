@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { lstat, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { isLocalNativeChatSession } from "../../core/agent-catalog";
 import type { RuntimeBoardCard, RuntimeBoardColumnId, RuntimeTaskSessionSummary } from "../../core/api-contract";
+import { projectSessionSummaryForPeerV1 } from "../../core/peer-kanban-instance-ingress-request-and-response-safeguards";
 import type {
 	PeerInstanceTaskIncarnationReference,
 	RuntimeTaskPeerInstanceOwnershipTransfer,
@@ -152,10 +154,18 @@ async function frozenCardRejection(record: PeerTaskReleaseRecord): Promise<strin
 		if (!info || info.byteLength !== blob.byteLength) return unreadable;
 		const bytes = await readFile(info.filePath);
 		if (createHash("sha256").update(bytes).digest("hex") !== blob.sha256) return unreadable;
-		const snapshot: { card: Pick<RuntimeBoardCard, "autoReviewEnabled" | "initialSessionTransport"> } = JSON.parse(
-			bytes.toString("utf8"),
-		);
-		if (snapshot.card.initialSessionTransport === "codex_app_server_subprocess") return localChatBlocker.message;
+		const snapshot: {
+			card: Pick<
+				RuntimeBoardCard,
+				"autoReviewEnabled" | "initialSessionTransport" | "resumeSessionTransport" | "sessionTransportSwitch"
+			>;
+		} = JSON.parse(bytes.toString("utf8"));
+		if (
+			snapshot.card.initialSessionTransport ||
+			snapshot.card.resumeSessionTransport ||
+			snapshot.card.sessionTransportSwitch
+		)
+			return localChatBlocker.message;
 		return snapshot.card.autoReviewEnabled === true
 			? "冻结的卡片仍开启了已退役的自动评审，无法继续迁出。请重新认领。"
 			: null;
@@ -262,15 +272,9 @@ function collectTaskConversationSessionIds(
 
 // 迁出材料不包含本机绑定。未启动的卡、已停机的会话和旧主会话都要保护。
 function hasLocalChatBinding(card: RuntimeBoardCard, summaries: RuntimeTaskSessionSummary[]): boolean {
-	if (card.initialSessionTransport === "codex_app_server_subprocess") return true;
+	if (card.initialSessionTransport || card.resumeSessionTransport || card.sessionTransportSwitch) return true;
 	const ids = collectTaskConversationSessionIds(card, summaries);
-	return summaries.some(
-		(summary) =>
-			ids.has(summary.taskId) &&
-			(summary.sessionTransport === "codex_app_server_subprocess" ||
-				summary.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings?.sessionTransport ===
-					"codex_app_server_subprocess"),
-	);
+	return summaries.some((summary) => ids.has(summary.taskId) && isLocalNativeChatSession(summary));
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.());
@@ -1391,7 +1395,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const sessionSummaries = Object.values(persisted.sessions).filter((summary) => sessionIds.has(summary.taskId));
 		const sessionsBlob = await writePeerTaskReleaseMaterialBuffer(
 			record.claimId,
-			Buffer.from(JSON.stringify(sessionSummaries), "utf8"),
+			Buffer.from(JSON.stringify(sessionSummaries.map(projectSessionSummaryForPeerV1)), "utf8"),
 		);
 		blobs.push({ ...sessionsBlob, kind: "task_session_summaries" });
 		// 原生对话逐会话导出；某个会话导不出来只记提示（到 B 上该会话 fallback 成全新会话），不拦整张卡的迁出。

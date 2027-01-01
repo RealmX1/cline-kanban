@@ -1,4 +1,7 @@
-import { resolveAgentSessionTransportPinnedAtTaskCreation } from "./agent-session-transport-selection";
+import {
+	isNativeChatTransport,
+	resolveAgentSessionTransportPinnedAtTaskCreation,
+} from "./agent-session-transport-selection";
 import type {
 	IndependentTaskCreationProvenance,
 	RuntimeAgentId,
@@ -24,7 +27,7 @@ import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "./task-agent-permission-mode
 import { createUniqueTaskId } from "./task-id";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "./task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "./task-shelving-state";
-import { resolveTaskTitle } from "./task-title";
+import { normalizeTaskTitleWhitespace, resolveTaskTitle } from "./task-title";
 
 // 前端经 `@runtime-task-state` 别名（指向本文件）复用这组函数，免得再加一个值别名（tsconfig/vite/vitest 三处同步）。
 export { isTaskCardShelved, setTaskCardShelvingState } from "./task-shelving-state";
@@ -36,6 +39,7 @@ export {
 };
 
 export interface RuntimeCreateTaskInput {
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	codexReasoningEffortOverride?: string;
@@ -71,6 +75,7 @@ export interface RuntimeCreateTaskInput {
 
 export interface RuntimeUpdateTaskInput {
 	externalWorkflowRunBinding?: RuntimeBoardCard["externalWorkflowRunBinding"];
+	taskSubtitle?: string | null;
 	taskDescription?: string | null;
 	backlogTaskStartReadinessConditionsText?: string | null;
 	codexReasoningEffortOverride?: string | null;
@@ -299,6 +304,7 @@ export function addTaskToColumn(
 			: {}),
 		id: explicitTaskId || createUniqueTaskId(existingIds, randomUuid),
 		title: resolvedTitle,
+		...(input.taskSubtitle?.trim() ? { taskSubtitle: normalizeTaskTitleWhitespace(input.taskSubtitle) } : {}),
 		...(input.taskDescription?.trim() ? { taskDescription: input.taskDescription.trim() } : {}),
 		...(input.backlogTaskStartReadinessConditionsText?.trim()
 			? { backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText.trim() }
@@ -309,7 +315,8 @@ export function addTaskToColumn(
 		images: cloneTaskImages(input.images),
 		taskCommentEntries: cloneTaskCommentEntries(input.taskCommentEntries),
 		...(input.agentId ? { agentId: input.agentId } : {}),
-		...(input.initialSessionTransport && (input.agentId ?? input.workspaceDefaultAgentIdForNewTasks) === "codex"
+		...(input.initialSessionTransport &&
+		isNativeChatTransport(input.agentId ?? input.workspaceDefaultAgentIdForNewTasks, input.initialSessionTransport)
 			? { initialSessionTransport: input.initialSessionTransport }
 			: {}),
 		...(ompAgentSessionTransport !== undefined ? { ompAgentSessionTransport } : {}),
@@ -596,7 +603,9 @@ export function initialSessionTransportAfterEdit(
 	parentSessionId: string | undefined,
 ): RuntimeBoardCard["initialSessionTransport"] {
 	if (columnId !== "backlog" || card.mostRecentlyLaunchedAgentSessionAgentId) return card.initialSessionTransport;
-	return agentId === "codex" && !sessionInitialization && !parentSessionId ? card.initialSessionTransport : undefined;
+	return isNativeChatTransport(agentId, card.initialSessionTransport) && !sessionInitialization && !parentSessionId
+		? card.initialSessionTransport
+		: undefined;
 }
 
 export function updateTask(
@@ -701,6 +710,10 @@ export function updateTask(
 			})
 				? now
 				: resolveTaskDescriptionLastUpdatedAt(card);
+			const nextSubtitle =
+				input.taskSubtitle === undefined
+					? card.taskSubtitle
+					: normalizeTaskTitleWhitespace(input.taskSubtitle ?? "") || undefined;
 			const nextTaskDescription =
 				input.taskDescription === undefined ? card.taskDescription : input.taskDescription?.trim() || undefined;
 			const nextTitle =
@@ -719,7 +732,9 @@ export function updateTask(
 							? undefined
 							: true,
 				title: nextTitle,
-				taskNameVersion: (card.taskNameVersion ?? 0) + (nextTitle !== card.title ? 1 : 0),
+				taskNameVersion:
+					(card.taskNameVersion ?? 0) + (nextTitle !== card.title || nextSubtitle !== card.taskSubtitle ? 1 : 0),
+				taskSubtitle: nextSubtitle,
 				prompt,
 				taskDescription: nextTaskDescription,
 				backlogTaskStartReadinessConditionsText:

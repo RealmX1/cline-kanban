@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isNativeChatTransport } from "./agent-session-transport-selection";
 import {
 	type RuntimeAgentTerminalGeometryForTaskSessionSpawn,
 	type RuntimeBoardCard,
@@ -33,6 +34,7 @@ export const taskEditorCreationSubmissionRequestSchema: z.ZodType<TaskEditorCrea
 		.pick({
 			id: true,
 			title: true,
+			taskSubtitle: true,
 			taskDescription: true,
 			backlogTaskStartReadinessConditionsText: true,
 			prompt: true,
@@ -55,11 +57,14 @@ export const taskEditorCreationSubmissionRequestSchema: z.ZodType<TaskEditorCrea
 		})
 		.extend({ id: z.string().regex(/^[a-z0-9]{5}$/), prompt: z.string().trim(), baseRef: z.string().min(1) })
 		.superRefine((card, ctx) => {
-			if (card.initialSessionTransport && (card.agentId !== "codex" || card.taskAgentSessionInitialization)) {
+			if (
+				card.initialSessionTransport &&
+				(!isNativeChatTransport(card.agentId, card.initialSessionTransport) || card.taskAgentSessionInitialization)
+			) {
 				ctx.addIssue({
 					code: z.ZodIssueCode.custom,
 					path: ["initialSessionTransport"],
-					message: "对话仅支持全新 Codex 主会话。",
+					message: "对话仅支持已适配的全新主会话。",
 				});
 			}
 			if (!card.prompt && !doesTaskCardAllowEmptyPrompt(card)) {

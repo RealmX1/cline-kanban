@@ -98,12 +98,12 @@ function renderPerTaskReport(report: PerTaskResourceUsageReport): string[] {
 	const completedOrFailed = report.completedToolCallCount + report.failedToolCallCount;
 	if (completedOrFailed > 0) {
 		lines.push(
-			`- 工具调用：${completedOrFailed} 次（失败 ${report.failedToolCallCount}，中断 ${report.interruptedToolCallCount}），合计耗时 ${formatDurationMs(report.totalToolExecutionDurationMs)}`,
+			`- 工具调用：${completedOrFailed} 次（失败 ${report.failedToolCallCount}，中断 ${report.interruptedToolCallCount}），计时 ${report.timedToolCallCount}/${completedOrFailed}，已知合计耗时 ${formatDurationMs(report.totalToolExecutionDurationMs)}`,
 			...report.toolCallsByToolName
 				.slice(0, 8)
 				.map(
 					(entry) =>
-						`  - ${entry.toolName}: ${entry.callCount} 次 / 合计 ${formatDurationMs(entry.totalDurationMs)} / 最长 ${formatDurationMs(entry.maxDurationMs)}`,
+						`  - ${entry.toolName}: ${entry.callCount} 次 / 计时 ${entry.timedCallCount} / 已知合计 ${formatDurationMs(entry.totalDurationMs)} / 最长 ${formatDurationMs(entry.maxDurationMs)}`,
 				),
 		);
 		if (report.slowestToolCalls.length > 0) {

@@ -7,6 +7,7 @@
 	"trainDebounceSeconds": 90,
 	"trainMaxDebounceSeconds": 300,
 	"maxStaleTrainAgeHours": 24,
+	"environmentRemediation": true,
 	"alertRemediationDispatch": {
 		"enabled": true,
 		"autoStartMonitorFixTask": true,
@@ -62,6 +63,9 @@
 		"packages/desktop/package.json",
 		"packages/desktop/package-lock.json",
 		"scripts/build.mjs",
+		"scripts/worktree-write-paths.mjs",
+		"scripts/worktree-write-paths.d.mts",
+		"scripts/check-worktree-write-paths.mjs",
 		"scripts/run-resource-gated-command.ts",
 		"scripts/run-affected-checks.ts",
 		"scripts/run-incremental-full-check.ts",

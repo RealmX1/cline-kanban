@@ -31,6 +31,7 @@ import { readdirSync } from "node:fs";
 import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { journalDequeued, journalError, journalQueued, journalWritten } from "./performance-window";
 
 import {
 	buildDailySegmentFileName,
@@ -489,6 +490,7 @@ async function appendLineToDiagnosticEventJournalChannel(
 	);
 	await appendWholeLineWithSingleWrite(segmentFilePath, line);
 	writeState.segmentByteSize += lineByteSize;
+	journalWritten(lineByteSize);
 	if (
 		writeState.lastRetentionEnforcedAtEpochMs === null ||
 		nowEpochMs - writeState.lastRetentionEnforcedAtEpochMs >=
@@ -521,12 +523,17 @@ export function appendDiagnosticEventToRotatingJsonlJournal(
 	const line = serializeDiagnosticEventJournalLine(channel, payload, new Date().toISOString());
 	const channelDirectoryPath = getDiagnosticEventJournalChannelDirectoryPath(channel);
 	const writeState = getOrCreateDiagnosticEventJournalWriteState(channelDirectoryPath);
+	const queuedAt = journalQueued();
 	writeState.pendingWriteChain = writeState.pendingWriteChain
-		.then(() => appendLineToDiagnosticEventJournalChannel(channel, channelDirectoryPath, writeState, line))
+		.then(() => {
+			journalDequeued(queuedAt);
+			return appendLineToDiagnosticEventJournalChannel(channel, channelDirectoryPath, writeState, line);
+		})
 		.catch((error: unknown) => {
 			// Best-effort persistence only —— 写失败既不冒泡，也不得中断后续写入链。
 			// 磁盘状态已不可信，清空分段缓存，下次写入重新探测。
 			writeState.segmentDayStamp = null;
+			journalError();
 			reportDiagnosticEventJournalWriteFailure(channel, error);
 		});
 }

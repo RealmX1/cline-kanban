@@ -1,7 +1,6 @@
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import {
 	type PeerKanbanInstanceRecoveryEvent,
 	subscribeToPeerKanbanInstanceRecovery,
@@ -25,6 +24,7 @@ import {
 	resetWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,
 	writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab,
 } from "@/stores/workspace-metadata-probe-scope-declaration-inputs-of-browser-tab-store";
+import { browserPerformanceSnapshot } from "./browser-performance";
 
 const reloadBrowserIfServedBuildAssetsChangedMock = vi.hoisted(() => vi.fn());
 const readClaudeSnapshot = vi.hoisted(() => vi.fn().mockRejectedValue(new Error("监测服务不可用")));
@@ -223,6 +223,7 @@ describe("useRuntimeStateStream", () => {
 	});
 
 	it("缺字段项目增量保留 Initiative 缓存但撤销权威标记", async () => {
+		const before = browserPerformanceSnapshot().operations.initialSnapshot?.count ?? 0;
 		const onSnapshot = vi.fn();
 		act(() => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
 		const socket = MockRuntimeStateWebSocket.instances[0];
@@ -234,6 +235,7 @@ describe("useRuntimeStateStream", () => {
 				snapshot: { ...emptyRuntimeSnapshot.snapshot, initiatives: [] },
 			});
 		});
+		expect(browserPerformanceSnapshot().operations.initialSnapshot?.count).toBe(before + 1);
 		expect(onSnapshot.mock.lastCall?.[0].hasAuthoritativeInitiativeSnapshot).toBe(true);
 		await act(async () => {
 			socket.triggerMessage({
@@ -912,109 +914,140 @@ describe("useRuntimeStateStream", () => {
 		expect(captured.current?.exploratoryFindings).toHaveLength(1);
 	});
 
-	it("合并前检测聊天原始帧断档，旧代和清空前的迟到事件不能覆盖当前消息", async () => {
-		const captured: { current: UseRuntimeStateStreamResult | null } = { current: null };
-		await act(async () =>
-			root.render(
-				<RuntimeStateStreamHarness
-					onSnapshot={(result) => {
-						captured.current = result;
-					}}
-				/>,
-			),
-		);
-		const socket = MockRuntimeStateWebSocket.instances[0]!;
-		const taskId = "task-1";
-		const workspaceId = "ws-a";
-		const projection = (generation: string, sequence: number) => ({
-			generation,
-			sequence,
-			conversationSessionId: taskId,
-			workspaceTaskId: taskId,
-		});
-		const message = (generation: string, sequence: number) =>
-			socket.triggerMessage({
-				type: "task_chat_message",
-				workspaceId,
-				taskId,
-				message: {
-					id: "answer",
-					role: "assistant",
-					createdAt: 1,
-					content: String(sequence),
-					projection: projection(generation, sequence),
-				},
+	it.each([
+		[undefined, "codex_app_server_subprocess"],
+		["claude", "claude_agent_sdk_subprocess"],
+		["antigravity", "acp_stdio_subprocess"],
+	] as const)(
+		"合并前检测聊天原始帧断档，旧代和清空前的迟到事件不能覆盖当前消息 %s",
+		async (agentId, sessionTransport) => {
+			const captured: { current: UseRuntimeStateStreamResult | null } = { current: null };
+			await act(async () =>
+				root.render(
+					<RuntimeStateStreamHarness
+						onSnapshot={(result) => {
+							captured.current = result;
+						}}
+					/>,
+				),
+			);
+			const socket = MockRuntimeStateWebSocket.instances[0]!;
+			const taskId = "task-1";
+			const workspaceId = "ws-a";
+			const projection = (generation: string, sequence: number) => ({
+				generation,
+				sequence,
+				conversationSessionId: taskId,
+				workspaceTaskId: taskId,
 			});
-		const clear = (generation: string, sequence: number) =>
-			socket.triggerMessage({
-				type: "task_chat_cleared",
-				workspaceId,
-				taskId,
-				projection: projection(generation, sequence),
-			});
-		act(() => {
-			socket.triggerOpen();
-			socket.triggerMessage({
-				type: "snapshot",
-				currentProjectId: workspaceId,
-				projects: [],
-				workspaceState: emptyWorkspaceState(workspaceId),
-				workspaceMetadata: null,
-				notificationLog: [],
-			});
-			for (const n of [10, 11, 12]) message("new", n);
-			message("old", 70);
-			clear("old", 99);
-			clear("new", 11);
-		});
-		expect(captured.current?.taskChatMessagesByTaskId[taskId]?.map((m) => m.content)).toEqual(["12"]);
-		expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBeUndefined();
-		act(() => {
-			message("new", 15);
-			message("new", 16);
-		});
-		expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(1);
-		act(() => {
-			clear("new", 16);
-			message("new", 15);
-			message("old", 100);
-		});
-		expect(captured.current?.taskChatMessagesByTaskId[taskId]).toEqual([]);
-		const summary = (generation: string, updatedAt: number) =>
-			socket.triggerMessage({
-				type: "task_sessions_updated",
-				workspaceId,
-				summaries: [
-					{
-						taskId,
-						updatedAt,
-						runtimeSessionIncarnationId: generation,
-						sessionTransport: "codex_app_server_subprocess",
+			const message = (generation: string, sequence: number) =>
+				socket.triggerMessage({
+					type: "task_chat_message",
+					workspaceId,
+					taskId,
+					message: {
+						id: "answer",
+						role: "assistant",
+						createdAt: 1,
+						content: String(sequence),
+						projection: projection(generation, sequence),
 					},
-				],
+				});
+			const clear = (generation: string, sequence: number) =>
+				socket.triggerMessage({
+					type: "task_chat_cleared",
+					workspaceId,
+					taskId,
+					projection: projection(generation, sequence),
+				});
+			act(() => {
+				socket.triggerOpen();
+				socket.triggerMessage({
+					type: "snapshot",
+					currentProjectId: workspaceId,
+					projects: [],
+					workspaceState: emptyWorkspaceState(workspaceId),
+					workspaceMetadata: null,
+					notificationLog: [],
+				});
+				for (const n of [10, 11, 12]) message("new", n);
+				message("old", 70);
+				clear("old", 99);
+				clear("new", 11);
 			});
-		act(() => {
-			message("new", 17);
-			// 重启首条比批量摘要早到，错代时不显示。
-			message("next", 1);
-		});
-		expect(captured.current?.taskChatMessagesByTaskId[taskId]?.[0]?.content).toBe("17");
-		act(() => summary("next", 30));
-		// 无需等待第二帧即可重查，且不以旧代消息或空数组干扰在途新快照。
-		expect(captured.current?.taskChatMessagesByTaskId[taskId]).toBeUndefined();
-		expect(captured.current?.latestTaskChatMessage).toBeNull();
-		expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(2);
-		act(() => {
-			message("next", 2);
-			summary("next", 31);
-			summary("new", 29);
-			message("new", 18);
-			clear("new", 19);
-		});
-		expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(2);
-		expect(captured.current?.taskChatMessagesByTaskId[taskId]?.[0]?.content).toBe("2");
-	});
-
+			expect(captured.current?.taskChatMessagesByTaskId[taskId]?.map((m) => m.content)).toEqual(["12"]);
+			expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBeUndefined();
+			act(() => {
+				message("new", 15);
+				message("new", 16);
+			});
+			expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(1);
+			act(() => {
+				clear("new", 16);
+				message("new", 15);
+				message("old", 100);
+			});
+			expect(captured.current?.taskChatMessagesByTaskId[taskId]).toEqual([]);
+			const summary = (generation: string, updatedAt: number) =>
+				socket.triggerMessage({
+					type: "task_sessions_updated",
+					workspaceId,
+					summaries: [
+						{
+							taskId,
+							updatedAt,
+							runtimeSessionIncarnationId: generation,
+							agentId,
+							sessionTransport,
+						},
+					],
+				});
+			act(() => {
+				message("new", 17);
+				// 重启首条比批量摘要早到，错代时不显示。
+				message("next", 1);
+			});
+			expect(captured.current?.taskChatMessagesByTaskId[taskId]?.[0]?.content).toBe("17");
+			act(() => summary("next", 30));
+			// 无需等待第二帧即可重查，且不以旧代消息或空数组干扰在途新快照。
+			expect(captured.current?.taskChatMessagesByTaskId[taskId]).toBeUndefined();
+			expect(captured.current?.latestTaskChatMessage).toBeNull();
+			expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(2);
+			act(() => {
+				message("next", 2);
+				summary("next", 31);
+				summary("new", 29);
+				message("new", 18);
+				clear("new", 19);
+			});
+			expect(captured.current?.taskChatGapRevisionByTaskId[taskId]).toBe(2);
+			expect(captured.current?.taskChatMessagesByTaskId[taskId]?.[0]?.content).toBe("2");
+			act(() => {
+				socket.triggerMessage({
+					type: "task_sessions_updated",
+					workspaceId,
+					summaries: [
+						{
+							taskId,
+							updatedAt: 50,
+							agentId,
+							sessionTransport: "pty_terminal",
+							runtimeSessionIncarnationId: "terminal",
+						},
+					],
+				});
+				message("next", 3);
+				summary("next", 48);
+				message("next", 4);
+			});
+			expect(captured.current?.taskChatMessagesByTaskId[taskId]).toBeUndefined();
+			act(() => {
+				summary("returned", 60);
+				message("returned", 1);
+			});
+			expect(captured.current?.taskChatMessagesByTaskId[taskId]?.[0]?.content).toBe("1");
+		},
+	);
 	it("queued_task_prompt_deliveries_updated 整份替换落 store、按 workspace 过滤；快照保留 last-known", async () => {
 		const captured: { current: UseRuntimeStateStreamResult | null } = { current: null };
 		await act(async () => {

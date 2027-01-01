@@ -8,6 +8,7 @@
 import { cpSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertBuildDirectory } from "../../../scripts/worktree-write-paths.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const desktopRoot = resolve(here, "..");
@@ -36,8 +37,11 @@ if (!existsSync(webUiIndex)) {
 	);
 }
 
+// cpSync 默认会复制软链本身，后续写 cli/package.json 前须确认来源独立。
+assertBuildDirectory(repoRoot, distDir);
+for (const output of [stageDir, "dist", "out"]) assertBuildDirectory(desktopRoot, output);
 rmSync(stageDir, { recursive: true, force: true });
-cpSync(distDir, stageDir, { recursive: true });
+cpSync(distDir, stageDir, { recursive: true, dereference: true });
 
 // The CLI bundle is ESM (esbuild emits `import` statements). Inside the
 // packaged app, this file lives at `app.asar.unpacked/cli/cli.js`. Node's

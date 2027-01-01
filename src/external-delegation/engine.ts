@@ -46,6 +46,10 @@ export type RecordData = Request & {
 	patchFile?: string;
 	snapshot?: string;
 	failure?: "unavailable" | "interrupted" | "execution";
+	/** 观察进程消失不证明宿主已停止。不得据此续接、释放快照或补派。 */
+	executionUnconfirmed?: boolean;
+	/** 已冻结、未由执行进程接手。仅可用同键同请求重试交接。 */
+	awaitingWorker?: boolean;
 };
 type Entry = RecordData & { identity: string; fingerprint: string; pid?: number; prepared?: boolean };
 type Guard = () => Promise<void>;
@@ -118,10 +122,12 @@ function readEntry(id: string): Entry {
 	if (entry.status === "running" && entry.pid) {
 		try {
 			process.kill(entry.pid, 0);
-		} catch {
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ESRCH") return entry;
 			entry.status = "failed";
 			entry.failure = "interrupted";
-			entry.error = "执行进程已退出，需核对结果后显式续接";
+			entry.executionUnconfirmed = true;
+			entry.error = "委派进程已退出，宿主终态未确认，禁止重发";
 		}
 	}
 	if ((entry.status !== "running" || entry.prepared) && existsSync(`${turnPath(entry)}.cancel`)) {
@@ -137,8 +143,11 @@ export function isPrepared(id: string) {
 }
 export function get(id: string): RecordData {
 	const { identity: _identity, pid: _pid, prepared: _prepared, fingerprint: _fingerprint, ...record } = readEntry(id);
+	if (_prepared && record.status === "running" && record.access === "read" && !record.taskId)
+		record.awaitingWorker = true;
 	if (_prepared && record.status === "running" && existsSync(`${turnPath(record)}.unconfirmed`)) {
 		record.status = "failed";
+		record.executionUnconfirmed = true;
 		record.error = "托管启动未确认，请用原请求对账重试或停止";
 	}
 	return record;
@@ -277,7 +286,8 @@ export async function resume(id: string, prompt: string, guard?: Guard) {
 }
 
 function appendTurn(record: Entry, prompt: string) {
-	if (!record.nativeId || record.status === "running" || record.released) throw new Error("当前执行无法安全续接");
+	if (!record.nativeId || record.status === "running" || record.executionUnconfirmed || record.released)
+		throw new Error("当前执行无法安全续接");
 	record.history.push({
 		prompt: z
 			.string()
@@ -306,11 +316,39 @@ export async function prepareContinuation(previous: RecordData, prompt: string, 
 	});
 }
 
+// 交接失败只收口仍未接手的同一回合；已有并发 worker 接手时不撤销它。
+export async function failUnclaimedReadOnlyTurn(id: string, turn: number, error: string) {
+	return exclusive(id, async () => {
+		const entry = readEntry(id);
+		const current = entry.history.at(-1);
+		if (
+			current &&
+			entry.prepared &&
+			entry.status === "running" &&
+			entry.access === "read" &&
+			!entry.taskId &&
+			entry.history.length === turn
+		) {
+			entry.prepared = false;
+			entry.status = "failed";
+			entry.failure = "execution";
+			entry.error = current.error = error;
+			persist(entry);
+		}
+		return get(id);
+	});
+}
+
 // 保留报告和调用回执，显式释放快照后不可再续接。
 export async function release(id: string) {
 	return exclusive(id, async () => {
 		const entry = readEntry(id);
-		if (entry.status === "running" || entry.access === "peer" || entry.access === "discussion")
+		if (
+			entry.status === "running" ||
+			entry.executionUnconfirmed ||
+			entry.access === "peer" ||
+			entry.access === "discussion"
+		)
 			throw new Error("只能释放已结束的按次委派快照");
 		entry.released = true;
 		persist(entry);
@@ -343,6 +381,7 @@ export async function recover(id: string, turn: number, revoked: () => boolean) 
 			entry.failure = undefined;
 			entry.model = outcome.model ?? entry.model;
 			entry.status = "completed";
+			entry.executionUnconfirmed = undefined;
 		}
 		persist(entry);
 		return get(id);
@@ -446,7 +485,15 @@ export async function executePrepared(
 		const live = entry.access === "peer" || entry.access === "discussion";
 		const root = live ? entry.cwd : join(dir, "candidate");
 		let body = current.prompt;
-		if (entry.history.length === 1) {
+		// 失败回合的传输文件已清理。恢复首报时重新提供原材料，不让审核者依赖失效路径。
+		const repeatMaterial =
+			target === "local" &&
+			entry.access === "read" &&
+			entry.history.length > 1 &&
+			(entry.agent === "agy" || entry.agent === "kimi") &&
+			!entry.history.some((item) => item.report);
+		if (repeatMaterial) body += `\n\n原请求\n${entry.prompt}`;
+		if (entry.history.length === 1 || repeatMaterial) {
 			body += readFileSync(join(dir, "materials"), "utf8");
 			if (!live && target === "local")
 				body +=
@@ -458,7 +505,18 @@ export async function executePrepared(
 			target === "local"
 				? await runHost(
 						host,
-						{ ...options, cwd: root, owner: entry.cwd, write: entry.access === "isolated-write" },
+						{
+							...options,
+							cwd: root,
+							owner: entry.cwd,
+							write: entry.access === "isolated-write",
+							onNativeId(nativeId) {
+								if (entry.nativeId === nativeId) return;
+								if (entry.nativeId) throw new Error("宿主会话身份变化");
+								entry.nativeId = nativeId;
+								persist(entry);
+							},
+						},
 						signal,
 					)
 				: await runRemote(

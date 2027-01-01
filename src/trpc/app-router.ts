@@ -372,6 +372,7 @@ import {
 	runtimeAddBacklogTaskResponseSchema,
 	runtimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequestSchema,
 	runtimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponseSchema,
+	runtimeAgentIdSchema,
 	runtimeAgentPromptFileAttachmentReferenceSchema,
 	runtimeAgentPromptImageAttachmentReferenceSchema,
 	runtimeAgentSessionTransportSwitchRequestSchema,
@@ -1261,6 +1262,7 @@ export interface RuntimeTrpcContext {
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	isLoopbackRequest?: boolean;
+	getNativeChatAvailability?: (agentId: z.infer<typeof runtimeAgentIdSchema>, cwd: string) => Promise<string | null>;
 	getCodexNativeChatAvailability?: (cwd: string) => Promise<string | null>;
 	targetsNativeChat?: NativeChatTargetLookup;
 	isManagedTask?: (workspace: string, taskId: string) => Promise<boolean>;
@@ -1504,10 +1506,15 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			taskId: string,
 		) => Promise<InactivityReclaimedTaskSessionProgrammaticWakeOutcome>;
+		getAgentSessionTransportSwitchAvailability?: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: { taskId: string; agentId: z.infer<typeof runtimeAgentIdSchema> },
+		) => Promise<string | null>;
 		switchAgentSessionTransport: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeAgentSessionTransportSwitchRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+			localBrowser?: boolean,
 		) => Promise<RuntimeAgentSessionTransportSwitchResponse>;
 		transitionTaskToReview: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -2683,6 +2690,7 @@ function buildTaskEditorCreationRouter() {
 			.output(taskEditorCreationSubmissionStatusSchema)
 			.mutation(({ ctx, input }) => {
 				if (!ctx.taskEditorCreationSubmissionApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+				assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.newTaskCard.taskSubtitle);
 				return ctx.taskEditorCreationSubmissionApi.submit(
 					ctx.workspaceScope,
 					input,
@@ -3888,9 +3896,14 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				})
 				.transform(projectRuntimeTaskSessionActionResponse),
 		)
-		.mutation(({ ctx, input }) =>
-			ctx.runtimeApi.recordCurrentTaskProgress(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence),
-		),
+		.mutation(({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.taskSubtitle);
+			return ctx.runtimeApi.recordCurrentTaskProgress(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
+		}),
 	requestAutomaticTaskNameBackfill: workspaceProcedure
 		.input(runtimeAutomaticTaskNameBackfillRequestSchema)
 		.output(z.object({ ok: z.boolean() }))
@@ -4022,10 +4035,19 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeAgentSessionTransportSwitchRequestSchema)
 		.output(runtimeAgentSessionTransportSwitchResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			if (
+				!localChatBrowser(ctx) &&
+				(input.action ||
+					input.switchId ||
+					input.targetSessionTransport === "codex_app_server_subprocess" ||
+					input.targetSessionTransport === "claude_agent_sdk_subprocess")
+			)
+				denyNativeChatWrite();
 			return await ctx.runtimeApi.switchAgentSessionTransport(
 				ctx.workspaceScope,
 				input,
 				ctx.kanbanRequestOriginActorEvidence,
+				localChatBrowser(ctx),
 			);
 		}),
 	transitionTaskToReview: workspaceProcedure
@@ -4407,6 +4429,22 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskAgentUserDecisionResolveResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.resolveTaskAgentUserDecision(ctx.workspaceScope, input);
+		}),
+	getNativeChatAvailability: workspaceProcedure
+		.input(z.object({ agentId: runtimeAgentIdSchema }))
+		.output(z.string().nullable())
+		.query(async ({ ctx, input }) => {
+			if (!localChatBrowser(ctx)) return "请在运行设备的本机桌面浏览器使用对话。";
+			if (!ctx.getNativeChatAvailability) return "当前运行时尚不支持本机对话。";
+			return ctx.getNativeChatAvailability(input.agentId, ctx.workspaceScope.workspacePath);
+		}),
+	getAgentSessionTransportSwitchAvailability: workspaceProcedure
+		.input(z.object({ taskId: z.string().min(1), agentId: runtimeAgentIdSchema }))
+		.output(z.string().nullable())
+		.query(async ({ ctx, input }) => {
+			if (!localChatBrowser(ctx) || !ctx.runtimeApi.getAgentSessionTransportSwitchAvailability)
+				return "当前环境不支持切换。";
+			return ctx.runtimeApi.getAgentSessionTransportSwitchAvailability(ctx.workspaceScope, input);
 		}),
 	getCodexNativeChatAvailability: workspaceProcedure.output(z.string().nullable()).query(async ({ ctx }) => {
 		if (!localChatBrowser(ctx)) return "请在运行设备的本机桌面浏览器使用对话。";
@@ -4875,6 +4913,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.output(runtimeAddBacklogTaskResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.prompt);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.taskSubtitle);
 			return await ctx.workspaceApi.addBacklogTask(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence);
 		}),
 	// 浏览器建卡后、放行 agent 启动前调用：卡片落盘不再依赖 120ms 防抖的整板保存赢下 revision 竞争（cf427）。
@@ -4883,6 +4922,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.output(runtimeWorkspaceStateResponseSchema.transform(projectWorkspaceStateForBrowser))
 		.mutation(async ({ ctx, input }) => {
 			for (const card of input.newBacklogTaskCardsCreatedFromWebUi) {
+				assertOutboundWorkingAgentPromptQuotaBlind(ctx, card.taskSubtitle);
 				assertOutboundWorkingAgentPromptQuotaBlind(ctx, card.prompt);
 			}
 			return await ctx.workspaceApi.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart(
@@ -4899,6 +4939,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.output(peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.requested.prompt);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.requested.taskSubtitle);
 			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例转来的建卡请求。" });
 			return await createBacklogTaskCardForPeerKanbanInstance(
@@ -4924,6 +4965,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 			const fields = input.backlogTaskCardFieldValuesResolvedByKanbanCli;
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.prompt);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.title);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.taskSubtitle);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.taskDescription);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.backlogTaskStartReadinessConditionsText);
 			return await ctx.workspaceApi.applyKanbanCliTaskBoardMutation(
@@ -5221,6 +5263,7 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		.mutation(async ({ ctx, input }) => {
 			// R11：阻断非人类调用方通过改名将配额或 ResetCredit 信息写入卡片普通文本。
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.title);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.taskSubtitle);
 			return await ctx.taskCardActionApi.renameCurrentTask(
 				ctx.workspaceScope,
 				input,
@@ -5244,6 +5287,7 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 					: fieldUpdate.taskCardFieldValuePatch;
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.prompt);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.title);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.taskSubtitle);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.taskDescription);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.backlogTaskStartReadinessConditionsText);
 			return await ctx.taskCardActionApi.updateTaskCardFieldValues(

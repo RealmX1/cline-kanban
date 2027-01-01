@@ -2083,6 +2083,14 @@ export function createTaskCardActionApi(
 							? staleUnconfirmedReadinessToReplace?.review.operationId
 							: undefined),
 				};
+				// 每次启动复核都重新读取已提交看板；此处只核对身份、列和启动输入，不读取会话历史。
+				const readLaunchCard = async () =>
+					findTaskCardWithBoardColumnOrThrowNotFound(
+						await loadWorkspaceBoardById(workspaceScope.workspaceId),
+						input.taskId,
+						workspaceScope.workspacePath,
+						initialFound.taskCard.createdAt,
+					);
 				const started = await startTaskSessionReportingFailure(
 					workspaceScope,
 					launchCard,
@@ -2090,11 +2098,7 @@ export function createTaskCardActionApi(
 					"Could not start task session.",
 					readinessOperation
 						? async (launchingSummary, launchContext) => {
-								const latest = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
-									workspaceScope,
-									input.taskId,
-									initialFound.taskCard.createdAt,
-								);
+								const latest = await readLaunchCard();
 								if (launchingSummary.workspacePath !== ensured.path)
 									throw new Error("实际启动目录已变化，原复核不再授权启动。");
 								await revalidateReadiness(latest.taskCard, latest.boardColumnId, ensured.path);
@@ -2104,12 +2108,7 @@ export function createTaskCardActionApi(
 									// 绝不提前写入 launching 或 agentProcessLaunchMayHaveBegunAtEpochMs，
 									// 防止 fork 期间取消/崩溃使卡片卡死在 waiting_for_evidence。
 									try {
-										const latestCardBeforeFork =
-											await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
-												workspaceScope,
-												input.taskId,
-												initialFound.taskCard.createdAt,
-											);
+										const latestCardBeforeFork = await readLaunchCard();
 										assertBacklogTaskStartInputStillCurrent(
 											readinessOperation,
 											latestCardBeforeFork.taskCard,
@@ -2118,12 +2117,7 @@ export function createTaskCardActionApi(
 										assertBacklogTaskStartNotStoppedAtLaunchBoundary(readinessOperation);
 									} catch (error) {
 										try {
-											const afterForkPreCheckFailure =
-												await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
-													workspaceScope,
-													input.taskId,
-													initialFound.taskCard.createdAt,
-												);
+											const afterForkPreCheckFailure = await readLaunchCard();
 											await revalidateReadiness(
 												afterForkPreCheckFailure.taskCard,
 												afterForkPreCheckFailure.boardColumnId,
@@ -2156,22 +2150,13 @@ export function createTaskCardActionApi(
 									trialStart?.checkHanded(handedStartupPromptText);
 									await writeBacklogTaskStartReadinessOperation(readinessOperation);
 									await beforeAgentProcessLaunch?.();
-									const immediatelyBeforeLaunch =
-										await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
-											workspaceScope,
-											input.taskId,
-											initialFound.taskCard.createdAt,
-										);
+									const immediatelyBeforeLaunch = await readLaunchCard();
 									await revalidateReadiness(
 										immediatelyBeforeLaunch.taskCard,
 										immediatelyBeforeLaunch.boardColumnId,
 										ensured.path,
 									);
-									const latestCardBeforeSpawn = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
-										workspaceScope,
-										input.taskId,
-										initialFound.taskCard.createdAt,
-									);
+									const latestCardBeforeSpawn = await readLaunchCard();
 									assertBacklogTaskStartInputStillCurrent(
 										readinessOperation,
 										latestCardBeforeSpawn.taskCard,
@@ -2182,11 +2167,7 @@ export function createTaskCardActionApi(
 								} catch (error) {
 									clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
 									try {
-										const afterGateFailure = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
-											workspaceScope,
-											input.taskId,
-											initialFound.taskCard.createdAt,
-										);
+										const afterGateFailure = await readLaunchCard();
 										await revalidateReadiness(afterGateFailure.taskCard, afterGateFailure.boardColumnId);
 									} catch {
 										/* 补证保留具体的 Stop 或失效状态。 */
@@ -2293,11 +2274,7 @@ export function createTaskCardActionApi(
 							readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs === null
 						) {
 							try {
-								const afterStartFailure = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
-									workspaceScope,
-									input.taskId,
-									initialFound.taskCard.createdAt,
-								);
+								const afterStartFailure = await readLaunchCard();
 								await revalidateReadiness(afterStartFailure.taskCard, afterStartFailure.boardColumnId);
 							} catch {
 								/* 补证保留具体的 Stop 或失效状态。 */
@@ -3656,18 +3633,34 @@ export function createTaskCardActionApi(
 							resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, identity.taskId),
 							state.sessions,
 						);
-					if (found.taskCard.title === input.title) return { board: state.board, value: snapshot(), save: false };
+					const nextTitle = input.title ?? found.taskCard.title;
+					const nextSubtitle =
+						input.taskSubtitle === undefined ? found.taskCard.taskSubtitle : input.taskSubtitle || undefined;
+					if (found.taskCard.title === nextTitle && nextSubtitle === found.taskCard.taskSubtitle)
+						return { board: state.board, value: snapshot(), save: false };
 					const timestamp = Date.now();
 					const updated = updateTask(
 						state.board,
 						identity.taskId,
 						buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch(found.taskCard, {
 							title: input.title,
+							taskSubtitle: input.taskSubtitle,
 							taskCommentEntries: [
 								...(found.taskCard.taskCommentEntries ?? []),
 								{
 									taskCommentEntryId: randomUUID(),
-									commentText: `Agent 自行改名：${found.taskCard.title} → ${input.title}\n原因：${input.reason}\n时间：${new Date(timestamp).toISOString()}`,
+									commentText: [
+										found.taskCard.title === nextTitle
+											? ""
+											: `Agent 自行改名：${found.taskCard.title} → ${nextTitle}`,
+										nextSubtitle !== found.taskCard.taskSubtitle
+											? `副标题：${found.taskCard.taskSubtitle ?? "（空）"} → ${nextSubtitle ?? "（空）"}`
+											: "",
+										`原因：${input.reason}`,
+										`时间：${new Date(timestamp).toISOString()}`,
+									]
+										.filter(Boolean)
+										.join("\n"),
 									createdAt: timestamp,
 									updatedAt: timestamp,
 								},

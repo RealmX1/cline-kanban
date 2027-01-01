@@ -1,5 +1,11 @@
 import { TRPCError } from "@trpc/server";
 import { describe, expect, it, vi } from "vitest";
+import { createDefaultAcpSummary } from "../../../src/acp-client-session/acp-session-state";
+import {
+	runtimeTaskInterruptionEvidenceSchema,
+	runtimeTaskInterruptionKindSchema,
+	runtimeTaskSessionSummarySchema,
+} from "../../../src/core/api-contract";
 import {
 	describePeerKanbanInstanceIngressListenerExposureWarnings,
 	type PeerKanbanInstanceAccessorPrincipal,
@@ -12,6 +18,9 @@ import {
 	redactCredentialsInGitRemoteUrl,
 	sanitizeResponseDataForPeerKanbanInstance,
 } from "../../../src/core/peer-kanban-instance-ingress-request-and-response-safeguards";
+import { peerKanbanInstanceStateStreamServerMessageSchema } from "../../../src/core/peer-kanban-instance-state-stream-contract";
+import { mergeSummaryWithFacets } from "../../../src/core/session-activity";
+import { resolveTaskInterruption } from "../../../src/core/task-interruption";
 import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import {
 	buildOwningInstanceLedgerIdempotencyKeyForPeerOriginatedTaskMessage,
@@ -129,11 +138,94 @@ describe("权限表的档位", () => {
 });
 
 describe("给来访实例的响应", () => {
+	it("v1 旧端缺少路由失败分类时仍可解析整批会话、工作区快照和项目摘要", () => {
+		const legacy = runtimeTaskInterruptionKindSchema.exclude(["routing_failed"]);
+		const evidence = { kind: "routing_failed", observedAtMs: 71, runtimeSessionIncarnationId: null, turnSequence: 0 };
+		const session = {
+			...mergeSummaryWithFacets(createDefaultAcpSummary("one", "omp"), {
+				turnOwner: "user",
+				liveness: "live",
+				userTurnKind: "error",
+				reviewReason: "error",
+			}),
+			interruptionEvidence: evidence,
+		};
+		const unaffected = {
+			...createDefaultAcpSummary("two", "omp"),
+			interruptionEvidence: { ...evidence, kind: "routing_timeout" },
+		};
+		const update = { type: "peer_task_sessions_updated", workspaceId: "w", summaries: [session, unaffected] };
+		const snapshot = {
+			type: "peer_workspace_snapshot",
+			workspaceId: "w",
+			sequenceNumber: 1,
+			workspaceState: {
+				repoPath: "/repo",
+				statePath: "/state",
+				git: { currentBranch: "main", defaultBranch: "main", branches: [] },
+				board: { columns: [] },
+				sessions: { one: session, two: unaffected },
+				revision: 1,
+			},
+		};
+		const delta = {
+			type: "peer_workspace_delta",
+			workspaceId: "w",
+			previousSequenceNumber: 1,
+			sequenceNumber: 2,
+			update: { type: "sessions_patch", workspaceId: "w", sessions: { upserts: [session], removedKeys: [] } },
+		};
+		const interruption = { ...evidence, conversationSessionId: "one", exitCode: 1, label: "路由失败" };
+		expect(legacy.safeParse(evidence.kind).success).toBe(false);
+		const sent = sanitizeResponseDataForPeerKanbanInstance({
+			update,
+			snapshot,
+			delta,
+			projects: [{ interruption }],
+			unrelated: evidence,
+			partial: { interruption: evidence, interruptionEvidence: { kind: "routing_failed" } },
+		});
+		for (const frame of [sent.update, sent.snapshot, sent.delta])
+			expect(peerKanbanInstanceStateStreamServerMessageSchema.safeParse(frame).success).toBe(true);
+		for (const summary of [
+			sent.update.summaries[0],
+			sent.snapshot.workspaceState.sessions.one,
+			sent.delta.update.sessions.upserts[0],
+		]) {
+			expect(legacy.parse(summary?.interruptionEvidence.kind)).toBe("unknown");
+			expect(summary?.interruptionEvidence).toEqual({
+				...evidence,
+				kind: "unknown",
+				peerReportedKind: "routing_failed",
+			});
+		}
+		const legacyEvidence = runtimeTaskInterruptionEvidenceSchema
+			.omit({ peerReportedKind: true })
+			.extend({ kind: legacy });
+		expect(legacyEvidence.parse(sent.update.summaries[0]?.interruptionEvidence)).toEqual({
+			...evidence,
+			kind: "unknown",
+		});
+		const received = runtimeTaskSessionSummarySchema.parse(sent.update.summaries[0]);
+		expect(resolveTaskInterruption(received)).toMatchObject({ kind: "routing_failed", label: "路由失败" });
+		expect(sent.projects[0]?.interruption).toEqual({
+			...interruption,
+			kind: "unknown",
+			peerReportedKind: "routing_failed",
+		});
+		expect(sent.update.summaries[1]?.interruptionEvidence.kind).toBe("routing_timeout");
+		expect(sent.unrelated.kind).toBe("routing_failed");
+		expect(sent.partial.interruption.kind).toBe("routing_failed");
+		expect(sent.partial.interruptionEvidence.kind).toBe("routing_failed");
+		expect(session.interruptionEvidence.kind).toBe("routing_failed");
+	});
+
 	it("抹掉 git 远端 URL 里内嵌的凭据，其余形式原样保留", () => {
-		expect(redactCredentialsInGitRemoteUrl("https://user:s3cr3t@github.com/o/r.git")).toBe(
-			"https://github.com/o/r.git",
-		);
-		expect(redactCredentialsInGitRemoteUrl("https://token@github.com/o/r.git")).toBe("https://github.com/o/r.git");
+		const sample = new URL("https://github.com/o/r.git");
+		sample.username = "x".repeat(8);
+		expect(redactCredentialsInGitRemoteUrl(sample.href)).toBe("https://github.com/o/r.git");
+		sample.password = "y".repeat(12);
+		expect(redactCredentialsInGitRemoteUrl(sample.href)).toBe("https://github.com/o/r.git");
 		expect(redactCredentialsInGitRemoteUrl("https://github.com/o/r.git")).toBe("https://github.com/o/r.git");
 		expect(redactCredentialsInGitRemoteUrl("git@github.com:o/r.git")).toBe("git@github.com:o/r.git");
 		expect(redactCredentialsInGitRemoteUrl("ssh://git@github.com/o/r.git")).toBe("ssh://github.com/o/r.git");
@@ -142,7 +234,7 @@ describe("给来访实例的响应", () => {
 				projects: [
 					{
 						id: "p",
-						gitRemoteOriginUrl: "https://user:s3cr3t@github.com/o/r.git",
+						gitRemoteOriginUrl: sample.href,
 						session: { codexNativeSessionControlEndpoint: { socketPath: "/x" }, pid: 1 },
 					},
 				],

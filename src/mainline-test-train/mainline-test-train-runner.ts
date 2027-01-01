@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, realpath, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { reserveDependencies } from "../../scripts/dependency-gate.mjs";
@@ -73,6 +73,7 @@ import {
 	recordSharedValidationReceipt,
 	resolveDependencyScopeForSuite,
 	resolveGitCommonDirectory,
+	rootTestExecutionEnvironment,
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 	UnresolvableSubtreeDependencyError,
 	type ValidationDependencyScope,
@@ -80,7 +81,11 @@ import {
 	type ValidationSubtreeScope,
 } from "../validation-cache/shared-validation-receipt-store";
 import { runGit, tryRunGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
-import { linkValidationDependencies, resolveValidationDependencySource } from "../validation-cache/validation-worktree";
+import {
+	createTemporaryValidationWorktree,
+	linkValidationDependencies,
+	resolveValidationDependencySource,
+} from "../validation-cache/validation-worktree";
 import {
 	countSourceIntegrationSegment,
 	emptyIntegrationCounts,
@@ -125,7 +130,13 @@ import { packagedTargets } from "./packaged-targets";
 import { observeTrainSelection } from "./selection-shadow";
 import { measureStage, type StageMetrics } from "./stage-performance";
 import { createTrainProgress } from "./train-progress";
-import { isRetiredTrain, observeTrainOutcome, registerTrain, withTrainStateLock } from "./train-supervision";
+import {
+	isRetiredTrain,
+	observeTrainOutcome,
+	registerTrain,
+	type TrainEnvironmentCause,
+	withTrainStateLock,
+} from "./train-supervision";
 
 export interface MainlineTrainStageExecutionInput {
 	reuseRootPolicy?: boolean;
@@ -211,6 +222,7 @@ export type RunMainlineTestTrainResult =
 			completeCoverage?: boolean;
 			webEnvironmentKeySha256?: string;
 			superseded?: boolean;
+			revalidationConfirmed?: boolean;
 			interrupted?: boolean;
 			runRecord: MainlineTrainRunRecord;
 			integrationTests?: IntegrationResults;
@@ -472,8 +484,10 @@ export function supportsTrainBuild(root: string) {
 	const scripts = candidateScripts(root);
 	const web = candidateScripts(join(root, "web-ui"));
 	return (
-		scripts.prebuild ===
-			"node scripts/use-dependencies.mjs read node scripts/verify-notification-archive-native-runtime.mjs" &&
+		(scripts.prebuild ===
+			"node scripts/use-dependencies.mjs read node scripts/verify-notification-archive-native-runtime.mjs" ||
+			scripts.prebuild ===
+				"node scripts/use-dependencies.mjs read node scripts/check-worktree-write-paths.mjs build --then node scripts/verify-notification-archive-native-runtime.mjs") &&
 		scripts.build === "node scripts/use-dependencies.mjs read npm run web:build --then node scripts/build.mjs" &&
 		scripts["web:build"] === "npm --prefix web-ui run build" &&
 		scripts["web:typecheck"] === "node --import tsx scripts/run-resource-gated-command.ts web:typecheck --" &&
@@ -1145,6 +1159,8 @@ export async function runMainlineTestTrain(options: {
 	repositoryPath: string;
 	baseRef?: string;
 	targetCommitRef?: string;
+	/** 完整部署前验只接受拒绝之后实跑的根测试收据。 */
+	rerunRootTests?: boolean;
 	/** 仅供一次性隔离仓库做冷对照。临时水位用于锁内复跑，不允许与远端主线或协调仓交互。 */
 	isolatedComparison?: boolean;
 	/**
@@ -1241,6 +1257,7 @@ export async function runMainlineTestTrain(options: {
 	);
 	const executionKey = lockResult.key;
 	const executionScope = { ...scope, platformKey: executionKey, runId };
+	let recoveryCheckout: ReturnType<typeof createTemporaryValidationWorktree> | undefined;
 	let environmentKey: string | undefined;
 	let finishLease: ((result: "failed" | "passed" | "aborted") => Promise<boolean | "unknown">) | undefined;
 	let watchdog: NodeJS.Timeout | undefined;
@@ -1264,8 +1281,16 @@ export async function runMainlineTestTrain(options: {
 	};
 	try {
 		await progress.mark("checkout", "running");
-		const recordHealth = async (kind: "green" | "failed" | "interrupted" | "environment_blocked" | "integrity") => {
-			if (options.stages || targetCommitSha !== baseRefCommitSha) return;
+		const recordHealth = async (
+			kind: "green" | "failed" | "interrupted" | "environment_blocked" | "integrity",
+			causes?: TrainEnvironmentCause[],
+		) => {
+			if (
+				options.stages ||
+				targetCommitSha !== baseRefCommitSha ||
+				(options.deploymentCandidateCheckoutPath && options.rerunRootTests)
+			)
+				return;
 			// 触发器始终按主仓计算快照键；从自带依赖的工作树启动时也须一致，否则主仓补装后会误命中本次退避。
 			const environmentSourcePath = resolveValidationDependencySource(repositoryPath, gitCommonDirectory);
 			const snapshot = computeReverifySnapshotKey({
@@ -1282,7 +1307,14 @@ export async function runMainlineTestTrain(options: {
 						}).environmentKeySha256
 					: null,
 			});
-			await observeTrainOutcome(scope, { target: targetCommitSha, snapshot, started: startedAtMs, runId, kind });
+			await observeTrainOutcome(scope, {
+				target: targetCommitSha,
+				snapshot,
+				started: startedAtMs,
+				runId,
+				kind,
+				causes,
+			});
 		};
 		const existingState = await readPlatformMainlineTrainStateDetailed(scope);
 		const existingPlatformSlot = existingState.slot.kind === "valid" ? existingState.slot.value : null;
@@ -1329,7 +1361,37 @@ export async function runMainlineTestTrain(options: {
 			targetCommitSha,
 			env,
 		});
-		if (options.deploymentCandidateCheckoutPath && !watermarkCanAdvance) {
+		// 部署恢复必须固定旧提交和原安装。仅允许同仓主线祖先，且不能把新主仓的包混入旧树。
+		const reverify =
+			!!options.rerunRootTests &&
+			!!options.targetCommitRef &&
+			!options.stages &&
+			baseRef === "main" &&
+			tryRunGit(
+				repositoryPath,
+				["--no-replace-objects", "merge-base", "--is-ancestor", targetCommitSha, baseRefCommitSha],
+				env,
+			) !== null;
+		const originalCommon =
+			options.rerunRootTests && options.deploymentCandidateCheckoutPath
+				? tryRunGit(
+						options.deploymentCandidateCheckoutPath,
+						["rev-parse", "--path-format=absolute", "--git-common-dir"],
+						env,
+					)
+				: null;
+		if (
+			options.rerunRootTests &&
+			options.deploymentCandidateCheckoutPath &&
+			(!reverify ||
+				tryRunGit(options.deploymentCandidateCheckoutPath, ["rev-parse", "--show-prefix"], env) !== "" ||
+				!originalCommon ||
+				(await realpath(originalCommon).catch(() => null)) !== gitCommonDirectory ||
+				tryRunGit(options.deploymentCandidateCheckoutPath, ["rev-parse", "HEAD"], env)?.trim() !== targetCommitSha)
+		) {
+			return { outcome: "not_eligible", targetCommitSha, reason: "部署复验必须使用同仓同提交的主线候选" };
+		}
+		if (options.deploymentCandidateCheckoutPath && !watermarkCanAdvance && !reverify) {
 			return {
 				outcome: "not_eligible",
 				targetCommitSha,
@@ -1345,14 +1407,25 @@ export async function runMainlineTestTrain(options: {
 		});
 		if (!orphanReaped) return { outcome: "already_running", holder: null };
 
-		const isolatedWorktreePath = join(repoStateDir, "worktrees", executionKey);
-		prepareIsolatedTrainWorktree({
-			sourceRepositoryPath: repositoryPath,
-			gitCommonDirectory,
-			worktreePath: isolatedWorktreePath,
-			targetCommitSha,
-			env,
-		});
+		if (reverify && options.deploymentCandidateCheckoutPath) {
+			recoveryCheckout = createTemporaryValidationWorktree(
+				options.deploymentCandidateCheckoutPath,
+				gitCommonDirectory,
+				targetCommitSha,
+				"task",
+				join(repoStateDir, "recovery-worktrees"),
+			);
+			process.once("exit", recoveryCheckout.remove);
+		}
+		const isolatedWorktreePath = recoveryCheckout?.path ?? join(repoStateDir, "worktrees", executionKey);
+		if (!recoveryCheckout)
+			prepareIsolatedTrainWorktree({
+				sourceRepositoryPath: repositoryPath,
+				gitCommonDirectory,
+				worktreePath: isolatedWorktreePath,
+				targetCommitSha,
+				env,
+			});
 
 		const computeIsolatedEnv = (dependencyScope: ValidationDependencyScope): ValidationRuntimeEnvironment =>
 			computeValidationRuntimeEnvironment(isolatedWorktreePath, {
@@ -1389,17 +1462,20 @@ export async function runMainlineTestTrain(options: {
 			...findInstalledDependencyLockfileMismatches(isolatedWorktreePath),
 		];
 		// 回退进程加载的是封存的原生模块，不能用自身的 ABI 探针替代候选依赖检查。
+		const causes: TrainEnvironmentCause[] = missingHostTools.map(({ tool }) => tool);
 		if (stable) {
 			const probe = probeExternalNodeExecutableAbi(process.execPath, isolatedWorktreePath, env);
-			if (!probe.compatible)
+			if (!probe.compatible) {
+				causes.push("native_abi");
 				missingHostTools.push({ tool: "node_modules", reason: "当前候选的原生依赖无法在列车 Node 环境中加载" });
+			}
 		}
 		if (
 			stable &&
 			(!compatibleTrainController(isolatedWorktreePath) ||
 				(requiresPackagedBrowserStage && !hasPackagedBrowserAcceptanceHarness(isolatedWorktreePath)))
 		) {
-			await recordHealth("environment_blocked");
+			await recordHealth("environment_blocked", ["coordination"]);
 			return {
 				outcome: "environment_blocked",
 				targetCommitSha,
@@ -1417,6 +1493,7 @@ export async function runMainlineTestTrain(options: {
 				env,
 			});
 			if (!browserPreflight.ok) {
+				causes.push("chromium");
 				missingHostTools.push({
 					tool: "chromium",
 					reason: browserPreflight.message ?? "Chromium 无法启动",
@@ -1424,7 +1501,7 @@ export async function runMainlineTestTrain(options: {
 			}
 		}
 		if (missingHostTools.length > 0) {
-			await recordHealth("environment_blocked");
+			await recordHealth("environment_blocked", causes);
 			return { outcome: "environment_blocked", targetCommitSha, missingHostTools };
 		}
 		const baselineEnvByScope: Record<ValidationDependencyScope, ValidationRuntimeEnvironment> = {
@@ -1465,7 +1542,7 @@ export async function runMainlineTestTrain(options: {
 					return { outcome: "already_running", holder: null, coordinationDeferred: lease.reason };
 				finishLease = lease.finish;
 			} catch (error) {
-				await recordHealth("environment_blocked");
+				await recordHealth("environment_blocked", ["coordination"]);
 				return {
 					outcome: "environment_blocked",
 					targetCommitSha,
@@ -1552,20 +1629,24 @@ export async function runMainlineTestTrain(options: {
 			await progress.settle(stageOutcomes.at(-1), interrupted);
 			const stageScope = resolveDependencyScopeForSuite(def.suiteScope);
 			const baselineEnv = baselineEnvByScope[stageScope];
+			// 任务内启动列车时不得让根测试触碰服务目录和旧部署的撤销文件。门禁与实际测试使用相同的清理规则。
+			const rootTests = def.suiteScope === "root-tests";
+			const receiptEnv = rootTests ? rootTestExecutionEnvironment(env) : env;
 			const receiptSafety = evaluateSharedValidationReceiptSafetyGate({
 				suiteScope: def.suiteScope,
 				repositoryPath: isolatedWorktreePath,
-				env,
+				env: receiptEnv,
 			});
 			const lookupSubtreeScopes: ValidationSubtreeScope[] =
 				def.suiteScope === "web:test" ? ["web-ui-subtree", "full-tree"] : [def.subtreeScope];
 			const reusedAcrossScopes =
+				!(rootTests && options.rerunRootTests) &&
 				!options.isolatedComparison &&
 				receiptSafety.allowed &&
 				computeIsolatedEnv(stageScope).environmentKeySha256 === baselineEnv.environmentKeySha256
 					? await lookupLatestPassedSharedValidationReceiptAcrossScopes({
 							storeRootDirectory: options.receiptStoreRootDirectory,
-							env,
+							env: receiptEnv,
 							repositoryPath: isolatedWorktreePath,
 							commitRef: targetCommitSha,
 							subtreeScopes: lookupSubtreeScopes,
@@ -1617,11 +1698,15 @@ export async function runMainlineTestTrain(options: {
 				const beforeEnv = computeIsolatedEnv(stageScope);
 				const stageStartedAtIso = new Date().toISOString();
 				const execOutput = await executor({
-					reuseRootPolicy: !options.isolatedComparison,
+					reuseRootPolicy: !options.isolatedComparison && !options.rerunRootTests,
 					stage: def.suiteScope,
 					worktreePath: isolatedWorktreePath,
 					argv: def.argv,
-					env: { ...childEnv, KANBAN_OBSERVED_TRAIN_ID: runId, KANBAN_TEST_STAGE: def.suiteScope },
+					env: {
+						...(rootTests ? rootTestExecutionEnvironment(childEnv) : childEnv),
+						KANBAN_OBSERVED_TRAIN_ID: runId,
+						KANBAN_TEST_STAGE: def.suiteScope,
+					},
 					onSegment: progress.mark,
 					expectedCommitSha: targetCommitSha,
 					expectedTreeOid: candidateSnapshot.treeOid,
@@ -1714,12 +1799,12 @@ export async function runMainlineTestTrain(options: {
 			const postRunReceiptSafety = evaluateSharedValidationReceiptSafetyGate({
 				suiteScope: def.suiteScope,
 				repositoryPath: isolatedWorktreePath,
-				env,
+				env: receiptEnv,
 			});
 			const recordWithScope = async (subtreeScope: ValidationSubtreeScope) =>
 				recordSharedValidationReceipt({
 					storeRootDirectory: options.receiptStoreRootDirectory,
-					env,
+					env: receiptEnv,
 					repositoryPath: isolatedWorktreePath,
 					commitRef: targetCommitSha,
 					subtreeScope,
@@ -1809,7 +1894,8 @@ export async function runMainlineTestTrain(options: {
 			await lockResult.progress("stage");
 			await progress.mark("packaged-browser-acceptance", "running");
 			const browserStageStartedAt = Date.now();
-			const ephemeralBuildRootDirectory = join(repoStateDir, "ephemeral-builds", runId);
+			// 状态目录可能经软链迁至其他磁盘。只解析已持锁的目录，产物路径仍由构建入口检查。
+			const ephemeralBuildRootDirectory = join(await realpath(repoStateDir), "ephemeral-builds", runId);
 			const browserExecutor = options.packagedBrowserAcceptanceExecutor ?? defaultPackagedBrowserAcceptanceExecutor;
 			try {
 				const browserResult = await browserExecutor({
@@ -1992,7 +2078,7 @@ export async function runMainlineTestTrain(options: {
 				if (!receiptPaths[suiteScope]) continue;
 				const latest = await lookupLatestPassedSharedValidationReceiptAcrossScopes({
 					storeRootDirectory: options.receiptStoreRootDirectory,
-					env,
+					env: suiteScope === "root-tests" ? rootTestExecutionEnvironment(env) : env,
 					repositoryPath: isolatedWorktreePath,
 					commitRef: targetCommitSha,
 					subtreeScopes: suiteScope === "web:test" ? ["web-ui-subtree", "full-tree"] : [subtreeScope],
@@ -2155,8 +2241,20 @@ export async function runMainlineTestTrain(options: {
 		const eligible = status !== "aborted" && watermarkCanAdvance && (verifiedFailure || coversAllRequiredStages);
 		// 网络条件写入不占用本机状态锁，前后都核对是否已退位。
 		const mayConclude = eligible && (!finishLease || (await withTrainStateLock(scope, eligibleSlot)));
+		// 旧候选复验独立结清自身环境的租约。禁止倒退水位、覆盖更新的 latestRunId 或使用已退位的结果。
+		const historical =
+			finishLease &&
+			!mayConclude &&
+			reverify &&
+			!interrupted &&
+			!verifiedFailure &&
+			!anyFailed &&
+			coversAllRequiredStages &&
+			completeReceipts &&
+			stageOutcomes.some((s) => s.stage === "root-tests" && s.status === "passed" && s.receiptPath) &&
+			(await withTrainStateLock(scope, async () => !(await isRetiredTrain(scope, runId))));
 		const ownership = finishLease
-			? await finishLease(!mayConclude ? "aborted" : verifiedFailure ? "failed" : "passed")
+			? await finishLease(!mayConclude && !historical ? "aborted" : verifiedFailure ? "failed" : "passed")
 			: true;
 		// 共享结论未知时保留本机可证失败，绝不把未确认的绿灯晋升为共享证据。
 		const published =
@@ -2333,6 +2431,9 @@ export async function runMainlineTestTrain(options: {
 			outcome: status,
 			interrupted,
 			superseded,
+			...(reverify && finishLease
+				? { revalidationConfirmed: !!(historical || mayConclude) && ownership === true }
+				: {}),
 			completeCoverage:
 				coversAllRequiredStages &&
 				!interrupted &&
@@ -2350,7 +2451,14 @@ export async function runMainlineTestTrain(options: {
 		await progress.finish().catch(() => {});
 		shadow?.stop();
 		clearTimeout(watchdog);
-		await finishLease?.("aborted");
-		await lockResult.release();
+		try {
+			await finishLease?.("aborted");
+		} finally {
+			if (recoveryCheckout) {
+				process.off("exit", recoveryCheckout.remove);
+				recoveryCheckout.remove();
+			}
+			await lockResult.release();
+		}
 	}
 }

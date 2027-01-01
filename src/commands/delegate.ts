@@ -1,4 +1,6 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { Command } from "commander";
 import { z } from "zod";
@@ -8,15 +10,18 @@ import {
 	configure,
 	defaultTarget,
 	delegationId,
+	directory,
 	discover,
+	executePrepared,
 	get,
+	prepare,
 	preview,
 	type Request,
 	release,
 	resume,
-	run,
 	targets,
 } from "../external-delegation/engine";
+import { executeReadOnlyTurn, waitForReadOnlyTurn } from "../external-delegation/foreground";
 import { agents } from "../external-delegation/hosts";
 import { worker } from "../external-delegation/managed";
 import { createRuntimeTrpcClient, resolveRuntimeWorkspace } from "./task";
@@ -26,8 +31,9 @@ function outbound(text: string) {
 		throw new Error("出站文本包含禁止转发的订阅配额信息");
 	return text;
 }
-async function json(fn: (identity: { id?: string; agent?: string }) => Promise<unknown>) {
-	const identity: { id?: string; agent?: string } = {};
+type InvocationIdentity = { id?: string; agent?: string; requestedExecutionInstance?: string; notStarted?: boolean };
+async function json(fn: (identity: InvocationIdentity) => Promise<unknown>) {
+	const identity: InvocationIdentity = {};
 	try {
 		const value = await fn(identity);
 		await new Promise<void>((resolve, reject) =>
@@ -35,6 +41,8 @@ async function json(fn: (identity: { id?: string; agent?: string }) => Promise<u
 		);
 	} catch (error) {
 		process.exitCode = 1;
+		if (identity.notStarted && identity.id && existsSync(join(directory(identity.id), "record.json")))
+			delete identity.notStarted;
 		process.stdout.write(
 			`${JSON.stringify({ version: 1, ...identity, status: "failed", failure: /不可用|未开启|未声明|离线|配对|超时|unavailable|ECONNREFUSED/i.test(String(error)) ? "unavailable" : "execution", error: error instanceof Error ? error.message : String(error) })}\n`,
 		);
@@ -143,12 +151,17 @@ export function registerDelegateCommand(program: Command) {
 					if (typeof input.key === "string") {
 						identity.id = delegationId(input.key);
 						identity.agent = input.agent;
+						identity.requestedExecutionInstance = input.executionInstance;
+						if (action === "run") identity.notStarted = true;
 					}
 					outbound(input.prompt);
 					if (input.access === "discussion" || input.access === "peer" || input.key?.startsWith("session:"))
 						throw new Error("侧会话请用 task conversation-session create");
 					if (action === "run") {
-						const result = await run(input);
+						const foreground = !input.taskId && (input.access ?? "read") === "read";
+						const prepared = await prepare(input);
+						delete identity.notStarted;
+						const result = foreground ? await waitForReadOnlyTurn(prepared) : await executePrepared(prepared.id);
 						if (result.status !== "completed") process.exitCode = 1;
 						return result;
 					}
@@ -166,6 +179,7 @@ export function registerDelegateCommand(program: Command) {
 		const command = group.command(action, { hidden: action === "worker" }).requiredOption("--id <id>");
 		if (action === "resume") command.option("--prompt <text>").option("--prompt-file <path>");
 		if (action === "worker" || action === "cancel") command.option("--turn <number>", "执行回合", Number);
+		if (action === "worker") command.option("--foreground", "无托管任务的只读委派");
 		command.action((options) =>
 			json(async (identity) => {
 				const id = z
@@ -182,11 +196,17 @@ export function registerDelegateCommand(program: Command) {
 					);
 				}
 				if (action === "worker") {
+					if (options.foreground) {
+						await executeReadOnlyTurn(id, options.turn);
+						return { id };
+					}
 					if (!process.env.KANBAN_COMMAND_EXECUTION_ID || !process.env.KANBAN_COMMAND_EXECUTION_REVOCATION_FILE)
 						throw new Error("缺少托管监督身份");
 					return worker(id, options.turn);
 				}
 				const previous = get(id);
+				identity.agent = previous.agent;
+				identity.requestedExecutionInstance = previous.requestedExecutionInstance ?? previous.executionInstance;
 				if (
 					(action === "cancel" || action === "release" || action === "resume") &&
 					previous.key.startsWith("session:")
@@ -211,7 +231,12 @@ export function registerDelegateCommand(program: Command) {
 				}
 				if (action === "release") return release(id);
 				if (action === "cancel") return cancel(id, options.turn);
-				const result = action === "resume" ? await resume(id, options.prompt) : previous;
+				const result =
+					action !== "resume"
+						? previous
+						: previous.access === "read" && !previous.taskId
+							? await waitForReadOnlyTurn(previous, options.prompt)
+							: await resume(id, options.prompt);
 				if (action !== "get" && result.status !== "completed") process.exitCode = 1;
 				return result;
 			}),

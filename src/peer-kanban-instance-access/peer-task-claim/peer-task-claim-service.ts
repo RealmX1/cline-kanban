@@ -242,6 +242,7 @@ const PERMISSION_MODE_RANK: Record<RuntimeTaskAgentPermissionMode, number> = {
 const PORTABLE_TASK_CARD_FIELD_NAMES = [
 	"title",
 	"taskNameVersion",
+	"taskSubtitle",
 	"taskDescription",
 	"taskDescriptionLastUpdatedAt",
 	"backlogTaskStartReadinessConditionsText",
@@ -256,7 +257,6 @@ const PORTABLE_TASK_CARD_FIELD_NAMES = [
 	"taskStickerEntries",
 	"taskStickerDeletedEntryIds",
 	"agentId",
-	"initialSessionTransport",
 	"ompAgentSessionTransport",
 	"taskConversationMode",
 	"mostRecentlyLaunchedAgentSessionAgentId",
@@ -1161,6 +1161,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		createdAt: number,
 	): Promise<RuntimeBoardCard> => {
 		const source = snapshot.card;
+		if (source.initialSessionTransport || source.resumeSessionTransport || source.sessionTransportSwitch)
+			throw new Error("本机订阅会话及切换记录不可跨实例认领。");
 		const portable: Partial<RuntimeBoardCard> = {};
 		for (const fieldName of PORTABLE_TASK_CARD_FIELD_NAMES)
 			if (source[fieldName] !== undefined) Object.assign(portable, { [fieldName]: source[fieldName] });

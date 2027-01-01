@@ -75,6 +75,8 @@ Add Project 先选择目标设备，再选新建、已有目录或 Git Clone。�
 
 以下命令都在各自机器上对本机 runtime 执行。实例级管理只在本机主端口可用，对端入口上一律拒绝。
 
+新增设备或核对多台设备能否两两互访时，按[新设备接入与全互联验收](runbooks/peer-kanban-instance-full-mesh.md)逐对处理，分别从每一端验证出站访问。
+
 ### 配对（A 要访问 B）
 
 在 B 上：
@@ -114,7 +116,8 @@ kanban instance settings --accepts-new-tasks true
 kanban instance access-log --limit 50                  # 其他实例在本实例做过的写操作与终端连接
 ```
 
-- **双向快捷入口与安全边界**：对端入口（HTTP）按安全边界始终禁止远程修改 `grant` 或实例设置（避免低权对端自我提权）。同级的双向快捷入口 `set-bidirectional-permission`（已双向配对时同步改权）与 `pair-bidirectional`（初次双向配对或补齐缺失反向；配对码经 SSH stdin 送至 `--pairing-code-stdin`，不落远端命令参数）通过既有带外管理通道 `--peer-ssh <ssh-target>` 在目标机本地调用 `kanban`，执行前强制核对目标机的 `persistentKanbanInstanceId` 防连错机器，完成后经握手复核两端一致。未提供 `--peer-ssh`（或带 `--dry-run`）时采用 fail-closed：不单边修改，直接输出两端对照现状、一步 SSH 命令与两端精确手工命令。
+- 对端入口禁止远程修改授权或实例设置。双向命令通过已有 SSH 管理通道在目标机本地调用 `kanban`，核对持久身份并在执行后复核双向握手。两条命令均支持 `--dry-run` 预览。
+- `pair-bidirectional` 用于初次配对或补齐缺失方向，预览和执行都要求 `--peer-ssh`。配对码经 SSH 标准输入送至 `--pairing-code-stdin`。已有双向配对时用 `set-bidirectional-permission` 同步改权，省略 `--peer-ssh` 时仅给出状态与操作指引。
 - **Agent 执行前方向确认规则**：`kanban instance grant` 及下属各命令的 `--help` 与 JSON 输出均内置方向提示——若用户未明确说明本次授权是**单向**还是**双向**（例如只说「把两台机器权限放到最高」），或指定了单向却未明确**哪一台实例向哪一台实例授予该档位权限**，Agent 执行前必须先向用户再次确认，并视需要确认是否同步调整实例级开关 `--accepts-new-tasks` / `--releases-tasks`。
 
 入口每次鉴权都重新读授权文件，降档与撤销在下一个请求生效。撤销后要恢复访问必须重新签发并重新配对。B 的 runtime 没在跑时，`revoke`、`set-permission` 与 `settings` 直接改写对应文件（与 runtime 同一份 schema 与文件锁）。

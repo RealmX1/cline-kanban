@@ -23,6 +23,7 @@ import {
 	readCodexConversationTurns,
 } from "../codex-native-session-protocol/codex-native-conversation-history";
 import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
+import { performanceWindowsEnabled } from "../diagnostics/performance-window";
 import { CodexNativeInteractionError, handleNativeRequest } from "./codex-native-chat-decisions";
 import { acquireCodexChatOwner, type CodexChatOwner } from "./codex-native-chat-owner";
 import { createNativeChatRecovery } from "./codex-native-chat-recovery";
@@ -31,6 +32,7 @@ import {
 	projectCodexNativeNotification,
 	readNativeProtocolRecord,
 } from "./codex-native-conversation-event-projection";
+import { measureCodexTurn } from "./codex-turn-performance";
 import type {
 	StructuredAgentConversationConnectionRuntime,
 	StructuredAgentConversationTaskConnection,
@@ -46,6 +48,7 @@ const openedThreadSchema = z.object({
 	model: z.string(),
 });
 interface NativeActiveTurn {
+	measurement?: ReturnType<typeof measureCodexTurn>;
 	interactionError?: CodexNativeInteractionError;
 	early: Map<string, Record<string, unknown>>;
 	confirmed: boolean;
@@ -228,6 +231,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 				this.handlers.onNativeRequestExpired?.(input.taskId, id);
 			}
 			nativeRequests.clear();
+			active.measurement?.finish(active.interactionError ? "failed" : turn.status);
 			current.active = null;
 			if (active.interactionError) return active.reject(active.interactionError);
 			if (turn.status === "completed" || turn.status === "interrupted") {
@@ -375,6 +379,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 								return await new Promise<AcpPromptResponse>((accept, reject) => {
 									const active: NativeActiveTurn = {
 										confirmed: false,
+										measurement: performanceWindowsEnabled() ? measureCodexTurn() : undefined,
 										early: new Map(),
 										id: null,
 										cancelRequested: false,
@@ -422,6 +427,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 												.parse(response);
 											const turnId = turn.id;
 											active.id = turnId;
+											if (owner.active === active) active.measurement?.accepted(turnId);
 											if (binding?.state.input?.clientId === clientId) {
 												if (turnMode === "default") binding.state.awaitingHumanExecution = false;
 												binding.state.input.turn = turnId;
@@ -526,7 +532,16 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 											throw new Error("原生回合边界已变化，已阻止继续写入。");
 										return { ...previous, turn: previous.turn ?? matched };
 									});
-									const boundary = receipt?.turn ?? confirmed ?? binding.state.lastConfirmedTurnId;
+									const incoming = input.transportSwitchSource;
+									if (
+										incoming &&
+										((receipt && !receipt.turn) ||
+											(binding.state.lastConfirmedTurnId &&
+												!turns.some((t) => t.id === binding.state.lastConfirmedTurnId)))
+									)
+										throw new Error("无法确认旧通道的最后回合。");
+									const boundary =
+										incoming?.lastTurnId ?? receipt?.turn ?? confirmed ?? binding.state.lastConfirmedTurnId;
 									const lastTurn = turns.at(-1)?.id;
 									if (
 										(receipt?.turn && confirmed && receipt.turn !== confirmed) ||
@@ -535,12 +550,16 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 									)
 										throw new Error("原生回合边界已变化，已阻止继续写入。");
 									binding.assertCurrent();
+									if (incoming) {
+										binding.state.lastConfirmedTurnId = incoming.lastTurnId;
+										delete binding.state.input;
+									}
 									if (abandoned?.length) binding.state.abandoned = abandoned;
-									if (receipt && confirmed) {
+									if (!incoming && receipt && confirmed) {
 										receipt.turn = confirmed;
 										binding.state.lastConfirmedTurnId = confirmed;
 									}
-									if (abandoned?.length || confirmed) await binding.save();
+									if (incoming || abandoned?.length || confirmed) await binding.save();
 									for (const previous of abandoned ?? [])
 										this.handlers.onNativeReceiptAbandoned?.(input.taskId, previous.event, record.sessionId);
 									if (receipt && confirmed)
@@ -662,6 +681,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 							)
 								return;
 							if (binding && !record.active) return;
+							record.active?.measurement?.observe(method, parameters);
 							if (binding && record.active?.id && parameters.turnId && parameters.turnId !== record.active.id)
 								return;
 							if (

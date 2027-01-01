@@ -200,7 +200,7 @@ export function TaskNameInputWithAiSuggestions({
 					placeholder={
 						namingTarget === "conversation_session"
 							? "留空后根据首条消息命名"
-							: derivedTaskTitlePlaceholder || "Leave empty to name this task from the description"
+							: derivedTaskTitlePlaceholder || "最初的问题或想达到的效果，留空由 AI 命名"
 					}
 					className="flex-1 min-w-0 rounded-md border border-border-bright bg-surface-3 px-2.5 py-1.5 text-[13px] text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none disabled:opacity-40"
 				/>

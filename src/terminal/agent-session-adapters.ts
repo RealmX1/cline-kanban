@@ -1972,6 +1972,7 @@ const codexAdapter: AgentSessionAdapter = {
 					resolvedBinary,
 					codexEnvironment,
 					isReflectionEnabled(hooks.workspaceId),
+					input.cwd,
 				),
 			);
 			Object.assign(

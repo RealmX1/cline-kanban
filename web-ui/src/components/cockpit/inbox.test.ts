@@ -147,3 +147,19 @@ it("多个主持端不按清单顺序选取，无法确认时分设备提示", (
 		).hostProblem?.label,
 	).toBe("请核对");
 });
+
+it("同刻按事项和设备排序，归队不改变队列位置，旧端缺时间排最后", () => {
+	const a = source("", 0, 3);
+	const b = source("device", 0, 2);
+	const first = a.page.rows[0]!;
+	first.pendingReturn = { at: 600, reason: "resume" };
+	a.page.rows[1]!.askedAt = 0;
+	delete a.page.rows[2]!.askedAt;
+	expect(mergeInbox([b, a], {}, null)?.rows.map((row) => [row.itemId, row.owner])).toEqual([
+		["0", undefined],
+		["0", "device"],
+		["1", undefined],
+		["1", "device"],
+		["2", undefined],
+	]);
+});

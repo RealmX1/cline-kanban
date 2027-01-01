@@ -1074,7 +1074,7 @@ describe("另一实例上的工作单元引用", () => {
 		).toEqual({ ...expectedWrapped, workUnitInOwningKanbanInstanceNamespace: standalone });
 	});
 
-	it("投影表版本不低于 7（10d58 起；当前值由最近一次改投影规则的测试钉住）", () => {
+	it("投影表版本不低于 7（10d58 起，当前版本由契约快照校验）", () => {
 		expect(RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION).toBeGreaterThanOrEqual(7);
 	});
 });

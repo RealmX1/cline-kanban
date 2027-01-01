@@ -40,6 +40,12 @@ import {
 	parseToolOutput,
 } from "@/components/detail-panels/agent-conversation-chat-message-utils";
 import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
+import {
+	readToolFilePatches,
+	StructuredDiffPreview,
+	type ToolFileChange,
+	ToolOutput,
+} from "@/components/detail-panels/agent-conversation-tool-output";
 import { TaskAgentUserDecisionBlock } from "@/components/detail-panels/task-agent-user-decision-block";
 import { authorLabels, describeDelivery, describeInputOrigin, inputAuthor } from "@/components/message-origin";
 import { TaskImageStrip } from "@/components/task-image-strip";
@@ -77,20 +83,14 @@ function renderToolKindIcon(toolKind: AgentConversationNormalizedToolKind): Reac
 	}
 }
 
-interface ParsedStructuredDiffBlock {
-	path: string;
-	oldText: string | null;
-	newText: string | null;
-}
-
 interface ParsedStructuredContentBlocks {
-	diffs: ParsedStructuredDiffBlock[];
+	diffs: ToolFileChange[];
 	texts: string[];
 	extraJson: unknown[];
 }
 
 function extractStructuredContentBlocks(content: readonly unknown[] | null | undefined): ParsedStructuredContentBlocks {
-	const diffs: ParsedStructuredDiffBlock[] = [];
+	const diffs: ToolFileChange[] = [];
 	const texts: string[] = [];
 	const extraJson: unknown[] = [];
 
@@ -164,30 +164,6 @@ function formatRawOutputBlock(rawOutput: unknown): string | null {
 	}
 	const stringified = JSON.stringify(rawOutput, null, 2);
 	return stringified.length > 0 ? stringified : null;
-}
-
-function StructuredDiffPreview({ diff }: { diff: ParsedStructuredDiffBlock }): ReactElement {
-	const oldLines = diff.oldText ? diff.oldText.split("\n") : [];
-	const newLines = diff.newText ? diff.newText.split("\n") : [];
-	return (
-		<div className="overflow-hidden rounded border border-border bg-surface-0">
-			<div className="border-b border-border bg-surface-2 px-2 py-1 font-mono text-[11px] text-text-secondary">
-				{diff.path}
-			</div>
-			<pre className="max-h-64 overflow-auto px-2 py-1.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">
-				{oldLines.map((line, index) => (
-					<div key={`old-${index}`} className="bg-status-red/10 text-status-red">
-						{`- ${line}`}
-					</div>
-				))}
-				{newLines.map((line, index) => (
-					<div key={`new-${index}`} className="bg-status-green/10 text-status-green">
-						{`+ ${line}`}
-					</div>
-				))}
-			</pre>
-		</div>
-	);
 }
 
 function DeferredBodyStatusNotice({
@@ -325,6 +301,11 @@ export function ToolStepBlock({
 			const toolDisplay = getToolDisplay(toolName, rawInputStr);
 			const formattedInput = formatRawInputBlock(toolName, structured.rawInput);
 			const contentBlocks = extractStructuredContentBlocks(structured.content);
+			const patches = readToolFilePatches(structured.rawOutput);
+			if (patches.length && !contentBlocks.diffs.length) {
+				contentBlocks.diffs = patches;
+				contentBlocks.texts = [];
+			}
 			const terminalOutput = structured.terminalOutputText ? stripAnsi(structured.terminalOutputText) : null;
 			const rawOutputText =
 				!terminalOutput && contentBlocks.diffs.length === 0 && contentBlocks.texts.length === 0
@@ -379,7 +360,7 @@ export function ToolStepBlock({
 					formattedInput: fullInput,
 					inputLabel: item.toolKind === "execute" ? "Command" : "Input",
 					locations: [] as Array<{ path: string; line?: number | null }>,
-					diffs: [] as ParsedStructuredDiffBlock[],
+					diffs: [] as ToolFileChange[],
 					contentTexts: [] as string[],
 					terminalOutput: null as string | null,
 					outputText: parsed.output,
@@ -396,7 +377,7 @@ export function ToolStepBlock({
 				formattedInput: null as string | null,
 				inputLabel: "Input",
 				locations: [] as Array<{ path: string; line?: number | null }>,
-				diffs: [] as ParsedStructuredDiffBlock[],
+				diffs: [] as ToolFileChange[],
 				contentTexts: [] as string[],
 				terminalOutput: null as string | null,
 				outputText: item.hasError ? null : contentText,
@@ -423,7 +404,7 @@ export function ToolStepBlock({
 			formattedInput,
 			inputLabel: item.toolKind === "execute" ? "Command" : "Input",
 			locations: [] as Array<{ path: string; line?: number | null }>,
-			diffs: [] as ParsedStructuredDiffBlock[],
+			diffs: [] as ToolFileChange[],
 			contentTexts: [] as string[],
 			terminalOutput: null as string | null,
 			outputText: item.hasError ? null : strippedResult,
@@ -539,9 +520,7 @@ export function ToolStepBlock({
 					{displayData.formattedInput ? (
 						<div>
 							<div className="mb-0.5 text-xs text-text-tertiary">{displayData.inputLabel}</div>
-							<pre className="max-h-60 overflow-auto rounded bg-surface-0 px-2 py-1.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-text-primary">
-								{displayData.formattedInput}
-							</pre>
+							<ToolOutput text={displayData.formattedInput} />
 						</div>
 					) : null}
 
@@ -552,18 +531,14 @@ export function ToolStepBlock({
 					{displayData.terminalOutput ? (
 						<div>
 							<div className="mb-0.5 text-xs text-text-tertiary">Terminal</div>
-							<pre className="max-h-72 overflow-auto rounded bg-surface-0 px-2 py-1.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-text-primary">
-								{displayData.terminalOutput}
-							</pre>
+							<ToolOutput text={displayData.terminalOutput} />
 						</div>
 					) : null}
 
 					{displayData.contentTexts.map((text, index) => (
 						<div key={`text-${index}`}>
 							<div className="mb-0.5 text-xs text-text-tertiary">Output</div>
-							<pre className="max-h-60 overflow-auto rounded bg-surface-0 px-2 py-1.5 text-xs leading-relaxed whitespace-pre-wrap break-all text-text-primary">
-								{stripAnsi(text)}
-							</pre>
+							<ToolOutput text={stripAnsi(text)} />
 						</div>
 					))}
 
@@ -573,33 +548,21 @@ export function ToolStepBlock({
 								{displayData.parsedToolOutput && displayData.parsedToolOutput.results.length > 1 ? (
 									<div className="mb-0.5 truncate text-xs text-text-tertiary">{result.query}</div>
 								) : null}
-								{result.error ? (
-									<pre className="max-h-60 overflow-auto rounded bg-status-red/5 px-2 py-1.5 text-xs leading-relaxed whitespace-pre-wrap break-all text-status-red">
-										{result.error}
-									</pre>
-								) : null}
-								{result.content ? (
-									<pre className="max-h-60 overflow-auto rounded bg-surface-0 px-2 py-1.5 text-xs leading-relaxed whitespace-pre-wrap break-all text-text-primary">
-										{result.content}
-									</pre>
-								) : null}
+								{result.error ? <ToolOutput text={result.error} error /> : null}
+								{result.content ? <ToolOutput text={result.content} /> : null}
 							</div>
 						))
 					) : displayData.outputText ? (
 						<div>
 							<div className="mb-0.5 text-xs text-text-tertiary">Output</div>
-							<pre className="max-h-60 overflow-auto rounded bg-surface-0 px-2 py-1.5 text-xs leading-relaxed whitespace-pre-wrap break-all text-text-primary">
-								{displayData.outputText}
-							</pre>
+							<ToolOutput text={displayData.outputText} />
 						</div>
 					) : null}
 
 					{displayData.errorText ? (
 						<div>
 							<div className="mb-0.5 text-xs text-status-red">Error</div>
-							<pre className="max-h-60 overflow-auto rounded bg-status-red/5 px-2 py-1.5 text-xs leading-relaxed whitespace-pre-wrap break-all text-status-red">
-								{displayData.errorText}
-							</pre>
+							<ToolOutput text={displayData.errorText} error />
 						</div>
 					) : null}
 				</div>

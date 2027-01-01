@@ -9,12 +9,44 @@ import {
 } from "../../../src/core/agent-work-progress";
 import {
 	runtimeRecordCurrentTaskProgressRequestSchema,
+	runtimeRenameCurrentTaskRequestSchema,
 	runtimeTaskSessionSummarySchema,
 } from "../../../src/core/api-contract";
 
 import { resolveProgressRequest } from "../../../src/trpc/agent-work-progress-request";
 
 describe("会话进展增量记录", () => {
+	it("只改副标题无需重写原名，保留版本校验与长度限制", () => {
+		const rename = { reason: "核实后补充" };
+		expect(runtimeRenameCurrentTaskRequestSchema.safeParse(rename).success).toBe(false);
+		expect(
+			runtimeRenameCurrentTaskRequestSchema.parse({ ...rename, taskSubtitle: `查${" ".repeat(120)}验` })
+				.taskSubtitle,
+		).toBe("查 验");
+		expect(runtimeRenameCurrentTaskRequestSchema.parse({ ...rename, taskSubtitle: "发现\n  原因" })).toEqual({
+			...rename,
+			taskSubtitle: "发现 原因",
+		});
+		expect(
+			runtimeRenameCurrentTaskRequestSchema.safeParse({ ...rename, taskSubtitle: "x".repeat(121) }).success,
+		).toBe(false);
+		expect(
+			runtimeRecordCurrentTaskProgressRequestSchema.parse({
+				implementationStarted: true,
+				progressText: "开始实施",
+				expectedTaskCardUpdatedAt: 1,
+				taskDescription: "背景与范围",
+				taskSubtitle: "已核实",
+			}).taskTitle,
+		).toBeUndefined();
+	});
+	it("仅修改副标题也必须提供读取版本，空字符串允许清除", () => {
+		const input = { progressText: "核对发现", taskSubtitle: "" };
+		expect(runtimeRecordCurrentTaskProgressRequestSchema.safeParse(input).success).toBe(false);
+		expect(
+			runtimeRecordCurrentTaskProgressRequestSchema.parse({ ...input, expectedTaskCardUpdatedAt: 1 }).taskSubtitle,
+		).toBe("");
+	});
 	it("省略 ID 时按所属会话和请求稳定重放，重放旧请求仍能区分当前条目", () => {
 		const summary = createDefaultAcpSummary("task-1", "omp");
 		const task = { id: "task-1", createdAt: 42 };

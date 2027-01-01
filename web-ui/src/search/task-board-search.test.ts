@@ -8,6 +8,7 @@ import {
 	type TaskBoardSearchMatchSource,
 	type TaskBoardSearchProjectContext,
 	type TaskBoardSearchResult,
+	taskSearchTitle,
 } from "@/search/task-board-search";
 import type { BoardData } from "@/types";
 
@@ -77,6 +78,10 @@ function createManualResult(
 }
 
 describe("task board search", () => {
+	it("历史多行主标题与副标题的分界唯一，重复内容不再拼接", () => {
+		expect(taskSearchTitle({ title: "原始\n问题", taskSubtitle: "方案" })).toBe("原始 问题\n方案");
+		expect(taskSearchTitle({ title: "原始\n问题", taskSubtitle: "原始 问题" })).toBe("原始 问题");
+	});
 	it("已迁到另一台实例的墓碑卡不进普通搜索，迁出进行中的卡照常进（回归样本 d7ca0）", () => {
 		const releasing = (phase: "frozen" | "released") => ({
 			role: "releasing_to_peer_instance" as const,
@@ -125,6 +130,21 @@ describe("task board search", () => {
 		expect(documents[0]?.promptLowerCase).toBe("refactor endpoint handlers");
 	});
 
+	it("副标题按标题检索并高亮，正文过滤和旧卡不受影响", () => {
+		const board = createBoard();
+		const card = board.columns[0]?.cards[0];
+		if (!card) throw new Error("缺卡");
+		card.taskSubtitle = "按设备缓存";
+		const documents = buildTaskBoardSearchDocuments(board, PROJECT_CONTEXT);
+		const match = findFuzzyTaskBoardSearchResults(documents, "设备", "title_only")[0];
+		expect(match?.document.title).toBe("Billing API cleanup\n按设备缓存");
+		expect(match?.titleMatchCharacterPositions.has(match.document.title.indexOf("设"))).toBe(true);
+		expect(findFuzzyTaskBoardSearchResults(documents, "设备", "prompt_only")).toEqual([]);
+		delete card.taskSubtitle;
+		expect(findFuzzyTaskBoardSearchResults(buildTaskBoardSearchDocuments(board, PROJECT_CONTEXT), "设备")).toEqual(
+			[],
+		);
+	});
 	it("marks title matches with the title source and maps highlight positions into the title field", () => {
 		const documents = buildTaskBoardSearchDocuments(createBoard(), PROJECT_CONTEXT);
 		const results = findFuzzyTaskBoardSearchResults(documents, "billing");

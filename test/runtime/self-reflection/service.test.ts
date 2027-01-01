@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeHookIngestRequest, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import type { TaskCommandExecutionRecord } from "../../../src/core/task-command-execution-contract";
 import { digest } from "../../../src/self-reflection/analysis";
-import { codexBoundary } from "../../../src/self-reflection/boundary";
+import { codexBoundary, readBoundary } from "../../../src/self-reflection/boundary";
 import { completionFromOutput, confirmHandback, listHandbacks } from "../../../src/self-reflection/handback";
 import { ReflectionService } from "../../../src/self-reflection/service";
 import { ReflectionStore } from "../../../src/self-reflection/store";
@@ -116,6 +116,74 @@ afterEach(() => {
 });
 
 describe("交回结果进入父历史", () => {
+	it("同一轮压缩后的新进展可观察，不带回旧交回或悬空工具", () => {
+		const rows = history();
+		const marker = [
+			line("compacted", { turn_id: null }),
+			line("event_msg", { type: "context_compacted", turn_id: null }),
+		];
+		const initial = rows.slice(0, -2);
+		expect(codexBoundary([...initial, ...marker, ...rows.slice(-2)], false)).toMatchObject({
+			turnId: turn,
+			receipt: null,
+			coverage: "current",
+		});
+		expect(codexBoundary([...initial, ...marker, ...rows.slice(-1)], false)).toBeNull();
+		expect(codexBoundary([...rows.slice(0, 4), ...marker, ...rows.slice(4)], false)).toBeNull();
+		expect(codexBoundary([...rows.slice(0, 3), ...marker, ...rows.slice(3)], false)?.receipt?.result).toMatchObject(
+			completed,
+		);
+		expect(codexBoundary([...initial, event("context_compacted", "other"), ...rows.slice(-2)], false)).toBeNull();
+	});
+	it("压缩前的长回合可跨尾窗核验，逾期或未写完时仍不接纳", async () => {
+		const rows = history();
+		const path = s.agentNativeConversationSessionIdentity?.transcriptPath;
+		if (!path) throw Error("缺少转录");
+		const large = line("response_item", {
+			type: "message",
+			role: "assistant",
+			content: `工作回顾分身${"a".repeat(1200000)}`,
+		});
+		const text = [...rows.slice(0, 3), large, ...rows.slice(3)].join("\n");
+		writeFileSync(path, `${text}\n`);
+		expect(await readBoundary(s, turn)).toMatchObject({
+			turnId: turn,
+			truncated: false,
+			receipt: { result: completed },
+			influences: expect.arrayContaining(["prior_reflection"]),
+		});
+		expect(await readBoundary(s, turn, [], { deadline: Date.now() - 1, cold: false })).toBeNull();
+		writeFileSync(path, text);
+		expect(await readBoundary(s, turn)).toBeNull();
+	});
+	it("长回合中保留不同换行风格下的进展身份，非法 UTF-8 留缺口", async () => {
+		const rows = history(),
+			file = s.agentNativeConversationSessionIdentity?.transcriptPath;
+		if (!file) throw Error("缺少转录");
+		const large = line("response_item", { type: "message", role: "assistant", content: "a".repeat(1200000) });
+		const body = [...rows.slice(0, 3), large, ...rows.slice(3)].join("\r\n");
+		writeFileSync(file, `${body}\r\n`);
+		expect((await readBoundary(s, turn))?.progress).toBe(codexBoundary(rows, false)?.progress);
+		const bad = Buffer.from(`${body}\r\n`);
+		bad[bad.indexOf("aaaaa")] = 255;
+		writeFileSync(file, bad);
+		expect(await readBoundary(s, turn)).toBeNull();
+	});
+	it("备用交回只提示读取长回合，不能作为精简字段的补全原件", async () => {
+		receipt({ completionRoute: "independent-backup" });
+		const onBackup = vi.fn();
+		expect(
+			await listHandbacks({
+				taskId: "task",
+				nativeSessionId: id,
+				workspacePath: path,
+				since: 0,
+				until: Date.now(),
+				onBackup,
+			}),
+		).toEqual([]);
+		expect(onBackup).toHaveBeenCalledOnce();
+	});
 	it("带告警的结构化 out 允许字段完整的受限前缀，缺原件、过时、缺关键信息或跨对象拼接一律跳过", async () => {
 		const text = JSON.stringify({
 			...completed,

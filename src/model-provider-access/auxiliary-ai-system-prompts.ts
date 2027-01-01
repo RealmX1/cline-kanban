@@ -35,7 +35,7 @@ const TASK_NAME_SUGGESTION_SYSTEM_PROMPT = [
 	"  (no Japanese kana, Korean, Devanagari, Cyrillic, accented letters, etc.), even if one appears in the description.",
 	"- Do not put tags or brackets inside taskNameWithoutCategoryTags.",
 	"- Keep taskNameWithoutCategoryTags short: at most 60 characters. No surrounding quotes and no trailing punctuation.",
-	"- Name the intended outcome or the change being made, not the process of working on it.",
+	"- Keep the original symptom, context or desired outcome recognizable. Leave proposed solutions and progress out.",
 	"- Be specific enough that the name is distinguishable from other tasks in the same repository.",
 	"- Output the JSON object and nothing else.",
 	"",
@@ -62,7 +62,7 @@ suggestedTaskDescription 是可编辑的任务范围建议；initialPrompt 是�
 
 ## 标题与语言
 
-标题主要用简体中文，技术标识符保留原文，格式为 [类型,可选领域]具体结果，类型按稳定目标选择 FEAT、FIX、RESEARCH 等，最多三个大写 tag，总长不超过80字。
+标题主要用简体中文，技术标识符保留原文，格式为 [类型,可选领域]原始问题或期望效果，类型按稳定目标选择 FEAT、FIX、RESEARCH 等，最多三个大写 tag，总长不超过80字。
 正文用简体中文。输出只包含 JSON，不运行工具，不创建或启动任务。这是本次草稿生成的执行边界，不要复制成目标任务的永久限制。
 
 ## initialPrompt 字段的共享起草规范

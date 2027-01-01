@@ -32,6 +32,7 @@ import {
 	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
+import { recordLatency } from "../diagnostics/performance-window";
 import { readTaskCommandExecutionsForObservation } from "../task-command-execution/task-command-execution-store";
 import { resolveStartupRegistration, runtimeMessageProvenance } from "./message-provenance";
 import {
@@ -332,9 +333,11 @@ export async function settleManagedTaskPromptDelivery(
 	const expectedIdentity = input.expectedRegisteredEntry
 		? buildManagedTaskPromptDeliveryReceiptReconciliationIdentity(input.expectedRegisteredEntry)
 		: null;
+	let elapsedMs: number | undefined;
 	const { result: changedAnyEntry } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		input.workspaceId,
 		async (current) => {
+			elapsedMs = undefined;
 			// 迟到证据可能在热记录已归档后才到。仍在同一把锁下核对原意图，只追加改判，不复活条目。
 			if (
 				expectedIdentity &&
@@ -382,7 +385,18 @@ export async function settleManagedTaskPromptDelivery(
 					input.failureNote,
 					input,
 				);
-				if (updated !== entry) changed = true;
+				if (updated !== entry) {
+					changed = true;
+					// 用持久入队时刻覆盖幂等重入，历史补证和迟到改判不产生第二个实时样本。
+					if (
+						isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState) &&
+						!isNonTerminalQueuedTaskPromptDeliveryState(updated.deliveryState) &&
+						!input.expectedRegisteredEntry &&
+						input.acceptedAtEpochMs === undefined &&
+						!input.ownedCommandResultReadinessTimeoutReceipt
+					)
+						elapsedMs = nowEpochMs - entry.enqueuedAt;
+				}
 				return updated;
 			});
 			return {
@@ -395,6 +409,11 @@ export async function settleManagedTaskPromptDelivery(
 		nowEpochMs,
 		"settle-managed-delivery",
 	);
+	if (changedAnyEntry && elapsedMs !== undefined) {
+		if (input.receipt.status === "delivered_and_submit_confirmed") recordLatency("deliveryConfirmed", elapsedMs);
+		else if (input.receipt.status === "delivery_failed" && input.receipt.reason !== "cancelled_before_delivery")
+			recordLatency("deliveryFailed", elapsedMs);
+	}
 	await announceManagedDeliveryChange(input.workspaceId, input.taskId);
 	return changedAnyEntry;
 }

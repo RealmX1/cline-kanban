@@ -156,6 +156,8 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 
 `setup --coordination-remote` 还会把部署影响 notes 加进 `notes.rewriteRef`，让 rebase/amend 带走声明；`setup --auto-deploy false` 会同时撤销登记的授权原话。
 
+迁移到 Node 26 时，先记录原配置，逐机验证相同补丁版本和原生依赖。待新平台取得同一提交的严格绿证后，协调所有发布端与消费端显式设置 `deployReadyPlatforms=darwin-arm64-node26`。同时列出两个平台要求两者都通过。列车可能先于服务部署加载主仓源码，所以未设置或留空时仍要求 Node 22。回退时恢复原配置，保留历史绿灯。
+
 每台设备各自配置。主仓添加私有远端的命令：
 
 ```sh
@@ -167,7 +169,7 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
 
 - **ff-only 拉取**（`refresh.ts`）：只做三种安全推进。
   - 本地与远端相同，或本地领先：不改动。
-  - 本地是远端的祖先：快进。分支已被检出时，要求工作树干净、没有进行中的 git 操作，且快进区间新增的路径在工作树里不存在（git 会静默覆盖被忽略的文件，例如本机 `.env`）；分支没被任何工作树检出时用 `update-ref` CAS。任一工作树正在 rebase 该 base 时一律跳过。
+  - 本地是远端的祖先：快进。分支已被检出时，核对暂存区、工作区和快进区间。只保留与快进路径互不重叠的本地改动。进行中的 Git 操作、路径或父子目录冲突、索引状态无法确认，以及会被覆盖的未跟踪或忽略文件都会阻止快进。分支没被任何工作树检出时用 `update-ref` CAS。任一工作树正在 rebase 该 base 时一律跳过。
   - 分叉：只报告，交给 base-branch-sync 吸收。
 - **写入时机**：写入只在与 skill 共用的 base ref 锁内进行。锁是 git common dir 下的 atomic mkdir，runtime 只做非阻塞尝试，绝不等待、绝不偷锁。skill 独立备用路线接管时也跳过。
 - **何时拉**：
@@ -187,6 +189,15 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
 - 维护期间持有主线协作锁、部署发布锁、列车双槽及宿主依赖写票。测试和构建持读票，安装持写票，先登记再检查冲突。忙时留到下一轮。外部直接调用 npm 无法参加互斥，进程检查只能识别已启动的安装。手工操作请先检查授权、分支、软链和占用，再用 `node scripts/use-dependencies.mjs write npm install` 或 `node scripts/use-dependencies.mjs write npm --prefix web-ui install`。
 - 构建 external 中的原生包、Git 来源、安装脚本、来源不明或软链有风险时交工作监控。Git 同版本换提交且隐藏记录已更新时，预检无法识别包内容落后。人工处理先将旧包与对应 `.bin` 入口移到工作树外备份，增量安装后核对锁文件字节、包内容、执行权限并复测，失败还原。
 - 装后逐字节核对锁文件、复跑差异检查，并比较运行时原生包文件快照。失败可能留下部分已写文件，不自动回滚或循环重装。Git 公共目录下 `kanban-dependency-install-*.json` 记录失败指纹和残留包名。核对工作区和已装内容后手工修复，安装状态恢复后自动消警。
+
+### 列车环境持续阻塞时的处置
+
+维护流程按列车实际平台读取监督记录。预检只保留宿主工具、依赖、原生模块加载和协调故障的类别。快进受阻时先核对本地和远端的提交差异。普通依赖等待空闲补装，补齐后由原触发器复验。不同 Node 主版本分别观察，不能用运行时版本替代列车的 ABI 证明。
+
+本仓测试策略中的 `environmentRemediation` 开启后，主仓自动跟进、列车和派修开关均开启时才允许环境派单。当前目标同一快照连续三次环境预检受阻，或控制器持续不可用满 30 分钟且最近 15 分钟内仍有观察时，交给本机 Agent 核对。保留工作监控提醒。停用该策略不会改变质量红灯派修和部署资格。
+
+- 每个 Git 公共目录单独保存 `kanban-train-environment.json`。同仓只保留一张未结案处置卡。先预览、登记意图，再创建并核对归属。已停止、搁置、迁出及已发起的任务不自动重启。未确认建卡结果时只查原件，确定未创建时按派修策略冷却补派。
+- 处置卡仅处理已授权的本地安全操作。遇到文件冲突、原生模块切换或系统服务异常时保留现场，提供可核实的证据。部署由独立的跟进流程核对授权、实际前驱、严格验证证据和会话保全。
 
 ## 协调 ref 的写入
 

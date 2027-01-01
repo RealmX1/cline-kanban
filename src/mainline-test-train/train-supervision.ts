@@ -37,6 +37,8 @@ const flight = z.object({
 	phase: z.enum(["checkout", "stage", "triage", "publication", "concluding"]),
 	progress: z.number(),
 });
+const environmentCause = z.enum(["python3", "tmux", "chromium", "node_modules", "coordination", "native_abi"]);
+export type TrainEnvironmentCause = z.infer<typeof environmentCause>;
 const schema = z.object({
 	version: z.literal(1),
 	active: z.array(flight),
@@ -61,6 +63,7 @@ const schema = z.object({
 			target: z.string(),
 			snapshot: z.string(),
 			attempts: z.number(),
+			causes: z.array(environmentCause).optional(),
 			next: z.number(),
 			since: z.number(),
 		})
@@ -334,6 +337,7 @@ export async function observeTrainOutcome(
 		snapshot: string;
 		started: number;
 		runId?: string | null;
+		causes?: TrainEnvironmentCause[];
 		kind: NonNullable<State["issue"]>["kind"] | "green" | "failed" | "pending" | "settled";
 	},
 ) {
@@ -373,6 +377,8 @@ export async function observeTrainOutcome(
 			}
 		} else if (input.kind !== "pending" && input.kind !== "settled")
 			interrupt(state, input.kind, input.target, input.snapshot, Date.now());
+		if (input.kind === "environment_blocked" && state.issue && input.causes?.length)
+			state.issue.causes = [...new Set(input.causes)].sort();
 		await save(scope, state, input.kind === "pending");
 		if (input.kind === "green")
 			await writeMainlineTestTrainWarning({

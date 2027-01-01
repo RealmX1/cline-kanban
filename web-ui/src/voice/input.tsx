@@ -1,12 +1,13 @@
 import * as Popover from "@radix-ui/react-popover";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { TRPCClientError } from "@trpc/client";
-import { Mic, Square, X } from "lucide-react";
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { History, Mic, Square, X } from "lucide-react";
+import { type Ref, type RefObject, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { usePageActive, usePagePortal } from "@/hooks/use-page-activity";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import { isMacPlatform } from "@/utils/platform";
 import { deviceName, voiceDevice } from "./device";
 import { useVoiceEngine, VoiceEngine } from "./engine";
 import { Replay, VoiceHistory } from "./history";
@@ -25,6 +26,8 @@ const errors = {
 };
 type Props = {
 	floating?: boolean;
+	toggleRef?: Ref<() => void>;
+	buttonClassName?: string;
 	onBusyChange?: (busy: boolean) => void;
 	workspaceId: string | null;
 	taskId?: string | null;
@@ -61,6 +64,8 @@ export function VoiceInput(props: Props) {
 
 function Recorder({
 	floating,
+	toggleRef,
+	buttonClassName,
 	onBusyChange,
 	workspaceId,
 	taskId,
@@ -76,14 +81,11 @@ function Recorder({
 	const provider = purpose === "task_message" ? selectedEngine : "openai";
 	const pageActive = usePageActive();
 	const portal = usePagePortal();
-	const [open, setOpen] = useState(false);
+	const microphone = useRef<HTMLButtonElement>(null);
+	const [panel, setPanel] = useState<"history" | "feedback" | null>(null);
 	const [version, refreshHistory] = useState(0);
 	const [archivalWarning, setArchivalWarning] = useState("");
 	const [phase, setPhase] = useState<"idle" | "opening" | "live" | "processing">("idle");
-	useEffect(() => {
-		onBusyChange?.(open || phase !== "idle");
-		return () => onBusyChange?.(false);
-	}, [phase, open, onBusyChange]);
 	const [remaining, setRemaining] = useState(maximumSeconds);
 	const [error, setError] = useState("");
 	const [clip, setClip] = useState<Clip>();
@@ -91,7 +93,7 @@ function Recorder({
 	const [download, setDownload] = useState<Blob>();
 	const [link, setLink] = useState("");
 	const keep = useRef(false);
-	const stop = useRef<() => void>(undefined);
+	const stop = useRef<(discard?: boolean) => void>(undefined);
 	useEffect(() => {
 		if (!pageActive) stop.current?.();
 	}, [pageActive]);
@@ -336,14 +338,15 @@ function Recorder({
 		keep.current = false;
 		try {
 			cancelSpeech();
-			stop.current = startRecording(
+			let discarded = false;
+			const stopRecording = startRecording(
 				() => setPhase("live"),
 				(audio, reason) => {
 					stop.current = undefined;
-					if (!audio) {
+					if (discarded || !audio) {
 						active.current = false;
 						setPhase("idle");
-						setError(reason === "" ? "" : `${reason ?? "没有录到声音"}。也可用系统听写。`);
+						setError(discarded || reason === "" ? "" : `${reason ?? "没有录到声音"}。也可用系统听写。`);
 						return;
 					}
 					if (keep.current) setDownload(audio);
@@ -357,6 +360,10 @@ function Recorder({
 					});
 				},
 			);
+			stop.current = (discard = false) => {
+				discarded ||= discard;
+				stopRecording();
+			};
 		} catch (reason) {
 			active.current = false;
 			setPhase("idle");
@@ -390,11 +397,66 @@ function Recorder({
 	}
 
 	const recording = phase === "live" || phase === "opening";
-	const lockPanel = recording || (phase === "processing" && !!clip?.fromHistory);
+	const history = panel === "history";
+	const lockPanel = (recording && !history) || (phase === "processing" && !!clip?.fromHistory);
+	const open =
+		history ||
+		(panel === "feedback" &&
+			Boolean(
+				phase !== "idle" ||
+					clip ||
+					error ||
+					archivalWarning ||
+					download ||
+					(changes.length && value === current.current),
+			));
+	if (panel === "feedback" && !open) setPanel(null);
+	useEffect(() => {
+		onBusyChange?.(open || phase !== "idle");
+		return () => onBusyChange?.(false);
+	}, [phase, open, onBusyChange]);
+	function toggleRecording() {
+		if (recording) {
+			stop.current?.(phase === "opening");
+			return;
+		}
+		if (!pageActive || disabled) return;
+		if (phase === "processing") {
+			if (floating && !open) setPanel("feedback");
+			return;
+		}
+		if (clip) {
+			if (floating) setPanel("history");
+			return;
+		}
+		if (floating) {
+			if (document.activeElement?.closest("[data-terminal-voice-panel]"))
+				microphone.current?.focus({ preventScroll: true });
+			setPanel("feedback");
+		}
+		begin();
+	}
+	useImperativeHandle(toggleRef, () => toggleRecording);
+
+	const action =
+		phase === "opening"
+			? "取消录音"
+			: recording
+				? "停止录音"
+				: clip && phase === "idle"
+					? "处理待识别录音"
+					: "开始录音";
+	const shortcut = toggleRef && !disabled ? (isMacPlatform ? "⌃⌥M" : "Ctrl+Alt+M") : null;
+	const engine = provider === "openvoice" ? "在看板主机识别" : "录音、筛选后的任务关键词和确认过的术语会发送至 OpenAI";
 	const controls = (
 		<div className="flex min-w-0 flex-wrap items-center gap-1 text-xs text-text-secondary">
+			{floating && recording && (
+				<Button size="sm" onClick={() => stop.current?.(true)} title="丢弃本段，不上传、不转写">
+					取消录音
+				</Button>
+			)}
 			{!floating && purpose === "task_message" && <VoiceEngine compact disabled={phase !== "idle"} />}
-			{!clip && (
+			{!floating && !clip && (
 				<Button
 					size="sm"
 					variant={recording ? "primary" : "ghost"}
@@ -409,7 +471,7 @@ function Recorder({
 					}
 					disabled={!recording && (disabled || phase !== "idle")}
 					icon={recording ? <Square size={15} /> : <Mic size={16} />}
-					onClick={() => (recording ? stop.current?.() : begin())}
+					onClick={toggleRecording}
 				>
 					{phase === "live"
 						? remaining <= 60
@@ -417,9 +479,7 @@ function Recorder({
 							: "结束"
 						: phase === "opening"
 							? "取消"
-							: floating
-								? "开始录音"
-								: null}
+							: null}
 				</Button>
 			)}
 			{phase === "live" && (
@@ -525,35 +585,69 @@ function Recorder({
 			open={pageActive && open}
 			onOpenChange={(next) => {
 				if (lockPanel) return;
+				if (!next && recording) {
+					microphone.current?.focus({ preventScroll: true });
+					setPanel("feedback");
+					return;
+				}
 				if (!next && clip?.fromHistory && phase === "idle") {
 					setError("");
 					void remove(clip);
 				}
-				setOpen(next);
+				setPanel(next ? "history" : null);
 			}}
 		>
+			<Popover.Anchor className="pointer-events-none absolute right-0 top-0" />
+			<Button
+				size="sm"
+				variant={recording ? "primary" : "ghost"}
+				ref={microphone}
+				aria-label={action}
+				aria-keyshortcuts={shortcut ? "Control+Alt+M" : undefined}
+				title={`${action}${shortcut ? `（${shortcut}）` : ""} · ${engine}，成功后保存在录音历史`}
+				disabled={!recording && (disabled || phase === "processing")}
+				icon={recording ? <Square size={15} /> : <Mic size={16} />}
+				className={buttonClassName}
+				onClick={toggleRecording}
+			/>
 			<Popover.Trigger asChild>
 				<Button
 					size="sm"
-					variant={recording ? "primary" : "ghost"}
-					aria-label="语音输入与历史"
-					title="语音输入与历史"
-					data-voice-active={
-						phase !== "idle" ||
-						clip ||
-						error ||
-						archivalWarning ||
-						(changes.length > 0 && value === current.current)
-							? ""
-							: undefined
+					variant="ghost"
+					aria-label="录音历史"
+					title={clip ? "有待处理的录音" : "录音历史与识别引擎"}
+					className={buttonClassName}
+					onClick={(event) => {
+						if (open && !history) {
+							event.preventDefault();
+							setPanel("history");
+						}
+					}}
+					icon={
+						<span className="relative flex h-5 w-5 items-start" aria-hidden>
+							<Mic size={15} />
+							<History
+								size={12}
+								strokeWidth={2.5}
+								className="absolute bottom-0 right-0 rounded-full bg-surface-2"
+							/>
+							{clip && phase === "idle" && (
+								<span className="absolute right-0 top-0 size-1.5 rounded-full bg-status-orange" />
+							)}
+						</span>
 					}
-					className="h-7 w-7 max-[769px]:h-11 max-[769px]:w-11"
-					icon={recording ? <Square size={15} /> : <Mic size={16} />}
 				/>
 			</Popover.Trigger>
 			<Popover.Portal container={portal}>
 				<Popover.Content
-					aria-label="语音输入与历史"
+					data-terminal-voice-panel=""
+					aria-label={history ? "录音历史" : "语音输入"}
+					onOpenAutoFocus={(event) => {
+						if (!history) event.preventDefault();
+					}}
+					onCloseAutoFocus={(event) => {
+						if (document.activeElement !== document.body) event.preventDefault();
+					}}
 					side="top"
 					align="end"
 					sideOffset={6}
@@ -564,7 +658,9 @@ function Recorder({
 					}}
 					onInteractOutside={(e) => {
 						if (
+							recording ||
 							lockPanel ||
+							(e.target instanceof Node && microphone.current?.contains(e.target)) ||
 							e.target === textarea.current ||
 							(clip?.fromHistory &&
 								e.target instanceof Element &&
@@ -576,7 +672,14 @@ function Recorder({
 					className="z-50 max-h-[var(--radix-popover-content-available-height)] w-96 max-w-[calc(100vw-1rem)] space-y-2 overflow-y-auto rounded-lg border border-border-bright bg-surface-1 p-3 text-xs text-text-primary shadow-lg"
 				>
 					<div className="flex items-center justify-between">
-						<strong>语音输入</strong>
+						<strong>{history ? "录音历史" : "语音输入"}</strong>
+						{recording && (
+							<span role="timer">
+								{phase === "opening"
+									? "正在打开麦克风…"
+									: `录音中 · 剩 ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`}
+							</span>
+						)}
 						<Popover.Close asChild>
 							<Button
 								size="sm"
@@ -587,32 +690,42 @@ function Recorder({
 							/>
 						</Popover.Close>
 					</div>
-					<VoiceEngine disabled={phase !== "idle"} />
-					<p className="text-text-secondary">
-						本会话的成功录音和转写保存在看板主机，直至手动删除。请核对后再发送。
-					</p>
+					{history || (clip && phase === "idle") ? (
+						<VoiceEngine disabled={phase !== "idle"} />
+					) : (
+						<p className="text-text-secondary">
+							{engine}。录音和转写成功后保存在看板主机，直至手动删除。请核对后再发送。
+						</p>
+					)}
+					{history && (
+						<p className="text-text-secondary">
+							本会话的成功录音和转写保存在看板主机，直至手动删除。请核对后再发送。
+						</p>
+					)}
 					{controls}
 					{archivalWarning && (
 						<p role="status" className="text-status-orange">
 							{archivalWarning}
 						</p>
 					)}
-					<VoiceHistory
-						target={target}
-						version={version}
-						disabled={!!clip || phase !== "idle" || !!disabled}
-						onRetry={(audio) =>
-							void recognize({
-								id: crypto.randomUUID(),
-								target,
-								audio,
-								expires: Date.now() + lifetime,
-								provider,
-								archive: true,
-								fromHistory: true,
-							})
-						}
-					/>
+					{history && (
+						<VoiceHistory
+							target={target}
+							version={version}
+							disabled={!!clip || phase !== "idle" || !!disabled}
+							onRetry={(audio) =>
+								void recognize({
+									id: crypto.randomUUID(),
+									target,
+									audio,
+									expires: Date.now() + lifetime,
+									provider,
+									archive: true,
+									fromHistory: true,
+								})
+							}
+						/>
+					)}
 				</Popover.Content>
 			</Popover.Portal>
 		</Popover.Root>

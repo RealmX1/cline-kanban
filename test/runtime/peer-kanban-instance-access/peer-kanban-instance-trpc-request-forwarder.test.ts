@@ -382,6 +382,34 @@ describe("聚合方的 tRPC 转发", () => {
 		expect(ownerRequests).toHaveLength(0);
 	});
 
+	it.each([false, true])("写入和清空副标题前核对对端能力 %s", async (supports) => {
+		const { call, ownerRequests } = await scenario({
+			extraDependencies: { probeTaskSubtitleSupport: async () => supports },
+		});
+		const post = (path: string, data: unknown) =>
+			call(`/api/trpc/${path}`, {
+				workspaceId: qualified,
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(data),
+			});
+		await post("workspace.createBacklogTaskCardForPeerInstance", { requested: { taskSubtitle: "已定位" } });
+		await post("taskCardAction.updateTaskCardFieldValues?batch=1", {
+			0: { taskCardFieldUpdate: { taskCardFieldValuePatch: { taskSubtitle: null } } },
+		});
+		await post("runtime.mutateWorkspaceTaskEditDrafts", {
+			mutation: { kind: "save_task_edit_draft", draft: { taskSubtitle: "保存前" } },
+		});
+		await post("runtime.mutateWorkspaceTaskEditDrafts", {
+			mutation: {
+				kind: "merge_task_edit_drafts_migrated_from_browser_local_storage",
+				drafts: [{ taskSubtitle: "历史" }],
+			},
+		});
+		expect(ownerRequests).toHaveLength(supports ? 4 : 0);
+		await post("workspace.createBacklogTaskCardForPeerInstance", { requested: { title: "只填主标题" } });
+		expect(ownerRequests).toHaveLength(supports ? 5 : 1);
+	});
 	it("旧网页自动操作在转发给旧属主前被拒绝，手动 Git 正常转发", async () => {
 		const { call, ownerRequests } = await scenario();
 		const post = (path: string, input: unknown) =>

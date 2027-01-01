@@ -25,21 +25,26 @@ class TestEvents {
 		stream = this;
 	}
 }
+function previewApi(snapshot: unknown) {
+	return async (_input: RequestInfo | URL, init?: RequestInit) => {
+		const action = typeof init?.body === "string" ? JSON.parse(init.body).action : undefined;
+		return Response.json(action === "search" ? [] : snapshot);
+	};
+}
 beforeEach(() => {
 	vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 	vi.stubGlobal("EventSource", TestEvents);
 	vi.stubGlobal(
 		"fetch",
-		vi.fn(async () => ({
-			ok: true,
-			json: async () => ({
+		vi.fn(
+			previewApi({
 				messages: [],
 				writable: true,
 				cursor: 0,
 				inputStatus: "not_found",
 				opening: { decisions: [], gaps: [], asOf: "2026-01-01T00:00:00Z" },
 			}),
-		})),
+		),
 	);
 	container = document.createElement("div");
 	document.body.append(container);
@@ -361,7 +366,7 @@ it("进入已转卡的修订页不会自行提交新版，未确认目标逐台�
 				],
 			},
 		};
-		vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify(snapshot)));
+		vi.mocked(fetch).mockImplementation(previewApi(snapshot));
 		await mountChat();
 		expect(container.textContent).toContain("备用看板未确认");
 		const click = async (label: string) => {

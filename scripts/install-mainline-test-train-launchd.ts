@@ -44,7 +44,7 @@ function xmlEscape(raw: string): string {
  * 构建 macOS launchd LaunchAgent plist XML：
  * - ProgramArguments 先运行只依赖 Node 的引导，装入当前列车或已验证的兼容副本；
  * - WorkingDirectory 固定到主仓库根；
- * - PATH 强制将已验证 Node 22 bin 排在 ~/.local/bin 与 /opt/homebrew/bin 之前（既防回落系统 Node 24 又保留 ~/.local/bin 中的 tmux/CLI 与 Homebrew 工具）；
+ * - PATH 强制将通过 ABI 实探的 Node bin 排在 ~/.local/bin 与 /opt/homebrew/bin 之前（既防回落其他系统版本 又保留 ~/.local/bin 中的 tmux/CLI 与 Homebrew 工具）；
  * - WatchPaths 覆盖 logs/refs/heads/<baseRef>、refs/heads 与 packed-refs；
  * - StartInterval 默认 300s（每 5 分钟轻量巡检捕获系统空闲窗，入口快速短路零负担）；
  * - ProcessType 固定为 Standard 且不启用 LowPriorityIO，仅通过 Nice 温和让出前台交互资源：

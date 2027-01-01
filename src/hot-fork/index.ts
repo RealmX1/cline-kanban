@@ -10,12 +10,15 @@ export {
 } from "./capability";
 export { CodexForkTurns, type CodexSession, codexSession, HotForkUnconfirmedError } from "./codex";
 export { createCodexTaskForkBinding, ParentNotReadyError, type TaskForkSource } from "./parent-observation";
+export { HotForkRejection } from "./rejection";
 export {
 	AlreadyRegistered,
 	forwardHotForkExcerpt,
+	type HotFork,
 	type HotForkHost,
 	openHotFork,
+	openHotForkPair,
 	readHotForkResult,
 	readHotForkStatus,
 } from "./session";
-export { type TaskForkBinding, withCodexTaskHotFork } from "./task-host";
+export { type TaskForkBinding, withCodexTaskHotFork, withCodexTaskHotForkPair } from "./task-host";

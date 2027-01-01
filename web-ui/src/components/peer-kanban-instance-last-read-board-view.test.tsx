@@ -60,6 +60,7 @@ const mockBoardState: RuntimeWorkspaceStateResponse = {
 					{
 						id: "task-remote-1",
 						title: "远端缓存任务",
+						taskSubtitle: "离线查看结论",
 						prompt: "分析跨机缓存",
 						startInPlanMode: false,
 						baseRef: "main",
@@ -156,6 +157,12 @@ describe("PeerKanbanInstanceLastReadBoardView 离线会话文档阅读", () => {
 		);
 
 		expect(container.textContent).toContain("远端缓存任务");
+		const subtitle = container.querySelector('span[title="离线查看结论"]');
+		expect(subtitle?.classList.contains("truncate")).toBe(true);
+		await act(async () => {
+			subtitle?.closest("button")?.click();
+		});
+		expect(subtitle?.classList.contains("truncate")).toBe(false);
 		expect(container.textContent).toContain("已完整离线缓存");
 
 		const openButton = [...container.querySelectorAll("button")].find((btn) =>

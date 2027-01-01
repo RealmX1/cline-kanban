@@ -209,6 +209,7 @@ export function buildTaskActivityDetailFromBoardCardAndTaskSessionFacts(
 		taskClosureSummary: card.taskClosureSummary,
 		taskClosureOperationProgress: card.taskClosureOperationProgress,
 		title: card.title,
+		...(card.taskSubtitle ? { taskSubtitle: card.taskSubtitle } : {}),
 		...(sessionFacts?.lastEffectiveAgentConversationActivityObservation !== undefined
 			? {
 					lastEffectiveAgentConversationActivityObservation:

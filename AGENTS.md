@@ -39,7 +39,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 ```
 
 - `npm test` 走 `test:guarded`，**禁直接 `npx vitest`**。优先 `check:task`/`test:affected`，任务会话默认拦无过滤全量，RVF 审核席禁全量 → `test/README.md`、`docs/mainline-test-train-and-resource-gated-testing.md`。
-- **先查软链 realpath**：验证构建须隔离 `dist`、`web-ui/dist` 并设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`。装依赖前逐层检查 `node_modules`、包（含 `@scope`）、`.bin` 及入口，先移除指向树外的软链 → `installation.md`。
+- **先查软链 realpath**：验证构建须隔离 `dist`、`web-ui/dist` 并分别设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 和 `KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY`。装依赖前跑 `node scripts/check-worktree-write-paths.mjs install . web-ui packages/desktop`，隔离 `node_modules`、包（含 `@scope`）、`.bin` 及入口外链 → `installation.md`。
 - **主仓依赖**。已部署主仓自动跟进时空闲补装根和 `web-ui` 普通包，风险或失败看工作监控。其余由合入方随即补装。先核授权和软链，经 `node scripts/use-dependencies.mjs write npm install` 增量装并核锁；Git 换 SHA 先备份包和入口 → `installation.md`。
 - 测试隔离：真实 git 测试只经 `test/git-repository-mutation-safety/isolated-git-test-workspace-fixture.ts`；tmux 测试只经 `isolated-test-owned-tmux-server.ts`（禁 `kill-server`，派生 env 须清 `TMUX/TMUX_PANE`）；runtime 子进程在 `afterEach` 显式回收；计时/资源阈值按 `test/README.md` 用两档等待，不用宿主 CPU 争用放过失败。
 - pre-commit（husky）为纯静态：`biome check --staged`；涉 `test/` TS 跑 `test:policy`；涉根代码/配置跑 `typecheck`。
@@ -61,7 +61,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 
 - **三层职责**：浏览器是控制面；本地运行时是长驻唯一真相源；执行层是 agent 本体。session/board 摘要经 `src/server/runtime-state-hub.ts` 推流至 `use-runtime-state-stream.ts` → `App.tsx`，**但 workspace diff 仍是定时轮询**。
 - **外部工作流只存引用与观察快照**：`task external-workflow bind/get` 绑定原 Run，业务阶段与资格由所属 Plugin 判断 → `docs/task-external-workflow-run-references.md`。
-- **会话通道**：本机桌面新建 Codex 主会话探测通过默认 App Server，OMP 新任务默认 ACP（可切终端），其他沿用 PTY。既有会话读 summary 实际通道。原生对话暂不支持交接、复刻或跨机迁出 → `docs/research/structured-chat-and-ag-ui.md`。
+- **会话通道**：本机桌面新建主会话探测通过，Codex 默认 App Server，Antigravity 默认 ACP，Claude 可选 SDK。Codex 切换需同线程，OMP 保留原有 ACP/TUI。原生对话暂不支持交接、复刻或跨机迁出 → `docs/research/structured-chat-and-ag-ui.md`。
 - **Cline 已彻底退役**：历史身份/存储字段只读保留，所有执行入口必须拒绝 → `docs/cline-agent-retirement.md`。**Droid 与 Kiro 保留接入、停更专属适配**，除非用户明确要求。
 - **契约双点**：zod schema 在 `src/core/api-contract.ts`，procedure 绑定在 `src/trpc/app-router.ts`。web-ui 直接 import 运行时源码：纯类型加 `web-ui/tsconfig.json`；**有值引用须 tsconfig + vite.config + vitest.config 三处同步**。
 - **续跑只用 `priorAgentConversationResumption`**：字段在场即续跑机制，`resumptionCause` 经 `src/core/prior-agent-conversation-resumption.ts` 策略表决定附带效果，不另加布尔。

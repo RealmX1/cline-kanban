@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { readBacklogTaskStartReadinessOperation } from "../backlog-task-start-readiness/backlog-task-start-readiness-operation-store";
+import { isNativeChatTransport } from "../core/agent-session-transport-selection";
 import type {
 	RuntimeBoardCard,
 	RuntimeCreationResolvedSettings,
@@ -19,12 +20,14 @@ import type {
 	ApplyReferenceRelationModelingChangesRequest,
 	ReferenceRelationModelingEditorDraft,
 } from "../core/work-unit-relation-modeling-api-contract";
+import { measureTaskSessionStartupPhase } from "../diagnostics/task-session-start-diagnostics-logger";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveConsolidatedWorkspaceId } from "../state/duplicate-project-consolidation-status";
 import {
 	getWorkspaceDirectoryLockRequest,
 	loadPersistedWorkspaceStateById,
+	loadWorkspaceBoardById,
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
 import { requestAutomaticTaskNameBackfill } from "../task-name-suggestion/automatic-task-name-backfill";
@@ -107,7 +110,10 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 	let closed = false;
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let sweeping: Promise<void> | null = null;
-	const observation = async (record: TaskEditorCreationSubmissionRecord) => {
+	const observation = async (
+		record: TaskEditorCreationSubmissionRecord,
+		purpose: "eligibility" | "recovery" = "eligibility",
+	) => {
 		// 若首次保存发生在合并之后，账本只认识目标项目。优先保留能定位原身份的引用。
 		let referenceWorkspaceId = record.status.workspaceId;
 		let identity = await deps.resolveIdentity(referenceWorkspaceId, record.request.newTaskCard);
@@ -125,8 +131,10 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 		const workspaceId = identity?.workspaceId ?? referenceWorkspaceId;
 		const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
 		if (!scope) throw new Error("目标项目暂不可用，等待项目恢复。");
-		const state = await loadPersistedWorkspaceStateById(scope.workspaceId);
-		const column = state.board.columns.find((entry) => entry.cards.some((card) => card.id === record.status.taskId));
+		// 只有恢复指纹需要同一提交的持久会话。资格和首发检查只认最新看板、活会话与启动回执。
+		const state = purpose === "recovery" ? await loadPersistedWorkspaceStateById(scope.workspaceId) : undefined;
+		const board = state?.board ?? (await loadWorkspaceBoardById(scope.workspaceId));
+		const column = board.columns.find((entry) => entry.cards.some((card) => card.id === record.status.taskId));
 		const card = column?.cards.find((entry) => entry.id === record.status.taskId);
 		if (card && card.createdAt !== record.status.taskIncarnationCreatedAtEpochMs)
 			throw new TaskIncarnationIdentityConflictError("同 ID 任务身份已变化，未执行旧提交。");
@@ -135,7 +143,7 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 		const liveSession = card
 			? deps.findSession?.(scope.workspaceId, resolveMainTaskConversationSessionId(card))
 			: null;
-		const session = liveSession ?? (card ? state.sessions[resolveMainTaskConversationSessionId(card)] : undefined);
+		const session = liveSession ?? (card ? state?.sessions[resolveMainTaskConversationSessionId(card)] : undefined);
 		return {
 			scope: { workspaceId: scope.workspaceId, workspacePath: scope.repoPath },
 			referenceWorkspaceId,
@@ -146,8 +154,11 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 			workspaceIdsUsedByTaskIncarnation: identity?.workspaceIdsUsedByTaskIncarnation ?? [],
 		};
 	};
-	const assertEligible = async (record: TaskEditorCreationSubmissionRecord) => {
-		const current = await observation(record);
+	const assertEligible = async (
+		record: TaskEditorCreationSubmissionRecord,
+		observed?: Awaited<ReturnType<typeof observation>>,
+	) => {
+		const current = observed ?? (await observation(record));
 		const stops = await Promise.all(
 			[
 				...new Set([
@@ -179,7 +190,7 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 	const recoveryFingerprint = async (record: TaskEditorCreationSubmissionRecord) => {
 		let current: unknown;
 		try {
-			const value = await observation(record);
+			const value = await observation(record, "recovery");
 			const readiness = value.card
 				? await readBacklogTaskStartReadinessOperation(value.scope.workspaceId, value.card.id, value.card.createdAt)
 				: null;
@@ -340,16 +351,18 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 		withTaskEditorCreationSubmissionLock(workspaceId, submissionId, async () => {
 			const record = await readTaskEditorCreationSubmission(workspaceId, submissionId);
 			if (!record || closed || terminalPhases.has(record.status.phase)) return;
-			const fingerprint = await recoveryFingerprint(record);
+			// 只有同一实例的自动重试才会比较依赖。新提交、重启、手动重试均须执行；
+			// 轮末仍待恢复才存指纹。若中途异常退出，null 不能作为跳过下一轮的证据。
 			if (
 				!force &&
 				record.lastAttemptRuntimeInstanceId === runtimeInstanceId &&
-				record.lastRecoveryConditionFingerprint === fingerprint &&
+				record.lastRecoveryConditionFingerprint !== null &&
+				record.lastRecoveryConditionFingerprint === (await recoveryFingerprint(record)) &&
 				!(await workspaceLockAvailable(record))
 			)
 				return;
 			record.lastAttemptRuntimeInstanceId = runtimeInstanceId;
-			record.lastRecoveryConditionFingerprint = fingerprint;
+			record.lastRecoveryConditionFingerprint = null;
 			record.status.attemptsInCurrentRecoveryRound = 0;
 			await persistRecord(record);
 			for (let attempt = 1; attempt <= 3 && !closed; attempt++) {
@@ -368,9 +381,19 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 						record.status.recoveryCondition = null;
 						break;
 					}
-					let current = await observation(record);
+					let current = await measureTaskSessionStartupPhase(
+						{
+							workspaceId: record.status.workspaceId,
+							taskId: record.status.taskId,
+							requestedAgentId: record.request.newTaskCard.agentId ?? null,
+							effectiveAgentId: null,
+							phase: "resolve_editor_task_identity",
+						},
+						() => observation(record),
+						{ omitErrorDetails: true },
+					);
 					if (!current.card) {
-						current = await assertEligible(record);
+						await assertEligible(record, current);
 						if (!record.acceptedUserAuthorization) throw new Error("旧草稿缺少创建授权，未重建原任务。");
 						if (!record.status.resolvedSettings && deps.resolveCreationSettings) {
 							record.status.resolvedSettings = await deps.resolveCreationSettings(
@@ -388,10 +411,9 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 									agentId,
 									startInPlanMode: settings.startInPlanMode.value,
 									taskAgentPermissionMode: settings.effectiveTaskAgentPermissionMode.value,
-									initialSessionTransport:
-										agentId === "codex" && settings.sessionTransport.value === "codex_app_server_subprocess"
-											? settings.sessionTransport.value
-											: undefined,
+									initialSessionTransport: isNativeChatTransport(agentId, settings.sessionTransport.value)
+										? settings.sessionTransport.value
+										: undefined,
 									ompAgentSessionTransport:
 										agentId === "omp"
 											? (settings.sessionTransport.value as "pty_terminal" | "acp_stdio_subprocess")
@@ -410,11 +432,23 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 						record.status.phase = "saving_card";
 						await persistRecord(record);
 						writingWorkspaceId = current.scope.workspaceId;
-						await deps.persistCard(
-							current.scope,
-							cardWithFrozenStartupSettings,
-							record.acceptedUserAuthorization.requestOriginActorEvidence,
-							settings,
+						const { requestOriginActorEvidence } = record.acceptedUserAuthorization;
+						await measureTaskSessionStartupPhase(
+							{
+								workspaceId: current.scope.workspaceId,
+								taskId: record.status.taskId,
+								requestedAgentId: record.request.newTaskCard.agentId ?? null,
+								effectiveAgentId: agentId ?? null,
+								phase: "persist_editor_task_card",
+							},
+							() =>
+								deps.persistCard(
+									current.scope,
+									cardWithFrozenStartupSettings,
+									requestOriginActorEvidence,
+									settings,
+								),
+							{ omitErrorDetails: true },
 						);
 						writingWorkspaceId = undefined;
 					}
@@ -590,10 +624,13 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 								? "等待工作区锁释放后自动重试原提交，每轮最多三次。"
 								: "项目、任务资格、账本或启动依赖变化，或运行时重启后，自动开始下一轮，最多三次。";
 					await persistRecord(record);
-					if (terminalPhases.has(record.status.phase) || record.agentProcessLaunchMayHaveBegun) break;
+					if (terminalPhases.has(record.status.phase)) return;
+					if (record.agentProcessLaunchMayHaveBegun) break;
 				}
 			}
-			record.lastRecoveryConditionFingerprint = await recoveryFingerprint(record);
+			// 终态不会再按依赖变化唤醒，避免在成功回执前重读整份会话、账本和 Agent 目录。
+			if (!terminalPhases.has(record.status.phase))
+				record.lastRecoveryConditionFingerprint = await recoveryFingerprint(record);
 			await persistRecord(record);
 		});
 	const enqueue = (workspaceId: string, submissionId: string, force = false) => {
@@ -621,7 +658,7 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 					throw new TRPCError({ code: "CONFLICT", message: "提交 ID 已绑定另一份冻结输入，未执行本次更改。" });
 				return existing.status;
 			}
-			const existingCard = (await loadPersistedWorkspaceStateById(scope.workspaceId)).board.columns
+			const existingCard = (await loadWorkspaceBoardById(scope.workspaceId)).columns
 				.flatMap((column) => column.cards)
 				.find((card) => card.id === request.newTaskCard.id);
 			if (existingCard)
@@ -731,9 +768,12 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 				if (
 					!localBrowser &&
 					(record.request.newTaskCard.initialSessionTransport ||
-						record.status.resolvedSettings?.sessionTransport.value === "codex_app_server_subprocess")
+						isNativeChatTransport(
+							record.request.newTaskCard.agentId,
+							record.status.resolvedSettings?.sessionTransport.value,
+						))
 				)
-					throw new TRPCError({ code: "FORBIDDEN", message: "请在运行设备的本机浏览器中重试 Codex 对话。" });
+					throw new TRPCError({ code: "FORBIDDEN", message: "请在运行设备的本机浏览器中重试原生对话。" });
 				if (record.status.phase === "waiting_for_authorization") {
 					if (Object.keys(record.legacyEditorDraft?.invalidReferenceRelationDetailsFormsByDraftId ?? {}).length)
 						throw new TRPCError({

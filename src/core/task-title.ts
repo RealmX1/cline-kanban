@@ -2,7 +2,7 @@ import { isTaskInitialPromptLeadingHeading } from "./task-initial-prompt-heading
 
 export const DEFAULT_TASK_TITLE_MAX_CHARS = 80;
 
-function normalizeTaskTitleWhitespace(value: string): string {
+export function normalizeTaskTitleWhitespace(value: string): string {
 	return value.replaceAll(/\s+/g, " ").trim();
 }
 

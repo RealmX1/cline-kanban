@@ -8,7 +8,14 @@ import type {
 	RuntimeGitRef,
 	RuntimeGitRefsResponse,
 } from "../core/api-contract";
-import { runGit } from "./git-utils";
+import { type RunGitOptions, runGit as runGitWithoutTimeout } from "./git-utils";
+
+// 历史视图的 git 调用都要有时限：文件系统卡住时子进程会一直挂起，前端取消只中止 HTTP，杀不掉它，界面便无限转圈。
+const GIT_HISTORY_GIT_TIMEOUT_MS = 30_000;
+
+async function runGit(cwd: string, args: string[], options: RunGitOptions = {}) {
+	return await runGitWithoutTimeout(cwd, args, { timeoutMs: GIT_HISTORY_GIT_TIMEOUT_MS, ...options });
+}
 
 const LOG_FIELD_SEPARATOR = "\x1f";
 const LOG_RECORD_SEPARATOR = "\x1e";
@@ -22,6 +29,10 @@ async function resolveGitRepositoryRoot(
 ): Promise<{ ok: true; repoRoot: string } | { ok: false; error: string }> {
 	const repoRootResult = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
 	if (!repoRootResult.ok || !repoRootResult.stdout) {
+		// 退出码为负表示超时或进程起不来，要透传真实原因；只有 git 自己判定失败时才说「不是仓库」。
+		if (repoRootResult.exitCode < 0 && repoRootResult.error) {
+			return { ok: false, error: repoRootResult.error };
+		}
 		return { ok: false, error: "No git repository detected." };
 	}
 	return { ok: true, repoRoot: repoRootResult.stdout };
@@ -113,7 +124,9 @@ export async function getGitLog(options: {
 		"--end-of-options",
 		...(requestedRefs.length > 0 ? requestedRefs : ["HEAD"]),
 	]);
-	const totalCount = countResult.ok ? Number.parseInt(countResult.stdout, 10) || commits.length : commits.length;
+	// 总数读不到时按「满页就还有下一页」给下限，否则界面会把当前页误当成历史末尾。
+	const minimumTotalCount = skip + commits.length + (records.length > 0 && records.length >= maxCount ? 1 : 0);
+	const totalCount = countResult.ok ? Number.parseInt(countResult.stdout, 10) || minimumTotalCount : minimumTotalCount;
 
 	return { ok: true, commits, totalCount };
 }
@@ -150,6 +163,10 @@ export async function getGitRefs(cwd: string): Promise<RuntimeGitRefsResponse> {
 		runGit(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
 	]);
 
+	// symbolic-ref --quiet 只在游离 HEAD 时返回 1；超时（负值）和其他错误不能据此判成游离。
+	if (!headRefResult.ok && headRefResult.exitCode !== 1) {
+		return { ok: false, refs: [], error: headRefResult.error ?? "Failed to resolve the current branch." };
+	}
 	const headCommit = headResult.ok ? headResult.stdout : null;
 	const currentBranch = headRefResult.ok ? headRefResult.stdout : null;
 	const isDetached = !headRefResult.ok;

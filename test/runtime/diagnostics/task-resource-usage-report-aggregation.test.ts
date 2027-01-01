@@ -221,6 +221,61 @@ describe("aggregateTaskResourceUsageReport", () => {
 		expect(report.perTaskReports[0]?.slowestToolCalls[0]?.commandLineTextForJournal).toBe("npm run build");
 	});
 
+	it("keeps untimed outcomes out of duration totals and rankings, including alongside a genuine zero", () => {
+		const tool = {
+			toolName: "native",
+			sessionTaskId: "s",
+			attributedTaskCardId: "t",
+			toolCallLifecyclePhase: "tool_call_succeeded",
+		};
+		const collect = (values: (number | null)[]) =>
+			aggregateTaskResourceUsageReport(
+				emptyInput({
+					toolCallExecutionOutcomeRecords: values.map((toolExecutionDurationMs, i) => ({
+						...tool,
+						toolExecutionDurationMs,
+						toolUseId: String(i),
+					})),
+				}),
+			).perTaskReports[0];
+		expect(collect([null])).toMatchObject({
+			completedToolCallCount: 1,
+			timedToolCallCount: 0,
+			totalToolExecutionDurationMs: null,
+			slowestToolCalls: [],
+			toolCallsByToolName: [{ maxDurationMs: null, totalDurationMs: null }],
+		});
+		const mixed = collect([null, 0, 12]);
+		expect(mixed).toMatchObject({
+			timedToolCallCount: 2,
+			totalToolExecutionDurationMs: 12,
+			toolCallsByToolName: [{ callCount: 3, timedCallCount: 2, maxDurationMs: 12 }],
+		});
+		expect(mixed?.slowestToolCalls.map((x) => x.toolExecutionDurationMs)).toEqual([12, 0]);
+	});
+	it("treats interruption as an attribute of the same terminal call", () => {
+		const report = aggregateTaskResourceUsageReport(
+			emptyInput({
+				toolCallExecutionOutcomeRecords: [
+					{
+						workspaceId: "repo",
+						sessionTaskId: "s",
+						attributedTaskCardId: "t",
+						toolName: "tool",
+						toolCallLifecyclePhase: "tool_call_failed",
+						toolCallWasInterrupted: true,
+						toolExecutionDurationMs: 0,
+					},
+				],
+			}),
+		);
+		expect(report.perTaskReports[0]).toMatchObject({
+			failedToolCallCount: 1,
+			interruptedToolCallCount: 1,
+			timedToolCallCount: 1,
+		});
+		expect(renderTaskResourceUsageReportAsText(report)).toContain("计时 1/1");
+	});
 	it("filters by task id and keeps the unfiltered Kanban baseline", () => {
 		const report = aggregateTaskResourceUsageReport(
 			emptyInput({

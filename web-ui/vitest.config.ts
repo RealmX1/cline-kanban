@@ -170,6 +170,10 @@ export default defineConfig({
 	test: {
 		server: { deps: { inline: ["@orama/plugin-embeddings"] } },
 		environment: "jsdom",
+		// Node 26 的内置 Web Storage 会遮住 jsdom 的 Storage 原型及事件。仅在测试 worker 内关闭它。
+		...(process.allowedNodeEnvironmentFlags.has("--no-experimental-webstorage")
+			? { execArgv: ["--no-experimental-webstorage"] }
+			: {}),
 		maxWorkers: webVitestMaxWorkers,
 		include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
 		passWithNoTests: true,

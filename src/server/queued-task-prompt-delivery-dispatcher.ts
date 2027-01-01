@@ -1,3 +1,4 @@
+import { dispatchUnlessSwitching } from "../agent-conversation/native-chat-switch-guard";
 import {
 	isNativeIndependentUserTurnSubmissionKnownNotStarted,
 	resolveNativeIndependentUserTurnQueryRetryNotBeforeEpochMs,
@@ -295,6 +296,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		idempotencyKey: string,
 	) => Promise<QueuedTaskPromptInFlightDeliveryCancelResult>;
 	// prompt library 每条条目此刻正文的 sha256；读不到返回 null。
+	isSessionTransportSwitchPending?: (workspaceId: string, taskId: string) => Promise<boolean>;
 	readPromptLibraryEntryTextSha256ByEntryId: (workspaceId: string) => Promise<ReadonlyMap<string, string> | null>;
 	onProjectedQueueChanged: (
 		workspaceId: string,
@@ -941,6 +943,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		if (stopped || newDispatchAttemptsArePausedForRuntimeHandover || awaitingEntries.length === 0) {
 			return;
 		}
+		// 重启后内存预约已丢失。未完成的持久切换仍须阻止自动唤醒和认领。
+		if (await deps.isSessionTransportSwitchPending?.(workspaceId, taskId)) return;
 		// 队首不归本实例托管：先过一遍持续盖章屏障（托管者死了就盖章并接管），再按刷新后的快照判断。
 		const headCustodianRuntimeProcessInstanceId = awaitingEntries[0]?.custodianRuntimeProcessInstanceId ?? null;
 		if (
@@ -1806,7 +1810,12 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				do {
 					rerunRequestedTaskKeys.delete(taskKey);
 					try {
-						await runDispatchAttempt(workspaceId, taskId);
+						await dispatchUnlessSwitching(
+							workspaceId,
+							taskId,
+							() => runDispatchAttempt(workspaceId, taskId),
+							runDispatchAttempt,
+						);
 					} catch (error) {
 						warn(
 							`[queued-prompt] dispatch-attempt-failed workspaceId=${workspaceId} taskId=${taskId} reason=${

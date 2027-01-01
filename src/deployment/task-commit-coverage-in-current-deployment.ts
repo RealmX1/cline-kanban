@@ -10,6 +10,7 @@ import type {
 import { runtimePostDeployVerificationStateSchema } from "../core/api-contract";
 import { createGitProcessEnv } from "../core/git-process-env";
 import { createParsedPersistedJsonFileReadCache } from "../state/parsed-persisted-json-file-read-cache";
+import { workspaceMetadataGitSpawnConcurrencyLimiter } from "../workspace/git-concurrency";
 import { computeStablePatchIdsOfNonMergeCommitsInRevisionRange, runGit } from "../workspace/git-utils";
 import { matchTaskCommitsOneToOneIntoBaseRefCommits } from "../workspace/shared-task-commit-landing-criterion-against-local-base";
 import {
@@ -35,7 +36,10 @@ function cacheImmutableDeploymentHistoryInspection<T>(
 ): Promise<T | null> {
 	const previous = cache.get(key);
 	if (previous) return previous;
-	const pending = limitDeploymentHistoryInspectionConcurrency(inspect).catch(() => null);
+	// 先等部署历史自己的名额，避免排队时占住其他后台探针的容量。
+	const pending = limitDeploymentHistoryInspectionConcurrency(() =>
+		workspaceMetadataGitSpawnConcurrencyLimiter(inspect),
+	).catch(() => null);
 	cache.set(key, pending);
 	void pending.then((result) => {
 		if (result === null && cache.get(key) === pending) cache.delete(key);

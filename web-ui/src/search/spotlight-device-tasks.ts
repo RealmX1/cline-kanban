@@ -11,6 +11,7 @@ import {
 	orderMatchSources,
 	type TaskBoardSearchDocument,
 	type TaskBoardSearchResult,
+	taskSearchTitle,
 } from "@/search/task-board-search";
 import type { BoardData } from "@/types";
 import {
@@ -57,7 +58,7 @@ function fromEntry(
 		previous &&
 		previous.projectName === projectName &&
 		previous.columnId === entry.columnId &&
-		previous.title === entry.title.trim() &&
+		previous.title === taskSearchTitle(entry) &&
 		previous.taskAgentOverrideAgentId === entry.agentId &&
 		previous.closureOutcome === closureOutcome
 	)
@@ -68,7 +69,7 @@ function fromEntry(
 		taskId: entry.taskId,
 		columnId: entry.columnId,
 		closureOutcome,
-		title: entry.title,
+		title: taskSearchTitle(entry),
 		prompt: "",
 		taskCreatedAtEpochMs: entry.createdAt,
 		taskLastModifiedAtEpochMs: null,
@@ -200,7 +201,7 @@ export function buildSpotlightDeviceIndex({
 							projectId: current.id,
 							projectName: current.name,
 							taskId: card.id,
-							title: card.title,
+							title: taskSearchTitle(card),
 							prompt: "",
 							columnId: column.id,
 							closureOutcome:

@@ -6,7 +6,10 @@ import { mainControllerGitDirectory, observeAvailability, verifiedFallback } fro
 
 const [, , role, ...argv] = process.argv;
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const readonly = role === "status" || argv.some((arg) => ["--dry-run", "--help", "-h"].includes(arg));
+const readonly =
+	role === "status" ||
+	argv.includes("--rerun-root-tests") ||
+	argv.some((arg) => ["--dry-run", "--help", "-h"].includes(arg));
 const baseFlags = argv.flatMap((token, index) =>
 	token === "--base-ref" ? [argv[index + 1] ?? ""] : token.startsWith("--base-ref=") ? [token.slice(11)] : [],
 );
@@ -74,6 +77,8 @@ try {
 	else {
 		let fallback;
 		try {
+			if (argv.includes("--rerun-root-tests"))
+				throw new Error("当前入口无法加载，禁止回退到可能复用旧根收据的控制器");
 			fallback = verifiedFallback(root, mode, common);
 			if (!fallback) throw new Error("无法确认规范主仓入口加载故障，未重试命令");
 		} catch (error) {

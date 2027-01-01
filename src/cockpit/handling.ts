@@ -59,6 +59,7 @@ function conflict(): never {
 }
 
 export function applyHandling(item: CockpitItem, records: readonly CockpitEvidence[], now: number) {
+	let pendingReturn: CockpitItem["pendingReturn"];
 	const relevant = records.filter(
 		(r) =>
 			r.receipt.itemId === item.itemId &&
@@ -118,10 +119,17 @@ export function applyHandling(item: CockpitItem, records: readonly CockpitEviden
 			}
 			item.handlingVersion = receipt.handlingVersion;
 			item.revisitAt = "revisitAt" in action ? action.revisitAt : null;
+			if (action.kind === "resume") {
+				pendingReturn = {
+					at: receipt.recordedAt,
+					reason: item.source === "ask" && receipt.seenStatus ? "reopen" : "resume",
+				};
+			}
 		}
 	}
 	if (item.section !== "pending") item.revisitAt = null;
 	if (item.revisitAt !== null && item.revisitAt <= now) {
+		pendingReturn = { at: item.revisitAt, reason: "due" };
 		item.handlingVersion = identity("due", item.handlingVersion);
 		item.revisitAt = null;
 	}
@@ -132,6 +140,7 @@ export function applyHandling(item: CockpitItem, records: readonly CockpitEviden
 		);
 		item.capabilities.push("resume", "reschedule");
 	}
+	if (item.section === "pending" && pendingReturn) item.pendingReturn = pendingReturn;
 	return item;
 }
 

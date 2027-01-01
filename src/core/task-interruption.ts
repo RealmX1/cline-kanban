@@ -11,6 +11,18 @@ import { classifyTaskInterruptionError } from "./task-interruption-message";
 
 export const CODEX_CHAT_LOGIN_WARNING = "请在运行设备重新登录 Codex 并检查订阅路由。";
 
+export function nativeChatLoginWarning(agentId: RuntimeTaskSessionSummary["agentId"]) {
+	switch (agentId) {
+		case "codex":
+			return CODEX_CHAT_LOGIN_WARNING;
+		case "claude":
+			return "请在运行设备重新登录 Claude Code 并检查订阅路由。";
+		case "antigravity":
+			return "请在运行设备重新登录 Antigravity 并检查个人 Google 订阅和路由。";
+		default:
+			return undefined;
+	}
+}
 export const taskInterruptionLabels: Record<RuntimeTaskInterruptionKind, string> = {
 	rate_limit: "触限",
 	model_capacity: "模型容量不足",
@@ -204,7 +216,11 @@ export function resolveTaskInterruption(summary: RuntimeTaskSessionSummary): Run
 		return make(harnessFailureKind(report.failureType), report.observedAtMs);
 	}
 	// 已回收只允许由下面的完整证据链推出，拒绝直接采信外来的展示标签。
-	if (current && current.kind !== "idle_reclaimed") return make(current.kind, current.observedAtMs);
+	if (current && current.kind !== "idle_reclaimed") {
+		const kind =
+			current.kind === "unknown" && current.peerReportedKind === "routing_failed" ? "routing_failed" : current.kind;
+		return make(kind, current.observedAtMs);
+	}
 	if (facets.liveness === "failed")
 		return make(usesStructuredConversationService(summary.sessionTransport) ? "unknown" : "startup_failed", null);
 	if (facets.liveness === "exited") {

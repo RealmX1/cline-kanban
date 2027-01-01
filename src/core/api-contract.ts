@@ -124,7 +124,7 @@ import {
 	taskMainSessionHandoverRecordSchema,
 } from "./task-main-session-handover-contract";
 import { runtimeTaskStickerEntrySchema } from "./task-sticker-entry-contract.js";
-import { resolveTaskTitle } from "./task-title.js";
+import { normalizeTaskTitleWhitespace, resolveTaskTitle } from "./task-title.js";
 
 export type { NotificationSpeechAnnouncementScript } from "./notification-lifecycle-contract.js";
 export * from "./permanently-deleted-task-history-contract.js";
@@ -473,6 +473,12 @@ export const runtimeAgentSessionTransportSchema = z.enum([
 	"acp_stdio_subprocess",
 	// 新建 Codex 主会话可选，保留 catalog 的终端默认值。
 	"codex_app_server_subprocess",
+	"claude_agent_sdk_subprocess",
+]);
+const nativeChatTransportSchema = z.enum([
+	"codex_app_server_subprocess",
+	"claude_agent_sdk_subprocess",
+	"acp_stdio_subprocess",
 ]);
 export type RuntimeAgentSessionTransport = z.infer<typeof runtimeAgentSessionTransportSchema>;
 
@@ -574,6 +580,8 @@ export const runtimeInitiativeArchiveRequestSchema = z.object({
 });
 export type RuntimeInitiativeArchiveRequest = z.infer<typeof runtimeInitiativeArchiveRequestSchema>;
 
+export const runtimeTaskSubtitleSchema = z.string().transform(normalizeTaskTitleWhitespace).pipe(z.string().max(120));
+
 export const runtimeBoardCardSchema = z
 	.object({
 		backlogTaskCreationRepositoryBaseline: backlogTaskCreationRepositoryBaselineSchema.optional(),
@@ -598,6 +606,7 @@ export const runtimeBoardCardSchema = z
 		independentTaskCreationProvenance: independentTaskCreationProvenanceSchema.optional(),
 		title: z.string().optional(),
 		taskNameVersion: z.number().int().nonnegative().optional(),
+		taskSubtitle: runtimeTaskSubtitleSchema.transform((value) => value || undefined).optional(),
 		taskDescription: z.string().trim().max(4000).optional(),
 		taskDeliveryObjectivePhases: z
 			.array(runtimeTaskDeliveryObjectivePhaseSchema)
@@ -637,7 +646,19 @@ export const runtimeBoardCardSchema = z
 		// **建卡时固化**的快照：建卡那一刻把全局默认写死在卡上，之后改全局默认不追溯已有卡片。
 		// 只在 spawn 那一刻被消费；活会话实际用的通道读 summary.sessionTransport，不读这里。
 		// 本机新建的 Codex 对话单独固化，缺值时沿用原终端路径。
-		initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
+		initialSessionTransport: nativeChatTransportSchema.optional(),
+		// 创建快照保留原选择，只有运行时确认同一会话已接管后才写续接通道。
+		resumeSessionTransport: runtimeAgentSessionTransportSchema.optional(),
+		sessionTransportSwitch: z
+			.object({
+				id: z.string().min(1),
+				targetSessionTransport: runtimeAgentSessionTransportSchema,
+				phase: z.enum(["waiting", "switching", "failed"]),
+				requiresStop: z.boolean().optional(),
+				sourceGeneration: z.string().nullable().optional(),
+				error: z.string().optional(),
+			})
+			.optional(),
 		ompAgentSessionTransport: runtimeAgentSessionTransportSchema.optional(),
 		// 这张卡的会话模式声明（探索/操作，蓝图 §A.1）：用户建卡/编辑卡片时声明；缺省 =
 		// operational，legacy 卡片零迁移。与 ompAgentSessionTransport 同为**建卡时固化**的快照——
@@ -1309,6 +1330,8 @@ export const runtimeTaskInterruptionKindSchema = z.enum([
 export type RuntimeTaskInterruptionKind = z.infer<typeof runtimeTaskInterruptionKindSchema>;
 export const runtimeTaskInterruptionEvidenceSchema = z.object({
 	kind: runtimeTaskInterruptionKindSchema,
+	// 对端 v1 的旧枚举只接受 unknown，新端仅用这个可选字段还原展示原因。
+	peerReportedKind: z.literal("routing_failed").optional(),
 	observedAtMs: z.number(),
 	runtimeSessionIncarnationId: z.string().nullable(),
 	turnSequence: z.number().int().nonnegative(),
@@ -1739,6 +1762,7 @@ export const runtimeRecordCurrentTaskProgressRequestSchema = z
 		previousProgressEntryOutcome: z.enum(["completed", "abandoned"]).optional(),
 		outcomeExplanation: z.string().trim().max(500).optional(),
 		taskTitle: z.string().trim().min(1).max(80).optional(),
+		taskSubtitle: runtimeTaskSubtitleSchema.optional(),
 		taskDescription: z.string().trim().max(4000).optional(),
 		deliveryObjectiveMutations: z.array(runtimeTaskDeliveryObjectiveMutationSchema).max(20).optional(),
 		implementationStarted: z.boolean().optional(),
@@ -1748,6 +1772,7 @@ export const runtimeRecordCurrentTaskProgressRequestSchema = z
 	.superRefine((value, context) => {
 		if (
 			(value.taskTitle !== undefined ||
+				value.taskSubtitle !== undefined ||
 				value.taskDescription !== undefined ||
 				(value.deliveryObjectiveMutations?.length ?? 0) > 0) &&
 			value.expectedTaskCardUpdatedAt === undefined
@@ -1758,7 +1783,7 @@ export const runtimeRecordCurrentTaskProgressRequestSchema = z
 			});
 		if (Boolean(value.previousProgressEntryId) !== Boolean(value.previousProgressEntryOutcome))
 			context.addIssue({ code: "custom", message: "更新上一条进展必须同时提供条目身份与完成或放弃结果。" });
-		if (value.implementationStarted && (!value.taskTitle || !value.taskDescription))
+		if (value.implementationStarted && !value.taskDescription)
 			context.addIssue({ code: "custom", message: "开始实施时必须核对名称并提供独立任务简介。" });
 	});
 export type RuntimeRecordCurrentTaskProgressRequest = z.infer<typeof runtimeRecordCurrentTaskProgressRequestSchema>;
@@ -2143,6 +2168,7 @@ export type RuntimeWorkspaceStateNotifyResponse = z.infer<typeof runtimeWorkspac
 export const runtimeAddBacklogTaskRequestSchema = z.object({
 	prompt: z.string(),
 	title: z.string().optional(),
+	taskSubtitle: runtimeTaskSubtitleSchema.optional(),
 	taskDescription: z.string().trim().max(4000).optional(),
 	backlogTaskStartReadinessConditionsText: z.string().trim().max(4000).optional(),
 	images: z.array(runtimeTaskImageSchema).optional(),
@@ -2224,6 +2250,7 @@ export const runtimeKanbanCliBacklogTaskCardFieldValuesResolvedByKanbanCliSchema
 	resolvedStartupSettings: runtimeCreationResolvedSettingsSchema.optional(),
 	terminalAgentModelOverrideSettings: runtimeTaskTerminalAgentModelOverrideSettingsSchema.optional(),
 	title: z.string().optional(),
+	taskSubtitle: runtimeTaskSubtitleSchema.optional(),
 	taskDescription: z.string().trim().max(4000).optional(),
 	backlogTaskStartReadinessConditionsText: z.string().trim().max(4000).optional(),
 	prompt: z.string(),
@@ -2792,6 +2819,7 @@ export type RuntimeTaskCardActionPermanentlyDeleteResponse = z.infer<
 export const runtimeKanbanCliTaskCardFieldUpdateRawInputSchema = z.object({
 	codexReasoningEffortOverride: z.string().trim().min(1).nullable().optional(),
 	title: z.string().optional(),
+	taskSubtitle: runtimeTaskSubtitleSchema.nullable().optional(),
 	taskDescription: z.string().trim().max(4000).nullable().optional(),
 	backlogTaskStartReadinessConditionsText: z.string().trim().max(4000).nullable().optional(),
 	prompt: z.string().optional(),
@@ -2818,6 +2846,7 @@ export const runtimeTaskCardFieldValuePatchSchema = z.object({
 	externalWorkflowRunBinding: runtimeExternalWorkflowRunBindingSchema.optional(),
 	codexReasoningEffortOverride: z.string().trim().min(1).nullable().optional(),
 	title: z.string().nullable().optional(),
+	taskSubtitle: runtimeTaskSubtitleSchema.nullable().optional(),
 	taskDescription: z.string().trim().max(4000).nullable().optional(),
 	backlogTaskStartReadinessConditionsText: z.string().trim().max(4000).nullable().optional(),
 	prompt: z.string().optional(),
@@ -2881,10 +2910,13 @@ export const runtimeRenameCurrentTaskRequestSchema = z
 		title: z
 			.string()
 			.transform((value) => value.trim().replace(/\s+/gu, " "))
-			.pipe(z.string().min(1).max(80)),
+			.pipe(z.string().min(1).max(80))
+			.optional(),
+		taskSubtitle: runtimeTaskSubtitleSchema.optional(),
 		reason: z.string().trim().min(1).max(500),
 	})
-	.strict();
+	.strict()
+	.refine((value) => value.title !== undefined || value.taskSubtitle !== undefined, "请提供任务名称或副标题。");
 export type RuntimeRenameCurrentTaskRequest = z.infer<typeof runtimeRenameCurrentTaskRequestSchema>;
 
 export const runtimeProjectTaskCountsSchema = z.object({
@@ -2921,6 +2953,7 @@ export type RuntimeProjectAvailability = z.infer<typeof runtimeProjectAvailabili
 // deriveLiveAgentTaskCount）；跨项目切换面板的条目是它的超集（下方 runtimeCrossProjectTaskSwitcherEntrySchema）。
 // 原消费者 Stage-First Overview 已退役（docs/context-board-scope-all-projects-and-single-project-scope.md）。
 export const runtimeInProgressTaskDetailSchema = z.object({
+	taskSubtitle: z.string().optional(),
 	contextUsage: runtimeConversationContextUsageSchema.optional(),
 	automaticAgentFailureContinuation: runtimeAutomaticAgentFailureContinuationSchema.nullable().optional(),
 	taskClosureSummary: taskClosureRecordSchema.optional(),
@@ -3137,6 +3170,7 @@ export const runtimeProjectSummarySchema = z.object({
 			supportsTaskWorkspaceFiles: z.boolean().optional(),
 			supportsTaskInterruptionDetails: z.boolean().optional(),
 			supportsTaskEvidenceSearch: z.boolean().optional(),
+			supportsTaskSubtitle: z.boolean().optional(),
 			supportsTaskEvidenceFilter: z.boolean().optional(),
 			supportsTaskDeployment: z.boolean().optional(),
 			// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时为 null/undefined）。
@@ -4728,7 +4762,7 @@ export const runtimeProjectsResponseSchema = z.object({
 export type RuntimeProjectsResponse = z.infer<typeof runtimeProjectsResponseSchema>;
 
 // 跨全部注册项目的任务搜索索引（Spotlight 全局搜索「包含其它项目」时按需拉取）。携带「匹配所需字段」
-// （taskId + title + prompt + columnId）、「结果行排序/展示所需的卡片级持久事实」（createdAt / updatedAt /
+// （taskId + title + taskSubtitle + prompt + columnId）、「结果行排序/展示所需的卡片级持久事实」（createdAt / updatedAt /
 // 两个 agent 归属字段），以及唯一一个来自会话摘要的量：对话上次推进时刻。
 // 后者能进快照，是因为它是**历史事实**而非此刻的电平：稳态只前进（`mergeLastConversationProgressObservation`
 // 只在持久转录回纠低置信猜测时往回走），快照拉取后最多是「略旧」。刻意**仍然**不含 liveness / 会话状态 /
@@ -4736,6 +4770,7 @@ export type RuntimeProjectsResponse = z.infer<typeof runtimeProjectsResponseSche
 // 塞进这个按需拉取的快照只会得到一份立刻过期的假值。
 // 本端点是按需拉取（弹层开 + All projects 打开）而非高频广播，因此这几个定长字段的体积可以接受。
 export const runtimeAllProjectsTaskSearchIndexTaskEntrySchema = z.object({
+	taskSubtitle: z.string().optional(),
 	taskClosureSummary: taskClosureRecordSchema.optional(),
 	taskId: z.string(),
 	title: z.string(),
@@ -5258,6 +5293,7 @@ export const authorizedUnretainableHandoverSessionSchema = z.object({
 		"ownership_unknown_pty",
 		"acp_stdio_subprocess",
 		"codex_app_server_subprocess",
+		"claude_agent_sdk_subprocess",
 		"in_process_cline_sdk",
 	]),
 });
@@ -6035,6 +6071,8 @@ export type RuntimeTaskSessionStopResponse = z.infer<typeof runtimeTaskSessionSt
 export const runtimeAgentSessionTransportSwitchRequestSchema = z.object({
 	taskId: z.string(),
 	targetSessionTransport: runtimeAgentSessionTransportSchema,
+	action: z.enum(["switch", "cancel"]).optional(),
+	switchId: z.string().min(1).optional(),
 });
 export type RuntimeAgentSessionTransportSwitchRequest = z.infer<typeof runtimeAgentSessionTransportSwitchRequestSchema>;
 
@@ -6044,6 +6082,7 @@ export const runtimeAgentSessionTransportSwitchResponseSchema = z.object({
 	// 失败时会话**停在已停止**（不自动回滚、不降级到旧通道）；卡片的下次启动通道仍是你选的那条，
 	// 修好问题后点 Start 就能起来。这个字段告诉前端「旧会话确实已经停了」，好把提示写准。
 	priorAgentSessionStopped: z.boolean(),
+	waiting: z.boolean().optional(),
 	error: z.string().optional(),
 });
 export type RuntimeAgentSessionTransportSwitchResponse = z.infer<
@@ -7520,9 +7559,10 @@ export type RuntimePromptLibraryMutateRequest = z.infer<typeof runtimePromptLibr
 // **不进 board.json**：草稿带内联 base64 图片，而 board.json 是每次看板改动都整体读写 + 广播的最热
 // 路径，把易膨胀数据塞进去等于把膨胀直接打在那条链上。
 export const runtimeTaskEditDraftSchema = z.object({
-	initialSessionTransport: z.literal("codex_app_server_subprocess").optional(),
+	initialSessionTransport: nativeChatTransportSchema.optional(),
 	codexReasoningEffortOverride: z.string().trim().min(1).optional(),
 	taskTitleOverride: z.string().optional(),
+	taskSubtitle: z.string().max(120).optional(),
 	taskDescription: z.string().max(4000).optional(),
 	backlogTaskStartReadinessConditionsText: z.string().max(4000).optional(),
 	taskId: z.string(),

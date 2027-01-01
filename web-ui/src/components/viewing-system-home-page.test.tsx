@@ -695,7 +695,13 @@ describe("ViewingSystemHomePage", () => {
 				]),
 			],
 		});
-		renderBoard(host);
+		// 与静默起点使用同一时刻，避免前序用例耗时跨过 0.1 分钟的舍入边界。
+		const clock = vi.spyOn(Date, "now").mockReturnValue(NOW_MS);
+		try {
+			renderBoard(host);
+		} finally {
+			clock.mockRestore();
+		}
 		expect(container.textContent).toContain("2 live");
 		const inProgressColumn = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-in-progress"]',

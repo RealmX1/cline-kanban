@@ -1599,7 +1599,7 @@ export async function saveWorkspaceState(
 		protectIncomingSnapshot?.({ board: persistedBoard, sessions: persistedSessions }, parsedPayload);
 		const requestedBoard = parsedPayload.board;
 		parsedPayload.board = preserveTaskNameVersionsAgainstIncomingBoardSnapshot(persistedBoard, parsedPayload.board);
-		// 简介与外部 Run 引用经显式字段操作写入；整板快照只保留当前代次的服务端事实。
+		// 副标题、简介与外部 Run 引用经显式字段操作写入；整板快照只保留当前代次的服务端事实。
 		const persistedTaskCardsById = new Map(
 			persistedBoard.columns.flatMap((column) => column.cards).map((card) => [card.id, card]),
 		);
@@ -1612,6 +1612,7 @@ export async function saveWorkspaceState(
 					return persistedCard?.createdAt === card.createdAt
 						? {
 								...card,
+								taskSubtitle: persistedCard.taskSubtitle,
 								taskDescription: persistedCard.taskDescription,
 								taskDeliveryObjectivePhases: persistedCard.taskDeliveryObjectivePhases,
 								backlogTaskStartReadinessConditionsText: persistedCard.backlogTaskStartReadinessConditionsText,

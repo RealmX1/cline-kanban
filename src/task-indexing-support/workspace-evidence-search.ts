@@ -226,7 +226,9 @@ async function searchWorkspace(
 		const selected = matchesTaskFilter(card.id, query.taskFilter);
 		if (selected) {
 			titles.set(card.id, safeSlice(safeText(card.title ?? ""), 0, 120));
-			const texts = [card.id, card.title, card.taskDescription, card.prompt].filter((t): t is string => Boolean(t));
+			const texts = [card.id, card.title, card.taskSubtitle, card.taskDescription, card.prompt].filter(
+				(t): t is string => Boolean(t),
+			);
 			const progress = owned.flatMap((s) => resolveAgentWorkProgressEntriesForDisplay(s));
 			const hash = createHash("sha256")
 				.update(JSON.stringify([texts, progress, card.updatedAt]))

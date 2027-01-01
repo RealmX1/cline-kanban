@@ -14,7 +14,6 @@ import {
 	applyCommittedLedgerEventsToRecordedInterWorkUnitRelationProjection,
 	createEmptyRecordedInterWorkUnitRelationProjectionState,
 	listRecordedInterWorkUnitRelationsTouchingWorkUnit,
-	RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION,
 } from "../../../src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events";
 import type { RecordedInterWorkUnitRelationProjectionReader } from "../../../src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-kept-caught-up-with-ledger";
 import {
@@ -138,11 +137,12 @@ describe("迁出方：由另一实例接续（M9 ①）", () => {
 			subjectWorkspaceId: "ws-a",
 			subjectTaskId: "rel01",
 		});
-		expect(RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION).toBe(10);
 	});
 
 	it("投影成跨设备认领接续：主语是另一实例上的接续卡，锚点是本机已迁出的卡；来源卡的摘要写明迁到哪里", async () => {
 		const reader = ledgerWithMovedOutCard().reader();
+		// 跨实例认领接续从投影表版本 9 起生效，当前版本由契约快照校验。
+		expect(reader.projectionState.recordedInterWorkUnitRelationProjectionTableVersion).toBeGreaterThanOrEqual(9);
 		const relations = listRecordedInterWorkUnitRelationsTouchingWorkUnit(reader.projectionState, MOVED_OUT).filter(
 			(relation) => relation.relationKind === "provenance_claimed_across_kanban_instances_from",
 		);

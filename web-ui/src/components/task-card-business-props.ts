@@ -55,7 +55,7 @@ export interface TaskCardActionHandlerBundle {
 	onMoveToReviewTask?: (taskId: string) => void;
 	onRestoreFromTrashTask?: (taskId: string) => void;
 	onDeleteTask?: (taskId: string) => void;
-	onSaveTitle?: (taskId: string, title: string) => void;
+	onSaveTitle?: (taskId: string, title: string | undefined, taskSubtitle?: string) => void;
 	/** 打开任务编辑弹窗（仅 backlog 卡有此入口，单击也走它）。 */
 	onEditTask?: (card: BoardCard) => void;
 	onRequestPinToTaskPinboard?: (taskId: string) => void;

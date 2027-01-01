@@ -4,7 +4,6 @@ import {
 } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
 import { TRPCClientError } from "@trpc/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import {
 	reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime,
 	readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests,
@@ -14,6 +13,7 @@ import { fetchTerminalAgentModelSelectionOptions } from "@/runtime/runtime-confi
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import { readRelationModelingEditorDraft } from "@/runtime/work-unit-relation-modeling-query";
 import { fetchWorkspaceState } from "@/runtime/workspace-state-query";
+import { browserPerformanceSnapshot } from "./browser-performance";
 
 // 一个假的 runtime：签发 nonce 的 procedure 永远成功（可按需让它失败），其它 procedure 只认「当前有效」的 nonce——
 // 带了别的 nonce 就以 PRECONDITION_FAILED + 固定消息拒绝（等价于 runtime 重启后旧 nonce 全部失效）。
@@ -192,7 +192,9 @@ describe("runtime tRPC client page-load nonce", () => {
 		// runtime 重启：旧 nonce 不再被认。
 		fakeRuntime.state.nonceAcceptedByRuntime = "nonce-issued-by-a-previous-runtime-incarnation";
 
+		const before = browserPerformanceSnapshot().operations["workspace.getState"]?.count ?? 0;
 		const result = await getRuntimeTrpcClient("workspace-restarted-runtime").workspace.getState.query();
+		expect(browserPerformanceSnapshot().operations["workspace.getState"]?.count).toBe(before + 1);
 
 		expect(result).toEqual({ procedurePath: "workspace.getState" });
 		const getStateRequests = requestsTo(fakeRuntime.observedRequests, "workspace.getState");

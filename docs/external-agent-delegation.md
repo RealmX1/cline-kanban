@@ -54,4 +54,10 @@ kanban delegate resume --id "$id" --prompt "请核对一个细节"
 
 ## 中断与快照保留
 
+无 taskId 的前台只读委派由独立执行进程接手冻结回合，前台等待其完成。观察端超时或断开后用 `kanban delegate get --id "$id"` 核对原回合，仍在运行就继续等待，已交付直接取原报告。需要停止请显式使用 `kanban delegate cancel --id "$id"`。若执行进程本身失联，`executionUnconfirmed` 表示宿主终态缺证，不能据此补派、续接或释放。托管执行和侧会话仍使用原有归属及撤销检查。
+
+确认预检未进入执行时回执带 `notStarted`。若回执带 `awaitingWorker`，回合已经冻结但尚未接手。用原始请求文件同键运行 `delegate run` 可继续交接，执行端会在锁内核对回合号，不能换键重派。仅在执行进程已退出且原回合仍未接手时记录交接失败。
+
+本机 Antigravity 只读委派只允许文件与检索工具。使用随请求附带的补丁，不要求执行 Git、Shell 或测试。发生权限拒绝时保留已确认的原生会话 ID 和失败记录，不采信半段报告。
+
 按次委派的每个托管回合独立登记。重启时先按原授权和执行 ID 查询已完成的远端报告。结果未知时交回核对，不自动重放。长文本续接可使用 `kanban delegate resume --id "$id" --prompt-file followup.md`。终态记录默认保留候选以便续接，确定无需再续接时可用 `kanban delegate release --id "$id"` 释放候选副本，保留报告和补丁。审批命令请在发起设备的 Sessions 逐条核对。

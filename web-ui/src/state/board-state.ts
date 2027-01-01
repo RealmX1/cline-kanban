@@ -45,6 +45,7 @@ import {
 } from "../../../src/core/api-contract";
 
 export interface TaskDraft {
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	codexReasoningEffortOverride?: string;
@@ -59,7 +60,7 @@ export interface TaskDraft {
 	// override，用户没在建卡对话框里挑 agent 时它是空的——但这张卡照样会跑工作区默认 agent，
 	// 而「要不要固化会话通道」正是看后者。漏传它就等于「工作区默认是 omp」建出来的卡不落固化值。
 	workspaceDefaultAgentIdForNewTasks?: RuntimeAgentId;
-	initialSessionTransport?: "codex_app_server_subprocess";
+	initialSessionTransport?: RuntimeBoardCard["initialSessionTransport"];
 	// 建卡那一刻的全局「omp 新任务默认通道」。由调用方从 runtimeProjectConfig 取，
 	// 域函数决定要不要固化到卡上（只对可切换 agent 落值）。
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -251,6 +252,7 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	independentTaskCreationProvenance: true,
 	title: true,
 	taskNameVersion: true,
+	taskSubtitle: true,
 	taskDescription: true,
 	taskDeliveryObjectivePhases: true,
 	backlogTaskStartReadinessConditionsText: true,
@@ -278,6 +280,8 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	taskPinboardPinReason: true,
 	agentId: true,
 	initialSessionTransport: true,
+	resumeSessionTransport: true,
+	sessionTransportSwitch: true,
 	ompAgentSessionTransport: true,
 	taskConversationMode: true,
 	mostRecentlyLaunchedAgentSessionAgentId: true,
@@ -334,6 +338,15 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 		: undefined;
 	const parsedAgentId = runtimeAgentIdSchema.safeParse(card.agentId);
 	const normalizedCardAgentId = parsedAgentId.success ? parsedAgentId.data : undefined;
+	const initialSessionTransport = runtimeBoardCardSchema.in.shape.initialSessionTransport.safeParse(
+		card.initialSessionTransport,
+	).data;
+	const resumeSessionTransport = runtimeBoardCardSchema.in.shape.resumeSessionTransport.safeParse(
+		card.resumeSessionTransport,
+	).data;
+	const sessionTransportSwitch = runtimeBoardCardSchema.in.shape.sessionTransportSwitch.safeParse(
+		card.sessionTransportSwitch,
+	).data;
 	if (
 		!prompt &&
 		!runtimeTaskState.doesTaskCardAllowEmptyPrompt({
@@ -439,6 +452,7 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 					),
 				}
 			: {}),
+		...(typeof card.taskSubtitle === "string" ? { taskSubtitle: card.taskSubtitle } : {}),
 		...(typeof card.taskDescription === "string" ? { taskDescription: card.taskDescription } : {}),
 		...(Array.isArray(card.taskDeliveryObjectivePhases)
 			? (() => {
@@ -522,9 +536,9 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 		...(taskInitiativeId !== undefined ? { taskInitiativeId } : {}),
 		baseRef,
 		...(typeof card.agentId === "string" && card.agentId ? { agentId: card.agentId as RuntimeAgentId } : {}),
-		...(card.initialSessionTransport === "codex_app_server_subprocess"
-			? { initialSessionTransport: card.initialSessionTransport }
-			: {}),
+		...(initialSessionTransport !== undefined ? { initialSessionTransport } : {}),
+		...(resumeSessionTransport !== undefined ? { resumeSessionTransport } : {}),
+		...(sessionTransportSwitch !== undefined ? { sessionTransportSwitch } : {}),
 		...(ompAgentSessionTransport !== undefined ? { ompAgentSessionTransport } : {}),
 		...(taskConversationMode !== undefined ? { taskConversationMode } : {}),
 		...(mostRecentlyLaunchedAgentSessionAgentId !== undefined ? { mostRecentlyLaunchedAgentSessionAgentId } : {}),
@@ -625,6 +639,7 @@ export function addTaskToColumnWithResult(
 		{
 			taskId: trimmedRuntimeAllocatedTaskId,
 			title: draft.title,
+			taskSubtitle: draft.taskSubtitle?.trim() || undefined,
 			taskDescription: draft.taskDescription,
 			backlogTaskStartReadinessConditionsText: draft.backlogTaskStartReadinessConditionsText,
 			prompt,
@@ -758,6 +773,7 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 			return {
 				...card,
 				title: title || card.title,
+				taskSubtitle: draft.taskSubtitle === undefined ? card.taskSubtitle : draft.taskSubtitle.trim() || undefined,
 				taskDescription:
 					draft.taskDescription === undefined ? card.taskDescription : draft.taskDescription.trim() || undefined,
 				backlogTaskStartReadinessConditionsText:
@@ -817,14 +833,16 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 export function updateTaskTitle(
 	board: BoardData,
 	taskId: string,
-	title: string,
+	title: string | undefined,
+	taskSubtitle?: string,
 ): { board: BoardData; updated: boolean } {
 	const selection = findCardSelection(board, taskId);
 	if (!selection) {
 		return { board, updated: false };
 	}
 	return updateTask(board, taskId, {
-		title,
+		title: title ?? selection.card.title,
+		taskSubtitle,
 		prompt: selection.card.prompt,
 		startInPlanMode: selection.card.startInPlanMode,
 		images: selection.card.images,

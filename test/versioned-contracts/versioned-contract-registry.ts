@@ -110,6 +110,7 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 			},
 			{ file: "src/core/peer-kanban-instance-originated-task-message-contract.ts", roots: "all" },
 			{ file: "src/core/peer-kanban-instance-originated-backlog-task-creation-contract.ts", roots: "all" },
+			{ file: "src/core/task-title.ts", roots: ["normalizeTaskTitleWhitespace"] },
 			{
 				file: "src/core/device-account-usage-contract.ts",
 				roots: ["localDeviceUsageSchema", "peerClaudeActivityRequestSchema", "peerClaudeActivityResultSchema"],
@@ -125,6 +126,7 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 					"runtimeProjectUnavailableReasonSchema",
 					"runtimeTaskAgentPermissionModeSchema",
 					"runtimeTaskAutoReviewModeSchema",
+					"runtimeTaskSubtitleSchema",
 					"runtimeTaskWorktreeModeSchema",
 				],
 			},

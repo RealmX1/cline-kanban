@@ -27,35 +27,38 @@ for (const cardWidth of [180, 280, 420, 640]) {
 			const host = page.locator(`[data-alignment-host="${hostName}"]`);
 			for (const caseId of ["both", "dirty", "committed", "zero", "unavailable", "large"]) {
 				const fixture = host.locator(`[data-alignment-case="${caseId}"]`);
-				const group = fixture.locator("[data-task-card-line-change-statistics-group]");
-				if (caseId === "zero") {
-					await expect(group).toHaveCount(0);
-					continue;
+				const dirty = fixture.locator('[data-task-card-summary-cell="dirty"]');
+				const committed = fixture.locator('[data-task-card-summary-cell="committed_diff"]');
+				if (["both", "dirty"].includes(caseId)) {
+					await expect(dirty).toBeVisible();
+					await expect(dirty).toContainText("2 files");
+				} else if (caseId !== "large") {
+					await expect(dirty).toBeEmpty();
 				}
-				await expect(group).toBeVisible();
-				const text = (await group.innerText()).replace(/\s+/g, " ");
-				if (["both", "dirty"].includes(caseId)) expect(text).toContain("2 files");
 				if (["both", "committed"].includes(caseId)) {
-					expect(text.replace(/\s+/g, " ")).toContain("+10 −10");
+					await expect(committed).toHaveText("+10 −10");
 					await expect(fixture.getByRole("button", { name: "已提交 +10 −10", exact: true })).toBeVisible();
 				}
-				if (caseId === "both") expect(text.indexOf("2 files")).toBeLessThan(text.indexOf("+10 −10"));
-				if (caseId === "dirty") {
-					await expect(fixture.locator("[data-task-retained-committed-line-change-indicator]")).toHaveCount(0);
+				if (caseId === "both") {
+					expect((await dirty.boundingBox())!.y).toBeLessThan((await committed.boundingBox())!.y);
+				}
+				if (caseId === "dirty" || caseId === "zero") {
+					await expect(committed).toBeEmpty();
 				}
 				if (caseId === "unavailable") {
-					expect(text).toContain("—");
-					await expect(fixture.getByRole("button", { name: "已提交 —", exact: true })).toBeVisible();
+					await expect(committed).toHaveText("?");
+					await expect(committed.getByRole("button", { name: "已提交累计暂无法确认", exact: true })).toBeVisible();
 				}
 				if (caseId === "large") {
-					expect(text).toContain("123456789");
-					expect(text).toContain("987654321");
+					await expect(dirty).toContainText("+123457K -987654K");
+					await expect(committed).toHaveText("+123457K −987654K");
+					await expect(committed.getByRole("button", { name: "已提交 +123456789 −987654321" })).toBeVisible();
 				}
 				const overflowing = await fixture.evaluate((element) => {
 					const boundary = element.getBoundingClientRect();
 					return Array.from(
 						element.querySelectorAll(
-							"[data-task-card-base-branch-relation-group], [data-task-card-line-change-statistics-group], [data-task-card-line-change-statistics-group] span, [data-task-card-line-change-statistics-group] button",
+							'[data-task-card-base-branch-relation-group], [data-task-card-summary-cell="dirty"], [data-task-card-summary-cell="dirty"] span, [data-task-card-summary-cell="committed_diff"], [data-task-card-summary-cell="committed_diff"] :is(span, button)',
 						),
 					)
 						.filter((child) => {
@@ -69,7 +72,7 @@ for (const cardWidth of [180, 280, 420, 640]) {
 			if (cardWidth === 640) {
 				const starts = await host
 					.locator(
-						'[data-alignment-case="both"] [data-task-card-line-change-statistics-group], [data-alignment-case="dirty"] [data-task-card-line-change-statistics-group], [data-alignment-case="committed"] [data-task-card-line-change-statistics-group]',
+						'[data-alignment-case="both"] [data-task-card-summary-cell="dirty"], [data-alignment-case="dirty"] [data-task-card-summary-cell="dirty"], [data-alignment-case="committed"] [data-task-card-summary-cell="committed_diff"]',
 					)
 					.evaluateAll((elements) => elements.map((element) => element.getBoundingClientRect().x));
 				expect(
