@@ -14,6 +14,7 @@ import type {
 	RuntimeAgentId,
 	RuntimePriorAgentConversationResumption,
 	RuntimeTaskAgentPermissionMode,
+	RuntimeTaskChatMessage,
 } from "../core/api-contract";
 import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
 import { scrubQuotaControlPlaneEnvironmentVariables } from "../core/quota-blind-environment-scrubbing";
@@ -109,6 +110,7 @@ export interface AcpConnectionClosedDetail {
 }
 
 export interface AcpConnectionRuntimeHandlers {
+	onNativeQuestionReplay?: (taskId: string, message: RuntimeTaskChatMessage) => void;
 	onNativeDecision?: (taskId: string, request: NativeDecision) => Promise<AcpUserDecisionResolution>;
 	onNativePlanPreview?: (taskId: string, itemId: string, text: string, final: boolean) => void;
 	onNativeMode?: (taskId: string, mode: "plan" | "default") => void;

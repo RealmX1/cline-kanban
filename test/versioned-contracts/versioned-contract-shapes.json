@@ -1,8 +1,8 @@
 {
 	"src/agent-session-history/task-conversation-history-cache-store.ts#PERSISTED_SESSION_CACHE_SCHEMA_VERSION": {
 		"version": 2,
-		"shapeSha256": "269563ee08b60beacb2b11c2ae781517ac219c259d3c7ac4d65f15f020d4be84",
-		"compatibleChangeReason": "原生计划仅新增可选展示信息，旧缓存缺失时仍按历史消息读取。实际审批必须匹配运行中同代决定，缓存不授予执行资格。"
+		"shapeSha256": "cc0a359c2aedd950dd50afa23483aa6ebde153dcb8356277baa770bde5b71ec5",
+		"compatibleChangeReason": "原生问卷的题头、回合、工具标识、结算时间及原生计划展示信息均为可选字段。旧缓存仍可读取，旧读者忽略新增字段。问答回放独立读取本机记录，计划审批仍须匹配运行中同代决定，缓存不授予执行资格。"
 	},
 	"src/agent-session-pty-host/wire-protocol/agent-session-pty-host-wire-protocol-messages.ts#AGENT_SESSION_PTY_HOST_WIRE_PROTOCOL_VERSION": {
 		"version": 1,

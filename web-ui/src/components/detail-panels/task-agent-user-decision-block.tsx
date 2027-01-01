@@ -1,5 +1,5 @@
 // 会话流里的「等你拍板」卡片：ACP agent 请求工具授权，或请求批准一份计划（form 型 elicitation）。
-// 决策随消息本身持久化（meta.userDecision），所以刷新页面 / 重连之后按钮仍在，不会丢。
+// 只有当前会话的未结算请求可以提交。回放和只读视图也保留完整问卷。
 import { Check, ShieldQuestion, X } from "lucide-react";
 import { type ReactElement, useState } from "react";
 
@@ -18,6 +18,51 @@ function resolveOptionLabel(decision: RuntimeTaskAgentUserDecision, optionId: st
 		return "";
 	}
 	return decision.options.find((option) => option.optionId === optionId)?.label ?? optionId;
+}
+
+export function ReadOnlyQuestionnaire({ decision }: { decision: RuntimeTaskAgentUserDecision }): ReactElement {
+	const answered = decision.resolvedOutcome === "selected";
+	return (
+		<div className="w-full space-y-3 whitespace-pre-wrap break-words rounded-md border border-border bg-surface-3/70 px-3 py-2 text-sm text-text-primary">
+			<div className="text-xs text-text-secondary">
+				{answered ? "已作答" : decision.resolvedOutcome ? "提问已结束，未记录到确认的回答" : "待作答（只读）"}
+			</div>
+			{decision.questions?.map((question) => {
+				const values = answered ? decision.resolvedAnswers?.[question.id] : undefined;
+				return (
+					<div key={question.id} className="space-y-1.5">
+						{question.header && <div className="text-xs text-text-secondary">{question.header}</div>}
+						<p className="font-medium">{question.question}</p>
+						{(question.multiple || question.freeText) && (
+							<div className="text-xs text-text-secondary">
+								{[question.multiple && "可多选", question.freeText && "可自由填写"].filter(Boolean).join(" · ")}
+							</div>
+						)}
+						{question.options.map((option) => (
+							<div key={option.label} className="flex items-start gap-1.5">
+								{values?.includes(option.label) ? (
+									<Check size={14} className="mt-1 shrink-0 text-status-green" />
+								) : (
+									<span className="w-3.5 shrink-0 text-center text-text-tertiary">·</span>
+								)}
+								<div>
+									{option.label}
+									{option.description && (
+										<div className="text-xs text-text-secondary">{option.description}</div>
+									)}
+								</div>
+							</div>
+						))}
+						{answered && (
+							<p className="rounded bg-surface-2 px-2 py-1 text-xs">
+								回答　{values?.join("\n") || "答案详情不可用"}
+							</p>
+						)}
+					</div>
+				);
+			})}
+		</div>
+	);
 }
 
 export function TaskAgentUserDecisionBlock({
@@ -69,6 +114,7 @@ export function TaskAgentUserDecisionBlock({
 		}
 	};
 
+	if (isResolved && decision.questions) return <ReadOnlyQuestionnaire decision={decision} />;
 	return (
 		<div
 			data-pending-decision={!isResolved ? decision.decisionId : undefined}
@@ -98,11 +144,9 @@ export function TaskAgentUserDecisionBlock({
 							: decision.resolvedOptionId === "act"
 								? "已批准 · 已切换到 Act"
 								: "继续修改 · Plan"
-						: decision.resolvedAnswers
-							? Object.values(decision.resolvedAnswers).flat().join(" · ")
-							: decision.resolvedOutcome === "selected"
-								? `You chose "${resolveOptionLabel(decision, decision.resolvedOptionId)}"`
-								: "Cancelled"}
+						: decision.resolvedOutcome === "selected"
+							? `You chose "${resolveOptionLabel(decision, decision.resolvedOptionId)}"`
+							: "Cancelled"}
 				</div>
 			) : (
 				<div className="mt-2 flex flex-wrap gap-1.5">
@@ -124,8 +168,17 @@ export function TaskAgentUserDecisionBlock({
 								const update = (next: { checked: string[]; text: string }) =>
 									setDrafts((current) => new Map(current).set(question.id, next));
 								return (
-									<fieldset key={question.id} disabled={disabled} className="space-y-1.5">
-										<legend className="mb-1 font-medium">{question.question}</legend>
+									<fieldset
+										key={question.id}
+										disabled={disabled}
+										className="min-w-0 space-y-1.5 whitespace-pre-wrap break-words"
+									>
+										<legend className="mb-1 font-medium">
+											{question.header && (
+												<span className="block text-xs text-text-secondary">{question.header}</span>
+											)}
+											{question.question}
+										</legend>
 										{question.options.map((option) => (
 											<label className="flex items-start gap-2" key={option.label}>
 												<input

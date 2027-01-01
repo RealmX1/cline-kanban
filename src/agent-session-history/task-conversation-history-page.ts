@@ -8,6 +8,7 @@ import {
 	isPrimaryTimelineMessage,
 } from "../agent-conversation/agent-conversation-timeline-grouping";
 import { getAgentConversationToolCallDisplay } from "../agent-conversation/agent-conversation-tool-call-display";
+import { includeCodexQuestionsOnHistoryPage } from "../agent-conversation/codex-native-question-history";
 import type {
 	RuntimeBoardCard,
 	RuntimeTaskChatMessage,
@@ -118,6 +119,7 @@ const snapshotFilesSchema = z
 	.min(1)
 	.max(32);
 const historyCursorSchema = z.object({
+	beforeQuestionAt: z.number().optional(),
 	internalVersion: z.literal(2).optional(),
 	readOnlyNativeHistorySourceKey: z.string().optional(),
 	nativeSessionId: z.string().optional(),
@@ -133,6 +135,7 @@ const historyCursorSchema = z.object({
 });
 type HistoryCursor = z.infer<typeof historyCursorSchema>;
 const historyHeadCursorSchema = z.object({
+	questionRevision: z.string().optional(),
 	internalVersion: z.literal(1),
 	readOnlyNativeHistorySourceKey: z.string().optional(),
 	nativeSessionId: z.string(),
@@ -856,6 +859,7 @@ export interface LoadTaskConversationHistoryPageInput {
 	card: RuntimeBoardCard | null;
 	sessions: Record<string, RuntimeTaskSessionSummary>;
 	retainedMessages?: readonly RuntimeTaskChatMessage[];
+	codexQuestions?: readonly RuntimeTaskChatMessage[];
 	nativeHistoryScope?: LegacyNativeHistoryWorkspaceScope;
 	waitForNativeHistoryScan?: boolean;
 	onNativeHistoryResolution?: (resolution: LegacyNativeHistoryResolution) => void;
@@ -863,7 +867,7 @@ export interface LoadTaskConversationHistoryPageInput {
 	onVerifiedTranscriptSegment?: (transcriptPath: string) => void;
 }
 
-export async function loadTaskConversationHistoryPage(
+async function loadBoundOrLegacyPage(
 	input: LoadTaskConversationHistoryPageInput,
 ): Promise<RuntimeTaskConversationHistoryPageResponse> {
 	const { request, card, sessions } = input;
@@ -927,6 +931,31 @@ export async function loadTaskConversationHistoryPage(
 					notice: page.notice ? `${resolution.notice} ${page.notice}` : resolution.notice,
 				}),
 	};
+}
+
+export async function loadTaskConversationHistoryPage(
+	input: LoadTaskConversationHistoryPageInput,
+): Promise<RuntimeTaskConversationHistoryPageResponse> {
+	const page = await loadBoundOrLegacyPage(input);
+	const questions = input.codexQuestions;
+	if (
+		!questions?.length ||
+		page.deltaMode === "unchanged" ||
+		page.deltaMode === "incremental_append" ||
+		page.unavailabilityReason === "snapshot_invalid"
+	)
+		return page;
+	const cursor = input.request.cursor;
+	let upper: number | undefined;
+	if (cursor) {
+		try {
+			upper = decodeTaskConversationHistoryCursor(cursor)?.beforeQuestionAt;
+		} catch {
+			return page;
+		} // 内存分页已包含原始消息，不改变其游标或补入别页的数据。
+	}
+	includeCodexQuestionsOnHistoryPage(page, questions, !!cursor, upper);
+	return page;
 }
 
 async function loadTaskConversationHistoryPageFromSummary(
@@ -1245,6 +1274,12 @@ async function loadTaskConversationHistoryPageFromSummary(
 		};
 
 		let deltaModeForPageRead: RuntimeTaskConversationHistoryDeltaMode = "full_page";
+		// 问卷结算独立于 rollout 字节尾。只在问卷版本变化时回落到完整页，避免缓存漏掉刚结算的回答。
+		const questionRevision = input.codexQuestions?.length
+			? createHash("sha256")
+					.update(JSON.stringify(input.codexQuestions.map((m) => m.meta?.userDecision)))
+					.digest("hex")
+			: undefined;
 
 		// 增量推进快速路径：先核验旧快照前缀，未变则零重传，仅追加则正序只读新增字节区间；
 		// 前缀被改写/截断/换源/分支切换/增量超限时，在同一次往返内回落到完整最新页并标 reset_required。
@@ -1252,6 +1287,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 			const requestedHeadCursor = decodeTaskConversationHistoryHeadCursor(request.afterSnapshotCursor);
 			if (
 				!requestedHeadCursor ||
+				requestedHeadCursor.questionRevision !== questionRevision ||
 				requestedHeadCursor.readOnlyNativeHistorySourceKey !== readOnlyNativeHistorySourceKey ||
 				requestedHeadCursor.sourceRevision !== sourceRevision ||
 				requestedHeadCursor.nativeSessionId !== identity.nativeSessionId
@@ -1485,6 +1521,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 									}
 									const nextHeadCursor = encodeTaskConversationHistoryHeadCursor({
 										internalVersion: 1,
+										questionRevision,
 										readOnlyNativeHistorySourceKey,
 										nativeSessionId: identity.nativeSessionId,
 										sourceRevision,
@@ -1912,6 +1949,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 			!decodedCursor && stableSnapshotFiles && rootFilePrefix
 				? encodeTaskConversationHistoryHeadCursor({
 						internalVersion: 1,
+						questionRevision,
 						readOnlyNativeHistorySourceKey,
 						nativeSessionId: identity.nativeSessionId,
 						sourceRevision,
@@ -2023,7 +2061,14 @@ async function loadTaskConversationHistoryPageFromSummary(
 		return {
 			availability: notice ? "partially_available" : "available",
 			messages: shapedMessages,
-			nextCursor: cursor.beforeByteOffset > 0 ? encodeTaskConversationHistoryCursor(cursor) : null,
+			nextCursor:
+				cursor.beforeByteOffset > 0
+					? encodeTaskConversationHistoryCursor(
+							input.codexQuestions?.length
+								? { ...cursor, beforeQuestionAt: shapedMessages[0]?.createdAt ?? cursor.beforeQuestionAt }
+								: cursor,
+						)
+					: null,
 			notice,
 			...(snapshotHeadCursor ? { snapshotHeadCursor } : {}),
 			provenanceRevision: provenance?.revision,

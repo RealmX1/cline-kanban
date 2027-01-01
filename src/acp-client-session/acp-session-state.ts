@@ -20,6 +20,7 @@ import {
 export type AcpTaskMessage = RuntimeTaskChatMessage;
 
 export interface AcpTaskSessionEntry {
+	questionWrite?: Promise<void>;
 	projection?: AcpTaskMessage["projection"];
 	summary: RuntimeTaskSessionSummary;
 	messages: AcpTaskMessage[];

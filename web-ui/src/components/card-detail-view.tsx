@@ -2021,6 +2021,10 @@ export function CardDetailView({
 	const activeTaskConversationSessionMessages =
 		taskChatMessagesByTaskId?.[selectedTaskConversationSessionId] ??
 		(isMainTaskConversationSessionSelected ? streamedAgentConversationChatMessages : null);
+	// 原生问卷不进入终端待答账本。任一问卷结算时刷新已展开的问答记录。
+	const settledQuestionIds = activeTaskConversationSessionMessages?.flatMap(({ meta }) =>
+		meta?.userDecision?.questions && meta.userDecision.resolvedOutcome ? [meta.userDecision.decisionId] : [],
+	);
 
 	const handleDownloadTaskFile = async (path: string) => {
 		if (!currentProjectId) return;
@@ -2090,8 +2094,8 @@ export function CardDetailView({
 				}
 				pendingUserDecisionIdentityForRefresh={
 					pendingUserDecision.decision
-						? `${pendingUserDecision.decision.decisionId}:${pendingUserDecision.decision.answerDeliveryState}`
-						: null
+						? `${pendingUserDecision.decision.decisionId}:${pendingUserDecision.decision.answerDeliveryState}:${settledQuestionIds?.join(",") ?? ""}`
+						: settledQuestionIds?.join(",") || null
 				}
 			/>
 		</>

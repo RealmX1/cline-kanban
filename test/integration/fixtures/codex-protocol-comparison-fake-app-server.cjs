@@ -45,6 +45,9 @@ else if (request.method === "thread/list") reply({ data: [{ id: "native-test-thr
 		}
 		else if (request.method === "thread/turns/list") {
 			const history = [{ id: process.env.KANBAN_COMPARISON_TEST_RECEIPT ? "new-test-turn":"historical-turn", status: "completed", items: [{ id: "historical-user", type: "userMessage",clientId:process.env.KANBAN_COMPARISON_TEST_RECEIPT, content: [{ type: "text", text: "历史输入" }] }, { id: "historical-assistant", type: "agentMessage", text: "历史输出" }] }];
+			if (process.env.KANBAN_COMPARISON_TEST_QUESTION_PREFIX === "1") {
+				history.unshift({ id: "first-turn", status: "completed", items: [{ id: "old-output", type: "agentMessage", text: "前一轮" }] });
+			}
 			if (process.env.KANBAN_COMPARISON_TEST_FORK_PREFIX_INVALID === "1") {
 				if (request.params.threadId === "forked-test-thread") history[0].id = "unexpected-prefix";
 				else history.push({ id: "removed-boundary-turn", status: "completed", items: [] });

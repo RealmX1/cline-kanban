@@ -61,7 +61,7 @@ export function mayCallCodexQuestion(input: string) {
 		return true;
 	}
 }
-function readQuestionInput(input: string) {
+export function readCodexExecQuestionInput(input: string) {
 	try {
 		const { body } = parse(input, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true });
 		if (body.length !== 1) return null;
@@ -136,7 +136,7 @@ export function matchLatestCodexExecQuestion(
 			d.decisionKind === "ordinary_user_question" &&
 			d.nativeConversationSessionId === sessionId,
 	);
-	const toolInput = readQuestionInput(outer.input);
+	const toolInput = readCodexExecQuestionInput(outer.input);
 	if (!toolInput) return null;
 	// 只允许紧随原生调用到达的真实 hook。跨进程延迟、重问和重复候选都保守拒绝。
 	const matches = questions.filter((d) => Math.abs(d.askedAt - askedAt) <= 5000);

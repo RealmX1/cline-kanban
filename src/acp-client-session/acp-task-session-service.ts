@@ -4,6 +4,10 @@ import { randomUUID } from "node:crypto";
 import { readBoundClaudeSessionForRecovery } from "../agent-conversation/claude-native-conversation-connection-runtime";
 import { CodexNativeInteractionError } from "../agent-conversation/codex-native-chat-decisions";
 import { readBoundCodexThreadForRecovery } from "../agent-conversation/codex-native-chat-owner";
+import {
+	readCodexQuestionHistory,
+	saveCodexQuestionHistory,
+} from "../agent-conversation/codex-native-question-history";
 import type {
 	StructuredAgentConversationTaskConnection as AcpTaskConnection,
 	StructuredAgentConversationBackendDefinition,
@@ -297,6 +301,7 @@ export class AcpTaskSessionService {
 				);
 			this.decisionMessageIdByDecisionId.set(decision.decisionId, message.id);
 			this.emitMessage(taskId, message);
+			if (decision.questions) this.saveNativeQuestions(entry);
 			// 只有已核实的正式计划阻塞队列，普通 Plan 回复保持 review。
 			const local = this.pendingUserDecisionBroker.isLocal(decision.decisionId);
 
@@ -341,6 +346,7 @@ export class AcpTaskSessionService {
 						? {
 								...message.meta.userDecision,
 								resolvedOutcome: resolution.outcome,
+								...(message.meta.userDecision.questions ? { resolvedAt: now() } : {}),
 								resolvedOptionId: resolution.optionId,
 								...(resolution.answers ? { resolvedAnswers: resolution.answers } : {}),
 							}
@@ -349,6 +355,7 @@ export class AcpTaskSessionService {
 			}));
 			if (updated) {
 				this.emitMessage(taskId, updated);
+				if (updated.meta?.userDecision?.questions) this.saveNativeQuestions(entry);
 			}
 		},
 	});
@@ -360,6 +367,26 @@ export class AcpTaskSessionService {
 	// 追踪带有 beforeAgentProcessLaunch 门禁、尚未跨过门禁的启动代次，供并发 stopTaskSession 取消识别。
 	private readonly activePreLaunchTokenByTaskId = new Map<string, string>();
 	private userDecisionBroker: AcpUserDecisionBroker = DENY_ALL_USER_DECISION_BROKER;
+
+	private saveNativeQuestions(entry: AcpTaskSessionEntry) {
+		const { taskId, sessionTransport, agentNativeConversationSessionIdentity: identity } = entry.summary;
+		const workspaceId = this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId;
+		const createdAt = this.latestStartRequestByTaskId.get(taskId)?.taskCreatedAt;
+		if (
+			workspaceId &&
+			createdAt != null &&
+			sessionTransport === "codex_app_server_subprocess" &&
+			identity?.sourceAgentId === "codex"
+		) {
+			entry.questionWrite = saveCodexQuestionHistory(
+				workspaceId,
+				taskId,
+				createdAt,
+				identity.nativeSessionId,
+				entry.messages,
+			);
+		}
+	}
 
 	// 三个原生适配器各自确认接受。Codex 必须等 turn/start 返回且线程回执落盘。
 	// 比较宿主中的 Codex ACP 桥与 OMP 仍通过协议事件确认。
@@ -400,6 +427,11 @@ export class AcpTaskSessionService {
 				)
 					return;
 				applyAcpSessionUpdate(context, notification);
+			},
+			onNativeQuestionReplay: (taskId, message) => {
+				const entry = this.registry.getEntry(taskId);
+				if (entry?.projection && message.meta?.userDecision?.resolvedOutcome)
+					this.emitMessage(taskId, appendAcpMessage(entry, message));
 			},
 			onNativeDecision: (taskId, request) => this.pendingUserDecisionBroker.requestNative(taskId, request),
 			onNativePlanPreview: (taskId, itemId, text, final) => {
@@ -693,7 +725,9 @@ export class AcpTaskSessionService {
 			const written = this.pendingUserDecisionBroker.submitClaimedReply(taskId, decisionId, resolution);
 			if (written && !(await written))
 				throw new CodexNativeInteractionError("原生交互答复写入未确认，请核验后恢复。");
-			return this.resolveUserDecision(taskId, decisionId, resolution);
+			const resolved = this.resolveUserDecision(taskId, decisionId, resolution);
+			if (resolved && resolution.answers) await this.registry.getEntry(taskId)?.questionWrite;
+			return resolved;
 		} catch (error) {
 			// 已认领但执行资格或写出结果无法核验。结束待答，不能显示为已回答。
 			if (this.registry.getEntry(taskId)?.projection && !this.pendingUserDecisionBroker.isLocal(decisionId))
@@ -762,6 +796,14 @@ export class AcpTaskSessionService {
 
 	listSummaries(): RuntimeTaskSessionSummary[] {
 		return this.registry.listSummaries();
+	}
+
+	listPendingCodexQuestions(taskId: string) {
+		const entry = this.registry.getEntry(taskId);
+		if (!entry || !this.pendingUserDecisionBroker.hasPending(taskId)) return [];
+		return entry.messages.filter(
+			(m) => m.meta?.userDecision?.questions && m.meta.userDecision.resolvedOutcome === null,
+		);
 	}
 
 	listMessages(taskId: string): AcpTaskMessage[] {
@@ -1299,6 +1341,28 @@ export class AcpTaskSessionService {
 			}
 			if (nativeChat && !hasCommittedOptimisticLaunchState)
 				updateAcpSummary(entry, { sessionTransport: sessionTransportForLaunch });
+			if (
+				owner &&
+				shouldResumeWithoutResendingPrompt &&
+				request.taskCreatedAt != null &&
+				sessionTransportForLaunch === "codex_app_server_subprocess" &&
+				identity?.sourceAgentId === "codex" &&
+				!entry.messages.some((m) => m.meta?.userDecision?.questions)
+			) {
+				// 失败摘要仍会接管会话查询。保留同一绑定的只读问卷，不能让空的启动记录遮住历史。
+				const history = await readCodexQuestionHistory(owner.workspaceId, request.taskCreatedAt, {
+					...entry.summary,
+					agentNativeConversationSessionIdentity: identity,
+				});
+				if (!isCurrentLaunch()) return this.getSummary(request.taskId) ?? cloneAcpSummary(entry.summary);
+				entry.projection ??= {
+					workspaceTaskId: request.workspaceTaskId ?? request.taskId,
+					conversationSessionId: request.taskId,
+					generation: entry.summary.runtimeSessionIncarnationId ?? "cold",
+					sequence: 0,
+				};
+				for (const message of history) this.emitMessage(request.taskId, appendAcpMessage(entry, message));
+			}
 			this.emitSummary(this.recordTaskFailure(request.taskId, request.agentId, error, "startup_failed"));
 		} finally {
 			if (this.activePreLaunchTokenByTaskId.get(request.taskId) === runtimeSessionIncarnationId) {
@@ -1588,6 +1652,7 @@ export class AcpTaskSessionService {
 		const stoppedGeneration = entry.summary.runtimeSessionIncarnationId;
 		if (entry.projection || (isLocalNativeChatSession(entry.summary) && !this.structuredConversationBackend)) {
 			const result = await this.connectionRuntime.stopTaskConnectionAndConfirmExit(taskId);
+			if (entry.questionWrite) await entry.questionWrite;
 			if (requireConfirmedExit && !result.rootProcessExitConfirmed) throw new Error("旧对话进程尚未确认退出。");
 		} else this.connectionRuntime.disposeTaskConnection(taskId);
 		if (this.registry.getEntry(taskId) !== entry || entry.summary.runtimeSessionIncarnationId !== stoppedGeneration)
@@ -1757,6 +1822,7 @@ export class AcpTaskSessionService {
 				};
 			}
 			const exitConfirmation = await this.connectionRuntime.stopTaskConnectionAndConfirmExit(taskId, options);
+			if (entry?.questionWrite) await entry.questionWrite;
 			if (
 				entry &&
 				this.registry.getEntry(taskId) === entry &&
@@ -1764,6 +1830,10 @@ export class AcpTaskSessionService {
 			) {
 				this.lastUserPresenceAtByTaskId.delete(taskId);
 				const facetsBeforeReclaim = resolveSessionFacets(entry.summary);
+				const questionEnded =
+					entry.summary.sessionTransport === "codex_app_server_subprocess" &&
+					facetsBeforeReclaim.userTurnKind === "question" &&
+					!this.pendingUserDecisionBroker.hasPending(taskId);
 				if (facetsBeforeReclaim.turnOwner === "user") {
 					const preservedLiveness =
 						facetsBeforeReclaim.liveness === "interrupted" || facetsBeforeReclaim.liveness === "failed"
@@ -1773,10 +1843,10 @@ export class AcpTaskSessionService {
 						updateAcpSummary(entry, {
 							turnOwner: "user",
 							liveness: preservedLiveness,
-							userTurnKind: facetsBeforeReclaim.userTurnKind,
+							userTurnKind: questionEnded ? "review" : facetsBeforeReclaim.userTurnKind,
 							...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
 							pid: null,
-							reviewReason: entry.summary.reviewReason,
+							reviewReason: questionEnded ? "interrupted" : entry.summary.reviewReason,
 						}),
 					);
 				} else {
@@ -2225,15 +2295,23 @@ export class AcpTaskSessionService {
 		pending.confirmationTimeout = null;
 		const confirmedAtMs = now();
 		this.releaseParkAfterAcceptedPrompt(taskId, pending.owningCommandExecutionId);
+		// Codex 的问题可在 turn/start 回执落盘期间到达。补记接受证据不能覆盖已交给用户的回合。
+		const kind = resolveSessionFacets(pending.entry.summary).userTurnKind;
+		const awaitingNativeDecision =
+			pending.entry.summary.sessionTransport === "codex_app_server_subprocess" &&
+			this.pendingUserDecisionBroker.hasPending(taskId) &&
+			(kind === "question" || kind === "permission");
 		this.emitSummary(
 			updateAcpSummary(pending.entry, {
-				...deriveAcpFacetPatch("running", null, {
-					pid: pending.connection.pid,
-					agentId: pending.connection.agentId,
-				}),
+				...(awaitingNativeDecision
+					? {}
+					: deriveAcpFacetPatch("running", null, {
+							pid: pending.connection.pid,
+							agentId: pending.connection.agentId,
+						})),
 				...(pending.entry.projection ? { warningMessage: null, interruptionEvidence: null } : {}),
 				...(startupSnapshot ? { sessionSystemPromptSnapshot: startupSnapshot } : {}),
-				reviewReason: null,
+				reviewReason: awaitingNativeDecision ? pending.entry.summary.reviewReason : null,
 				agentCurrentWorkPhaseGoalInvalidatedAt: confirmedAtMs,
 				...(pending.entry.summary.taskConversationSessionMetadata
 					? {

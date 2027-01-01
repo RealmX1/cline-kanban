@@ -38,6 +38,8 @@ export interface AcpUserDecisionResolution {
 }
 
 export interface NativeDecision {
+	nativeTurnId?: string;
+	nativeItemId?: string;
 	local?: boolean;
 	nativePlan?: RuntimeTaskAgentUserDecision["nativePlan"];
 	replyWritten?: Promise<boolean>;
@@ -231,7 +233,13 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 					kind: input.kind,
 					options: input.options,
 					...(input.native?.nativePlan ? { nativePlan: input.native.nativePlan } : {}),
-					...(input.native?.questions ? { questions: input.native.questions } : {}),
+					...(input.native?.questions
+						? {
+								questions: input.native.questions,
+								nativeTurnId: input.native.nativeTurnId,
+								nativeItemId: input.native.nativeItemId,
+							}
+						: {}),
 					resolvedOutcome: null,
 					resolvedOptionId: null,
 				},

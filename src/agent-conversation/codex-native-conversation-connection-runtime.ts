@@ -32,6 +32,7 @@ import {
 	projectCodexNativeNotification,
 	readNativeProtocolRecord,
 } from "./codex-native-conversation-event-projection";
+import { readCodexQuestionHistory } from "./codex-native-question-history";
 import { measureCodexTurn } from "./codex-turn-performance";
 import type {
 	StructuredAgentConversationConnectionRuntime,
@@ -599,6 +600,26 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 							record.hasPendingPlanExecution = () => binding.state.proposal?.approved === true;
 							record.assertCanSubmit = recovery.beforeSubmit;
 						}
+						// 在连接对外可用之前读完只读记录，防止续接收尾覆盖已到达的新回合。
+						const questions =
+							this.options.workspaceId &&
+							binding &&
+							input.taskCreatedAt != null &&
+							isPriorAgentConversationResumptionRequested(input)
+								? await readCodexQuestionHistory(this.options.workspaceId, input.taskCreatedAt, {
+										taskId: input.taskId,
+										sessionTransport: "codex_app_server_subprocess",
+										codexConversationStorageHomeDirectoryPath: binding.environment.CODEX_HOME,
+										agentNativeConversationSessionIdentity: {
+											sourceAgentId: "codex",
+											nativeSessionId: record.sessionId,
+											transcriptPath: record.transcriptPath ?? null,
+											observedAt: Date.now(),
+										},
+									})
+								: [];
+						if (slot.cancelled || input.isRuntimeSessionIncarnationCurrent?.() === false)
+							throw new Error("原生启动已停止。");
 						this.records.set(input.taskId, record);
 						if (
 							isPriorAgentConversationResumptionRequested(input) ||
@@ -660,7 +681,23 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 										this.handlers.onNativeReceipt?.(input.taskId, receipt.event, record.sessionId);
 								}
 								const pendingPlan = await recovery?.restore(turns.at(-1));
-								for (const turn of turns)
+								// 以原生回合为界，能定位到工具时紧随工具。没有回合证据的旧题独立放在历史开头。
+								if (slot.cancelled || record.disposed || input.isRuntimeSessionIncarnationCurrent?.() === false)
+									throw new Error("原生启动已停止。");
+								const turnIds = new Set(turns.map((t) => t.id));
+								const byTurn = new Map<string | undefined, typeof questions>();
+								for (const q of questions) {
+									const candidate = q.meta?.userDecision?.nativeTurnId;
+									const id = candidate && turnIds.has(candidate) ? candidate : undefined;
+									const group = byTurn.get(id);
+									if (group) group.push(q);
+									else byTurn.set(id, [q]);
+								}
+								const replay = (question: (typeof questions)[number]) =>
+									this.handlers.onNativeQuestionReplay?.(input.taskId, question);
+								for (const q of byTurn.get(undefined) ?? []) replay(q);
+								for (const turn of turns) {
+									const remaining = new Set(byTurn.get(turn.id));
 									for (const item of turn.items) {
 										if (item.type === "plan" && turn === turns.at(-1) && item.id === pendingPlan) continue;
 										if (
@@ -682,7 +719,14 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 												{ threadId: record.sessionId, item },
 											))
 												this.deliver(input, notification);
+										for (const question of remaining)
+											if (question.meta?.userDecision?.nativeItemId === item.id) {
+												replay(question);
+												remaining.delete(question);
+											}
 									}
+									for (const question of remaining) replay(question);
+								}
 							} finally {
 								this.replaying.delete(input.taskId);
 							}

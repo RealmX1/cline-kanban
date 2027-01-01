@@ -270,6 +270,38 @@ describe("buildAgentConversationTimelineNodes", () => {
 		expect(result.nodes[2]).toMatchObject({ kind: "primary_message", key: "primary:a1" });
 	});
 
+	it("可按原生问题、选项说明和已记录回答定位同一条消息", () => {
+		const messages = [
+			msg({
+				id: "q",
+				role: "status",
+				meta: {
+					userDecision: {
+						decisionId: "q",
+						kind: "elicitation_form",
+						options: [],
+						resolvedOutcome: "selected",
+						resolvedOptionId: null,
+						questions: [
+							{
+								id: "color",
+								question: "使用哪种颜色",
+								multiple: false,
+								freeText: true,
+								options: [{ label: "绿色", description: "适合标注" }],
+							},
+						],
+						resolvedAnswers: { color: ["米白色"] },
+					},
+				},
+			}),
+		];
+		for (const searchQuery of ["哪种颜色", "适合标注", "米白色"])
+			expect(
+				buildAgentConversationTimelineNodes({ messages, visibility: "all_records", searchQuery }).matchingItemCount,
+			).toBe(1);
+	});
+
 	it("respects visibility modes and search matching across folded secondary items", () => {
 		const messages: RuntimeTaskChatMessage[] = [
 			msg({ id: "u1", role: "user", content: "hello" }),
