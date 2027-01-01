@@ -202,6 +202,7 @@ export function createTransportAwareAgentSessionReclamationExecutor(
 				};
 			case "acp_stdio_subprocess":
 				return await reclaimAcpSubprocessSession(request);
+			case "claude_agent_sdk_subprocess":
 			case "codex_app_server_subprocess":
 				{
 					const owner = dependencies.getAcpTaskSessionService(request.workspaceId);
@@ -215,7 +216,7 @@ export function createTransportAwareAgentSessionReclamationExecutor(
 						return await reclaimAcpSubprocessSession(request);
 				}
 				return {
-					...buildBaseOutcome(request, "codex_app_server_subprocess"),
+					...buildBaseOutcome(request, request.record.sessionTransport),
 					completedAt: now(),
 					failureReason: "Codex App Server 比较原型由独立隔离宿主持有，生产回收器未取得其执行所有权。",
 				};

@@ -512,7 +512,16 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 											throw new Error("原生回合边界已变化，已阻止继续写入。");
 										return { ...previous, turn: previous.turn ?? matched };
 									});
-									const boundary = receipt?.turn ?? confirmed ?? binding.state.lastConfirmedTurnId;
+									const incoming = input.transportSwitchSource;
+									if (
+										incoming &&
+										((receipt && !receipt.turn) ||
+											(binding.state.lastConfirmedTurnId &&
+												!turns.some((t) => t.id === binding.state.lastConfirmedTurnId)))
+									)
+										throw new Error("无法确认旧通道的最后回合。");
+									const boundary =
+										incoming?.lastTurnId ?? receipt?.turn ?? confirmed ?? binding.state.lastConfirmedTurnId;
 									const lastTurn = turns.at(-1)?.id;
 									if (
 										(receipt?.turn && confirmed && receipt.turn !== confirmed) ||
@@ -521,12 +530,16 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 									)
 										throw new Error("原生回合边界已变化，已阻止继续写入。");
 									binding.assertCurrent();
+									if (incoming) {
+										binding.state.lastConfirmedTurnId = incoming.lastTurnId;
+										delete binding.state.input;
+									}
 									if (abandoned?.length) binding.state.abandoned = abandoned;
-									if (receipt && confirmed) {
+									if (!incoming && receipt && confirmed) {
 										receipt.turn = confirmed;
 										binding.state.lastConfirmedTurnId = confirmed;
 									}
-									if (abandoned?.length || confirmed) await binding.save();
+									if (incoming || abandoned?.length || confirmed) await binding.save();
 									for (const previous of abandoned ?? [])
 										this.handlers.onNativeReceiptAbandoned?.(input.taskId, previous.event, record.sessionId);
 									if (receipt && confirmed)

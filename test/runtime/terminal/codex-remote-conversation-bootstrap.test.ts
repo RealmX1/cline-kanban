@@ -14,6 +14,35 @@ function plan(arguments_: string[]) {
 }
 
 describe("远程 TUI 接入前的原生恢复握手", () => {
+	it("切回终端前同步核实的 Plan、模型与推理档，回读不一致拒绝接管", async () => {
+		const selected = plan(["--sandbox", "read-only", "--ask-for-approval", "never", "resume", "source-id"]);
+		selected.verifiedSwitchSettings = { mode: "plan", model: "model-b", effort: "high" };
+		const confirmed = {
+			...readOnlyResponse,
+			model: "model-b",
+			reasoningEffort: "high",
+			collaborationMode: { mode: "plan" },
+		};
+		const request = vi
+			.fn()
+			.mockResolvedValueOnce(readOnlyResponse)
+			.mockResolvedValueOnce({})
+			.mockResolvedValueOnce(confirmed);
+		const receipt = await bootstrapCodexRemoteConversationBeforeTuiAttach({ request }, selected);
+		expect(receipt.nativeSessionId).toBe("source-id");
+		expect(request.mock.calls[1]).toMatchObject([
+			"thread/settings/update",
+			{
+				threadId: "source-id",
+				collaborationMode: { mode: "plan", settings: { model: "model-b", reasoning_effort: "high" } },
+			},
+		]);
+		request
+			.mockResolvedValueOnce(readOnlyResponse)
+			.mockResolvedValueOnce({})
+			.mockResolvedValueOnce({ ...confirmed, collaborationMode: { mode: "default" } });
+		await expect(bootstrapCodexRemoteConversationBeforeTuiAttach({ request }, selected)).rejects.toThrow();
+	});
 	it("普通恢复仅请求一次，核对有效权限后才返回可启动参数", async () => {
 		const request = vi.fn().mockResolvedValue(readOnlyResponse);
 		const result = await bootstrapCodexRemoteConversationBeforeTuiAttach(

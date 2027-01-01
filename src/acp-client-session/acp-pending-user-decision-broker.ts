@@ -56,6 +56,11 @@ interface PendingDecisionRecord {
 	resolve(resolution: AcpUserDecisionResolution): void;
 }
 
+function isLocalReceipt(record: PendingDecisionRecord | undefined) {
+	const native = record?.native;
+	return native?.local === true && !native.questions && !native.options.some((option) => option.optionId === "act");
+}
+
 export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 	private readonly pendingByDecisionId = new Map<string, PendingDecisionRecord>();
 	requestNative(taskId: string, native: NativeDecision) {
@@ -69,6 +74,11 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 	}
 	isLocal(decisionId: string) {
 		return this.pendingByDecisionId.get(decisionId)?.native?.local === true;
+	}
+	hasPendingReceipt(taskId: string) {
+		return Array.from(this.pendingByDecisionId.values()).some(
+			(item) => item.taskId === taskId && isLocalReceipt(item),
+		);
 	}
 	releaseClaim(decisionId: string) {
 		const pending = this.pendingByDecisionId.get(decisionId);
@@ -178,10 +188,10 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 
 	// ACP 规范硬性要求：发出 session/cancel 后必须把所有 pending 的授权请求以 cancelled 回掉，
 	// 否则 agent 侧会一直挂着。连接断开时同理——不回的话 promise 永远悬着。
-	cancelPendingDecisions(taskId: string): number {
+	cancelPendingDecisions(taskId: string, options?: { preserveReceipts: boolean }): number {
 		let cancelledCount = 0;
 		for (const [decisionId, pending] of [...this.pendingByDecisionId.entries()]) {
-			if (pending.taskId !== taskId) {
+			if (pending.taskId !== taskId || (options?.preserveReceipts && isLocalReceipt(pending))) {
 				continue;
 			}
 			this.pendingByDecisionId.delete(decisionId);

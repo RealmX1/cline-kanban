@@ -20,6 +20,9 @@ export const codexNativeSandboxModeSchema = z.enum(["read-only", "workspace-writ
 
 export const codexRemoteConversationLaunchPlanSchema = z.object({
 	operation: z.enum(["resume", "fork"]),
+	verifiedSwitchSettings: z
+		.object({ model: z.string().min(1), effort: z.string().nullable(), mode: z.enum(["plan", "default"]) })
+		.optional(),
 	sourceNativeSessionId: z.string().min(1).optional(),
 	selectsLatestConversation: z.boolean(),
 	includeNonInteractiveConversations: z.boolean(),
