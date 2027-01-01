@@ -54,14 +54,12 @@ export function createTemporaryValidationWorktree(
 	gitCommonDirectory: string,
 	commitSha: string,
 	source: "train" | "task" = "train",
+	isolatedParent?: string,
 ) {
 	// 诊断用例拒绝在系统临时目录中创建证据。沿用列车同级测试目录，并为 canary 展开路径别名。
-	const parent = join(
-		resolve(process.env.HOME?.trim() || homedir()),
-		".cline",
-		"kanban-test-ephemeral",
-		"incremental-worktrees",
-	);
+	const parent =
+		isolatedParent ??
+		join(resolve(process.env.HOME?.trim() || homedir()), ".cline", "kanban-test-ephemeral", "incremental-worktrees");
 	mkdirSync(parent, { recursive: true, mode: 0o700 });
 	const path = mkdtempSync(join(realpathSync(parent), "root-tests-"));
 	const remove = () => {
