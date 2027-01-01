@@ -705,6 +705,7 @@ function resolveHistoricalUserHandoffPatch(
 	if (
 		previousFacets.turnOwner !== "agent" ||
 		previousFacets.liveness === "starting" ||
+		merged.startupBlocker === "claude_workspace_trust" ||
 		resolveSessionFacets(merged).turnOwner !== "user" ||
 		resolveSessionFacets(merged).liveness === "failed" ||
 		(prev.runtimeSessionIncarnationId !== merged.runtimeSessionIncarnationId && !isEndingCurrentProcess) ||

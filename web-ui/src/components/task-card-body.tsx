@@ -480,15 +480,16 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const showsInterruptionNotice = !!notice;
 	const unclaimed =
 		interruption?.kind === "runtime_lost" ||
-		(isRelatedTaskPreviewCopy &&
-			relatedPreviewHasNoLiveSummary &&
-			sessionSummary?.startupBlocker === "claude_workspace_trust");
+		(notice?.entry.startupBlocker === "claude_workspace_trust" && notice.entry.liveness === "interrupted");
 	const runtimeSummary = unclaimed ? undefined : sessionSummary;
 	const recovery = runtimeSummary?.automaticAgentFailureContinuation;
 	const recoveryNowMs = useSharedFineClockTimestampMs(isAutomaticAgentFailureContinuationWaiting(recovery));
 	const rawSessionActivity = useMemo(
-		() => (unclaimed ? null : deriveCardSessionActivity(sessionSummary, recoveryNowMs, showsInterruptionNotice)),
-		[sessionSummary, recoveryNowMs, showsInterruptionNotice, unclaimed],
+		() =>
+			unclaimed || notice?.entry.startupBlocker
+				? null
+				: deriveCardSessionActivity(sessionSummary, recoveryNowMs, showsInterruptionNotice),
+		[sessionSummary, recoveryNowMs, showsInterruptionNotice, unclaimed, notice?.entry.startupBlocker],
 	);
 	const lastSessionActivityRef = useRef<CardSessionActivity | null>(null);
 	const lastSessionActivityCardIdRef = useRef<string | null>(null);
@@ -1038,7 +1039,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 					autoCont?.phase === "waiting_machine_evidence" ||
 					sessionFacets?.userTurnKind === "plan_review" ||
 					sessionFacets?.userTurnKind === "question" ||
-					sessionFacets?.userTurnKind === "needs_input");
+					(sessionFacets?.userTurnKind === "needs_input" && !runtimeSummary?.startupBlocker));
 			const isWaiting = !isBlocked && !isWarning && Boolean(runtimeSummary?.awaitingDispatchedBackgroundWork);
 			if (activeTotal === 0 && archivedPhases === 0 && !isBlocked && !isWarning && !isWaiting) return null;
 			return {

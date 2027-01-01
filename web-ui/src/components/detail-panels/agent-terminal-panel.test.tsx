@@ -902,6 +902,30 @@ describe("AgentTerminalPanel", () => {
 		expect(container.textContent).toContain("Terminal stream closed");
 	});
 
+	it("信任未完成退出时，隐藏工具栏仍能看到中断原因", () => {
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-1"
+						workspaceId="workspace-1"
+						summary={{
+							...createSummary("claude"),
+							turnOwner: "user",
+							liveness: "interrupted",
+							userTurnKind: "interrupted",
+							startupBlocker: "claude_workspace_trust",
+							pid: null,
+						}}
+						showSessionToolbar={false}
+						minimalHeaderTitle="Terminal"
+					/>
+				</TooltipProvider>,
+			);
+		});
+		expect(container.textContent).toContain("目录信任未完成，Claude 已退出");
+	});
+
 	it("live awaiting（进程仍在，pid 非 null）→ 不显示 stream closed 提示", () => {
 		act(() => {
 			root.render(
@@ -1675,6 +1699,26 @@ describe("describeState / getStateTagStyle（facet 真相源驱动，行为与 l
 	it("null summary → No session yet / neutral", () => {
 		expect(describeState(null)).toBe("No session yet");
 		expect(getStateTagStyle(null)).toBe("neutral");
+	});
+
+	it("Claude 信任待答和确认前退出分别提示当前状态", () => {
+		const summary = makeStatusSummary({
+			turnOwner: "user",
+			liveness: "live",
+			userTurnKind: "needs_input",
+			startupBlocker: "claude_workspace_trust",
+			pid: 123,
+		});
+		expect(describeState(summary)).toBe("等待目录信任确认");
+		expect(
+			describeState({
+				...summary,
+				turnOwner: "user",
+				liveness: "interrupted",
+				userTurnKind: "interrupted",
+				pid: null,
+			}),
+		).toBe("目录信任未完成");
 	});
 
 	it("running（agent 回合）→ Running / success", () => {

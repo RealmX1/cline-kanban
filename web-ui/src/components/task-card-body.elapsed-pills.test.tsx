@@ -607,6 +607,12 @@ it("展开卡标明 Claude 等待目录信任，同时保留活会话", () => {
 	renderExpandedCard(summary, notice);
 	expect(container.textContent).toContain("等待目录信任确认");
 	expect(container.textContent).not.toContain("已中断");
+	expect(container.textContent).not.toContain("Needs your input");
+	const lost = resolveTaskCardInterruptionNotice("project", createCard(), "in_progress", summary, true);
+	if (!lost) throw new Error("缺少目录信任退出提示");
+	renderExpandedCard(summary, lost);
+	expect(container.textContent).toContain("目录信任未完成");
+	expect(container.querySelector("[data-task-card-session-activity]")).toBeNull();
 	act(() =>
 		root.render(
 			<TaskCardBody
