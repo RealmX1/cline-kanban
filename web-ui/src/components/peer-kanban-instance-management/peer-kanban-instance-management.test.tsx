@@ -20,6 +20,7 @@ import type {
 	PairedPeerLiveStatus,
 	PeerIngressAccessLogEntry,
 } from "@/utils/peer-kanban-instance-access-presentation";
+import { resolveDeviceUsageAccounts } from "./antigravity-usage-details";
 import { useDeviceUsage } from "./device-account-usage";
 import { DevicePaceIndicator } from "./device-pace-indicator";
 import { PeerKanbanInstanceManagementDialog } from "./peer-kanban-instance-management-dialog";
@@ -52,7 +53,7 @@ const clipboardFallbackMock = vi.hoisted(() => ({
 
 import type { DeviceAccountUsage, DeviceUsageOverview } from "@/runtime/types";
 
-const usageQuery = vi.hoisted(() => vi.fn<() => Promise<DeviceUsageOverview>>());
+const usageQuery = vi.hoisted(() => vi.fn<(sampleOnDemand?: boolean) => Promise<DeviceUsageOverview>>());
 vi.mock("@/runtime/device-account-usage-query", () => ({ readDeviceUsageOverview: usageQuery }));
 function PairedPeersManagementPanel({
 	lastRefreshedAt,
@@ -487,6 +488,423 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			}
 		},
 	);
+
+	it.each(["顶栏节拍器", "状态总览", "管理页"])(
+		"%s 中非主轮询本机无本地窗口时借读同号对端 Antigravity 全部模型组，保留本机状态与来源提示",
+		async (surface) => {
+			const now = Date.now();
+			const fingerprint = "d".repeat(24);
+			const data = usageOverview();
+			const localPlaceholder: DeviceAccountUsage = {
+				providerId: "antigravity",
+				antigravityStatus: "unknown",
+				accountFingerprint: fingerprint,
+				maskedEmail: "a***@example.com",
+				planTier: null,
+				sampledAtEpochMs: null,
+				fiveHour: null,
+				sevenDay: null,
+			};
+			const peerGemini: DeviceAccountUsage = {
+				providerId: "antigravity",
+				antigravityStatus: "signed_in",
+				poolLabel: "Gemini Models",
+				accountFingerprint: fingerprint,
+				maskedEmail: "a***@example.com",
+				planTier: null,
+				sampledAtEpochMs: now - 30_000,
+				fiveHour: null,
+				sevenDay: {
+					utilizationPercent: 27.5,
+					isPrecise: true,
+					resetsAtIso: new Date(now + 4 * 86_400_000).toISOString(),
+				},
+				weeklyPace: { expectedUsedPercent: 54, percentPerHour: 0.4, exhaustsAtEpochMs: null },
+			};
+			const peerClaudeGroup: DeviceAccountUsage = {
+				...peerGemini,
+				poolLabel: "Claude and GPT models",
+				fiveHour: {
+					utilizationPercent: 41,
+					isPrecise: true,
+					resetsAtIso: new Date(now + 3 * 3_600_000).toISOString(),
+				},
+				sevenDay: null,
+				shortPace: { expectedUsedPercent: 78, percentPerHour: 12, exhaustsAtEpochMs: null },
+				weeklyPace: undefined,
+			};
+			data.local.push(localPlaceholder);
+			data.peers[0]!.displayName = "客厅 Mac mini";
+			data.peers[0]!.accounts.push(peerGemini, peerClaudeGroup);
+			usageQuery.mockResolvedValue(data);
+
+			function TopBarHarness() {
+				const controller = usePeerKanbanInstanceManagementPanel([]);
+				return (
+					<>
+						<DevicePaceIndicator controller={controller} isMobile={false} />
+						<PeerKanbanInstanceManagementDialog controller={controller} />
+					</>
+				);
+			}
+			function OverviewHarness() {
+				const controller = usePeerKanbanInstanceManagementPanel([]);
+				return (
+					<>
+						<TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />
+						<PeerKanbanInstanceManagementDialog controller={controller} />
+					</>
+				);
+			}
+
+			if (surface === "顶栏节拍器") {
+				await act(async () => root.render(<TopBarHarness />));
+				const trigger = container.querySelector<HTMLButtonElement>(
+					'[data-verification-anchor="device-pace-indicator"]',
+				)!;
+				expect(usageQuery).toHaveBeenCalledWith(false);
+				const label = trigger.getAttribute("aria-label") ?? "";
+				expect(label).toContain("查看本机设备用量");
+				expect(label).toContain("Gemini Models");
+				expect(label).toContain("Claude and GPT models");
+				expect(label).toContain("预计期末已用 54%");
+				expect(label).toContain("预计期末已用 78%");
+				expect(label).toContain("读数来自客厅 Mac mini");
+				expect(trigger.querySelectorAll("[data-pace-forecast]")).toHaveLength(2);
+				return;
+			}
+
+			if (surface === "状态总览") {
+				await act(async () => root.render(<OverviewHarness />));
+				await act(async () =>
+					container
+						.querySelector<HTMLButtonElement>('[data-testid="top-bar-peer-instance-status-trigger"]')
+						?.click(),
+				);
+			} else {
+				await act(async () =>
+					root.render(
+						<PairedPeersManagementPanel
+							peers={[makePeerLiveStatus()]}
+							grants={[]}
+							focusTarget={null}
+							lastRefreshedAt={1}
+							onRefreshAll={vi.fn()}
+							onOpenPairingWizard={vi.fn()}
+							onNavigateToGrantsTab={vi.fn()}
+						/>,
+					),
+				);
+			}
+
+			const agyLines = [...document.body.querySelectorAll('[data-provider="antigravity"]')];
+			expect(agyLines).toHaveLength(4);
+			const borrowedLines = agyLines.filter((line) => line.textContent?.includes("读数来自客厅 Mac mini"));
+			expect(borrowedLines).toHaveLength(2);
+			for (const line of borrowedLines) {
+				expect(line.textContent).toContain("登录状态未知");
+				expect(line.textContent).toContain("a***@example.com");
+				expect(line.textContent).toContain("2 台共用 · 与客厅 Mac mini共享账号用量");
+			}
+			expect(borrowedLines[0]?.textContent).toContain("Gemini Models");
+			expect(borrowedLines[0]?.querySelector('[data-window="week"]')?.textContent).toContain("周 27.5%");
+			expect(borrowedLines[1]?.textContent).toContain("Claude and GPT models");
+			expect(borrowedLines[1]?.querySelector('[data-window="short"]')?.textContent).toContain("5h 41.0%");
+			const peerLines = agyLines.filter((line) => !line.textContent?.includes("读数来自"));
+			expect(peerLines).toHaveLength(2);
+			for (const line of peerLines) {
+				expect(line.textContent).toContain("已登录");
+			}
+			expect(document.body.textContent).not.toContain("3 台共用");
+		},
+	);
+
+	it("Antigravity 借读在错误态、离线/撤权、跨供应商、本地已有新鲜窗口或更旧对端时不生效，跳过已重置窗口并择优最新有效对端", () => {
+		const now = Date.parse("2026-12-20T00:00:00Z");
+		const fp = "e".repeat(24);
+		const makeAgy = (overrides: Partial<DeviceAccountUsage> = {}): DeviceAccountUsage => ({
+			providerId: "antigravity",
+			antigravityStatus: "unknown",
+			accountFingerprint: fp,
+			maskedEmail: "a***@example.com",
+			planTier: null,
+			sampledAtEpochMs: null,
+			fiveHour: null,
+			sevenDay: null,
+			...overrides,
+		});
+		const olderPeerRows = [
+			makeAgy({
+				antigravityStatus: "signed_in",
+				poolLabel: "Gemini Old",
+				sampledAtEpochMs: now - 120_000,
+				sevenDay: { utilizationPercent: 10, isPrecise: true, resetsAtIso: new Date(now + 3_600_000).toISOString() },
+			}),
+		];
+		const newerPeerRows = [
+			makeAgy({
+				antigravityStatus: "signed_in",
+				poolLabel: "Gemini Fresh",
+				sampledAtEpochMs: now - 30_000,
+				sevenDay: { utilizationPercent: 25, isPrecise: true, resetsAtIso: new Date(now + 3_600_000).toISOString() },
+				weeklyPace: { expectedUsedPercent: 60, percentPerHour: 0.5, exhaustsAtEpochMs: null },
+			}),
+			makeAgy({
+				antigravityStatus: "signed_in",
+				poolLabel: "Claude Fresh",
+				sampledAtEpochMs: now - 30_000,
+				fiveHour: { utilizationPercent: 50, isPrecise: true, resetsAtIso: new Date(now + 3_600_000).toISOString() },
+			}),
+		];
+		const expiredNewerPeerRows = [
+			makeAgy({
+				antigravityStatus: "signed_in",
+				poolLabel: "Expired Only",
+				sampledAtEpochMs: now - 5_000,
+				fiveHour: { utilizationPercent: 90, isPrecise: true, resetsAtIso: new Date(now - 1_000).toISOString() },
+			}),
+		];
+
+		// 多同号对端竞争：跳过唯一窗口已重置的较新对端，选剩余有效对端中 sampledAtEpochMs 最新的一台并保留本机 sampling 状态。
+		const multiPeer = new Map([
+			["local", { name: "本机", accounts: [makeAgy({ antigravityStatus: "sampling", maskedEmail: null })] }],
+			["peer-old", { name: "旧节点", accounts: olderPeerRows }],
+			["peer-expired", { name: "已重置节点", accounts: expiredNewerPeerRows }],
+			["peer-new", { name: "ws-a", accounts: newerPeerRows }],
+		]);
+		const resolved = resolveDeviceUsageAccounts("local", multiPeer, now);
+		expect(resolved).toHaveLength(2);
+		expect(resolved.map((item) => item.account.poolLabel)).toEqual(["Gemini Fresh", "Claude Fresh"]);
+		expect(resolved.every((item) => item.sourceName === "ws-a")).toBe(true);
+		expect(resolved.every((item) => item.account.antigravityStatus === "sampling")).toBe(true);
+		expect(resolved.every((item) => item.account.maskedEmail === "a***@example.com")).toBe(true);
+
+		// 错误态绝不借读。
+		for (const status of ["signed_out", "cli_unavailable", "rate_limited", "unavailable"] as const) {
+			const errorMap = new Map([
+				["local", { name: "本机", accounts: [makeAgy({ antigravityStatus: status })] }],
+				["peer-new", { name: "ws-a", accounts: newerPeerRows }],
+			]);
+			const res = resolveDeviceUsageAccounts("local", errorMap, now);
+			expect(res).toHaveLength(1);
+			expect(res[0]?.sourceName).toBeUndefined();
+			expect(res[0]?.account.antigravityStatus).toBe(status);
+		}
+
+		// 本机已有任一未过期有效窗口时绝不借读、不覆盖（即使对端更新且带预测或缺少部分窗口）。
+		const localHasActiveWindow = new Map([
+			[
+				"local",
+				{
+					name: "本机",
+					accounts: [
+						makeAgy({
+							antigravityStatus: "signed_in",
+							poolLabel: "Local Only",
+							sampledAtEpochMs: now - 5 * 60_000,
+							sevenDay: {
+								utilizationPercent: 50,
+								isPrecise: true,
+								resetsAtIso: new Date(now + 3_600_000).toISOString(),
+							},
+						}),
+					],
+				},
+			],
+			["peer-new", { name: "ws-a", accounts: newerPeerRows }],
+		]);
+		const preservedLocal = resolveDeviceUsageAccounts("local", localHasActiveWindow, now);
+		expect(preservedLocal).toHaveLength(1);
+		expect(preservedLocal[0]?.sourceName).toBeUndefined();
+		expect(preservedLocal[0]?.account.sevenDay?.utilizationPercent).toBe(50);
+
+		// 本机唯一窗口已重置过期且对端有更新的未过期活跃窗口时，整套借读对端有效读数。
+		const localExpiredWindow = new Map([
+			[
+				"local",
+				{
+					name: "本机",
+					accounts: [
+						makeAgy({
+							antigravityStatus: "signed_in",
+							poolLabel: "Local Expired",
+							sampledAtEpochMs: now - 90_000,
+							fiveHour: {
+								utilizationPercent: 80,
+								isPrecise: true,
+								resetsAtIso: new Date(now - 1_000).toISOString(),
+							},
+						}),
+					],
+				},
+			],
+			["peer-new", { name: "ws-a", accounts: newerPeerRows }],
+		]);
+		expect(resolveDeviceUsageAccounts("local", localExpiredWindow, now).map((r) => r.sourceName)).toEqual([
+			"ws-a",
+			"ws-a",
+		]);
+
+		// 本机空组但 sampledAtEpochMs 更新于对端时，不倒退借读旧数据；对端严格更新时才借读。
+		const localNewerEmpty = new Map([
+			[
+				"local",
+				{ name: "本机", accounts: [makeAgy({ antigravityStatus: "signed_in", sampledAtEpochMs: now - 10_000 })] },
+			],
+			["peer-new", { name: "ws-a", accounts: newerPeerRows }],
+		]);
+		expect(resolveDeviceUsageAccounts("local", localNewerEmpty, now)[0]?.sourceName).toBeUndefined();
+		const localOlderEmpty = new Map([
+			[
+				"local",
+				{ name: "本机", accounts: [makeAgy({ antigravityStatus: "signed_in", sampledAtEpochMs: now - 90_000 })] },
+			],
+			["peer-new", { name: "ws-a", accounts: newerPeerRows }],
+		]);
+		expect(resolveDeviceUsageAccounts("local", localOlderEmpty, now).map((r) => r.sourceName)).toEqual([
+			"ws-a",
+			"ws-a",
+		]);
+
+		// 对端离线/撤权（accounts=[]）或跨供应商同指纹时不借读。
+		const revokedOrCrossProvider = new Map([
+			["local", { name: "本机", accounts: [makeAgy()] }],
+			["peer-revoked", { name: "已撤权", accounts: [] }],
+			[
+				"peer-codex",
+				{
+					name: "仅 Codex",
+					accounts: [
+						{
+							providerId: "codex" as const,
+							accountFingerprint: fp,
+							maskedEmail: null,
+							planTier: "pro",
+							sampledAtEpochMs: now,
+							fiveHour: { utilizationPercent: 30, isPrecise: false, resetsAtIso: null },
+							sevenDay: null,
+							codex: { status: "signed_in" as const, shortWindowMinutes: 300 },
+						},
+					],
+				},
+			],
+		]);
+		expect(resolveDeviceUsageAccounts("local", revokedOrCrossProvider, now)[0]?.sourceName).toBeUndefined();
+	});
+
+	it("顶栏被动读打开弹窗按需采样再关闭弹窗的真实切换链路：采样期暂借读、错误态不翻案", async () => {
+		const now = Date.now();
+		const fp = "f".repeat(24);
+		const peerGroup: DeviceAccountUsage = {
+			providerId: "antigravity",
+			antigravityStatus: "signed_in",
+			poolLabel: "Gemini Models",
+			accountFingerprint: fp,
+			maskedEmail: "a***@example.com",
+			planTier: null,
+			sampledAtEpochMs: now - 20_000,
+			fiveHour: null,
+			sevenDay: {
+				utilizationPercent: 33,
+				isPrecise: true,
+				resetsAtIso: new Date(now + 4 * 86_400_000).toISOString(),
+			},
+			weeklyPace: { expectedUsedPercent: 62, percentPerHour: 0.4, exhaustsAtEpochMs: null },
+		};
+		const makeOverview = (localAgy: DeviceAccountUsage): DeviceUsageOverview => {
+			const base = usageOverview();
+			base.local.push(localAgy);
+			base.peers[0]!.displayName = "客厅 Mac mini";
+			base.peers[0]!.accounts.push(peerGroup);
+			return base;
+		};
+		let phase: "cold" | "sampling" | "signed_out" = "cold";
+		usageQuery.mockImplementation(async (sampleOnDemand?: boolean) => {
+			if (!sampleOnDemand) {
+				return makeOverview(
+					phase === "signed_out"
+						? {
+								providerId: "antigravity",
+								antigravityStatus: "signed_out",
+								accountFingerprint: null,
+								maskedEmail: null,
+								planTier: null,
+								sampledAtEpochMs: null,
+								fiveHour: null,
+								sevenDay: null,
+							}
+						: {
+								providerId: "antigravity",
+								antigravityStatus: "unknown",
+								accountFingerprint: fp,
+								maskedEmail: "a***@example.com",
+								planTier: null,
+								sampledAtEpochMs: null,
+								fiveHour: null,
+								sevenDay: null,
+							},
+				);
+			}
+			if (phase === "cold") {
+				phase = "sampling";
+				return makeOverview({
+					providerId: "antigravity",
+					antigravityStatus: "sampling",
+					accountFingerprint: fp,
+					maskedEmail: "a***@example.com",
+					planTier: null,
+					sampledAtEpochMs: null,
+					fiveHour: null,
+					sevenDay: null,
+				});
+			}
+			phase = "signed_out";
+			return makeOverview({
+				providerId: "antigravity",
+				antigravityStatus: "signed_out",
+				accountFingerprint: null,
+				maskedEmail: null,
+				planTier: null,
+				sampledAtEpochMs: null,
+				fiveHour: null,
+				sevenDay: null,
+			});
+		});
+
+		const controllerRef: { current: PeerKanbanInstanceManagementPanelController | null } = { current: null };
+		function Harness() {
+			const controller = usePeerKanbanInstanceManagementPanel([]);
+			controllerRef.current = controller;
+			return (
+				<>
+					<DevicePaceIndicator controller={controller} isMobile={false} />
+					<PeerKanbanInstanceManagementDialog controller={controller} />
+				</>
+			);
+		}
+		await act(async () => root.render(<Harness />));
+		const trigger = () =>
+			container.querySelector<HTMLButtonElement>('[data-verification-anchor="device-pace-indicator"]')!;
+		expect(trigger().getAttribute("aria-label")).toContain("读数来自客厅 Mac mini");
+
+		// 点击顶栏打开弹窗触发按需采样：先进入 sampling 态（保留本机正在采样并暂借读客厅 Mac mini）。
+		await act(async () => trigger().click());
+		expect(document.body.textContent).toContain("正在采样");
+		expect(document.body.textContent).toContain("读数来自客厅 Mac mini");
+
+		// 再次按需刷新落入 signed_out：弹窗立刻撤销借读并显示未登录。
+		await act(async () => notifySubscriptionQuotaForecastInvalidated());
+		const localCardLines = [
+			...document.body.querySelectorAll('[data-usage-device="local"] [data-provider="antigravity"]'),
+		];
+		expect(localCardLines).toHaveLength(1);
+		expect(localCardLines[0]?.textContent).toContain("未登录");
+		expect(localCardLines[0]?.textContent).not.toContain("读数来自");
+
+		// 关闭弹窗切回顶栏被动读：继续保持无身份错误态，绝不翻案借读。
+		await act(async () => controllerRef.current?.setIsOpen(false));
+		expect(trigger().getAttribute("aria-label")).not.toContain("读数来自客厅 Mac mini");
+	});
 
 	it("慢采样期间保留 Claude，自动补读同名 Antigravity 模型组，结束后恢复常规轮询", async () => {
 		vi.useFakeTimers();

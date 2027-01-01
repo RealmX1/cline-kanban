@@ -1,7 +1,10 @@
 import { Shield } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { ClaudeAccountUsageMonitorDialog } from "@/components/claude-account-usage-monitor-dialog";
-import { AntigravityUsageDetails } from "@/components/peer-kanban-instance-management/antigravity-usage-details";
+import {
+	AntigravityUsageDetails,
+	resolveDeviceUsageAccounts,
+} from "@/components/peer-kanban-instance-management/antigravity-usage-details";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { AgentBrandIcon, resolveAgentShortName } from "@/components/ui/agent-brand-icon";
 
@@ -37,17 +40,24 @@ const failures = {
 	unreachable: "设备离线",
 	peer_reported_error: "读取失败",
 };
-const presenters = [
+const presenters: ReadonlyArray<{
+	providerId: "codex" | "antigravity";
+	present: (
+		account: DeviceAccountUsage,
+		shared: { name: string; account: DeviceAccountUsage }[],
+		sourceName?: string,
+	) => { label: string; sample: DeviceAccountUsage; details: ReactNode };
+}> = [
 	{ providerId: "codex", present: codexUsagePresentation },
 	{
 		providerId: "antigravity",
-		present: (account: DeviceAccountUsage) => ({
+		present: (account, _shared, sourceName) => ({
 			label: "5h",
 			sample: account,
-			details: <AntigravityUsageDetails account={account} />,
+			details: <AntigravityUsageDetails account={account} sourceName={sourceName} />,
 		}),
 	},
-] as const;
+];
 const localId = "local";
 interface Device {
 	peer: { persistentKanbanInstanceId: string; displayName: string; grantId: string };
@@ -98,15 +108,19 @@ export function DeviceUsageLine({
 	shared,
 	open,
 	deviceName,
+	sourceName,
 	now = Date.now(),
 }: {
 	account: DeviceAccountUsage;
 	shared: { name: string; account: DeviceAccountUsage }[];
 	open: () => void;
 	deviceName: string;
+	sourceName?: string;
 	now?: number;
 }) {
-	const presentation = presenters.find((item) => item.providerId === account.providerId)?.present(account, shared);
+	const presentation = presenters
+		.find((item) => item.providerId === account.providerId)
+		?.present(account, shared, sourceName);
 	const sample = presentation?.sample ?? account;
 	const monitor = account.providerId === "claude" ? account.monitor : undefined;
 	const paused =
@@ -347,7 +361,7 @@ export function useDeviceUsage(
 			);
 		const occurrences = new Map<string, number>();
 
-		const lines = device.accounts.map((account) => {
+		const lines = resolveDeviceUsageAccounts(id, devices, now).map(({ account, sourceName }) => {
 			const label = `${account.providerId}-${account.poolLabel ?? ""}`;
 			const count = (occurrences.get(label) ?? 0) + 1;
 			occurrences.set(label, count);
@@ -359,6 +373,7 @@ export function useDeviceUsage(
 					open={open}
 					deviceName={device.name}
 					shared={shared}
+					sourceName={sourceName}
 					now={now}
 				/>
 			);
