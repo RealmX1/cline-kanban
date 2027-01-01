@@ -51,12 +51,12 @@ describe("Recent 工作树改动筛选的统一任务视图模型", () => {
 				"project-a",
 				"task-a",
 				currentProjectId,
-			),
+			).snapshot,
 			"project-b": useTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntry(
 				"project-b",
 				"task-a",
 				currentProjectId,
-			),
+			).snapshot,
 		};
 		return null;
 	}

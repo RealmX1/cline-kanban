@@ -1499,6 +1499,53 @@ describe("ViewingSystemPanel", () => {
 		expect(kimiRow?.querySelector('[title^="Compacted ·"]')?.textContent).toBe("Compacted · ~42k");
 	});
 
+	it("列表初次加载、失败、恢复和沿用旧数据都有明确状态", async () => {
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		let complete!: (value: { tasks: [] }) => void;
+		fetchTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries.mockReturnValueOnce(
+			new Promise((resolve) => {
+				complete = resolve;
+			}),
+		);
+		const host = makeHost({
+			projects: [makeProject("project-b", [makeEntry("recent")])],
+			focusedTaskInProject: null,
+		});
+		await act(async () => root.render(<ViewingSystemPanel host={host} />));
+		const row = () => container.querySelector('[data-cross-project-task-switcher-task-id="recent"]')?.textContent;
+		expect(row()).toContain("Git 加载中…");
+		await act(async () => complete({ tasks: [] }));
+		expect(row()).toContain("Git 暂不可用");
+		const success = {
+			tasks: [
+				{
+					workspaceId: "project-b",
+					taskId: "recent",
+					availability: "available",
+					taskWorkspaceMetadata: makeTaskWorkspaceMetadata("recent", {
+						ahead: 2,
+						behind: 1,
+						changedFiles: 3,
+						additions: 5,
+						deletions: 2,
+					}),
+				},
+			],
+		};
+		fetchTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries
+			.mockResolvedValueOnce(success)
+			.mockRejectedValueOnce(new Error("网络中断"))
+			.mockResolvedValueOnce(success);
+		await act(async () => vi.advanceTimersByTimeAsync(5_000));
+		expect(row()).toContain("(3 files +5 -2)");
+		expect(row()).not.toContain("Git 暂不可用");
+		await act(async () => vi.advanceTimersByTimeAsync(5_000));
+		expect(row()).toContain("Git 刷新失败，显示上次数据");
+		expect(row()).toContain("(3 files +5 -2)");
+		await act(async () => vi.advanceTimersByTimeAsync(5_000));
+		expect(row()).not.toContain("Git 刷新失败");
+	});
+
 	// 2026-10-05 用户反馈：This project 卡片上「相对 base 的提交关系」与「未提交改动」也要出现在 All projects 的默认行上。
 	it("行上显示 ahead/behind 与未提交改动：其他项目读轮询结果，当前项目优先读推流 store；Backlog 与无改动不显示", async () => {
 		fetchTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries.mockResolvedValue({
@@ -1546,12 +1593,16 @@ describe("ViewingSystemPanel", () => {
 		});
 
 		// 请求全部非 Backlog 条目，含当前项目：All projects 下状态流只探焦点任务，当前项目其余行也靠轮询。
-		expect(fetchTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries).toHaveBeenCalledWith("project-a", {
-			tasks: [
-				{ workspaceId: "project-a", taskId: "warm" },
-				{ workspaceId: "project-b", taskId: "recent" },
-			],
-		});
+		expect(fetchTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries).toHaveBeenCalledWith(
+			"project-a",
+			{
+				tasks: [
+					{ workspaceId: "project-a", taskId: "warm" },
+					{ workspaceId: "project-b", taskId: "recent" },
+				],
+			},
+			expect.any(AbortSignal),
+		);
 		const gitMetadataOf = (taskId: string) =>
 			container.querySelector<HTMLElement>(
 				`[data-cross-project-task-switcher-section="remaining"][data-cross-project-task-switcher-task-id="${taskId}"] [data-task-directory]`,
@@ -1565,6 +1616,7 @@ describe("ViewingSystemPanel", () => {
 		const currentProjectGitMetadata = gitMetadataOf("warm");
 		expect(currentProjectGitMetadata?.getAttribute("aria-label")).toContain("4 commits ahead of base branch");
 		expect(currentProjectGitMetadata?.textContent).not.toContain("files");
+		expect(currentProjectGitMetadata?.textContent).not.toContain("Git 刷新失败");
 		expect(gitMetadataOf("backlog-task")).toBeNull();
 	});
 

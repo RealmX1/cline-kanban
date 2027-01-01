@@ -113,10 +113,7 @@ import type {
 	RuntimeTaskLongRunningProgressDigest,
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
-import {
-	useCrossProjectTaskWorktreeExistsValue,
-	useCrossProjectTaskWorktreeGitMetadataSnapshotValue,
-} from "@/stores/cross-project-task-worktree-git-metadata-store";
+import { useCrossProjectTaskWorktreeGitMetadataPollObservation } from "@/stores/cross-project-task-worktree-git-metadata-store";
 import { useQueuedTaskPromptDeliveryProjectionsForTask } from "@/stores/queued-task-prompt-delivery-projection-store";
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
@@ -369,34 +366,27 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const currentProjectReviewWorkspaceSnapshot = useTaskWorkspaceSnapshotValue(
 		isTaskCardOwnedByOtherProject || usesIdentityBoundRelatedTaskPreviewGitMetadata ? null : card.id,
 	);
-	const polledReviewWorkspaceSnapshot = useCrossProjectTaskWorktreeGitMetadataSnapshotValue(
+	const gitPoll = useCrossProjectTaskWorktreeGitMetadataPollObservation(
 		taskWorkspaceId ?? "",
 		card.id,
 		!usesIdentityBoundRelatedTaskPreviewGitMetadata && taskWorkspaceId != null,
 	);
 	const currentProjectWorkspaceInfo = useTaskWorkspaceInfoValue(isTaskCardOwnedByOtherProject ? null : card.id);
+	const streamSnapshot = isTaskCardOwnedByOtherProject ? null : (currentProjectReviewWorkspaceSnapshot ?? null);
+	const gitSelection = selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry({
+		currentProjectSnapshot: streamSnapshot,
+		currentProjectWorktreeExists: currentProjectWorkspaceInfo?.exists ?? null,
+		polledSnapshot: gitPoll?.snapshot ?? null,
+	});
 	const reviewWorkspaceSnapshot = usesIdentityBoundRelatedTaskPreviewGitMetadata
 		? relatedTaskPreviewWorktreeGitMetadataSnapshot
-		: isTaskCardOwnedByOtherProject
-			? polledReviewWorkspaceSnapshot
-			: (selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry({
-					currentProjectSnapshot: currentProjectReviewWorkspaceSnapshot ?? null,
-					currentProjectWorktreeExists: currentProjectWorkspaceInfo?.exists ?? null,
-					polledSnapshot: polledReviewWorkspaceSnapshot,
-				}).snapshot ?? currentProjectReviewWorkspaceSnapshot);
+		: (gitSelection.snapshot ?? (gitPoll ? null : streamSnapshot));
 	// 展示时不能漏掉已删除的工作树，启动历史证据仍只接受与卡片基准匹配的信息。
 	const taskWorkspaceInfo =
 		card.baseRef && currentProjectWorkspaceInfo?.baseRef !== card.baseRef ? null : currentProjectWorkspaceInfo;
-	const polledTaskWorktreeExists = useCrossProjectTaskWorktreeExistsValue(
-		taskWorkspaceId ?? "",
-		card.id,
-		!usesIdentityBoundRelatedTaskPreviewGitMetadata &&
-			taskWorkspaceId != null &&
-			(isTaskCardOwnedByOtherProject || taskWorkspaceInfo == null),
-	);
 	const taskAgentSessionLaunchHistoryEvidence = resolveTaskAgentSessionLaunchHistoryEvidence({
 		mostRecentlyLaunchedAgentSessionAgentId: card.mostRecentlyLaunchedAgentSessionAgentId,
-		taskWorktreeExists: taskWorkspaceInfo?.exists ?? polledTaskWorktreeExists ?? undefined,
+		taskWorktreeExists: taskWorkspaceInfo?.exists ?? gitPoll?.worktreeExists ?? undefined,
 		taskPeerInstanceOwnershipTransfer: card.taskPeerInstanceOwnershipTransfer,
 		mainSessionSummary: sessionSummary,
 	});
@@ -1257,6 +1247,11 @@ export const TaskCardBody = memo(function TaskCardBody(
 							task={card}
 							snapshot={reviewWorkspaceSnapshot}
 							showGitMetadata={!historicalContext && showDirectoryRow}
+							gitPollStatus={
+								!historicalContext && showWorkspaceStatus && !gitSelection.usesCurrentProjectStreamSnapshot
+									? gitPoll?.pollStatus
+									: undefined
+							}
 							timePills={
 								<>
 									{crossProjectTaskSwitcherRowElements?.promptCacheWarmthPill}

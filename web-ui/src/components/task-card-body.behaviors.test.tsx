@@ -20,13 +20,16 @@ class DeferredClipboardItem {
 }
 
 let mockWorkspaceSnapshot: ReviewTaskWorkspaceSnapshot | undefined;
+let mockPollStatus: "available" | "unavailable" | "loading" = "available";
 let mockPolledWorkspaceSnapshot: ReviewTaskWorkspaceSnapshot | null = null;
 let mockTaskWorkspaceInfo: RuntimeTaskWorkspaceInfoResponse | null = null;
 
 vi.mock("@/stores/cross-project-task-worktree-git-metadata-store", async (importOriginal) => ({
 	...(await importOriginal<typeof import("@/stores/cross-project-task-worktree-git-metadata-store")>()),
-	useCrossProjectTaskWorktreeGitMetadataSnapshotValue: (workspaceId: string, _taskId: string, isEnabled: boolean) =>
-		isEnabled && workspaceId === "project-a" ? mockPolledWorkspaceSnapshot : null,
+	useCrossProjectTaskWorktreeGitMetadataPollObservation: (workspaceId: string, _taskId: string, isEnabled: boolean) =>
+		isEnabled && workspaceId === "project-a"
+			? { snapshot: mockPolledWorkspaceSnapshot, worktreeExists: null, pollStatus: mockPollStatus }
+			: null,
 }));
 
 vi.mock("@/components/app-toaster", () => ({ notifyError: vi.fn(), showAppToast: vi.fn() }));
@@ -108,6 +111,7 @@ describe("TaskCardBody 卡体行为", () => {
 		vi.mocked(notifyError).mockClear();
 		mockWorkspaceSnapshot = undefined;
 		mockPolledWorkspaceSnapshot = null;
+		mockPollStatus = "available";
 		mockTaskWorkspaceInfo = null;
 		previousActEnvironment = (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean })
 			.IS_REACT_ACT_ENVIRONMENT;
@@ -1406,9 +1410,11 @@ describe("TaskCardBody 卡体行为", () => {
 		expect(await renderCard("expanded_card_copy_in_cross_project_task_switcher_row")).toContain(
 			"7 commits behind main",
 		);
+		mockPollStatus = "unavailable";
 		mockWorkspaceSnapshot = { ...snapshot(2, 1000), changedFiles: 4 };
 		expect(await renderCard(role)).toContain("7 commits behind main");
 		expect(container.querySelector("[data-task-directory]")?.textContent).toContain("4 files");
+		expect(container.textContent).not.toContain("Git 刷新失败");
 		const failedProbe: ReviewTaskWorkspaceSnapshot = {
 			...snapshot(2, 1000),
 			workspaceGitStatusObservationSource: "unavailable",
@@ -1420,6 +1426,16 @@ describe("TaskCardBody 卡体行为", () => {
 			deletions: null,
 		};
 		mockWorkspaceSnapshot = failedProbe;
+		mockPolledWorkspaceSnapshot = null;
+		mockPollStatus = "loading";
+		await renderCard(role);
+		expect(container.textContent).toContain("Git 加载中…");
+		mockPollStatus = "unavailable";
+		await renderCard(role);
+		expect(container.textContent).toContain("Git 暂不可用");
+		expect(container.textContent).not.toContain("显示上次数据");
+		mockPollStatus = "available";
+		mockPolledWorkspaceSnapshot = snapshot(7, 2000);
 		expect(await renderCard(role)).toContain("7 commits behind main");
 		expect(container.querySelector("[data-task-directory]")?.textContent).toContain("2 files");
 		mockWorkspaceSnapshot = snapshot(7, 2000);
