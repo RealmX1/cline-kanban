@@ -1,6 +1,6 @@
 import {
 	hasUsableTaskWorktreeGitMetadataSnapshot,
-	useCrossProjectTaskWorktreeGitMetadataSnapshotValue,
+	useCrossProjectTaskWorktreeGitMetadataPollObservation,
 } from "@/stores/cross-project-task-worktree-git-metadata-store";
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 import type { ReviewTaskWorkspaceSnapshot } from "@/types";
@@ -70,14 +70,18 @@ export function useTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntry(
 	workspaceId: string,
 	taskId: string,
 	currentProjectId: string | null,
-): ReviewTaskWorkspaceSnapshot | null {
+) {
 	const isEntryInCurrentProject = workspaceId === currentProjectId;
 	const currentProjectSnapshot = useTaskWorkspaceSnapshotValue(isEntryInCurrentProject ? taskId : null);
 	const currentProjectWorkspaceInfo = useTaskWorkspaceInfoValue(isEntryInCurrentProject ? taskId : null);
-	const polledSnapshot = useCrossProjectTaskWorktreeGitMetadataSnapshotValue(workspaceId, taskId, true);
-	return selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry({
+	const poll = useCrossProjectTaskWorktreeGitMetadataPollObservation(workspaceId, taskId, true);
+	const selection = selectTaskWorktreeGitMetadataSnapshotForCrossProjectTaskSwitcherEntry({
 		currentProjectSnapshot,
 		currentProjectWorktreeExists: currentProjectWorkspaceInfo?.exists ?? null,
-		polledSnapshot,
-	}).snapshot;
+		polledSnapshot: poll?.snapshot ?? null,
+	});
+	return {
+		snapshot: selection.snapshot,
+		pollStatus: selection.usesCurrentProjectStreamSnapshot ? undefined : poll?.pollStatus,
+	};
 }

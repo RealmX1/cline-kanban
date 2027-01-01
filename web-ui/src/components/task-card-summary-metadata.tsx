@@ -23,6 +23,7 @@ import {
 	shouldDisplayWorktreeUncommittedChangeSummary,
 	WorktreeUncommittedChangeSummaryIndicator,
 } from "@/components/ui/worktree-uncommitted-change-summary-indicator";
+import type { CrossProjectTaskWorktreeGitMetadataPollObservation } from "@/stores/cross-project-task-worktree-git-metadata-store";
 import type { BoardCard, ReviewTaskWorkspaceSnapshot } from "@/types";
 
 const projectNameVisibleCharacterSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -34,6 +35,7 @@ export function TaskCardSummaryMetadata({
 	task,
 	snapshot,
 	showGitMetadata,
+	gitPollStatus,
 	timePills,
 	className,
 }: {
@@ -42,6 +44,7 @@ export function TaskCardSummaryMetadata({
 	task: Pick<BoardCard, "id" | "worktreeMode"> & { baseRef?: string };
 	snapshot: ReviewTaskWorkspaceSnapshot | null | undefined;
 	showGitMetadata: boolean;
+	gitPollStatus?: CrossProjectTaskWorktreeGitMetadataPollObservation["pollStatus"];
 	timePills: ReactNode;
 	className?: string;
 }) {
@@ -132,6 +135,11 @@ export function TaskCardSummaryMetadata({
 				)}
 			>
 				{timePills}
+				{gitPollStatus === "loading" && !snapshot ? (
+					<span className="text-text-tertiary">Git 加载中…</span>
+				) : gitPollStatus === "unavailable" ? (
+					<span className="text-status-orange">{snapshot ? "Git 刷新失败，显示上次数据" : "Git 暂不可用"}</span>
+				) : null}
 			</span>
 			<span
 				data-task-card-summary-cell="base_relation"

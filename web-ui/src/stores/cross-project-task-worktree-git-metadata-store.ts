@@ -89,6 +89,13 @@ export function markCrossProjectTaskWorktreeGitMetadataPollStarted(
 	}
 }
 
+// 最后一个订阅位置消失后，不让未查询的卡片副本永远处在加载中。已有结果仍按原规则保留。
+export function clearPendingTaskWorktreeGitMetadataPoll(entryKey: string): void {
+	if (observationByEntryKey.get(entryKey)?.pollStatus !== "loading") return;
+	observationByEntryKey.delete(entryKey);
+	emitEntryKey(entryKey);
+}
+
 export function markCrossProjectTaskWorktreeGitMetadataPollFailed(
 	tasks: readonly { workspaceId: string; taskId: string }[],
 ): void {
@@ -140,11 +147,11 @@ export function resetCrossProjectTaskWorktreeGitMetadataStore(): void {
 	}
 }
 
-export function useCrossProjectTaskWorktreeGitMetadataSnapshotValue(
+export function useCrossProjectTaskWorktreeGitMetadataPollObservation(
 	workspaceId: string,
 	taskId: string,
 	isEnabled: boolean,
-): ReviewTaskWorkspaceSnapshot | null {
+): CrossProjectTaskWorktreeGitMetadataPollObservation | null {
 	const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, taskId);
 	return useSyncExternalStore(
 		(listener) => {
@@ -153,25 +160,7 @@ export function useCrossProjectTaskWorktreeGitMetadataSnapshotValue(
 			}
 			return subscribeToCrossProjectTaskWorktreeGitMetadataEntry(entryKey, listener);
 		},
-		() => (isEnabled ? (observationByEntryKey.get(entryKey)?.snapshot ?? null) : null),
-		() => null,
-	);
-}
-
-export function useCrossProjectTaskWorktreeExistsValue(
-	workspaceId: string,
-	taskId: string,
-	isEnabled: boolean,
-): boolean | null {
-	const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, taskId);
-	return useSyncExternalStore(
-		(listener) => {
-			if (!isEnabled) {
-				return () => {};
-			}
-			return subscribeToCrossProjectTaskWorktreeGitMetadataEntry(entryKey, listener);
-		},
-		() => (isEnabled ? (observationByEntryKey.get(entryKey)?.worktreeExists ?? null) : null),
+		() => (isEnabled ? (observationByEntryKey.get(entryKey) ?? null) : null),
 		() => null,
 	);
 }

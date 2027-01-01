@@ -21,6 +21,7 @@ import type {
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import { resetCrossProjectTaskSwitcherPanelViewContinuity } from "@/stores/cross-project-task-switcher-panel-view-continuity-store";
 import { resetCrossProjectTaskWorktreeGitMetadataStore } from "@/stores/cross-project-task-worktree-git-metadata-store";
+import { createRecentTaskWorktreeMetadataTestFixture } from "../../tests/recent-task-worktree-changes-filter-fixtures";
 import { queryTaskCardElementIncludingPortalledActionToolbars } from "../../tests/task-card-action-toolbar-dom-test-queries";
 
 function ViewingSystemHomePage(props: ComponentProps<typeof ProductionViewingSystemHomePage>) {
@@ -261,6 +262,46 @@ function rowTaskIds(scope: ParentNode): string[] {
 }
 
 describe("ViewingSystemHomePage", () => {
+	it("单项目首页的慢批次保留加载状态，其他卡片先显示 Git 统计", async () => {
+		let finish!: (result: { tasks: [] }) => void;
+		const fetchMetadata = fetchTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries;
+		fetchMetadata
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					finish = resolve;
+				}),
+			)
+			.mockImplementationOnce(
+				async (_scope: string, { tasks }: { tasks: { workspaceId: string; taskId: string }[] }) => ({
+					tasks: tasks.map((task) => ({
+						...task,
+						availability: "available",
+						taskWorkspaceMetadata: createRecentTaskWorktreeMetadataTestFixture(task.taskId, {
+							changedFiles: 2,
+							additions: 9,
+							commitsAheadOfBaseRef: 3,
+						}),
+					})),
+				}),
+			);
+		const entries = Array.from({ length: 13 }, (_, index) => makeEntry(`task-${index}`));
+		const host = makeHost({
+			projects: [makeProject("project-a", entries)],
+			isBoardScopeAllProjectsSelected: false,
+			focusedTaskInProject: null,
+		});
+		await act(async () =>
+			root.render(<ViewingSystemHomePage host={host} currentProjectTaskCards={null} defaultAgentId={null} />),
+		);
+		const list = sectionColumnScrollContainer("remaining");
+		expect(list.textContent).toContain("Git 加载中…");
+		expect(list.textContent).toContain("2 files");
+		expect(list.querySelector("svg.lucide-arrow-up")).not.toBeNull();
+		await act(async () => finish({ tasks: [] }));
+		expect(list.textContent).toContain("Git 暂不可用");
+		expect(list.textContent).not.toContain("Git 加载中…");
+	});
+
 	it.each([
 		["remaining", "Recent"],
 		["prompt-cache-warm", "Cache warm · your turn"],
