@@ -288,7 +288,7 @@ vi.mock("@/runtime/task-card-action-query", () => ({
 }));
 
 // 编辑其他项目的卡时按那个项目只读 workspace.getState 拿分支列表。
-const fetchWorkspaceStateMock = vi.hoisted(() =>
+const fetchTaskEditorBranchSourceMock = vi.hoisted(() =>
 	vi.fn(async (_workspaceId: string) => ({
 		git: {
 			currentBranch: "main",
@@ -298,7 +298,7 @@ const fetchWorkspaceStateMock = vi.hoisted(() =>
 	})),
 );
 vi.mock("@/runtime/workspace-state-query", () => ({
-	fetchWorkspaceState: fetchWorkspaceStateMock,
+	fetchTaskEditorBranchSource: fetchTaskEditorBranchSourceMock,
 }));
 
 const requestAutomaticTaskNameBackfillMock = vi.hoisted(() =>
@@ -2162,7 +2162,7 @@ describe("useTaskEditor", () => {
 		const currentProjectTaskWithSameId = createTask("task-1", "Current project prompt", 1);
 		const otherProjectTask = createTask("task-1", "Other project prompt", 2, { baseRef: "release" });
 		startTaskCardAgentSessionMovingItIntoInProgressInWorkspaceMock.mockClear();
-		fetchWorkspaceStateMock.mockClear();
+		fetchTaskEditorBranchSourceMock.mockClear();
 
 		await act(async () => {
 			root.render(
@@ -2181,7 +2181,7 @@ describe("useTaskEditor", () => {
 
 		expect(requireSnapshot(latestSnapshot).editTaskWorkspaceId).toBe("project-b");
 		expect(requireSnapshot(latestSnapshot).editTaskPrompt).toBe("Other project prompt");
-		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b", expect.any(AbortSignal));
+		expect(fetchTaskEditorBranchSourceMock).toHaveBeenCalledWith("project-b", expect.any(AbortSignal), false);
 		// 分支列表按那个项目取；卡上的 base ref 不被当前项目的默认分支覆盖。
 		expect(requireSnapshot(latestSnapshot).editTaskBranchOptionsForEditTarget.map((option) => option.value)).toEqual([
 			"main",
@@ -2278,7 +2278,7 @@ describe("useTaskEditor", () => {
 
 	it("Board Scope 往其他项目建卡：id 取目标项目的池、经同一个 persist 端点落到目标项目，本页 board 不动", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
-		fetchWorkspaceStateMock.mockClear();
+		fetchTaskEditorBranchSourceMock.mockClear();
 		await act(async () => {
 			root.render(
 				<HookHarness
@@ -2297,7 +2297,7 @@ describe("useTaskEditor", () => {
 		expect(requireSnapshot(latestSnapshot).taskCreationTargetOtherProjectWorkspaceId).toBe("project-b");
 		expect(runtimeAllocatedTaskIdPrefetchPoolStandIn.ensuredWorkspaceIds).toContain("project-b");
 		// 分支选项按目标项目取。
-		expect(fetchWorkspaceStateMock).toHaveBeenCalledWith("project-b", expect.any(AbortSignal));
+		expect(fetchTaskEditorBranchSourceMock).toHaveBeenCalledWith("project-b", expect.any(AbortSignal), false);
 		expect(
 			requireSnapshot(latestSnapshot).createTaskBranchOptionsForCreationTarget.map((option) => option.value),
 		).toEqual(["main", "release"]);

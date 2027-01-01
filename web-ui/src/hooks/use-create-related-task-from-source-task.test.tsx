@@ -63,7 +63,6 @@ describe("useCreateRelatedTaskFromSourceTask", () => {
 		const initializeTaskCreationDraft = vi.fn<(seed: TaskCreationDraftSeed) => void>();
 		const trigger = mountHook({
 			projects: [makeProject("project-a")],
-			isTaskEditorOpen: () => false,
 			canOpenTaskEditor: true,
 			openTaskEditor,
 			initializeTaskCreationDraft,
@@ -89,32 +88,11 @@ describe("useCreateRelatedTaskFromSourceTask", () => {
 		expect(showAppToast).not.toHaveBeenCalled();
 	});
 
-	it("已有打开的编辑/创建浮窗时提示先关闭，不覆盖也不再开窗", () => {
-		const openTaskEditor = vi.fn();
-		const initializeTaskCreationDraft = vi.fn();
-		const trigger = mountHook({
-			projects: [makeProject("project-a")],
-			isTaskEditorOpen: () => true,
-			canOpenTaskEditor: true,
-			openTaskEditor,
-			initializeTaskCreationDraft,
-		});
-
-		expect(trigger(sourceTask)).toBe(false);
-
-		expect(openTaskEditor).not.toHaveBeenCalled();
-		expect(initializeTaskCreationDraft).not.toHaveBeenCalled();
-		expect(showAppToast).toHaveBeenCalledWith(
-			expect.objectContaining({ intent: "warning", message: expect.stringContaining("先完成或关闭") }),
-		);
-	});
-
 	it("拒绝跨设备来源任务、配置未就绪状态与不可用本机项目", () => {
 		const openTaskEditor = vi.fn();
 		const initializeTaskCreationDraft = vi.fn();
 		const triggerUnavailable = mountHook({
 			projects: [makeProject("project-a", "unavailable")],
-			isTaskEditorOpen: false,
 			canOpenTaskEditor: true,
 			openTaskEditor,
 			initializeTaskCreationDraft,
@@ -134,7 +112,6 @@ describe("useCreateRelatedTaskFromSourceTask", () => {
 		showAppToast.mockReset();
 		const triggerConfigLoading = mountHook({
 			projects: [makeProject("project-a", "available")],
-			isTaskEditorOpen: false,
 			canOpenTaskEditor: false,
 			openTaskEditor,
 			initializeTaskCreationDraft,

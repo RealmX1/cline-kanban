@@ -52,6 +52,28 @@ describe("工作区 Git 探测在等待子进程时让出运行时", () => {
 		currentBranch = "feature/current";
 		expect((await detectGitRepositoryInfo("/isolated/project")).currentBranch).toBe("feature/current");
 	});
+	it("编辑器探测限时，分支枚举错误不能当作空列表或只选当前分支，失败后可重试", async () => {
+		const original = vi.mocked(runGit).getMockImplementation();
+		if (!original) throw new Error("缺少 Git 探测夹具。");
+		let fail = true;
+		vi.mocked(runGit).mockImplementation(async (cwd, args, options) => {
+			expect(options?.timeoutMs).toBe(4000);
+			if (args[0] === "for-each-ref" && fail)
+				return { ok: false, stdout: "", stderr: "", output: "", error: "timeout", exitCode: -1 };
+			if (args[0] === "symbolic-ref")
+				return { ok: false, stdout: "", stderr: "", output: "", error: null, exitCode: 1 };
+			return original(cwd, args, options);
+		});
+		const read = () => detectGitRepositoryInfo("/isolated/editor", "task_editor");
+		await expect(read()).rejects.toThrow("无法读取项目 Git 信息");
+		fail = false;
+		await expect(read()).resolves.toMatchObject({
+			currentBranch: null,
+			defaultBranch: "main",
+			branches: [{ name: "main" }],
+		});
+	});
+
 	it("同路径相同命令只读一次，失败或完成后重新采样", async () => {
 		const sample = () => detectGitRepositoryInfo("/isolated/project");
 		vi.mocked(runGit).mockRejectedValueOnce(new Error("probe failed"));

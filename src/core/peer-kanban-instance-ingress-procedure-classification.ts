@@ -77,6 +77,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"workspace.getWorkspaceChanges": read(),
 	"workspace.getGitLog": read(),
 	"workspace.getGitRefs": read(),
+	"workspace.getGitRepositoryInfo": read(),
 	"workspace.getCommitDiff": read(),
 	"workspace.getCommitChangedFileMetadata": read(),
 	"workspace.getCommitFileDiffPatch": read(),

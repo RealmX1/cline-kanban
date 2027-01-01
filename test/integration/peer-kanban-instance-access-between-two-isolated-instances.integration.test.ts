@@ -1854,9 +1854,26 @@ describe(
 				supportsTaskEvidenceSearch: true,
 				supportsTaskEvidenceFilter: true,
 				supportsTaskSubtitle: true,
+				supportsGitRepositoryInfo: true,
 				supportsTaskDeployment: true,
 				defaultAgentId: "claude",
 				installedAgentIds: expect.arrayContaining(["claude"]),
+			});
+			const branches = await fetch(
+				`http://127.0.0.1:${accessor.runtimePort}/api/trpc/workspace.getGitRepositoryInfo`,
+				{
+					headers: { "x-kanban-workspace-id": `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}` },
+				},
+			);
+			expect(branches.status).toBe(200);
+			expect(await branches.json()).toEqual({
+				result: {
+					data: {
+						currentBranch: "main",
+						defaultBranch: "main",
+						branches: expect.arrayContaining([expect.objectContaining({ name: "main" })]),
+					},
+				},
 			});
 			const evidence = await accessor.cli("task", "search", "设备增量缓存方案", "--all-projects");
 			expect(evidence.json).toMatchObject({

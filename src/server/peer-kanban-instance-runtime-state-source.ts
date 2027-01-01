@@ -189,6 +189,7 @@ function toProjectSummaries(
 		supportsTaskInterruptionDetails: catalog.owningInstanceAdvertisedAccess?.supportsTaskInterruptionDetails,
 		supportsTaskEvidenceSearch: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceSearch,
 		supportsTaskSubtitle: catalog.owningInstanceAdvertisedAccess?.supportsTaskSubtitle,
+		supportsGitRepositoryInfo: catalog.owningInstanceAdvertisedAccess?.supportsGitRepositoryInfo,
 		supportsTaskEvidenceFilter: catalog.owningInstanceAdvertisedAccess?.supportsTaskEvidenceFilter,
 		supportsTaskDeployment: catalog.owningInstanceAdvertisedAccess?.supportsTaskDeployment,
 		defaultAgentId: catalog.owningInstanceAdvertisedAccess?.defaultAgentId ?? null,

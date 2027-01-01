@@ -33,7 +33,7 @@ vi.mock("@/runtime/runtime-allocated-task-id-prefetch-pool-for-new-web-ui-task-c
 	ensureOneRuntimeAllocatedTaskIdReadyForTaskEditorSubmission: vi.fn(async () => undefined),
 }));
 vi.mock("@/runtime/workspace-state-query", () => ({
-	fetchWorkspaceState: vi.fn(async (workspaceId: string) => ({
+	fetchTaskEditorBranchSource: vi.fn(async (workspaceId: string) => ({
 		git: {
 			currentBranch: workspaceId === "target-project" ? "master" : "main",
 			defaultBranch: workspaceId === "target-project" ? "master" : "main",

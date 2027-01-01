@@ -55,7 +55,7 @@ export interface NewTaskFieldsForOwningPeerKanbanInstanceCreation {
 	taskDescription: string;
 	backlogTaskStartReadinessConditionsText: string;
 	prompt: string;
-	baseRef: string;
+	baseRef?: string;
 	startInPlanMode: boolean;
 	taskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
 	agentId?: RuntimeAgentId;
@@ -73,8 +73,9 @@ export interface TaskEditorSubmitOptions {
 	onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation?: (
 		fields: NewTaskFieldsForOwningPeerKanbanInstanceCreation,
 	) => void;
-	// 所属设备在握手/状态流中回报的默认 Agent；当用户跟随所属设备默认且额外选了该 Agent 的模型覆盖时，
-	// 显式钉住这个 Agent ID 一起发出，避免对端默认漂移导致模型不匹配。
+	/** 用户明确将基础分支的解析交给所属设备，仅采集远端新卡字段时生效。 */
+	usePeerDefaultBaseRef?: boolean;
+	// 选择所属设备的默认 Agent 且覆盖模型时，钉住对应的 Agent ID，避免对端默认漂移导致模型错配。
 	peerOwningInstanceDefaultAgentId?: RuntimeAgentId | null;
 	delegateNewTaskCardPersistenceToRuntimeCreationSubmission?: boolean;
 	/** 本窗口按项目探测、用户选择和恢复请求确定的本次建卡方式。 */

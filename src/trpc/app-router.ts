@@ -151,6 +151,7 @@ import type {
 	RuntimeGitLogRequest,
 	RuntimeGitLogResponse,
 	RuntimeGitRefsResponse,
+	RuntimeGitRepositoryInfo,
 	RuntimeGitSummaryResponse,
 	RuntimeGitSyncAction,
 	RuntimeGitSyncResponse,
@@ -446,6 +447,7 @@ import {
 	runtimeGitLogRequestSchema,
 	runtimeGitLogResponseSchema,
 	runtimeGitRefsResponseSchema,
+	runtimeGitRepositoryInfoSchema,
 	runtimeGitSummaryResponseSchema,
 	runtimeGitSyncActionSchema,
 	runtimeGitSyncResponseSchema,
@@ -1792,6 +1794,7 @@ export interface RuntimeTrpcContext {
 		) => Promise<RuntimeKanbanCliTaskBoardMutationResponse>;
 		loadWorkspaceChanges: (scope: RuntimeTrpcWorkspaceScope) => Promise<RuntimeWorkspaceChangesResponse>;
 		loadGitLog: (scope: RuntimeTrpcWorkspaceScope, input: RuntimeGitLogRequest) => Promise<RuntimeGitLogResponse>;
+		loadGitRepositoryInfo: (scope: RuntimeTrpcWorkspaceScope) => Promise<RuntimeGitRepositoryInfo>;
 		loadGitRefs: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskWorkspaceInfoRequest | null,
@@ -4991,6 +4994,9 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.query(async ({ ctx, input }) => {
 			return await ctx.workspaceApi.loadGitLog(ctx.workspaceScope, input);
 		}),
+	getGitRepositoryInfo: workspaceProcedure
+		.output(runtimeGitRepositoryInfoSchema)
+		.query(({ ctx }) => ctx.workspaceApi.loadGitRepositoryInfo(ctx.workspaceScope)),
 	getGitRefs: workspaceProcedure
 		.input(optionalTaskWorkspaceInfoRequestSchema)
 		.output(runtimeGitRefsResponseSchema)
