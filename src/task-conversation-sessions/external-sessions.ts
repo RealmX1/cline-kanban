@@ -225,6 +225,7 @@ export async function externalSessions(
 				const bundle = await materializeSessionProgressiveContextBundleFromSummary({
 					workspaceId: ctx.workspaceScope.workspaceId,
 					taskId: card.id,
+					taskCreatedAt: card.createdAt,
 					sourceSummary: source,
 					bundleId: randomUUID(),
 				});

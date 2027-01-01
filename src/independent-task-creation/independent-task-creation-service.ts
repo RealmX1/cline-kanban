@@ -249,6 +249,7 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 				let sourceContextSnapshotWasCaptured = false;
 				try {
 					const context = await (deps.captureContext ?? captureIndependentTaskSourceContext)({
+						scope: { workspaceId: scope.workspaceId, taskId: card.id, taskCreatedAt: card.createdAt },
 						source,
 						parent,
 						artifactDirectory,

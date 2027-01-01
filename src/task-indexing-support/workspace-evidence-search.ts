@@ -16,6 +16,7 @@ import {
 import { type EvidenceQuery, matchesTaskFilter, type WorkspaceEvidence } from "../core/task-evidence-search-contract";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
+import { sessionDeliveryRevision } from "../state/session-delivery-records";
 import { listWorkspaceIndexEntries, readRegisteredWorkspaceBoardAndSessionsReadOnly } from "../state/workspace-state";
 import { extractSearchPassages, retainSafeFields, safeSlice, safeText, TaskEvidenceIndex } from "./task-evidence-index";
 import { type createDecisionReader, mergeWorkspaceDecisions } from "./workspace-decision-evidence";
@@ -28,6 +29,7 @@ interface SessionJob {
 	inProgress: boolean;
 }
 interface VerifiedSource {
+	deliveryRevision: string | null;
 	files: string[];
 	signature: string | null;
 	complete: boolean;
@@ -62,12 +64,13 @@ async function signature(files: string[], started = Number.POSITIVE_INFINITY) {
 	return revisions.includes(null) ? null : JSON.stringify(revisions);
 }
 
-async function canReuseFiles({ summary }: SessionJob, cached: VerifiedSource) {
+async function canReuseFiles(workspaceId: string, { summary }: SessionJob, cached: VerifiedSource) {
 	// 旧卡、动态导出与可能迁移的存储须重新核实原生归属，不能只凭旧路径仍在就采用。
 	if (!cached.signature || !["codex", "claude", "omp"].includes(summary.agentId ?? "")) return false;
 	const bound = await resolveTaskConversationHistorySummaryForCodexStorageBinding(summary);
 	return (
 		bound.agentNativeConversationSessionIdentity?.transcriptPath === cached.files[0] &&
+		cached.deliveryRevision === (await sessionDeliveryRevision(workspaceId, summary.taskId)) &&
 		(await signature(cached.files)) === cached.signature
 	);
 }
@@ -82,6 +85,9 @@ async function refreshSession(
 	signal?: AbortSignal,
 ) {
 	const cached = sources.get(owner);
+	const deliveryRevision = await sessionDeliveryRevision(nativeHistoryScope.workspaceId, summary.taskId).catch(
+		() => null,
+	);
 	const files = new Set<string>();
 	const started = Date.now();
 	const request = {
@@ -93,7 +99,10 @@ async function refreshSession(
 		primaryMessageLimit: 40,
 	} as const;
 	const previous =
-		cached && (cached.conditionalTurn === null || cached.conditionalTurn === inProgress)
+		cached &&
+		deliveryRevision &&
+		cached.deliveryRevision === deliveryRevision &&
+		(cached.conditionalTurn === null || cached.conditionalTurn === inProgress)
 			? index.revisions.get(owner)
 			: undefined;
 	const read = (cursor: string | null, afterSnapshotCursor?: string) =>
@@ -107,10 +116,16 @@ async function refreshSession(
 	let page = await read(null, previous || undefined);
 	signal?.throwIfAborted();
 	if (page.availability === "unavailable") return page.unavailabilityReason ?? "source_unavailable";
-	if (cached && previous && page.deltaMode === "unchanged" && page.availability === "available")
+	if (
+		cached &&
+		previous &&
+		page.deltaMode === "unchanged" &&
+		page.availability === "available" &&
+		page.provenanceRevision === deliveryRevision
+	)
 		return { complete: cached.complete, reused: true };
 	// 增量可能补答上一页的问题或改变末答分类，按会话重投影。reset_required 已带最新首页。
-	if (page.deltaMode === "incremental_append") page = await read(null);
+	if (page.deltaMode === "incremental_append" || page.deltaMode === "unchanged") page = await read(null);
 	const revision = page.snapshotHeadCursor;
 	const pages: RuntimeTaskChatMessage[][] = [];
 	let bytes = 0;
@@ -119,7 +134,8 @@ async function refreshSession(
 	for (;;) {
 		signal?.throwIfAborted();
 		if (page.availability === "unavailable") return page.unavailabilityReason ?? "source_unavailable";
-		if (page.availability !== "available") complete = false;
+		if (page.availability !== "available" || !deliveryRevision || page.provenanceRevision !== deliveryRevision)
+			complete = false;
 		pages.push(page.messages);
 		for (const m of page.messages) bytes += Buffer.byteLength(m.content);
 		if (!page.nextCursor) break;
@@ -146,7 +162,7 @@ async function refreshSession(
 		)
 			? inProgress
 			: null;
-		sources.set(owner, { files: paths, signature: verified, complete: !bounded, conditionalTurn });
+		sources.set(owner, { files: paths, signature: verified, complete: !bounded, conditionalTurn, deliveryRevision });
 	}
 	return { complete: complete && !bounded, reused: false };
 }
@@ -282,7 +298,7 @@ async function searchWorkspace(
 				return undefined;
 			return verify(async () => {
 				if (isClosed() || signal?.aborted || Date.now() >= deadline) return;
-				if (await canReuseFiles(job, cached).catch(() => false)) include(job.owner, cached.complete);
+				if (await canReuseFiles(workspaceId, job, cached).catch(() => false)) include(job.owner, cached.complete);
 			});
 		}),
 	);

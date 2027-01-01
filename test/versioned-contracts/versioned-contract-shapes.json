@@ -1,8 +1,8 @@
 {
 	"src/agent-session-history/task-conversation-history-cache-store.ts#PERSISTED_SESSION_CACHE_SCHEMA_VERSION": {
 		"version": 2,
-		"shapeSha256": "1c40a36e3a6f80db68715ed2cc8cd74c75e5f73c1dd61f1ca94ee83f2e7497ec",
-		"compatibleChangeReason": "聊天消息仅增加可选的投影位置，决策仅增加可选问题与答案。旧缓存无新字段仍有效，旧阅读器忽略新增字段。历史只读，运行时审批资格不依赖缓存。"
+		"shapeSha256": "01be0be9ab60a30a2a3472a617debf5a642e45ce7040dd6f349ebe464e9915d9",
+		"compatibleChangeReason": "来源、通道、投递证据和修订都是可选投影字段，旧缓存仍可离线读取。恢复连接后修订值不同时替换旧页和旧游标。"
 	},
 	"src/agent-session-pty-host/wire-protocol/agent-session-pty-host-wire-protocol-messages.ts#AGENT_SESSION_PTY_HOST_WIRE_PROTOCOL_VERSION": {
 		"version": 1,
@@ -40,8 +40,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "8b1fdb70e4fa270efeef2d53b67b74d6cc8e9489ec00b48dd12a63d90214f13b",
-		"compatibleChangeReason": "握手新增可选 supportsTaskWorkspaceFiles 和 supportsTaskDeployment。旧端可忽略，新端分别核对能力。文件读取仍要求视同本人授权，部署证据只需读取权限，缺少部署查询能力时返回未知。"
+		"shapeSha256": "5ab9586af30ebe12d4c1fd04b3fea49cc1acf222b5503ca64d3a0b5c6ecaab13",
+		"compatibleChangeReason": "仅在返回的消息、队列和回执上附加可选来源及原生接受证据。旧客户端忽略附加字段，新客户端兼容无来源的旧记录，不扩展跨端请求权限。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
@@ -124,8 +124,8 @@
 	},
 	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
 		"version": 4,
-		"shapeSha256": "ad77691463aec8db05de2be88f0c04beec480e22364edf087d983e4a7a200748",
-		"compatibleChangeReason": "仅为驾驶舱评论新增本机可选语音来源。待答问题与答案存储无变化，跨设备仍只发送既有评论字段。"
+		"shapeSha256": "6b0b175507aef94698ae34847394479d07435240c0dbc6a6fb1dcd1d449bd98e",
+		"compatibleChangeReason": "复用的投递回执只增加可选原生接受身份。无此字段的历史仍按原有状态机核验，不增加真人授权。"
 	},
 	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
 		"version": 1,
@@ -141,8 +141,8 @@
 	},
 	"src/state/queued-task-prompt-delivery-history-archive.ts#QUEUED_TASK_PROMPT_DELIVERY_HISTORY_RECORD_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "e05bdccfec6a64f096a1d8151014abcfb46b6ba6db13c087abe3e76d268365a5",
-		"compatibleChangeReason": "排队条目保留可选的人工放行时间和语音原文、拼接标记，程序消息账本链接增加可选的入队目标 waitTarget 和重启接管时间 resumedAfterRuntimeRestartAt。旧端忽略新增字段，新版能读取缺省的旧记录，历史归档的正文、终态与定稿投递语义不变。"
+		"shapeSha256": "a7e2b93d10f4263acdc0f19dd08f74ae89d947b8bbbfe115fa48c8595bd3e928",
+		"compatibleChangeReason": "只增可选作者、上下文短行、实发摘要、通道、合并与重试关系和原生接受证据。保留原消息与投递 ID，旧归档按已有证据读取，旧端忽略附加信息。"
 	},
 	"src/state/workspace-state.ts#INDEX_VERSION": {
 		"version": 1,
@@ -163,8 +163,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "58bf8de92b2a576814e4e4515e14f97b5338f8efeb3fa5cc162a45e5472e9222",
-		"compatibleChangeReason": "原话索引仅增加可选语音输入方式，旧读取器忽略，分类版本 10 重新计算来源。浏览器提交的独立版本已升级并兼容旧版。"
+		"shapeSha256": "6f9705ba1a8ed51499c5c0df63accd33ccf8837f15012d370a676767cb476ae7",
+		"compatibleChangeReason": "收录进度只增可选投递修订摘要，保留原话身份与内容。旧进度没有摘要时仅触发重读，旧读取器可忽略。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 2,

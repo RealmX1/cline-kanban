@@ -942,7 +942,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			const result = await runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 				{ workspaceId: owner.workspaceId, workspacePath },
 				message,
-				{ decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" } },
+				{
+					decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+					messageInitiator: "runtime",
+				},
 			);
 			return result.ok;
 		},
@@ -1024,7 +1027,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			const result = await runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 				{ workspaceId, workspacePath },
 				{ ...message, expectedTaskCreatedAt: createdAt },
-				{ decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" } },
+				{
+					decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+					messageInitiator: "runtime",
+				},
 			);
 			if (!result.ok) throw new Error("创建方通知未确认入队");
 		},
@@ -1479,6 +1485,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			injectionLedgerTaskId,
 			validateBeforeTerminalWrite,
 			humanQueuedAt,
+			deliveryMetadata,
 		) =>
 			await sendTaskChatMessageAcrossSessionTransports(
 				{
@@ -1491,6 +1498,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					programmaticInjectionLedgerTaskId: injectionLedgerTaskId,
 					validateBeforeTerminalWrite,
 					humanQueuedAt,
+					...deliveryMetadata,
 				},
 				scope,
 				request,

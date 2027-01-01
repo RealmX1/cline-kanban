@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AcpTaskSessionService } from "../../../src/acp-client-session/acp-task-session-service";
+import { loadSessionProvenance } from "../../../src/agent-session-history/session-provenance";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { createCodexNativePromptDeliveryJournal } from "../../../src/core/codex-native-prompt-delivery-journal";
 import { isQueuedTaskPromptDeliveryAwaitingDispatch } from "../../../src/core/queued-task-prompt-delivery-dispatch-eligibility";
@@ -22,6 +23,7 @@ import {
 	settleManagedTaskPromptDelivery,
 	settleManagedTaskPromptDeliveryWithoutBlocking,
 } from "../../../src/state/managed-task-prompt-delivery-coordinator";
+import * as archive from "../../../src/state/queued-task-prompt-delivery-history-archive";
 import { findQueuedTaskPromptDeliveryHistoryRecord } from "../../../src/state/queued-task-prompt-delivery-history-archive";
 import {
 	claimNextQueuedTaskPromptDeliveryRunForDispatch,
@@ -32,6 +34,7 @@ import {
 	updateWorkspaceQueuedTaskPromptDeliveriesUnderLock,
 } from "../../../src/state/queued-task-prompt-delivery-store";
 import * as runtimeHeartbeat from "../../../src/state/runtime-process-instance-heartbeat-registry";
+import { readSessionDeliveryRecords, sessionDeliveryRevision } from "../../../src/state/session-delivery-records";
 import type { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import { sendTaskChatMessageAcrossSessionTransports } from "../../../src/trpc/task-chat-message-send-across-session-transports";
 
@@ -70,6 +73,163 @@ afterEach(async () => {
 });
 
 describe("所有主动投递使用统一记录", () => {
+	it("归档瞬态读取失败的降级修订不可冒充健康结果，同一文件恢复后重新取证", async () => {
+		const scope = {
+			workspaceId: "workspace",
+			taskId: "transient",
+			sessionId: "transient",
+			nativeSessionId: "thread",
+			agentId: "omp",
+		};
+		const spy = vi
+			.spyOn(archive, "readQueuedTaskPromptDeliveryHistoryPage")
+			.mockRejectedValueOnce(new Error("test transient failure"));
+		try {
+			const degraded = await loadSessionProvenance(scope);
+			const recovered = await loadSessionProvenance(scope);
+			expect(degraded.revision).not.toBe(recovered.revision);
+			expect(recovered.revision).toBe(await sessionDeliveryRevision(scope.workspaceId, scope.sessionId));
+		} finally {
+			spy.mockRestore();
+		}
+	});
+	it("历史索引复用到实际尝试或新回执，等待中的输入不使既有页失效", async () => {
+		const scope = {
+			workspaceId: "workspace",
+			taskId: "session-1",
+			sessionId: "session-1",
+			agentId: "omp",
+			nativeSessionId: "thread",
+		};
+		const initial = await loadSessionProvenance(scope);
+		await mutateWorkspaceQueuedTaskPromptDeliveries(scope.workspaceId, {
+			kind: "enqueue_prompt_for_delivery_after_current_turn",
+			taskId: scope.taskId,
+			queueEntryId: "pending",
+			text: "等待中的消息",
+		});
+		expect(await loadSessionProvenance(scope)).toBe(initial);
+		const { handle } = await beginManagedTaskPromptDelivery({
+			workspaceId: scope.workspaceId,
+			taskId: scope.taskId,
+			text: "已送达的消息",
+			origin: { messageType: "human_message" },
+			summary,
+			provenance: {
+				author: "human",
+				initiator: "human",
+				method: "immediate",
+				purpose: "human_message",
+				evidence: "verified_browser",
+			},
+		});
+		const registered = await loadSessionProvenance(scope);
+		expect(registered.revision).not.toBe(initial.revision);
+		const query = { text: "已送达的消息", timestamp: Date.now(), nativeMessageId: "message" };
+		expect(registered.resolve(query).author).toBe("unknown");
+		await handle.settle({
+			status: "delivered_and_submit_confirmed",
+			reason: null,
+			nativeInputAcceptance: { nativeSessionId: "thread", eventId: "message" },
+		});
+		const settled = await loadSessionProvenance(scope);
+		expect(settled.resolve(query)).toMatchObject({
+			author: "human",
+			binding: "native_event",
+			transport: "acp_stdio_subprocess",
+		});
+		expect(settled.revision).not.toBe(registered.revision);
+		await mutateWorkspaceQueuedTaskPromptDeliveries(scope.workspaceId, {
+			kind: "dismiss_settled_queued_prompt_delivery",
+			taskId: scope.taskId,
+			queueEntryId: handle.deliveryId,
+		});
+		const archived = await loadSessionProvenance(scope);
+		expect(archived.resolve(query)).toEqual(settled.resolve(query));
+		expect(await loadSessionProvenance(scope)).toBe(archived);
+		expect((await loadSessionProvenance({ ...scope, nativeSessionId: "another" })).resolve(query).author).toBe(
+			"unknown",
+		);
+	});
+
+	it("Agent 来源在登记时固定，原文与模型可见短行各自可追溯，重试不再发送", async () => {
+		const terminal = {
+			getSummary: () => ({ ...summary, sessionTransport: "pty_terminal", agentId: "codex" }),
+			submitTaskChatInputWhenReady: vi.fn(() => summary),
+		};
+		const send = () =>
+			sendTaskChatMessageAcrossSessionTransports(
+				{
+					recordManagedTaskPromptDeliveries: true,
+					getScopedTerminalManager: async () => terminal as unknown as TerminalSessionManager,
+					getScopedAcpTaskSessionService: async () =>
+						({ getSummary: () => null }) as unknown as AcpTaskSessionService,
+					loadScopedRuntimeConfig: async () => ({}) as never,
+					targetTaskCreatedAt: 125,
+					provenance: {
+						author: "agent",
+						initiator: "agent",
+						method: "immediate",
+						purpose: "programmatic_injection",
+						source: { taskId: "abc12", workspaceId: "ws", sessionId: "private-session" },
+						evidence: "resolved_agent",
+					},
+				},
+				{ workspaceId: "workspace", workspacePath: "/isolated-repo" },
+				{ taskId: summary.taskId, source: "cli", text: "冻结正文", idempotencyKey: "key" },
+			);
+		const before = await sessionDeliveryRevision("workspace", summary.taskId);
+		const result = await send();
+		expect(result.ok).toBe(true);
+		expect(await send()).toMatchObject({ deliveryId: result.deliveryId });
+		expect(terminal.submitTaskChatInputWhenReady).toHaveBeenCalledExactlyOnceWith(
+			summary.taskId,
+			"[Agent · abc12]\n冻结正文",
+			expect.objectContaining({
+				codexNativeDeliveryLedgerBinding: expect.objectContaining({ contextPrefix: "[Agent · abc12]\n" }),
+			}),
+		);
+		const registered = await sessionDeliveryRevision("workspace", summary.taskId);
+		expect(registered).not.toBe(before);
+		const { entries } = await readSessionDeliveryRecords("workspace", [summary.taskId]);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toMatchObject({
+			text: "冻结正文",
+			targetTaskCreatedAt: 125,
+			contextPrefix: "[Agent · abc12]\n",
+			provenance: {
+				author: "agent",
+				source: { sessionId: "private-session" },
+				transport: "pty_terminal",
+			},
+		});
+		await settleManagedTaskPromptDelivery({
+			workspaceId: "workspace",
+			taskId: summary.taskId,
+			deliveryId: entries[0].queueEntryId,
+			receipt: {
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+				nativeInputAcceptance: { nativeSessionId: "thread", eventId: "event" },
+			},
+		});
+		expect(await sessionDeliveryRevision("workspace", summary.taskId)).not.toBe(registered);
+		await mutateWorkspaceQueuedTaskPromptDeliveries("workspace", {
+			kind: "dismiss_settled_queued_prompt_delivery",
+			taskId: summary.taskId,
+			queueEntryId: entries[0].queueEntryId,
+		});
+		const archived = await readSessionDeliveryRecords("workspace", [summary.taskId]);
+		expect(archived.entries).toHaveLength(1);
+		expect(archived.entries[0]).toMatchObject({
+			provenance: { author: "agent" },
+			managedDelivery: {
+				terminalDeliveryReceipt: {
+					nativeInputAcceptance: { eventId: "event" },
+				},
+			},
+		});
+	});
 	it.each(["manual", "programmatic"] as const)("Codex 出队只为已登记的程序消息绑定原生账本（%s）", async (kind) => {
 		const terminal = {
 			getSummary: () => ({ ...summary, agentId: "codex" }),

@@ -1146,6 +1146,7 @@ describe("session manager 的 Codex 原生投递", () => {
 			submittedPromptText: promptText,
 		});
 		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+			nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "new-automatic-input" },
 			status: "delivered_and_submit_confirmed",
 			reason: null,
 		});
@@ -1215,6 +1216,7 @@ describe("session manager 的 Codex 原生投递", () => {
 			submittedPromptText: prompt,
 		});
 		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+			nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "codex-initial-input" },
 			status: "delivered_and_submit_confirmed",
 			reason: null,
 		});
@@ -1405,6 +1407,9 @@ describe("session manager 的 Codex 原生投递", () => {
 			}
 			expect(outcomes).toEqual([]);
 			expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+				...(confirmsAutomaticInput
+					? { nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "accepted-startup-input" } }
+					: {}),
 				status: confirmsAutomaticInput ? "delivered_and_submit_confirmed" : "delivery_failed",
 				reason: confirmsAutomaticInput ? null : "submit_confirmation_budget_exhausted",
 			});
@@ -1419,6 +1424,7 @@ describe("session manager 的 Codex 原生投递", () => {
 			});
 			expect(outcomes).toEqual([
 				{
+					nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "accepted-original-pending-input" },
 					status: confirmsAutomaticInput
 						? "delivered_queued_behind_active_agent_turn"
 						: "delivered_and_submit_confirmed",
@@ -1882,6 +1888,7 @@ describe("session manager 的 Claude 启动首发与基线补证", () => {
 		expect(managedRecording.settle).not.toHaveBeenCalled();
 		reconcile(500_100);
 		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+			nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "claude:thread-1:500100" },
 			status: "delivered_and_submit_confirmed",
 			reason: null,
 		});
@@ -1906,6 +1913,7 @@ describe("session manager 的 Claude 启动首发与基线补证", () => {
 			submittedPromptText: "启动首发正文",
 		});
 		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+			nativeInputAcceptance: { nativeSessionId: "thread-1", eventId: "claude:thread-1:startup" },
 			status: "delivered_and_submit_confirmed",
 			reason: null,
 		});

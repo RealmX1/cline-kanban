@@ -3,6 +3,7 @@ import type { SessionExtractionTrace, StrictIntentEvidenceProjection } from "det
 import { redactSecrets } from "deterministic-session-context-core/core";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import type { TaskMainSessionHandoverMaterial } from "../core/task-main-session-handover-contract";
+import { sessionDeliveryRevision } from "../state/session-delivery-records";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
 import { statCodexTranscriptReadSource } from "./codex-transcript-read-source";
 import {
@@ -11,6 +12,7 @@ import {
 	toSessionContextCoreHarnessKind,
 } from "./session-context-core-transcript-bridge";
 import { readCanonicalSessionTranscriptJsonlFromSummary } from "./session-progressive-context-bundle";
+import { loadSessionProvenance } from "./session-provenance";
 import type { TaskMainSessionHandoverUserIntentContextProvider } from "./task-main-session-handover-material-provider";
 import { resolveTaskConversationHistorySummaryForCodexStorageBinding } from "./verified-canonical-session-transcript-reader";
 
@@ -62,15 +64,18 @@ function isDecisionOrPlanRelatedRecordText(line: string): boolean {
  */
 async function prepareIntentExtractionJsonlAsync(input: {
 	jsonlText: string;
+	inheritedLineCount?: number;
 	agentId: string;
 	signal: AbortSignal;
 	deadlineMs: number;
 	now: () => number;
-}): Promise<{ jsonlText: string; truncated: boolean; omittedPrefixBytes: number }> {
+}): Promise<{ jsonlText: string; inheritedLineCount: number; truncated: boolean; omittedPrefixBytes: number }> {
 	const rawLines = input.jsonlText.split(/\r?\n/);
 	const keptLines: string[] = [];
+	let inheritedLineCount = 0;
 	const codexDecisionCallIds = new Set<string>();
 	for (let i = 0; i < rawLines.length; i += 1) {
+		if (i === input.inheritedLineCount) inheritedLineCount = keptLines.length;
 		if (i > 0 && i % ASYNC_PREFILTER_CHUNK_LINES === 0) {
 			await yieldToEventLoop();
 			input.signal.throwIfAborted();
@@ -198,6 +203,7 @@ async function prepareIntentExtractionJsonlAsync(input: {
 	const tailLines = startIndex > 0 ? keptLines.slice(startIndex) : keptLines;
 	return {
 		jsonlText: tailLines.length > 0 ? `${tailLines.join("\n")}\n` : "",
+		inheritedLineCount: Math.max(0, inheritedLineCount - startIndex),
 		truncated: startIndex > 0,
 		omittedPrefixBytes,
 	};
@@ -301,6 +307,7 @@ export function createDeterministicHandoverUserIntentContextProvider(deps: {
 		summary: RuntimeTaskSessionSummary,
 		signal: AbortSignal,
 		startedAtMs: number,
+		workUnit: UserIntentContext["workUnitReference"],
 	): Promise<{
 		trace: SessionExtractionTrace;
 		agentId: string;
@@ -326,11 +333,28 @@ export function createDeterministicHandoverUserIntentContextProvider(deps: {
 		}
 		signal.throwIfAborted();
 		const transcriptPath = identity?.transcriptPath;
+		const deliveryRevision = await sessionDeliveryRevision(workUnit.workspaceId, summary.taskId).catch(() => null);
+		const sessionScope = {
+			workspaceId: workUnit.workspaceId,
+			taskId: workUnit.taskId,
+			taskCreatedAt: workUnit.taskIncarnationCreatedAtEpochMs,
+			sessionId: summary.taskId,
+			nativeSessionId: identity?.nativeSessionId,
+			agentId,
+		};
+		signal.throwIfAborted();
 		let cacheKey: string | null = null;
-		if (transcriptPath) {
+		if (transcriptPath && deliveryRevision) {
 			const fileStat = await statTranscriptSupportingCodexZstd(transcriptPath, agentId);
 			if (fileStat) {
-				cacheKey = `${agentId}:${identity?.nativeSessionId ?? ""}:${fileStat.resolvedPath}:${fileStat.size}:${Math.trunc(fileStat.mtimeMs)}`;
+				cacheKey = JSON.stringify([
+					workUnit,
+					summary.taskId,
+					deliveryRevision,
+					agentId,
+					identity?.nativeSessionId,
+					fileStat,
+				]);
 				const cached = traceCache.get(cacheKey);
 				if (cached && now() - cached.cachedAtMs <= TRACE_CACHE_TTL_MS) {
 					return {
@@ -356,6 +380,7 @@ export function createDeterministicHandoverUserIntentContextProvider(deps: {
 		signal.throwIfAborted();
 		const prepared = await prepareIntentExtractionJsonlAsync({
 			jsonlText: transcript.jsonlText,
+			inheritedLineCount: transcript.inheritedLineCount,
 			agentId: transcript.agentId,
 			signal,
 			deadlineMs: syncDeadlineMs,
@@ -366,8 +391,13 @@ export function createDeterministicHandoverUserIntentContextProvider(deps: {
 			throw new Error("交接意图提取超过 2 秒时间预算。");
 		}
 		if (!prepared.jsonlText.trim()) return null;
+		const provenance = await loadSessionProvenance(sessionScope);
+		if (provenance.revision !== deliveryRevision) cacheKey = null;
+		signal.throwIfAborted();
 		const trace = parseTranscriptToSessionExtractionTrace({
+			provenance,
 			jsonlText: prepared.jsonlText,
+			inheritedLineCount: prepared.inheritedLineCount,
 			agentId: transcript.agentId,
 			sourceFile: transcript.sourceFilePaths.at(-1) ?? transcriptPath ?? `<${transcript.agentId}>`,
 			projectionOptions: {
@@ -453,7 +483,7 @@ export function createDeterministicHandoverUserIntentContextProvider(deps: {
 				}
 				let parsed: Awaited<ReturnType<typeof readCachedOrParseTrace>> = null;
 				try {
-					parsed = await readCachedOrParseTrace(summary, input.signal, startedAtMs);
+					parsed = await readCachedOrParseTrace(summary, input.signal, startedAtMs, input.workUnitReference);
 				} catch (error) {
 					if (
 						input.signal.aborted ||

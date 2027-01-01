@@ -13,6 +13,7 @@ import {
 	type LateNativeAcceptanceOfManagedPromptDelivery,
 	selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance,
 } from "../core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
+import { deliveredMessageText } from "../core/managed-task-prompt-delivery";
 import { isReadOnlyHistoricalQueuedDelivery } from "../core/retired-message-delivery-history";
 import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../core/submitted-prompt-text-receipt-equality";
 import {
@@ -54,7 +55,9 @@ export async function canAttributeLateClaudeInput(
 		return (
 			(other.lastAttemptedAt ?? other.enqueuedAt) <= end &&
 			(other.settledAt === null || other.settledAt + budget >= start) &&
-			areSubmittedPromptTextsEqualForReceiptConfirmation(other.text, entry.text, { agentId: "claude" })
+			areSubmittedPromptTextsEqualForReceiptConfirmation(deliveredMessageText(other), deliveredMessageText(entry), {
+				agentId: "claude",
+			})
 		);
 	};
 	if (hot.some(competes)) return false;
@@ -128,9 +131,11 @@ export async function reconcileLateClaudeInboxDeliveries(
 			continue;
 		const accepted = peer.nativeEventId
 			? peer
-			: await readLateClaudeInboxAcceptance({ ...peer, path: identity.transcriptPath, text: entry.text }).catch(
-					() => null,
-				);
+			: await readLateClaudeInboxAcceptance({
+					...peer,
+					path: identity.transcriptPath,
+					text: deliveredMessageText(entry),
+				}).catch(() => null);
 		const latest = getSummary(entry.taskId);
 		if (
 			!accepted?.nativeEventId ||
@@ -164,6 +169,7 @@ export async function reconcileLateClaudeInboxDeliveries(
 				deliveryId: entry.queueEntryId,
 				expectedRegisteredEntry: entry,
 				receipt: {
+					nativeInputAcceptance: { nativeSessionId: identity.nativeSessionId, eventId: accepted.nativeEventId },
 					status: accepted.queuedBehindTurn
 						? "delivered_queued_behind_active_agent_turn"
 						: "delivered_and_submit_confirmed",
@@ -225,6 +231,7 @@ export async function confirmManagedDeliveriesFromCompleteClaudeBaseline(input: 
 			acceptedNativeAgentTurnIsInProgress: event.acceptedNativeAgentTurnIsInProgress,
 			agentId: "claude",
 			expectedDeliveryId: id,
+			eventId,
 			mayAttribute: () => input.mayAttribute(eventId),
 		});
 		if (result) input.remember(eventId);
@@ -237,6 +244,7 @@ export async function confirmUnconfirmedManagedPromptDeliveryFromLateNativeAccep
 		conversationSessionId: string;
 		acceptedNativeAgentTurnIsInProgress?: boolean;
 		expectedDeliveryId?: string;
+		eventId?: string;
 		mayAttribute?: () => boolean;
 	},
 ): Promise<QueuedTaskPromptDeliveryEntry | null> {
@@ -255,6 +263,9 @@ export async function confirmUnconfirmedManagedPromptDeliveryFromLateNativeAccep
 		deliveryId: entry.queueEntryId,
 		acceptedAtEpochMs: input.acceptedAtMs,
 		receipt: {
+			...(input.eventId
+				? { nativeInputAcceptance: { nativeSessionId: input.nativeSessionId, eventId: input.eventId } }
+				: {}),
 			status:
 				input.acceptedNativeAgentTurnIsInProgress === true
 					? "delivered_queued_behind_active_agent_turn"

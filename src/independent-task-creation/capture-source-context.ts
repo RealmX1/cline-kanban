@@ -7,6 +7,7 @@ import {
 	deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath,
 	getAntigravityUserHomeDirectoryPath,
 } from "../agent-session-history/antigravity-native-transcript";
+import { loadSessionProvenance } from "../agent-session-history/session-provenance";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import { isExplicitFreshTaskConversationSessionContext } from "../core/task-conversation-session-context-source";
 import {
@@ -149,12 +150,22 @@ export async function independentTaskSourceTranscriptStillMatchesSnapshot(
 }
 
 export async function captureIndependentTaskSourceContext(input: {
+	scope?: { workspaceId: string; taskId: string; taskCreatedAt: number };
 	source: RuntimeTaskSessionSummary;
 	parent: RuntimeTaskSessionSummary | null;
 	artifactDirectory: string;
 }) {
 	const warnings: string[] = [];
 	const sourceIdentity = input.source.agentNativeConversationSessionIdentity;
+	const originsFor = (summary: RuntimeTaskSessionSummary | null) =>
+		input.scope && summary
+			? loadSessionProvenance({
+					...input.scope,
+					sessionId: summary.taskId,
+					agentId: summary.agentId ?? "",
+					nativeSessionId: summary.agentNativeConversationSessionIdentity?.nativeSessionId,
+				})
+			: undefined;
 	if (sourceIdentity && sourceIdentity.sourceAgentId !== input.source.agentId)
 		throw new Error(
 			"来源原生身份与当前 Agent 不一致，未混入旧 Agent 的历史。可等身份采集完成后重新固定，或手动填写。",
@@ -169,7 +180,11 @@ export async function captureIndependentTaskSourceContext(input: {
 	try {
 		await copyStableTranscript(sourceIdentity.transcriptPath, sourceSnapshot);
 		await rm(absentMarkerPath, { force: true });
-		allSourceMessages = await readIndependentTaskCreationTranscript(sourceSnapshot, sourceIdentity.sourceAgentId);
+		allSourceMessages = await readIndependentTaskCreationTranscript(
+			sourceSnapshot,
+			sourceIdentity.sourceAgentId,
+			await originsFor(input.source),
+		);
 	} catch (error) {
 		if (isNodeErrnoCode(error, "ENOENT") && sourceIdentity.sourceAgentId === "antigravity") {
 			const databasePath = await resolveExistingAntigravityConversationDatabasePath(sourceIdentity);
@@ -241,7 +256,11 @@ export async function captureIndependentTaskSourceContext(input: {
 		try {
 			const parentSnapshot = join(input.artifactDirectory, "origin-conversation-transcript.jsonl");
 			await copyStableTranscript(parentPath, parentSnapshot);
-			parentMessages = await readIndependentTaskCreationTranscript(parentSnapshot, parentAgent);
+			parentMessages = await readIndependentTaskCreationTranscript(
+				parentSnapshot,
+				parentAgent,
+				await originsFor(input.parent),
+			);
 			if (isForkedSideSession && afterLowerBound !== null) {
 				while (
 					inheritedCommonPrefixLength < parentMessages.length &&

@@ -785,6 +785,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				// 失败写盘（15 秒确认窗口的边界），那时还选不到条目；稍后再试一次，覆盖这个窄窗口。
 				void (async () => {
 					const lateAcceptance = {
+						eventId: acceptedEventId,
 						workspaceId: observation.workspaceId,
 						conversationSessionId: observation.conversationSessionId,
 						runtimeSessionIncarnationId: acceptedRuntimeSessionIncarnationId,

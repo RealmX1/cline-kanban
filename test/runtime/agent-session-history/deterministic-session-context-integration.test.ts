@@ -35,6 +35,7 @@ import {
 	readIndependentTaskCreationTranscript,
 } from "../../../src/independent-task-creation/conversation-context";
 import { resolveValidatedExtractedContextBundleDirectoryPath } from "../../../src/state/extracted-context-bundle-path-guard";
+import { beginManagedTaskPromptDelivery } from "../../../src/state/managed-task-prompt-delivery-coordinator";
 import {
 	projectTaskSessionIntentMessages,
 	readTaskSessionIntentMaterial,
@@ -958,6 +959,42 @@ describe("deterministic-session-context-core 端到端接入回归", () => {
 		]);
 		expect(condensed.ok).toBe(true);
 		expect(condensed.groupCount).toBe(1);
+		const trajectory = await runCli([
+			"inspect-history",
+			"--task-id",
+			"t1",
+			"--session-id",
+			"s1",
+			"--level",
+			"trajectory",
+		]);
+		expect(trajectory).toMatchObject({
+			ok: true,
+			mode: "trajectory",
+			version: 1,
+			taskId: "t1",
+			sessionId: "s1",
+			truncated: false,
+		});
+		expect(trajectory.messages).toContainEqual(
+			expect.objectContaining({ id: "m-u1", provenance: expect.objectContaining({ author: "unknown" }) }),
+		);
+		expect(trajectory.messages).toContainEqual(
+			expect.objectContaining({ id: "m-a-final", provenance: expect.objectContaining({ author: "agent" }) }),
+		);
+		await expect(
+			runCli([
+				"inspect-history",
+				"--task-id",
+				"t1",
+				"--session-id",
+				"s1",
+				"--level",
+				"trajectory",
+				"--search",
+				"test",
+			]),
+		).rejects.toThrow("轨迹导出");
 
 		const group = await runCli(["inspect-history", "--task-id", "t1", "--session-id", "s1", "--group", "ag-001"]);
 		expect(group.ok).toBe(true);
@@ -974,6 +1011,7 @@ describe("deterministic-session-context-core 端到端接入回归", () => {
 
 	it("Main Session Handover userIntentContextProvider 走确定性提取核心且严格满足身份、时间与 2s 预算契约", async () => {
 		const dir = await makeTempDir("dscc-handover-");
+		process.env.HOME = dir;
 		const transcriptPath = join(dir, "main.jsonl");
 		await mkdir(dir, { recursive: true });
 		const records = [
@@ -1007,6 +1045,31 @@ describe("deterministic-session-context-core 端到端接入回归", () => {
 		});
 		const provider = createDeterministicHandoverUserIntentContextProvider({
 			listProjectSessions: async () => ({ [card.id]: summary }),
+		});
+		// 同一个转录和提供方，首次仅有角色声明；随后补到已核验的本机登记和原生接受事件。
+		const collect = () =>
+			collectTaskMainSessionHandoverMaterial({
+				workspaceId: "ws-ho",
+				card,
+				sourceSummary: summary,
+				workspacePath: dir,
+				userContextNotes: "",
+				userIntentContextProvider: provider,
+			});
+		expect((await collect()).userIntentContext?.userIntentContextText).not.toContain("严禁自动 push");
+		const { handle } = await beginManagedTaskPromptDelivery({
+			workspaceId: "ws-ho",
+			taskId: card.id,
+			targetTaskCreatedAt: card.createdAt,
+			text: "严禁自动 push，仅在本地工作区验证",
+			origin: { messageType: "human_message" },
+			provenance: { author: "human", initiator: "human", method: "immediate", evidence: "verified_browser" },
+			summary,
+		});
+		await handle.settle({
+			status: "delivered_and_submit_confirmed",
+			reason: null,
+			nativeInputAcceptance: { nativeSessionId: "ho-s1", eventId: "claude:ho-s1:u1" },
 		});
 
 		const material = await collectTaskMainSessionHandoverMaterial({
@@ -1632,6 +1695,7 @@ describe("deterministic-session-context-core 端到端接入回归", () => {
 			nativeSessionId: "thread-child",
 		});
 		expect(fromPaths?.jsonlText).toContain("PARENT_VALID_DIRECTIVE");
+		expect(fromPaths?.inheritedLineCount).toBe(parentPrefixLines.length);
 		expect(fromPaths?.jsonlText).toContain("CHILD_LATEST_DIRECTIVE");
 		expect(fromPaths?.jsonlText).not.toContain("SIBLING_AFTER_CUTOFF_MUST_EXCLUDE");
 		expect(fromPaths?.jsonlText.indexOf("PARENT_VALID_DIRECTIVE")).toBeLessThan(

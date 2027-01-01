@@ -350,6 +350,27 @@ describe("原生会话转录文档（二阶分组、按需正文与缓存）", (
 					meta: { messageAuthorship: "programmatic_injection" },
 				},
 				{
+					id: "m-agent",
+					role: "user",
+					content: "已完成交接",
+					createdAt: 1,
+					meta: {
+						provenance: {
+							author: "agent",
+							initiator: "agent",
+							evidence: "resolved_agent",
+							method: "after_agent_turn",
+							source: { taskId: "abc12" },
+							deliveryIds: ["delivery-id"],
+							retryOf: "old-id",
+							deliveryAttemptCount: 2,
+							transport: "acp_stdio_subprocess",
+							binding: "native_event",
+							purpose: "programmatic_injection",
+						},
+					},
+				},
+				{
 					id: "m-nar",
 					role: "assistant",
 					content: "我先核查一下配置文件再汇总。",
@@ -415,6 +436,14 @@ describe("原生会话转录文档（二阶分组、按需正文与缓存）", (
 			"记住设置只读权限 0444",
 		);
 		expect(container.querySelector('[data-programmatic-injection-badge=""]')?.textContent).toContain("程序化自提示");
+		expect(container.querySelector('[data-message-author="agent"] summary')?.textContent).toContain(
+			"Agent 来信 · abc12 · 排队发送",
+		);
+		expect(container.querySelector('[data-message-author="agent"]')?.textContent).toContain("delivery-id");
+		expect(container.querySelector('[data-message-author="agent"]')?.textContent).toContain(
+			"程序投递 · ACP · 第 2 次尝试 · 原生事件匹配",
+		);
+		expect(container.querySelector('[data-message-author="agent"]')?.textContent).toContain("重试自 · old-id");
 		expect(container.textContent).toContain("实质方案对比");
 
 		// 展开过程组一级（0 网络）直接可见完整过渡句正文

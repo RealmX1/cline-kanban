@@ -404,8 +404,23 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 												: {}),
 										})
 										.then(async (response) => {
-											const turnId = z.object({ turn: z.object({ id: z.string().min(1) }) }).parse(response)
-												.turn.id;
+											const { turn } = z
+												.object({
+													turn: z.object({
+														id: z.string().min(1),
+														items: z
+															.array(
+																z.object({
+																	type: z.string(),
+																	id: z.string(),
+																	clientId: z.unknown().optional(),
+																}),
+															)
+															.catch([]),
+													}),
+												})
+												.parse(response);
+											const turnId = turn.id;
 											active.id = turnId;
 											if (binding?.state.input?.clientId === clientId) {
 												if (turnMode === "default") binding.state.awaitingHumanExecution = false;
@@ -415,7 +430,12 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 											}
 											if (owner.active !== active) return;
 											active.confirmed = true;
-											evidence?.accepted();
+											// 早期版本的 turn/start 回包可能只有回合 ID。只把唯一且属于本次请求的原生输入传给回执。
+											const inputs = turn.items.filter((item) => item.type === "userMessage");
+											const item = inputs.length === 1 ? inputs[0] : null;
+											if (item?.clientId === clientId && typeof item.id === "string" && item.id)
+												evidence?.accepted(item.id);
+											else evidence?.accepted();
 											const completion = active.early.get(turnId);
 											if (completion) {
 												finishTurn(owner, completion);

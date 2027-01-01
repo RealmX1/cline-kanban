@@ -13,6 +13,7 @@ import {
 	type SecondaryTimelineItem,
 } from "../agent-conversation/agent-conversation-timeline-grouping";
 import type {
+	MessageProvenance,
 	RuntimeTaskChatMessage,
 	RuntimeTaskConversationHistoryBodyLocator,
 	RuntimeTaskSessionSummary,
@@ -26,6 +27,7 @@ import {
 	parseTranscriptToSessionExtractionTrace,
 	toSessionContextCoreHarnessKind,
 } from "./session-context-core-transcript-bridge";
+import { loadSessionProvenance, type SessionProvenance } from "./session-provenance";
 import {
 	pruneTreeStructuredTranscriptJsonlToActiveBranch,
 	readVerifiedCanonicalSessionTranscriptFromSummary,
@@ -77,6 +79,7 @@ export function buildSideSessionProgressiveContextBundleDirectoryPath(input: {
 
 export interface CanonicalSessionTranscriptReadResult {
 	jsonlText: string;
+	inheritedLineCount?: number;
 	agentId: string;
 	nativeSessionId: string | null;
 	sourceFilePaths: string[];
@@ -465,6 +468,7 @@ export async function readCanonicalSessionTranscriptJsonlFromPaths(input: {
 	let truncated = false;
 	let omittedPrefixBytes = 0;
 	const keptNewestFirst: Array<{ text: string; path: string }> = [];
+	let inheritedLineCount = 0;
 
 	for (const seg of segmentsNewestFirst) {
 		input.abortSignal?.throwIfAborted();
@@ -493,6 +497,8 @@ export async function readCanonicalSessionTranscriptJsonlFromPaths(input: {
 			const trimmed = readRes.text.replace(/\s+$/, "");
 			const bytes = Buffer.byteLength(trimmed, "utf8");
 			keptNewestFirst.push({ text: trimmed, path: seg.path });
+			if (input.agentId === "codex" && seg !== segmentsNewestFirst[0])
+				inheritedLineCount += 1 + (trimmed.match(/\n/gu)?.length ?? 0);
 			remainingBudget = Math.max(0, remainingBudget - bytes);
 		} catch (error) {
 			if (input.abortSignal?.aborted) throw error;
@@ -506,6 +512,7 @@ export async function readCanonicalSessionTranscriptJsonlFromPaths(input: {
 	if (!activeBranchJsonl.trim()) return null;
 	return {
 		jsonlText: activeBranchJsonl,
+		...(inheritedLineCount ? { inheritedLineCount } : {}),
 		agentId: input.agentId,
 		nativeSessionId: input.nativeSessionId ?? null,
 		sourceFilePaths: keptNewestFirst.map((part) => part.path),
@@ -552,6 +559,8 @@ export interface MaterializedSessionProgressiveContextBundle {
 export class EmptySessionContextError extends Error {}
 
 export async function materializeSessionProgressiveContextBundleFromJsonl(input: {
+	provenance?: SessionProvenance;
+	inheritedLineCount?: number;
 	jsonlText: string;
 	agentId: string;
 	sourceFile?: string;
@@ -567,6 +576,8 @@ export async function materializeSessionProgressiveContextBundleFromJsonl(input:
 		throw new Error(`Agent "${input.agentId}" 暂不支持确定性 3 级上下文包提取。`);
 	}
 	const trace = parseTranscriptToSessionExtractionTrace({
+		provenance: input.provenance,
+		inheritedLineCount: input.inheritedLineCount,
 		jsonlText: input.jsonlText,
 		agentId: input.agentId,
 		sourceFile: input.sourceFile,
@@ -617,6 +628,7 @@ export async function materializeSessionProgressiveContextBundleFromJsonl(input:
 export async function materializeSessionProgressiveContextBundleFromSummary(input: {
 	workspaceId: string;
 	taskId: string;
+	taskCreatedAt?: number;
 	sourceSummary: RuntimeTaskSessionSummary;
 	outputDirectoryPath?: string;
 	bundleId?: string;
@@ -640,7 +652,16 @@ export async function materializeSessionProgressiveContextBundleFromSummary(inpu
 			bundleId: input.bundleId,
 		});
 	return materializeSessionProgressiveContextBundleFromJsonl({
+		provenance: await loadSessionProvenance({
+			workspaceId: input.workspaceId,
+			taskId: input.taskId,
+			taskCreatedAt: input.taskCreatedAt,
+			sessionId: input.sourceSummary.taskId,
+			nativeSessionId: transcript.nativeSessionId ?? undefined,
+			agentId: transcript.agentId,
+		}),
 		jsonlText: transcript.jsonlText,
+		inheritedLineCount: transcript.inheritedLineCount,
 		agentId: transcript.agentId,
 		sourceFile: transcript.sourceFilePaths.at(-1),
 		outputDirectoryPath,
@@ -694,6 +715,7 @@ export interface ProgressiveHistoryInspectIndex {
 				role: string;
 				assistantTier?: string | null;
 				messageAuthorship?: string | null;
+				author?: MessageProvenance["author"];
 				structuredDecisionDisplay?: RuntimeTaskChatMessage["meta"] extends infer M
 					? M extends { structuredDecisionDisplay?: infer D }
 						? D
@@ -794,6 +816,7 @@ export function buildProgressiveHistoryInspectIndex(
 				role: node.message.role,
 				assistantTier: node.message.meta?.assistantTier ?? null,
 				messageAuthorship: node.message.meta?.messageAuthorship ?? null,
+				...(node.message.meta?.provenance ? { author: node.message.meta.provenance.author } : {}),
 				...(node.message.meta?.structuredDecisionDisplay
 					? { structuredDecisionDisplay: node.message.meta.structuredDecisionDisplay }
 					: {}),

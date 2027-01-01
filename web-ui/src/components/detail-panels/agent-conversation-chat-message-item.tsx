@@ -41,6 +41,7 @@ import {
 } from "@/components/detail-panels/agent-conversation-chat-message-utils";
 import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
 import { TaskAgentUserDecisionBlock } from "@/components/detail-panels/task-agent-user-decision-block";
+import { authorLabels, describeDelivery, describeInputOrigin, inputAuthor } from "@/components/message-origin";
 import { TaskImageStrip } from "@/components/task-image-strip";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
@@ -1340,19 +1341,49 @@ export const AgentConversationChatMessageItem = React.memo(function AgentConvers
 		const hasText = message.content.trim().length > 0;
 		const hasImages = Boolean(message.images && message.images.length > 0);
 		const source = message.meta?.source?.trim();
-		const isProgrammaticInjection = message.meta?.messageAuthorship === "programmatic_injection";
+		const origin = message.meta?.provenance;
+		const delivery = origin && describeDelivery(origin);
+		const location = [origin?.source?.instanceId, origin?.source?.workspaceId, origin?.source?.sessionId]
+			.filter(Boolean)
+			.join(" / ");
+		const author = inputAuthor(message);
+		const isProgrammaticInjection = author === "programmatic";
 		return (
 			<div
 				className={cn(
 					"ml-auto max-w-[85%] rounded-md px-3 py-2 text-sm text-text-primary",
-					isProgrammaticInjection
+					author !== "human" && (origin || isProgrammaticInjection || author === "agent")
 						? "border border-border bg-surface-2/80"
 						: "border border-accent/20 bg-accent/10",
 				)}
 			>
-				{source || isProgrammaticInjection ? (
+				{source ||
+				origin ||
+				isProgrammaticInjection ||
+				author === "agent" ||
+				(isOfflineCacheMode && author === "unknown") ? (
 					<div className="mb-1 flex items-center justify-end gap-1.5 text-xs font-medium text-text-tertiary">
-						{isProgrammaticInjection ? (
+						{origin ? (
+							<details className="min-w-0 break-words" data-message-author={author}>
+								<summary className="cursor-pointer">{describeInputOrigin(message)}</summary>
+								<div className="mt-1 space-y-1 text-xs font-normal">
+									<div>发起方 · {authorLabels[origin.initiator]}</div>
+									{delivery && <div>{delivery}</div>}
+									{origin.retryOf && <div className="break-all font-mono">重试自 · {origin.retryOf}</div>}
+									{location && <div>{location}</div>}
+									{origin.segments?.map((part) => (
+										<div key={part.start}>
+											{part.start}–{part.end} · {authorLabels[part.author]}
+										</div>
+									))}
+									{origin.deliveryIds?.map((id) => (
+										<div key={id} className="break-all font-mono">
+											投递 ID · {id}
+										</div>
+									))}
+								</div>
+							</details>
+						) : isProgrammaticInjection ? (
 							<span
 								data-programmatic-injection-badge=""
 								className="inline-flex items-center gap-1 rounded bg-surface-3 px-1.5 py-0.5 text-[11px] font-normal text-text-secondary"
@@ -1360,6 +1391,8 @@ export const AgentConversationChatMessageItem = React.memo(function AgentConvers
 								<Bot size={11} className="shrink-0" />
 								程序化自提示
 							</span>
+						) : author !== "human" ? (
+							<span>{authorLabels[author]}</span>
 						) : null}
 						{source ? <span>{source}</span> : null}
 					</div>

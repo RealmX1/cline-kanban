@@ -287,8 +287,10 @@ import { completeTaskMainSessionHandoverAfterUserMessage } from "../state/comple
 import { withMigratedTaskEditDraftsForTasksNoLongerOnBoardDropped } from "../state/discard-task-edit-drafts-for-tasks-removed-from-board";
 import {
 	beginManagedTaskPromptDelivery,
+	buildManagedTaskPromptDeliveryOrigin,
 	reconcileManagedTaskPromptDeliveryReceipts,
 } from "../state/managed-task-prompt-delivery-coordinator";
+import { resolveDeliveryProvenance } from "../state/message-provenance";
 import { clearNotificationLog, markTaskNotificationsVisited } from "../state/notification-log-store";
 import { mutateWorkspacePromptLibrary, readWorkspacePromptLibrarySnapshot } from "../state/prompt-library-store";
 import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
@@ -1319,6 +1321,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 			runtimeApi.getTaskConversationHistoryPage(scope, request, { skipHistoryCacheWriteThrough: true }),
 		enqueueReport: (scope, request) =>
 			runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(scope, request, {
+				messageInitiator: "session_report",
 				decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
 			}),
 		cancelReport: async (scope, taskId, idempotencyKey) => {
@@ -5039,6 +5042,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					request: input,
 					card: current.card,
 					sessions: current.sessions,
+					nativeHistoryScope: workspaceScope,
 				});
 				recordLocalHistoryPageToCache(current.card, retryPage);
 				return retryPage;
@@ -5571,6 +5575,23 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				}
 				taskChatSendResponse = await sendTaskChatMessageAcrossSessionTransports(
 					{
+						provenance: deps.recordManagedTaskPromptDeliveries
+							? await resolveDeliveryProvenance(
+									kanbanRequestOriginActorEvidence,
+									"immediate",
+									input.source
+										? "programmatic_injection"
+										: buildManagedTaskPromptDeliveryOrigin(input).messageType,
+									input.deliveryOrigin?.voiceInput?.composed ||
+										input.deliveryOrigin?.sourceLabel === "评审意见",
+								)
+							: undefined,
+						targetTaskCreatedAt:
+							addressedCard?.createdAt ??
+							findWorkspaceBoardCard(
+								board,
+								readCurrentSummary()?.taskConversationSessionMetadata?.workspaceTaskId ?? "",
+							)?.createdAt,
 						recordManagedTaskPromptDeliveries: deps.recordManagedTaskPromptDeliveries,
 						getScopedTerminalManager: deps.getScopedTerminalManager,
 						getScopedAcpTaskSessionService: deps.getScopedAcpTaskSessionService,
@@ -5982,11 +6003,37 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 								mutation.queueEntryId,
 							)) ?? null)
 						: null;
+				const enqueueOrigin =
+					mutation.kind === "enqueue_prompt_for_delivery_after_current_turn" ||
+					mutation.kind === "retry_settled_failed_queued_prompt_delivery"
+						? await resolveDeliveryProvenance(
+								kanbanRequestOriginActorEvidence,
+								"after_agent_turn",
+								mutation.kind === "enqueue_prompt_for_delivery_after_current_turn" &&
+									mutation.sourcePromptLibraryEntryId
+									? "prompt_library"
+									: "human_message",
+								mutation.kind === "enqueue_prompt_for_delivery_after_current_turn" &&
+									mutation.voiceInput?.composed,
+							)
+						: undefined;
+				const targetTaskCreatedAt = enqueueOrigin
+					? findWorkspaceBoardCard(
+							await loadWorkspaceBoardById(workspaceId),
+							("workspaceTaskId" in mutation ? mutation.workspaceTaskId : null) ?? mutation.taskId,
+						)?.createdAt
+					: undefined;
 				const {
 					snapshot: queue,
 					newlyCreatedQueueEntries,
 					isReplayOfArchivedQueueEntry,
-				} = await mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCreatedQueueEntries(workspaceId, mutation);
+				} = await mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCreatedQueueEntries(
+					workspaceId,
+					mutation,
+					Date.now(),
+					enqueueOrigin,
+					targetTaskCreatedAt,
+				);
 				const taskEntries = queue.entriesByTaskId[mutation.taskId] ?? [];
 				// 入队 / 重排被拒与幂等重发在快照上长得一样（都是原样返回），只能事后按「那条在不在」+「满没满」分辨。
 				const expectedNewQueueEntryId =
@@ -6055,14 +6102,19 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					},
 					workspaceScope.workspaceId,
 					input,
-					// 来自其他实例的消息：Queue 里显示来源设备与发起方，而不是裸的 --source。
-					kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin
-						? {
-								queueDisplaySourceLabel: buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(
+					{
+						provenance: await resolveDeliveryProvenance(
+							kanbanRequestOriginActorEvidence,
+							"after_agent_turn",
+							"programmatic_injection",
+						),
+						sessionReport: kanbanRequestOriginActorEvidence.messageInitiator === "session_report",
+						queueDisplaySourceLabel: kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin
+							? buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(
 									kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin,
-								).queueSourceLabel,
-							}
-						: {},
+								).queueSourceLabel
+							: undefined,
+					},
 				);
 				if (enqueueResponse.ok && enqueueResponse.injectionLedgerRecordDisposition === "created") {
 					recordAgentIdleGatedProgrammaticTaskMessageDeliveryRequestedWithoutBlocking({

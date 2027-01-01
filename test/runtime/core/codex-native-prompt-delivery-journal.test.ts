@@ -93,6 +93,24 @@ describe("原生投递持久意图与接受历史", () => {
 		await rm(directory, { recursive: true, force: true });
 	});
 	const binding = () => ({ ledgerPath, ledgerTaskId: "card", idempotencyKey: "stable-key" });
+	it("来源行只改变实发摘要，重放须同时核实既有原文与实发身份", async () => {
+		const contextPrefix = "[Agent · abc12]\n";
+		const journal = createCodexNativePromptDeliveryJournal({ ...binding(), contextPrefix });
+		const text = contextPrefix + identity.text;
+		await journal.prepare({ ...identity, text });
+		const [record] = await readTaskMessageInjectionLedger(ledgerPath);
+		const digest = createHash("sha256").update(text).digest("hex");
+		expect(record.codex_native_prompt_delivery_operation).toMatchObject({
+			originalPromptSha256: record.prompt_sha256,
+			promptSha256: digest,
+		});
+		await expect(journal.prepare({ ...identity, text: `${text}!` })).rejects.toThrow("不一致");
+		const replay = createCodexNativePromptDeliveryJournal(binding());
+		await expect(replay.prepare(identity)).rejects.toThrow("已改变");
+		await expect(replay.prepare({ ...identity, text: "", historicalPromptSha256: digest })).resolves.toMatchObject({
+			clientUserMessageId: identity.clientUserMessageId,
+		});
+	});
 
 	it("首个争用失败早于 Codex 登记时仍可保留随后就绪超时的独立证据", async () => {
 		await withTaskMessageInjectionLedgerLock(ledgerPath, async (records) => ({

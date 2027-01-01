@@ -58,16 +58,21 @@ function stoppedSummary(): RuntimeTaskSessionSummary {
 	};
 }
 
-function createHarness(match: { eventId: string; observedAtMs: number; matchKind: "approximate_substring" } | null) {
+function createHarness(
+	match: { eventId: string; observedAtMs: number; matchKind: "approximate_substring" } | null,
+	acp = false,
+) {
 	const sends: RuntimeTaskChatSendRequest[] = [];
 	const findHumanDelivery = vi.fn(() => match);
 	const dispatcher = createQueuedTaskPromptDeliveryDispatcher({
-		getTaskSessionSummary: () => stoppedSummary(),
+		getTaskSessionSummary: () =>
+			acp ? { ...stoppedSummary(), agentId: "omp", sessionTransport: "acp_stdio_subprocess" } : stoppedSummary(),
 		hasPendingProgrammaticTaskChatInputDelivery: () => false,
 		findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt: findHumanDelivery,
 		resolveWorkspaceScope: (workspaceId) => ({ workspaceId, workspacePath: "/repo" }),
-		sendThroughTaskChatTransports: async (_scope, request) => {
+		sendThroughTaskChatTransports: async (_scope, request, _observer, _ledger, _validate, _enqueuedAt, metadata) => {
 			sends.push(request);
+			metadata?.onStartupWireSha256?.("c".repeat(64));
 			return {
 				ok: true,
 				summary: null,
@@ -109,6 +114,54 @@ afterEach(async () => {
 });
 
 describe("排队程序化长消息的人工补投去重", () => {
+	it("无来源字段的存量队列也能保留首条 ACP 实发摘要", async () => {
+		const harness = createHarness(null, true);
+		try {
+			const snapshot = await enqueueProgrammatic(LONG_TEXT);
+			await harness.dispatcher.notifyQueueMutated(WORKSPACE_ID, TASK_ID, snapshot);
+			await harness.dispatcher.whenIdle();
+			expect(await readEntry()).toMatchObject({
+				startupWireSha256: "c".repeat(64),
+				deliveryState: "settled_delivered",
+			});
+		} finally {
+			harness.dispatcher.stop();
+		}
+	});
+	it("排队代投为协议首条输入时把实发摘要结算回原条目，原文不变", async () => {
+		const harness = createHarness(null);
+		try {
+			const { snapshot } = await enqueueAgentIdleGatedProgrammaticInjectionIntoQueue({
+				workspaceId: WORKSPACE_ID,
+				enqueue: {
+					taskId: TASK_ID,
+					queueEntryId: "first",
+					text: LONG_TEXT,
+					injectionLedgerIdempotencyKey: "first-after-start",
+					injectionSource: "kanban_task_message",
+					agentIdleWaitDeadlineAtEpochMs: Date.now() + 3_600_000,
+					provenance: {
+						author: "agent",
+						initiator: "agent",
+						purpose: "programmatic_injection",
+						method: "after_agent_turn",
+						evidence: "resolved_agent",
+					},
+				},
+			});
+			await harness.dispatcher.notifyQueueMutated(WORKSPACE_ID, TASK_ID, snapshot);
+			await harness.dispatcher.whenIdle();
+			expect(harness.sends.map((send) => send.text)).toEqual([`[Agent]\n${LONG_TEXT}`]);
+			expect(await readEntry()).toMatchObject({
+				queueEntryId: "first",
+				text: LONG_TEXT,
+				startupWireSha256: "c".repeat(64),
+				deliveryState: "settled_delivered",
+			});
+		} finally {
+			harness.dispatcher.stop();
+		}
+	});
 	it("入队后人已送达同一内容 ⇒ 不再发送，记为已由人工送达并保留匹配证据", async () => {
 		const match = {
 			eventId: "claude:native:human-paste",

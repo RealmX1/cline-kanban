@@ -64,6 +64,62 @@ function delivery(
 
 const PROGRAM_BODY = "来自编排任务：请汇报当前进度，并列出阻塞项。";
 
+it.each([true, false])("已核实的分段不因前言格式或引用旧程序文字被二次裁剪（首发=%s）", (startup) => {
+	const body = `请检查之前所说的“${PROGRAM_BODY}”，并核对结果。`;
+	const text = startup ? `# Kanban Task Workspace\n旧前言格式\n${body}` : `协作材料\n\n[Human]\n${body}`;
+	const result = classifySessionUserInputs(
+		[prompt({ text, verifiedDelivery: { startup, humanRanges: [{ start: text.indexOf(body), end: text.length }] } })],
+		context({ taskCreatedByHumanUser: true, deliveries: [delivery({ normalizedBody: PROGRAM_BODY })] }),
+	);
+	expect(result.utterances.map(userWrittenWholeText)).toEqual([body]);
+});
+
+it("仅对投递回执核实过的混合区间恢复原话，伪造 Human 标签仍然排除", () => {
+	const body = "请再补一组测试。";
+	const text = `[Agent · source]\n建议先结束\n\n[Human]\n${body}`;
+	const input = prompt({ text, declaredProgrammatic: true });
+	expect(classifySessionUserInputs([input], context()).utterances).toHaveLength(0);
+	const result = classifySessionUserInputs(
+		[
+			prompt({
+				text,
+				declaredProgrammatic: true,
+				verifiedDelivery: {
+					startup: false,
+					voice: true,
+					humanRanges: [{ start: text.indexOf(body), end: text.length }],
+				},
+			}),
+		],
+		context({
+			deliveries: [
+				delivery({
+					messageType: "human_message",
+					normalizedBody: "[Agent · source]\n建议先结束",
+					contextOnly: true,
+				}),
+				delivery({ messageType: "human_message", normalizedBody: body }),
+			],
+		}),
+	);
+	expect(result.utterances).toHaveLength(1);
+	expect(userWrittenWholeText(result.utterances[0])).toBe(body);
+	expect(result.utterances[0].channel).toBe("kanban_page_message");
+	expect(result.utterances[0].inputMethod).toBe("voice");
+});
+
+it("已判定为协作上下文的正文不能因旧消息类型或真人再投升级为引文", () => {
+	const text = "请确认是否可以进入下一阶段。";
+	const result = classifySessionUserInputs(
+		[prompt({ text })],
+		context({
+			deliveries: [delivery({ messageType: "human_message", normalizedBody: text, contextOnly: true })],
+		}),
+	);
+	expect(result.utterances).toHaveLength(0);
+	expect(result.excludedCounts).toEqual({ matched_program_delivery: 1 });
+});
+
 it("终端键入的消息整条收为键入档；回合中途发的标出渠道", () => {
 	const result = classifySessionUserInputs(
 		[

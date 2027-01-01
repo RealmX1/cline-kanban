@@ -4226,7 +4226,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			return await ctx.runtimeApi.sendTaskChatMessage(
 				ctx.workspaceScope,
 				request,
-				ctx.kanbanRequestOriginActorEvidence,
+				isVerifiedHumanBrowserSession(ctx)
+					? { ...ctx.kanbanRequestOriginActorEvidence, messageInitiator: "verified_browser" }
+					: ctx.kanbanRequestOriginActorEvidence,
 			);
 		}),
 	// 跨实例发消息（只在对端入口上有意义）：投递记录由所属实例建并落定，正文前加来源行。
@@ -4341,7 +4343,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			return await ctx.runtimeApi.mutateTaskPromptDeliveryQueue(
 				ctx.workspaceScope,
 				input,
-				ctx.kanbanRequestOriginActorEvidence,
+				isVerifiedHumanBrowserSession(ctx)
+					? { ...ctx.kanbanRequestOriginActorEvidence, messageInitiator: "verified_browser" }
+					: ctx.kanbanRequestOriginActorEvidence,
 			);
 		}),
 	enqueueAgentIdleGatedProgrammaticTaskChatMessage: workspaceProcedure

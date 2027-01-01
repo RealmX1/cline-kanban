@@ -126,7 +126,7 @@ export interface AcpTaskConnection {
 			queued?: boolean;
 			humanQueuedAt?: number;
 			eventId: string;
-			accepted: () => void;
+			accepted: (nativeUserMessageId?: string) => void;
 			assertCurrent: () => void;
 		},
 	): Promise<AcpPromptResponse>;

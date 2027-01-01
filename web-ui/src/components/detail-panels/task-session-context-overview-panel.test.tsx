@@ -55,6 +55,7 @@ function createStructuredMessages(): RuntimeTaskChatMessage[] {
 			createdAt: 1797200000000,
 			meta: {
 				messageAuthorship: "human_typed",
+				provenance: { author: "human", initiator: "human", method: "native", evidence: "native" },
 				intentEvidenceSignals: [
 					{
 						signalId: "sig-user-goal",
@@ -150,6 +151,7 @@ function createStructuredMessages(): RuntimeTaskChatMessage[] {
 			createdAt: 1797200003000,
 			meta: {
 				messageAuthorship: "human_typed",
+				provenance: { author: "human", initiator: "human", method: "native", evidence: "native" },
 				intentEvidenceSignals: [
 					{
 						signalId: "sig-ack",
@@ -437,6 +439,75 @@ describe("TaskSessionContextOverviewPanel", () => {
 		const filtered = filterIntentEvidenceEntries(extracted.entries, "all", true);
 		expect(filtered.hiddenAcknowledgementCount).toBe(1);
 		expect(filtered.visibleEntries.map((entry) => entry.messageId)).toEqual(["m1", "m3"]);
+		expect(
+			filterIntentEvidenceEntries(extracted.entries, "human_high", false).visibleEntries.map(
+				(entry) => entry.messageId,
+			),
+		).toEqual(["m3"]);
+	});
+
+	it("带来源的来信、混合内容和未确认的旧消息不能因用户角色进入真人高置信视图", () => {
+		const messages: RuntimeTaskChatMessage[] = (["agent", "mixed", "unknown", "human"] as const).map((author, i) => ({
+			id: author,
+			role: "user",
+			content: "请继续工作",
+			createdAt: i + 1,
+			meta: {
+				messageAuthorship: "human_typed",
+				provenance: { author, initiator: "human", method: "after_agent_turn", evidence: "verified_browser" },
+				intentEvidenceSignals: [
+					{
+						signalId: author,
+						channel: "typed_user_prompt",
+						channelConfidence: "high",
+						isAgentAuthoredChannel: false,
+						isPureAcknowledgement: false,
+					},
+				],
+			},
+		}));
+		const { entries } = extractIntentEvidenceEntries(messages);
+		expect(entries.map((item) => item.author)).toEqual(["agent", "mixed", "unknown", "human"]);
+		expect(
+			filterIntentEvidenceEntries(entries, "human_high", false).visibleEntries.map((item) => item.messageId),
+		).toEqual(["human"]);
+	});
+
+	it("只有与已核实的真人区间对应的独立信号进入高置信视图", () => {
+		const prefix = "程序前言\n";
+		const prompt = "请核实这项变动。\r\n另外请复查数字。";
+		const preview = prompt.replaceAll("\r\n", "\n");
+		const content = prefix + prompt;
+		const msg: RuntimeTaskChatMessage = {
+			id: "mixed",
+			role: "user",
+			content,
+			createdAt: 42,
+			meta: {
+				provenance: {
+					author: "mixed",
+					initiator: "programmatic",
+					method: "session_startup",
+					evidence: "task_creation",
+					segments: [
+						{ author: "programmatic", start: 0, end: prefix.length },
+						{ author: "human", start: prefix.length, end: content.length },
+					],
+				},
+				intentEvidenceSignals: [content, preview, prefix].map((textPreview, i) => ({
+					signalId: String(i),
+					channel: "typed_user_prompt",
+					channelConfidence: "high",
+					textPreview,
+					isAgentAuthoredChannel: false,
+					isPureAcknowledgement: false,
+				})),
+			},
+		};
+		const { entries } = extractIntentEvidenceEntries([msg]);
+		expect(
+			filterIntentEvidenceEntries(entries, "human_high", false).visibleEntries.map((item) => item.textPreview),
+		).toEqual([preview]);
 	});
 
 	it("shows non-disruptive freshness sync pill after 2s when user is scrolled up reading history", async () => {

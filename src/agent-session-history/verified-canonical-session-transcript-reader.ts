@@ -366,6 +366,7 @@ export function pruneTreeStructuredTranscriptJsonlToActiveBranch(jsonlText: stri
 
 export interface VerifiedCanonicalSessionTranscriptResult {
 	jsonlText: string;
+	inheritedLineCount?: number;
 	agentId: string;
 	nativeSessionId: string;
 	sourceFilePaths: string[];
@@ -655,6 +656,7 @@ export async function readVerifiedCanonicalSessionTranscriptFromSummary(input: {
 		let truncated = false;
 		let omittedPrefixBytes = 0;
 		const keptNewestFirst: Array<{ text: string; path: string; bytes: number }> = [];
+		let inheritedLineCount = 0;
 
 		for (let segIdx = 0; segIdx < segmentsNewestFirst.length; segIdx += 1) {
 			input.abortSignal?.throwIfAborted();
@@ -696,6 +698,8 @@ export async function readVerifiedCanonicalSessionTranscriptFromSummary(input: {
 					if (segmentActiveBranch) {
 						const keptBytes = Buffer.byteLength(segmentActiveBranch, "utf8");
 						keptNewestFirst.push({ text: segmentActiveBranch, path: seg.path, bytes: keptBytes });
+						if (seg.isCodex && !seg.isRootHandle)
+							inheritedLineCount += 1 + (segmentActiveBranch.match(/\n/gu)?.length ?? 0);
 						remainingBudget = Math.max(0, remainingBudget - keptBytes);
 					}
 				}
@@ -713,6 +717,7 @@ export async function readVerifiedCanonicalSessionTranscriptFromSummary(input: {
 
 		return {
 			jsonlText: activeBranchJsonl,
+			...(inheritedLineCount ? { inheritedLineCount } : {}),
 			agentId: identity.sourceAgentId,
 			nativeSessionId: segmentsNewestFirst[0]?.expectedNativeSessionId ?? identity.nativeSessionId,
 			sourceFilePaths: keptNewestFirst.map((part) => part.path),

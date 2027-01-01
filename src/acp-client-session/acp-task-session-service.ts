@@ -22,6 +22,8 @@ import {
 	projectLegacyWorkPhaseGoalIntoExistingProgress,
 } from "../core/agent-work-progress";
 import type {
+	MessageProvenance,
+	NativeInputAcceptance,
 	RuntimeAgentCurrentWorkPhaseGoal,
 	RuntimeAgentId,
 	RuntimeAgentNativeConversationSessionIdentity,
@@ -184,6 +186,14 @@ const DENY_ALL_USER_DECISION_BROKER: AcpUserDecisionBroker = {
 
 const ACP_PROMPT_ACCEPTANCE_CONFIRMATION_TIMEOUT_MS = 15_000;
 const ACP_USER_ACTIVITY_IDLE_RETENTION_REANCHOR_THROTTLE_MS = 60_000;
+type AcceptanceListener = (accepted: boolean, nativeInput?: NativeInputAcceptance) => void;
+
+type PromptDelivery = {
+	humanQueuedAt?: number;
+	programmatic: boolean;
+	provenance?: MessageProvenance;
+	onStartupWireSha256?: (digest: string) => void;
+};
 interface AcpPromptTurnAwaitingProtocolEvidence {
 	connection: AcpTaskConnection;
 	entry: AcpTaskSessionEntry;
@@ -196,7 +206,7 @@ interface AcpPromptTurnAwaitingProtocolEvidence {
 	accepted: boolean;
 	cancellationRequested: boolean;
 	confirmationTimeout: ReturnType<typeof setTimeout> | null;
-	onPromptAcceptanceSettledCallbacks: ((accepted: boolean) => void)[];
+	onPromptAcceptanceSettledCallbacks: AcceptanceListener[];
 	startupGuidanceSnapshot?: SessionSystemPromptSnapshot;
 	acceptanceOutcomeReported: boolean;
 }
@@ -1070,11 +1080,11 @@ export class AcpTaskSessionService {
 		taskId: string,
 		text: string,
 		images?: RuntimeTaskImage[],
-		onPromptAcceptanceSettled?: (accepted: boolean) => void,
+		onPromptAcceptanceSettled?: AcceptanceListener,
 		programmaticPromptSubmissionIdempotencyKey?: string,
 		onPromptSubmissionNotStarted?: (reason: "connection_unavailable" | "request_busy") => void,
 		owningCommandExecutionId?: string,
-		delivery?: { humanQueuedAt?: number; programmatic: boolean },
+		delivery?: PromptDelivery,
 	): Promise<RuntimeTaskSessionSummary | null> {
 		// 输入侧的最底层闸：在登记任何提交之前拒绝，入口层会先给出更易懂的说明。
 		this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
@@ -1111,7 +1121,16 @@ export class AcpTaskSessionService {
 		}
 		this.emitMessage(
 			taskId,
-			appendAcpMessage(entry, createAcpMessage(taskId, "user", text, { source: "acp" }, images)),
+			appendAcpMessage(
+				entry,
+				createAcpMessage(
+					taskId,
+					"user",
+					text,
+					{ source: "acp", ...(delivery?.provenance ? { provenance: delivery.provenance } : {}) },
+					images,
+				),
+			),
 		);
 		void this.runPromptTurn(
 			taskId,
@@ -1672,10 +1691,10 @@ export class AcpTaskSessionService {
 		connection: AcpTaskConnection,
 		promptBlocks: AcpContentBlock[],
 		originalSubmittedPromptText: string,
-		onPromptAcceptanceSettled?: (accepted: boolean) => void,
+		onPromptAcceptanceSettled?: AcceptanceListener,
 		programmaticPromptSubmissionIdempotencyKey?: string,
 		owningCommandExecutionId?: string,
-		delivery?: { humanQueuedAt?: number; programmatic: boolean },
+		delivery?: PromptDelivery,
 	): Promise<void> {
 		const entry = this.registry.getEntry(taskId);
 		const runtimeSessionIncarnationId = entry?.summary.runtimeSessionIncarnationId;
@@ -1730,39 +1749,6 @@ export class AcpTaskSessionService {
 		}, ACP_PROMPT_ACCEPTANCE_CONFIRMATION_TIMEOUT_MS);
 		pending.confirmationTimeout.unref();
 		try {
-			// 其余消息已由统一出口或问答协调器登记；无 observer 的首发在协议调用前登记。
-			if (
-				!onPromptAcceptanceSettled &&
-				!programmaticPromptSubmissionIdempotencyKey &&
-				this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment
-			) {
-				const { handle } = await beginManagedTaskPromptDelivery({
-					workspaceId: this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment.workspaceId,
-					taskId,
-					workspaceTaskId: entry.summary.taskConversationSessionMetadata?.workspaceTaskId,
-					text: originalSubmittedPromptText,
-					origin: { messageType: "session_startup", sourceLabel: "ACP 初始提示" },
-					deliveryStrategy: "session_startup",
-					summary: entry.summary,
-					imageAttachments: promptBlocks.filter((block) => block.type === "image"),
-				});
-				// 登记跨越 await；取消或失效时只结算明确取消，不再挂通用结束回调。
-				if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending)) {
-					settleManagedTaskPromptDeliveryWithoutBlocking(handle, {
-						status: "delivery_failed",
-						reason: "cancelled_before_delivery",
-					});
-					return;
-				}
-				pending.onPromptAcceptanceSettledCallbacks.push((accepted) =>
-					settleManagedTaskPromptDeliveryWithoutBlocking(
-						handle,
-						accepted
-							? { status: "delivered_and_submit_confirmed", reason: null }
-							: { status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" },
-					),
-				);
-			}
 			let startupGuidance: string | null = null;
 			const pendingStartup = this.pendingStartupGuidanceByConnection.get(connection);
 			const snapshot = entry.summary.sessionSystemPromptSnapshot;
@@ -1811,6 +1797,50 @@ export class AcpTaskSessionService {
 						? [{ ...firstBlock, text: `${startupGuidance}\n\n${firstBlock.text}` }, ...remainingBlocks]
 						: [{ type: "text", text: startupGuidance }, ...promptBlocks];
 			}
+			// 空会话的首条普通、排队或程序消息也可能携带启动指导。把摘要交回原登记者，不能重复建单。
+			const startupWireSha256 =
+				startupGuidance && blocksForProtocolRequest[0]?.type === "text"
+					? submittedPromptSha256(blocksForProtocolRequest[0].text.replace(/\r\n?/gu, "\n"))
+					: undefined;
+			if (startupWireSha256) delivery?.onStartupWireSha256?.(startupWireSha256);
+			// 其余消息已由统一出口或问答协调器登记；无 observer 的首发在协议调用前登记。
+			if (
+				!onPromptAcceptanceSettled &&
+				!programmaticPromptSubmissionIdempotencyKey &&
+				this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment
+			) {
+				const { handle } = await beginManagedTaskPromptDelivery({
+					workspaceId: this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment.workspaceId,
+					taskId,
+					workspaceTaskId: entry.summary.taskConversationSessionMetadata?.workspaceTaskId,
+					text: originalSubmittedPromptText,
+					startupWireSha256,
+					origin: { messageType: "session_startup", sourceLabel: "ACP 初始提示" },
+					deliveryStrategy: "session_startup",
+					summary: entry.summary,
+					imageAttachments: promptBlocks.filter((block) => block.type === "image"),
+				});
+				// 登记跨越 await；取消或失效时只结算明确取消，不再挂通用结束回调。
+				if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending)) {
+					settleManagedTaskPromptDeliveryWithoutBlocking(handle, {
+						status: "delivery_failed",
+						reason: "cancelled_before_delivery",
+					});
+					return;
+				}
+				pending.onPromptAcceptanceSettledCallbacks.push((accepted, nativeInputAcceptance) =>
+					settleManagedTaskPromptDeliveryWithoutBlocking(
+						handle,
+						accepted
+							? {
+									status: "delivered_and_submit_confirmed",
+									reason: null,
+									...(nativeInputAcceptance ? { nativeInputAcceptance } : {}),
+								}
+							: { status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" },
+					),
+				);
+			}
 			// 开启新一轮 prompt 前清理上一轮残留的已取消工具 ID，避免误带入新回合的 activeBackgroundWork。
 			if (entry.inFlightToolCallIds.size > 0) {
 				entry.inFlightToolCallIds.clear();
@@ -1828,9 +1858,9 @@ export class AcpTaskSessionService {
 								if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending))
 									throw new Error("原生投递已取消或失效。");
 							},
-							accepted: () => {
+							accepted: (nativeUserMessageId) => {
 								if (this.isPromptTurnStillCurrent(taskId, pending))
-									this.confirmPromptAcceptedFromProtocolEvidence(taskId);
+									this.confirmPromptAcceptedFromProtocolEvidence(taskId, nativeUserMessageId);
 							},
 						})
 					: await connection.prompt(blocksForProtocolRequest);
@@ -1902,7 +1932,7 @@ export class AcpTaskSessionService {
 		);
 	}
 
-	private confirmPromptAcceptedFromProtocolEvidence(taskId: string): void {
+	private confirmPromptAcceptedFromProtocolEvidence(taskId: string, nativeUserMessageId?: string): void {
 		const pending = this.promptTurnAwaitingProtocolEvidenceByTaskId.get(taskId);
 		if (
 			!pending ||
@@ -1973,7 +2003,7 @@ export class AcpTaskSessionService {
 				),
 			);
 		}
-		this.reportPromptAcceptanceOutcome(pending, true);
+		this.reportPromptAcceptanceOutcome(pending, true, nativeUserMessageId);
 		this.userPromptSubmittedListener?.(taskId, pending.originalSubmittedPromptText);
 	}
 
@@ -2030,10 +2060,18 @@ export class AcpTaskSessionService {
 		}
 	}
 
-	private reportPromptAcceptanceOutcome(pending: AcpPromptTurnAwaitingProtocolEvidence, accepted: boolean): void {
+	private reportPromptAcceptanceOutcome(
+		pending: AcpPromptTurnAwaitingProtocolEvidence,
+		accepted: boolean,
+		nativeUserMessageId?: string,
+	): void {
 		if (pending.acceptanceOutcomeReported) return;
 		pending.acceptanceOutcomeReported = true;
-		for (const listener of pending.onPromptAcceptanceSettledCallbacks) listener(accepted);
+		for (const listener of pending.onPromptAcceptanceSettledCallbacks) {
+			if (accepted && nativeUserMessageId)
+				listener(true, { nativeSessionId: pending.connection.sessionId, eventId: nativeUserMessageId });
+			else listener(accepted);
+		}
 	}
 
 	// 仅当账本里那条连接仍是发起本回合的同一条时才给出上下文。

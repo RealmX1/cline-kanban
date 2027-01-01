@@ -64,6 +64,7 @@ import {
 } from "../codex-native-session-protocol/native-independent-user-turn-delivery-gate";
 import { classifyAgentTurnFailureType } from "../core/agent-turn-failure-reported-by-harness";
 import type {
+	MessageProvenance,
 	QueuedTaskPromptDeliveryEntry,
 	QueuedTaskPromptDispatchBlockReason,
 	QueuedTaskPromptInFlightDeliveryCancelResult,
@@ -74,6 +75,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	WorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../core/api-contract";
+import { deliveredMessageText, projectDeliveryOrigin } from "../core/managed-task-prompt-delivery";
 import { normalizePromptTextForUsageMatching } from "../core/prompt-draft-user-prompt-matching";
 import {
 	buildAgentResponseGenerationStopEdgeDedupeKey,
@@ -280,6 +282,11 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		injectionLedgerTaskId?: string,
 		validateBeforeTerminalWrite?: TaskChatDeliveryWriteValidator,
 		humanQueuedAt?: number,
+		metadata?: {
+			contextPrefix?: string;
+			provenance: MessageProvenance;
+			onStartupWireSha256?: (digest: string) => void;
+		},
 	) => Promise<RuntimeTaskChatSendResponse>;
 	// 既有 cancelTaskChatDelivery（PTY 单飞槽的取消）。
 	cancelProgrammaticTerminalDelivery: (
@@ -1345,7 +1352,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 									entry.lastAttemptedAt !== null &&
 									entry.lastAttemptedAt >= claimedHead.enqueuedAt,
 							)
-							.map((entry) => entry.text),
+							.map(deliveredMessageText),
 					})
 				: null;
 		if (humanDelivery) {
@@ -1410,6 +1417,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const dispatchIdempotencyKey =
 			programmaticInjectionLink?.injectionLedgerIdempotencyKey ?? createDispatchIdempotencyKey();
 		const handedOff = await markQueuedTaskPromptDeliveryHandedToTransport({
+			transport: summaryAtSend?.sessionTransport,
+			targetNativeSessionId: summaryAtSend?.agentNativeConversationSessionIdentity?.nativeSessionId,
 			expectedCustodianRuntimeProcessInstanceId: claimedHead.custodianRuntimeProcessInstanceId ?? null,
 			workspaceId,
 			taskId,
@@ -1540,6 +1549,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			}
 		};
 
+		let startupWireSha256: string | undefined;
 		const settleCurrentTransportAttempt = async (outcome: QueuedTaskPromptDeliverySettlement) => {
 			// PTY 将写前校验拦截记为取消，ACP 可能只回未受理。人工取消和可能已写入的回执不能重投。
 			const result = outcome.terminalDeliveryReceiptForInjectionLedger;
@@ -1598,6 +1608,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				claimedQueueEntryIds,
 				{
 					...settlement,
+					...(startupWireSha256 ? { startupWireSha256 } : {}),
 					expectedHandedToTransportAttemptOwnership: {
 						dispatchIdempotencyKey,
 						custodianRuntimeProcessInstanceId: handedOffEntries[0].custodianRuntimeProcessInstanceId,
@@ -1633,6 +1644,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		// 记账晚于交付广播：补一次，后面的条目才会说明在等下一轮。
 		broadcastProjectionInBackground(workspaceId);
 		const waiter = createProgrammaticTerminalDeliveryOutcomeWaiter();
+		const contextPrefix = claimed.claimedEntries.length === 1 ? claimedHead.contextPrefix : undefined;
 		const dispatchedText = buildMergedQueuedTaskPromptDeliveryText(claimed.claimedEntries);
 		const validateNativeIndependentUserTurnBeforeTerminalWrite = nativePredecessorTurnId
 			? createNativeIndependentUserTurnBeforeSubmissionValidator({
@@ -1681,6 +1693,19 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					programmaticInjectionLink ? (programmaticInjectionLink.injectionLedgerTaskId ?? taskId) : undefined,
 					validate,
 					programmaticInjectionLink ? undefined : claimedHead.enqueuedAt,
+					...(claimed.claimedEntries.some((entry) => entry.provenance) ||
+					summaryAtSend.sessionTransport === "acp_stdio_subprocess" ||
+					summaryAtSend.sessionTransport === "codex_app_server_subprocess"
+						? [
+								{
+									contextPrefix,
+									provenance: projectDeliveryOrigin(handedOffEntries, dispatchedText),
+									onStartupWireSha256: (digest: string) => {
+										startupWireSha256 = digest;
+									},
+								},
+							]
+						: []),
 				);
 			} catch (error) {
 				if (stopped) return;
@@ -1749,6 +1774,9 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 								reason: settledOutcome.reason,
 								submissionMayHaveStarted: settledOutcome.submissionMayHaveStarted,
 								...(settledOutcome.failureNote ? { failureNote: settledOutcome.failureNote } : {}),
+								...(settledOutcome.nativeInputAcceptance
+									? { nativeInputAcceptance: settledOutcome.nativeInputAcceptance }
+									: {}),
 								...(settledOutcome.codexNativePromptDeliveryEvidence
 									? { codexNativePromptDeliveryEvidence: settledOutcome.codexNativePromptDeliveryEvidence }
 									: {}),

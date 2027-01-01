@@ -77,6 +77,7 @@ export async function collectTaskIndexingMaterials(input: {
 	sessionIntentTaskReferences?: readonly TaskIndexingMaterial["taskReference"][];
 	abortSignal?: AbortSignal;
 	readSessionIntentMaterial?: (input: {
+		nativeHistoryScope: { workspaceId: string; workspacePath: string };
 		card: RuntimeBoardCard;
 		sessions: Record<string, RuntimeTaskSessionSummary>;
 		abortSignal?: AbortSignal;
@@ -142,6 +143,7 @@ export async function collectTaskIndexingMaterials(input: {
 						const intent =
 							shouldReadSessionIntent && input.readSessionIntentMaterial
 								? await input.readSessionIntentMaterial({
+										nativeHistoryScope: { workspaceId: project.workspaceId, workspacePath: project.repoPath },
 										card,
 										sessions: Object.fromEntries(summaries),
 										abortSignal: input.abortSignal,

@@ -21,6 +21,7 @@ import type {
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
+import { sessionDeliveryRevision } from "../state/session-delivery-records";
 import { isTranscriptRecordedWorkingDirectoryOfSessionAfterResolve } from "./agent-native-transcript-recorded-working-directory-attribution";
 import { isCanonicalAntigravityNativeTranscriptPath } from "./antigravity-native-transcript";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
@@ -32,6 +33,13 @@ import {
 	readCodexTranscriptSessionMetadata,
 	statCodexTranscriptReadSource,
 } from "./codex-transcript-read-source";
+import {
+	adjacentCodexAcceptance,
+	type CodexUserMessageAcceptance,
+	codexPromptTurnId,
+	codexUserAcceptance,
+	withPrecedingCodexEnvelope,
+} from "./codex-user-message-acceptance";
 import { parseAcceptedKimiMainUserMessage } from "./kimi-native-conversation-activity-reader";
 import {
 	type LegacyNativeHistoryEvidence,
@@ -40,6 +48,7 @@ import {
 	resolveLegacyNativeHistorySource,
 } from "./legacy-native-history-source";
 import { nativeHistoryFileRevision } from "./legacy-native-history-source-scan";
+import { extractClaudeCodeQueuedHumanPromptFromTranscriptRecord } from "./native-agent-conversation-transcript-activity";
 import {
 	assertNativeTranscriptFilePrefixSnapshot,
 	captureNativeTranscriptFilePrefixSnapshot,
@@ -49,9 +58,16 @@ import {
 } from "./native-transcript-file-prefix-snapshot";
 import { transcriptMetadataMatchesNativeConversationIdentity } from "./persisted-agent-transcript-last-conversation-progress-probe";
 import {
+	compatibilityAuthorship,
 	enrichProjectedHistoryPageEntries,
 	type ProjectedHistoryRawLineEntry,
 } from "./session-context-core-transcript-bridge";
+import {
+	degradedDeliveryRevision,
+	loadSessionProvenance,
+	nativeOrigin,
+	type SessionProvenance,
+} from "./session-provenance";
 import { extractSubmittedUserPromptFromTranscriptRecord } from "./submitted-user-prompt-transcript-record-parser";
 import { resolveVerifiedAdditionalNativeConversationTranscriptPath } from "./verified-additional-native-conversation-transcript-location";
 import {
@@ -261,6 +277,7 @@ function finalizeProjectedHistoryPageEntries(
 	agentId: string,
 	detailLevel: "full" | "skeleton",
 	sourceFile?: string,
+	provenance?: SessionProvenance,
 ): RuntimeTaskChatMessage[] {
 	const clonedEntries: ProjectedHistoryRawLineEntry[] = entriesChronological.map((entry) => ({
 		...entry,
@@ -270,6 +287,7 @@ function finalizeProjectedHistoryPageEntries(
 		})),
 	}));
 	enrichProjectedHistoryPageEntries({
+		provenance,
 		entries: clonedEntries,
 		agentId,
 		sourceFile,
@@ -279,6 +297,25 @@ function finalizeProjectedHistoryPageEntries(
 		for (let subIndex = 0; subIndex < entry.messages.length; subIndex += 1) {
 			const msg = entry.messages[subIndex];
 			if (!msg) continue;
+			if (provenance && !msg.meta?.provenance) {
+				const origin =
+					msg.role === "user"
+						? provenance.resolve({
+								text: msg.content,
+								timestamp: msg.createdAt,
+								serializedRecord: entry.rawLine,
+								nativeMessageId: msg.meta?.nativeMessageIdentity?.replace(/^native-(?:id|record):/u, ""),
+								codexAcceptance: entry.codexAcceptance,
+								turnId: codexPromptTurnId(entry.record),
+								segmentThreadId: entry.segmentThreadId,
+							})
+						: nativeOrigin(msg.role === "assistant" || msg.role === "reasoning" ? "agent" : "programmatic");
+				msg.meta = {
+					...msg.meta,
+					provenance: origin,
+					...(msg.role === "user" ? { messageAuthorship: compatibilityAuthorship(origin) } : {}),
+				};
+			}
 			result.push(
 				detailLevel === "skeleton"
 					? applySkeletonDetailLevel(msg, entry.segmentThreadId, entry.byteOffset, subIndex)
@@ -306,15 +343,19 @@ function projectNativeHistoryRecord(
 	agentId: string,
 	conversationSessionId: string,
 	byteOffset: number,
+	includeQueued = false,
 ): RuntimeTaskChatMessage[] {
 	if (record.isSidechain === true) return [];
 	if (agentId === "kimi" && (record.type !== "context.append_message" || record.agentId !== "main")) return [];
 	const payload = readTranscriptRecord(record.payload) ?? record;
 	const rawMessage = readTranscriptRecord(payload.message) ?? payload;
 	const message = agentId === "cursor" ? { ...rawMessage, role: payload.role } : rawMessage;
+	const queued =
+		includeQueued && agentId === "claude" ? extractClaudeCodeQueuedHumanPromptFromTranscriptRecord(record) : null;
 	// Claude 的 api-request-blob 等内部记录也带有 message。只投影对话行，压缩摘要仅用于串联父链。
 	if (
 		agentId === "claude" &&
+		!queued &&
 		((record.type !== "user" && record.type !== "assistant") ||
 			record.isCompactSummary === true ||
 			message.isCompactSummary === true)
@@ -362,10 +403,14 @@ function projectNativeHistoryRecord(
 				...(extraMeta?.toolKind ? { toolKind: extraMeta.toolKind } : {}),
 				...(extraMeta?.toolCallStatus ? { toolCallStatus: extraMeta.toolCallStatus } : {}),
 				...(clampedSummary ? { contentSummary: clampedSummary } : {}),
-				...(role === "assistant" ? { nativeMessageIdentity, nativeMessagePhase } : {}),
+				...(role === "assistant" || role === "user" ? { nativeMessageIdentity, nativeMessagePhase } : {}),
 			},
 		});
 	};
+	if (queued) {
+		append("user", queued.text);
+		return messages;
+	}
 	if (agentId === "antigravity") {
 		if (record.source === "USER_EXPLICIT" && record.type === "USER_INPUT") {
 			const prompt = extractSubmittedUserPromptFromTranscriptRecord("antigravity", record);
@@ -1051,7 +1096,18 @@ async function loadTaskConversationHistoryPageFromSummary(
 			throw new NativeTranscriptSnapshotInvalidError();
 		const usesCodexLogicalCursor =
 			identity.sourceAgentId === "codex" && (!decodedCursor || decodedCursor.internalVersion === 2);
+		const provenance = input.nativeHistoryScope
+			? await loadSessionProvenance({
+					workspaceId: input.nativeHistoryScope.workspaceId,
+					taskId: card.id,
+					taskCreatedAt: card.createdAt,
+					sessionId: summary.taskId,
+					agentId: identity.sourceAgentId,
+					nativeSessionId: identity.nativeSessionId,
+				})
+			: undefined;
 		const sourceRevision = createHash("sha256")
+			.update(provenance?.revision ?? "")
 			.update(historyProjectionVersion(identity.sourceAgentId))
 			.update(
 				JSON.stringify(
@@ -1233,6 +1289,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 								nextCursor: null,
 								notice: null,
 								snapshotHeadCursor: request.afterSnapshotCursor,
+								provenanceRevision: provenance?.revision,
 								deltaMode: "unchanged",
 								detailLevel,
 								taskIncarnationCreatedAtEpochMs: card.createdAt,
@@ -1284,7 +1341,12 @@ async function loadTaskConversationHistoryPageFromSummary(
 							const selectedFlags = appendedRecords.map(() => true);
 							let nextBranchTrackingEnabled = requestedHeadCursor.branchTrackingEnabled;
 							let nextTailRecordId = requestedHeadCursor.tailRecordId;
-							let branchResetRequired = false;
+							// 上次读取可能刚好停在 Codex 输入与其接受事件之间。增量无法替换已展示的行。
+							let branchResetRequired = Boolean(
+								provenance &&
+									identity.sourceAgentId === "codex" &&
+									codexUserAcceptance(appendedRecords[0]?.record),
+							);
 							if (identity.sourceAgentId === "claude" || identity.sourceAgentId === "omp") {
 								let localBranchTracking = false;
 								let localExpectedAncestor: string | null = null;
@@ -1336,8 +1398,14 @@ async function loadTaskConversationHistoryPageFromSummary(
 										identity.sourceAgentId,
 										JSON.stringify([summary.taskId, null]),
 										entry.startOffset,
+										Boolean(provenance),
 									);
-									if (projected.length === 0) continue;
+									if (projected.length === 0) {
+										// 一次输入已完成，不能再把后续另一条同文输入当作它的回显。
+										if (identity.sourceAgentId === "codex" && codexUserAcceptance(entry.record))
+											prevEnvelope = null;
+										continue;
+									}
 									if (identity.sourceAgentId === "codex") {
 										const fingerprint = createHash("sha256")
 											.update(JSON.stringify(projected.map(({ role, content }) => [role, content])))
@@ -1349,12 +1417,22 @@ async function loadTaskConversationHistoryPageFromSummary(
 											["event_msg", "response_item"].includes(kind) &&
 											["event_msg", "response_item"].includes(prevEnvelope.kind)
 										) {
+											if (index === 0 && provenance && codexUserAcceptance(appendedRecords[1]?.record))
+												branchResetRequired = true;
 											prevEnvelope = null;
 											continue;
 										}
 										prevEnvelope = { kind, fingerprint };
 									}
 									deltaEntries.push({
+										codexAcceptance:
+											identity.sourceAgentId === "codex" && projected.some((m) => m.role === "user")
+												? adjacentCodexAcceptance(
+														entry.record,
+														appendedRecords[index + 1]?.record,
+														() => appendedRecords[index + 2]?.record,
+													)
+												: undefined,
 										rawLine: entry.rawLine,
 										record: entry.record,
 										segmentThreadId: null,
@@ -1367,13 +1445,14 @@ async function loadTaskConversationHistoryPageFromSummary(
 									identity.sourceAgentId,
 									detailLevel,
 									rootNativePath,
+									provenance,
 								);
 								let accumulatedDeltaBytes = 0;
 								for (const msg of deltaMessages) {
 									accumulatedDeltaBytes += estimateMessageJsonBytes(msg);
 								}
 								const deltaOversized = accumulatedDeltaBytes > MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES;
-								if (deltaOversized) {
+								if (deltaOversized || branchResetRequired) {
 									deltaModeForPageRead = "reset_required";
 								} else {
 									const updatedRootPrefix = await captureNativeTranscriptFilePrefixSnapshot(
@@ -1421,6 +1500,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 										nextCursor: null,
 										notice: deltaNotice,
 										snapshotHeadCursor: nextHeadCursor,
+										provenanceRevision: provenance?.revision,
 										deltaMode: "incremental_append",
 										detailLevel,
 										taskIncarnationCreatedAtEpochMs: card.createdAt,
@@ -1572,6 +1652,8 @@ async function loadTaskConversationHistoryPageFromSummary(
 		let newestBranchTrackingEnabled = false;
 		let newestTailEnvelope: { kind: string; fingerprint: string } | null = null;
 		let newestTailEnvelopeCandidateActive = !decodedCursor && selectedSegmentThreadId === null;
+		let followingAcceptance: { value: CodexUserMessageAcceptance; beforeByteOffset: number } | undefined;
+		let inspectPreviousEnvelopeOnly = false;
 		const metadataEndByteOffset =
 			identity.sourceAgentId === "codex" ? (await readCodexTranscriptSessionMetadata(handle)).endByteOffset : 0;
 		for await (const line of readCompleteTranscriptLinesBackwards(
@@ -1579,13 +1661,23 @@ async function loadTaskConversationHistoryPageFromSummary(
 			cursor.beforeByteOffset,
 			metadataEndByteOffset,
 		)) {
-			const prevBeforeByteOffset = cursor.beforeByteOffset;
+			// 即使最后一条用户输入刚好达到页上限，也再看一行核对双写的另一种信封。游标不向前移动。
+			const newest = newestEntriesFirst.at(-1);
+			const record = parseTranscriptJsonRecord(line.text);
+			if (newest?.codexAcceptance && newest.byteOffset === cursor.beforeByteOffset) {
+				newest.codexAcceptance = withPrecedingCodexEnvelope(newest.codexAcceptance, newest.record, record);
+			}
+			if (inspectPreviousEnvelopeOnly) break;
+			// 体积限制或精确投影裁剪退回本行时，下一页还需重读相邻的接受事件。
+			const beforeLine = cursor.beforeByteOffset;
+			const prevBeforeByteOffset = followingAcceptance?.beforeByteOffset ?? beforeLine;
+			const adjacentAcceptance = followingAcceptance?.value;
+			followingAcceptance = undefined;
 			const prevBranchTrackingEnabled = cursor.branchTrackingEnabled;
 			const prevExpectedAncestorRecordId = cursor.expectedAncestorRecordId;
 			const prevNewerEnvelope = cursor.newerEnvelope;
 			cursor.beforeByteOffset = line.startOffset;
 			if (!line.text.trim()) continue;
-			const record = parseTranscriptJsonRecord(line.text);
 			if (!record) {
 				notice = "部分会话记录损坏，已展示可读取的内容。";
 				continue;
@@ -1620,8 +1712,20 @@ async function loadTaskConversationHistoryPageFromSummary(
 				identity.sourceAgentId,
 				JSON.stringify([summary.taskId, selectedSegmentThreadId]),
 				line.startOffset,
+				Boolean(provenance),
 			);
-			if (projected.length === 0) continue;
+			if (projected.length === 0) {
+				if (identity.sourceAgentId === "codex") {
+					const value = codexUserAcceptance(record);
+					if (value) {
+						followingAcceptance = { value, beforeByteOffset: beforeLine };
+						// 文件已以接受事件闭合，哪怕本页只容得下一条输入，也不能保留待配对尾项。
+						if (!newestEntriesFirst.length) newestTailEnvelopeCandidateActive = false;
+						cursor.newerEnvelope = null;
+					}
+				}
+				continue;
+			}
 			if (identity.sourceAgentId === "codex") {
 				const fingerprint = createHash("sha256")
 					.update(JSON.stringify(projected.map(({ role, content }) => [role, content])))
@@ -1745,6 +1849,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 				}
 			}
 			newestEntriesFirst.push({
+				codexAcceptance: adjacentAcceptance,
 				rawLine: line.text,
 				record,
 				segmentThreadId: selectedSegmentThreadId,
@@ -1758,10 +1863,13 @@ async function loadTaskConversationHistoryPageFromSummary(
 				},
 			});
 			collectedRawMessageCount += projected.length;
-			if (usePrimaryMessagePagination) {
-				if (primaryMessageCount >= primaryMessageLimit) break;
-			} else if (collectedRawMessageCount >= HISTORY_MESSAGES_PER_PAGE) {
-				break;
+			if (
+				usePrimaryMessagePagination
+					? primaryMessageCount >= primaryMessageLimit
+					: collectedRawMessageCount >= HISTORY_MESSAGES_PER_PAGE
+			) {
+				if (!adjacentAcceptance) break;
+				inspectPreviousEnvelopeOnly = true;
 			}
 		}
 		const latestMetadata = await handle.stat();
@@ -1821,6 +1929,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 			identity.sourceAgentId,
 			detailLevel,
 			sourceFileForPage,
+			provenance,
 		);
 		// 增强后 O(N) 单次计算截断点并复核 4 MiB 响应体积上限与主消息配额（保留至少 1 条记录满足前向推进不变量），
 		// 避免逐条回退引发 O(N²) 重复全页解析。
@@ -1883,6 +1992,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 						identity.sourceAgentId,
 						detailLevel,
 						sourceFileForPage,
+						provenance,
 					);
 				}
 			}
@@ -1916,6 +2026,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 			nextCursor: cursor.beforeByteOffset > 0 ? encodeTaskConversationHistoryCursor(cursor) : null,
 			notice,
 			...(snapshotHeadCursor ? { snapshotHeadCursor } : {}),
+			provenanceRevision: provenance?.revision,
 			deltaMode: deltaModeForPageRead,
 			detailLevel,
 			taskIncarnationCreatedAtEpochMs: card.createdAt,
@@ -2108,35 +2219,33 @@ async function loadTaskConversationHistoryMessageBodiesFromSummary(
 		}
 		const usesStableSnapshot = true;
 		const usesCodexLogicalCursor = identity.sourceAgentId === "codex";
-		const sourceRevision = createHash("sha256")
-			.update(historyProjectionVersion(identity.sourceAgentId))
-			.update(
-				JSON.stringify(
-					usesCodexLogicalCursor
-						? [
-								card.id,
-								card.createdAt,
-								summary.taskId,
-								summary.workspacePath,
-								identity.sourceAgentId,
-								identity.nativeSessionId,
-								codexTranscriptJsonlPath(identity.transcriptPath),
-								usesStableSnapshot,
-							]
-						: [
-								card.id,
-								card.createdAt,
-								summary.taskId,
-								summary.workspacePath,
-								identity.sourceAgentId,
-								identity.nativeSessionId,
-								identity.transcriptPath,
-							],
-				),
-			)
-			.digest("hex");
+		const revision = input.nativeHistoryScope
+			? await sessionDeliveryRevision(input.nativeHistoryScope.workspaceId, summary.taskId).catch(
+					() => "unavailable",
+				)
+			: "";
+		// 只加载原文，不重做归因。健康和降级游标都须命中当前投递修订和同一会话快照。
+		const snapshotIdentity = JSON.stringify([
+			card.id,
+			card.createdAt,
+			summary.taskId,
+			summary.workspacePath,
+			identity.sourceAgentId,
+			identity.nativeSessionId,
+			...(usesCodexLogicalCursor
+				? [codexTranscriptJsonlPath(identity.transcriptPath), usesStableSnapshot]
+				: [identity.transcriptPath]),
+		]);
+		const computeRevision = (deliveryRevision: string) =>
+			createHash("sha256")
+				.update(deliveryRevision)
+				.update(historyProjectionVersion(identity.sourceAgentId))
+				.update(snapshotIdentity)
+				.digest("hex");
 		if (
-			decodedHeadCursor.sourceRevision !== sourceRevision ||
+			(decodedHeadCursor.sourceRevision !== computeRevision(revision) &&
+				(!input.nativeHistoryScope ||
+					decodedHeadCursor.sourceRevision !== computeRevision(degradedDeliveryRevision(revision)))) ||
 			decodedHeadCursor.nativeSessionId !== identity.nativeSessionId
 		) {
 			return buildUnavailableMessageBodiesResponse("会话记录已变化，请刷新后重试。", "snapshot_invalid");
@@ -2354,6 +2463,7 @@ async function loadTaskConversationHistoryMessageBodiesFromSummary(
 										identity.sourceAgentId,
 										JSON.stringify([summary.taskId, segmentThreadId]),
 										locator.byteOffset,
+										Boolean(input.nativeHistoryScope),
 									);
 								}
 							}
