@@ -178,6 +178,7 @@ const DEFAULT_PRIMARY_START_ACTION: TaskCreateStartAction = "start";
 export interface TaskCreateFormSnapshot {
 	codexReasoningEffortOverride?: string;
 	prompt: string;
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	/** 名字输入框。留空是常态（= 用描述推导），但用户敲进去的名字同样是「改动过表单」。 */
@@ -207,6 +208,7 @@ function isSameTerminalAgentModelOverrideSettings(
 export function hasTaskCreateFormEdits(current: TaskCreateFormSnapshot, baseline: TaskCreateFormSnapshot): boolean {
 	return (
 		current.prompt.trim() !== baseline.prompt.trim() ||
+		(current.taskSubtitle ?? "").trim() !== (baseline.taskSubtitle ?? "").trim() ||
 		(current.taskDescription ?? "").trim() !== (baseline.taskDescription ?? "").trim() ||
 		(current.backlogTaskStartReadinessConditionsText ?? "").trim() !==
 			(baseline.backlogTaskStartReadinessConditionsText ?? "").trim() ||
@@ -296,9 +298,11 @@ export function TaskEditorDialogForm({
 	onOpenChange,
 	prompt,
 	onPromptChange,
+	taskSubtitle = "",
 	taskDescription = "",
 	backlogTaskStartReadinessConditionsText = "",
 	onBacklogTaskStartReadinessConditionsTextChange,
+	onTaskSubtitleChange,
 	onTaskDescriptionChange,
 	images,
 	onImagesChange,
@@ -364,9 +368,11 @@ export function TaskEditorDialogForm({
 	onOpenChange: (open: boolean) => void;
 	prompt: string;
 	onPromptChange: (value: string) => void;
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	onBacklogTaskStartReadinessConditionsTextChange?: (text: string) => void;
+	onTaskSubtitleChange?: (value: string) => void;
 	onTaskDescriptionChange?: (value: string) => void;
 	images: TaskImage[];
 	onImagesChange: Dispatch<SetStateAction<TaskImage[]>>;
@@ -637,6 +643,7 @@ export function TaskEditorDialogForm({
 		// TaskNameInputWithAiSuggestions 的本地 state，靠下面 setComposerResetKey 换 key 重挂来清
 		//（对话框整个关掉时不需要这一步：Radix 关闭即卸载内容，那些 state 自然没了）。
 		setNewTaskName("");
+		onTaskSubtitleChange?.("");
 		onTaskDescriptionChange?.("");
 		onBacklogTaskStartReadinessConditionsTextChange?.("");
 		onImagesChange([]);
@@ -651,6 +658,7 @@ export function TaskEditorDialogForm({
 		setComposerResetKey((current) => current + 1);
 	}, [
 		onImagesChange,
+		onTaskSubtitleChange,
 		onTaskDescriptionChange,
 		onBacklogTaskStartReadinessConditionsTextChange,
 		propagatePromptDraft,
@@ -705,6 +713,10 @@ export function TaskEditorDialogForm({
 		[targetWorkspaceId, workspaceId, selectedTargetGit, branchOptions],
 	);
 	const liveTaskCreationTargetAvailability = useTaskCreationTargetLiveAvailability();
+	const peerSubtitleUnsupported =
+		targetIsProjectOfAnotherKanbanInstance &&
+		targetWorkspaceId &&
+		liveTaskCreationTargetAvailability?.get(targetWorkspaceId)?.supportsTaskSubtitle === false;
 	const projectFieldWithSelection: TaskCreationTargetProjectField | undefined =
 		taskCreationTargetProjectField?.taskCreationTargetProjectFieldPresentation ===
 		"target_project_selectable_in_board_scope"
@@ -974,6 +986,7 @@ export function TaskEditorDialogForm({
 		taskEditorMode,
 		workspaceId: targetWorkspaceId,
 		prompt: promptDraft,
+		taskSubtitle,
 		taskDescription,
 		backlogTaskStartReadinessConditionsText,
 		title: taskName,
@@ -1162,7 +1175,7 @@ export function TaskEditorDialogForm({
 			relationModeling.hasChanges || relationModeling.draft.createdTaskId || relationModeling.draft.creationPrompt,
 		);
 		const seedPrefillsText = Boolean(seed.title.trim() || seed.prompt.trim());
-		const hasUserTypedTextBeforeHydration = Boolean(promptDraft.trim() || taskName.trim());
+		const hasUserTypedTextBeforeHydration = Boolean(promptDraft.trim() || taskName.trim() || taskSubtitle.trim());
 		// 恢复的历史草稿、待确认请求/批量队列，以及会被非空模板覆盖的输入，均不能静默合并；沿用现有放弃确认。
 		if (
 			hasRecoveredRelationDraft ||
@@ -1191,6 +1204,7 @@ export function TaskEditorDialogForm({
 		taskPrompts.length,
 		promptDraft,
 		taskName,
+		taskSubtitle,
 		processedSeedInitializationId,
 		initializeTaskCreationDraftFromSeed,
 	]);
@@ -1259,6 +1273,7 @@ export function TaskEditorDialogForm({
 			preserveFormUntilCreationConfirmed: true,
 			promptOverride: input.submittingPrompt,
 			taskNameOverride: input.submittingTitle,
+			taskSubtitleOverride: input.isBatchItem ? "" : taskSubtitle,
 			taskDescriptionOverride: taskDescription,
 			backlogTaskStartReadinessConditionsTextOverride: backlogTaskStartReadinessConditionsText,
 			targetWorkspaceIdOverride: qualifiedWorkspaceId,
@@ -1270,6 +1285,8 @@ export function TaskEditorDialogForm({
 		});
 		const collected = fields as NewTaskFieldsForOwningPeerKanbanInstanceCreation | null;
 		if (!prepared || !collected) return "aborted";
+		if (peerSubtitleUnsupported && collected.taskSubtitle?.trim())
+			throw new Error("所属设备未声明支持副标题，请清空副标题或升级对端。");
 		if (collected.fieldsNotTransferableToOwningInstance.length > 0) {
 			throw new Error(
 				`这些设置所属设备收不下，请先清除再提交：${collected.fieldsNotTransferableToOwningInstance.join("、")}。`,
@@ -1285,6 +1302,7 @@ export function TaskEditorDialogForm({
 		setIsTaskEditorPersisting(true);
 		const requested = {
 			title: collected.title,
+			taskSubtitle: collected.taskSubtitle?.trim() || undefined,
 			taskDescription: collected.taskDescription,
 			backlogTaskStartReadinessConditionsText: collected.backlogTaskStartReadinessConditionsText,
 			prompt: collected.prompt,
@@ -1417,6 +1435,15 @@ export function TaskEditorDialogForm({
 		) {
 			setRelationAwareCreationError("请先将当前关系加入草稿，或取消关系编辑，再提交任务。");
 			revealAndFocusRelations();
+			return false;
+		}
+		if (
+			taskEditorMode === "edit" &&
+			peerSubtitleUnsupported &&
+			taskSubtitle.trim() &&
+			taskSubtitle.trim() !== (editingTaskSnapshot?.taskSubtitle ?? "")
+		) {
+			setRelationAwareCreationError("所属设备未声明支持副标题，请清空副标题或升级对端。");
 			return false;
 		}
 		const submittingPrompt = promptOverride ?? promptDraft;
@@ -1643,6 +1670,7 @@ export function TaskEditorDialogForm({
 						usesNativeChat: assignedNativeChat,
 						promptOverride: submittingPrompt,
 						taskNameOverride: submittingTitle,
+						taskSubtitleOverride: batchProgress ? "" : taskSubtitle,
 						taskDescriptionOverride: taskDescription,
 						backlogTaskStartReadinessConditionsTextOverride: backlogTaskStartReadinessConditionsText,
 						targetWorkspaceIdOverride: assignment.workspaceId,
@@ -1843,6 +1871,7 @@ export function TaskEditorDialogForm({
 				promptOverride: submittingPrompt,
 				editDefaultAgentId: effectiveDefaultAgentIdForStartupSettings ?? null,
 				taskNameOverride: submittingTitle,
+				taskSubtitleOverride: taskSubtitle,
 				taskDescriptionOverride: taskDescription,
 				backlogTaskStartReadinessConditionsTextOverride: backlogTaskStartReadinessConditionsText,
 				targetWorkspaceIdOverride: assignment.workspaceId,
@@ -1965,6 +1994,7 @@ export function TaskEditorDialogForm({
 			!pending.editorDraftWasExplicitlyDiscarded &&
 			!promptDraft.trim() &&
 			!taskName?.trim() &&
+			!taskSubtitle.trim() &&
 			!images.length &&
 			!taskPrompts.length &&
 			!hasUnstagedRelationForm
@@ -1979,6 +2009,7 @@ export function TaskEditorDialogForm({
 			setPromptDraft(card.prompt);
 			propagatePromptDraft(card.prompt);
 			setTaskName(card.title);
+			onTaskSubtitleChange?.(card.taskSubtitle ?? "");
 			onBacklogTaskStartReadinessConditionsTextChange?.(card.backlogTaskStartReadinessConditionsText ?? "");
 			onImagesChange(card.images ?? []);
 			setSelectedTargetWorkspaceId(batch?.workspaceId ?? pending.workspaceId);
@@ -1996,6 +2027,7 @@ export function TaskEditorDialogForm({
 				workspaceId: batch?.workspaceId ?? pending.workspaceId,
 				branchRef: batch?.baseRef ?? card.baseRef,
 				prompt: card.prompt,
+				taskSubtitle: card.taskSubtitle ?? "",
 				backlogTaskStartReadinessConditionsText: card.backlogTaskStartReadinessConditionsText ?? "",
 				title: card.title,
 				images: card.images ?? [],
@@ -2539,6 +2571,7 @@ export function TaskEditorDialogForm({
 	// 每次渲染刷新「当前表单」快照，供关闭时与打开时的基线比较。
 	const currentFormSnapshot: TaskCreateFormSnapshot = {
 		prompt: promptDraft,
+		taskSubtitle,
 		taskDescription,
 		backlogTaskStartReadinessConditionsText,
 		taskName,
@@ -2631,6 +2664,7 @@ export function TaskEditorDialogForm({
 			seedAwaitingDiscardConfirmation.initializationId === taskCreationDraftSeed?.initializationId
 		) {
 			onImagesChange([]);
+			onTaskSubtitleChange?.("");
 			onTaskDescriptionChange?.("");
 			onBacklogTaskStartReadinessConditionsTextChange?.("");
 			setSelectedTargetWorkspaceId(seedAwaitingDiscardConfirmation.workspaceId);
@@ -2642,6 +2676,7 @@ export function TaskEditorDialogForm({
 	}, [
 		onOpenChange,
 		onImagesChange,
+		onTaskSubtitleChange,
 		onTaskDescriptionChange,
 		onBacklogTaskStartReadinessConditionsTextChange,
 		setSelectedTargetWorkspaceId,
@@ -3021,6 +3056,7 @@ export function TaskEditorDialogForm({
 														// 用 dialog 内部的 promptDraft 而不是父层 prompt：逐字输入下沉在这里，
 														// 父层那份要等失焦/提交才追平，拿它做对照会把「已经改过了」说成没差别。
 														taskTitleOverride: taskName,
+														taskSubtitle,
 														taskDescription,
 														backlogTaskStartReadinessConditionsText,
 														prompt: promptDraft,
@@ -3082,6 +3118,25 @@ export function TaskEditorDialogForm({
 													preserveNameUntilSuggestionIsPicked={taskEditorMode === "edit"}
 												/>
 
+												<label className="mb-3 block space-y-1 text-xs text-text-secondary">
+													<span>副标题（可选）</span>
+													{peerSubtitleUnsupported ? (
+														<span className="block text-xs text-text-tertiary">
+															所属设备未声明支持副标题，留空可继续。
+														</span>
+													) : null}
+													<input
+														aria-label="任务副标题"
+														value={taskSubtitle}
+														maxLength={120}
+														placeholder="发现、方案或结果，尚未确定时留空"
+														disabled={
+															isTaskEditorPersisting || Boolean(peerSubtitleUnsupported && !taskSubtitle)
+														}
+														onChange={(event) => onTaskSubtitleChange?.(event.target.value)}
+														className="w-full rounded-md border border-border bg-surface-1 px-3 py-2 text-sm text-text-primary focus-visible:outline-2 focus-visible:outline-accent"
+													/>
+												</label>
 												<label className="block space-y-1 text-xs text-text-secondary">
 													<span>任务简介</span>
 													<textarea

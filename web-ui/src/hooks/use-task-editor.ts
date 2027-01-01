@@ -245,8 +245,10 @@ export interface UseTaskEditorResult {
 	taskEditorSessionWorkspaceId: string | null;
 	taskEditorDefaultAgentId: RuntimeAgentId | null;
 	newTaskName: string;
+	newTaskSubtitle: string;
 	newTaskDescription: string;
 	newBacklogTaskStartReadinessConditionsText: string;
+	setNewTaskSubtitle: Dispatch<SetStateAction<string>>;
 	setNewTaskDescription: Dispatch<SetStateAction<string>>;
 	setNewBacklogTaskStartReadinessConditionsText: Dispatch<SetStateAction<string>>;
 	setNewTaskName: Dispatch<SetStateAction<string>>;
@@ -277,8 +279,10 @@ export interface UseTaskEditorResult {
 	setNewTaskAgentSessionInitialization: Dispatch<SetStateAction<RuntimeTaskAgentSessionInitialization | undefined>>;
 	editingTaskId: string | null;
 	editTaskName: string;
+	editTaskSubtitle: string;
 	editTaskDescription: string;
 	editBacklogTaskStartReadinessConditionsText: string;
+	setEditTaskSubtitle: Dispatch<SetStateAction<string>>;
 	setEditTaskDescription: Dispatch<SetStateAction<string>>;
 	setEditBacklogTaskStartReadinessConditionsText: Dispatch<SetStateAction<string>>;
 	setEditTaskName: Dispatch<SetStateAction<string>>;
@@ -343,7 +347,7 @@ export interface UseTaskEditorResult {
 	handleCancelEditTask: () => void;
 	handleSaveEditedTask: (options?: TaskEditorSubmitOptions) => string | null;
 	handleSaveAndStartEditedTask: (options?: TaskEditorSubmitOptions) => void;
-	handleSaveTaskTitle: (taskId: string, title: string) => void;
+	handleSaveTaskTitle: (taskId: string, title: string | undefined, taskSubtitle?: string) => void;
 	handleCreateTask: (options?: TaskEditorSubmitOptions) => string | null;
 	handleCreateTasks: (prompts: string[], options?: TaskEditorSubmitOptions) => string[];
 	resetTaskEditorState: () => void;
@@ -402,6 +406,7 @@ export function useTaskEditor({
 		string | undefined
 	>();
 	const [newTaskName, setNewTaskName] = useState("");
+	const [newTaskSubtitle, setNewTaskSubtitle] = useState("");
 	const [newTaskDescription, setNewTaskDescription] = useState("");
 	const [newBacklogTaskStartReadinessConditionsText, setNewBacklogTaskStartReadinessConditionsText] = useState("");
 	const [newTaskPrompt, setNewTaskPrompt] = useState("");
@@ -420,6 +425,7 @@ export function useTaskEditor({
 	//「改回已保存内容」按钮都挂在它上面；null = 表单就是任务本体，通知栏那一条不出现。
 	const [editTaskFormSeededFromSavedDraftAt, setEditTaskFormSeededFromSavedDraftAt] = useState<number | null>(null);
 	const [editTaskName, setEditTaskName] = useState("");
+	const [editTaskSubtitle, setEditTaskSubtitle] = useState("");
 	const [editTaskDescription, setEditTaskDescription] = useState("");
 	const [editBacklogTaskStartReadinessConditionsText, setEditBacklogTaskStartReadinessConditionsText] = useState("");
 	const [editTaskPrompt, setEditTaskPrompt] = useState("");
@@ -698,6 +704,7 @@ export function useTaskEditor({
 		useState(false);
 	const editTaskFormValues: TaskEditDraftFormValues = {
 		taskTitleOverride: editTaskName,
+		taskSubtitle: editTaskSubtitle,
 		taskDescription: editTaskDescription,
 		backlogTaskStartReadinessConditionsText: editBacklogTaskStartReadinessConditionsText,
 		prompt: editTaskPrompt,
@@ -820,6 +827,7 @@ export function useTaskEditor({
 			const draft = {
 				taskId: editingTaskId,
 				taskTitleOverride: editTaskName,
+				taskSubtitle: editTaskSubtitle,
 				taskDescription: editTaskDescription,
 				backlogTaskStartReadinessConditionsText: editBacklogTaskStartReadinessConditionsText,
 				prompt: editTaskPrompt,
@@ -865,6 +873,7 @@ export function useTaskEditor({
 			editTaskAgentSessionInitialization,
 			editTaskImages,
 			editTaskName,
+			editTaskSubtitle,
 			editTaskDescription,
 			editBacklogTaskStartReadinessConditionsText,
 			editTaskPrompt,
@@ -900,6 +909,7 @@ export function useTaskEditor({
 					nativeChatPreference: newTaskUsesNativeChat,
 					formValues: {
 						taskTitleOverride: newTaskName,
+						taskSubtitle: newTaskSubtitle,
 						taskDescription: newTaskDescription,
 						backlogTaskStartReadinessConditionsText: newBacklogTaskStartReadinessConditionsText,
 						prompt: newTaskPrompt,
@@ -939,6 +949,7 @@ export function useTaskEditor({
 			editingTaskId,
 			editTaskWorkspaceId,
 			editTaskName,
+			editTaskSubtitle,
 			editTaskDescription,
 			editBacklogTaskStartReadinessConditionsText,
 			isInlineTaskCreateOpen,
@@ -946,6 +957,7 @@ export function useTaskEditor({
 			taskEditorSessionWorkspaceId,
 			taskEditorDefaultAgentIdAtSessionOpen,
 			newTaskName,
+			newTaskSubtitle,
 			newTaskDescription,
 			newBacklogTaskStartReadinessConditionsText,
 			newTaskPrompt,
@@ -1048,6 +1060,7 @@ export function useTaskEditor({
 		taskEditorSessionIdentityRef.current = Symbol("closed-task-editor-session");
 		preservedTaskEditorSubmissionRef.current = null;
 		setNewTaskName("");
+		setNewTaskSubtitle("");
 		setNewTaskDescription("");
 		setNewBacklogTaskStartReadinessConditionsText("");
 		setTaskCreationTargetWorkspaceIdPinnedInBoardScope(null);
@@ -1073,6 +1086,7 @@ export function useTaskEditor({
 	const resolveEditTaskFormValuesFromTask = useCallback(
 		(task: BoardCard, savedDraft: TaskEditDraft | null): TaskEditDraftFormValues => ({
 			taskTitleOverride: savedDraft?.taskTitleOverride ?? task.title,
+			taskSubtitle: savedDraft ? (savedDraft.taskSubtitle ?? task.taskSubtitle) : task.taskSubtitle,
 			taskDescription: savedDraft ? (savedDraft.taskDescription ?? task.taskDescription) : task.taskDescription,
 			backlogTaskStartReadinessConditionsText: savedDraft
 				? (savedDraft.backlogTaskStartReadinessConditionsText ?? task.backlogTaskStartReadinessConditionsText)
@@ -1102,6 +1116,7 @@ export function useTaskEditor({
 				formValues.taskAgentPermissionModeExplicitlySelected === true,
 			);
 			setEditTaskName(formValues.taskTitleOverride ?? task.title);
+			setEditTaskSubtitle(formValues.taskSubtitle ?? "");
 			setEditTaskDescription(formValues.taskDescription ?? "");
 			setEditBacklogTaskStartReadinessConditionsText(formValues.backlogTaskStartReadinessConditionsText ?? "");
 			setEditTaskPrompt(formValues.prompt);
@@ -1178,6 +1193,7 @@ export function useTaskEditor({
 			setIsInlineTaskCreateOpen(false);
 
 			setNewTaskName("");
+			setNewTaskSubtitle("");
 			setNewTaskDescription("");
 			setNewBacklogTaskStartReadinessConditionsText("");
 			setNewTaskPrompt("");
@@ -1350,6 +1366,7 @@ export function useTaskEditor({
 				editingTaskCardInOtherProjectRef.current.workspaceId !== currentProjectId;
 			const submitted: TaskEditorSubmittedTaskCardFieldValues = {
 				taskTitleOverride: options?.taskNameOverride ?? editTaskName,
+				taskSubtitle: options?.taskSubtitleOverride ?? editTaskSubtitle,
 				taskDescription: options?.taskDescriptionOverride ?? editTaskDescription,
 				backlogTaskStartReadinessConditionsText:
 					options?.backlogTaskStartReadinessConditionsTextOverride ?? editBacklogTaskStartReadinessConditionsText,
@@ -1385,6 +1402,7 @@ export function useTaskEditor({
 					{
 						taskId: savedTaskId,
 						taskTitleOverride: submitted.taskTitleOverride,
+						taskSubtitle: submitted.taskSubtitle,
 						taskDescription: submitted.taskDescription,
 						backlogTaskStartReadinessConditionsText: submitted.backlogTaskStartReadinessConditionsText,
 						prompt: submitted.prompt,
@@ -1553,6 +1571,7 @@ export function useTaskEditor({
 			editTaskTerminalAgentModelOverrideSettings,
 			editTaskAgentSessionInitialization,
 			editTaskName,
+			editTaskSubtitle,
 			editTaskDescription,
 			editBacklogTaskStartReadinessConditionsText,
 			editTaskPrompt,
@@ -1611,16 +1630,19 @@ export function useTaskEditor({
 	// 行内改名走 taskCardAction（主看板与 Focus View 两条宿主链共用）。空标题发 null：服务端由 prompt 派生，与 CLI
 	// `task update --title ""` 同语义；overlay 先用浏览器同一个纯函数的推导值，命令回来后换成服务端实际写下的值。
 	const handleSaveTaskTitle = useCallback(
-		(taskId: string, title: string) => {
+		(taskId: string, title: string | undefined, taskSubtitle?: string) => {
 			if (!currentProjectId) {
 				return;
 			}
 			void updateTaskCardFieldValuesThroughRuntime({
 				workspaceId: currentProjectId,
 				taskId,
-				taskCardFieldValuePatch: { title: title.trim() === "" ? null : title },
+				taskCardFieldValuePatch: {
+					...(title !== undefined ? { title: title.trim() || null } : {}),
+					...(taskSubtitle !== undefined ? { taskSubtitle: taskSubtitle.trim() || null } : {}),
+				},
 				currentProjectBoardForOptimisticOverlay: boardRef.current,
-				optimisticBoardTransformation: (currentBoard) => updateTaskTitle(currentBoard, taskId, title),
+				optimisticBoardTransformation: (currentBoard) => updateTaskTitle(currentBoard, taskId, title, taskSubtitle),
 			}).then((result) => {
 				if (result.taskCardActionCommandExecutionOutcome === "command_failed") {
 					notifyError(`Could not rename the task: ${result.commandFailureMessage}`);
@@ -1663,6 +1685,7 @@ export function useTaskEditor({
 			newTaskCards: ReadonlyArray<{
 				prompt: string;
 				title?: string;
+				taskSubtitle?: string;
 				taskDescription?: string;
 				backlogTaskStartReadinessConditionsText?: string;
 			}>,
@@ -1688,6 +1711,7 @@ export function useTaskEditor({
 					{
 						...(newTaskCard.title !== undefined ? { title: newTaskCard.title } : {}),
 						prompt: newTaskCard.prompt,
+						taskSubtitle: newTaskCard.taskSubtitle,
 						taskDescription: newTaskCard.taskDescription,
 						backlogTaskStartReadinessConditionsText:
 							newTaskCard.backlogTaskStartReadinessConditionsText ?? newBacklogTaskStartReadinessConditionsText,
@@ -1789,6 +1813,7 @@ export function useTaskEditor({
 		(_workspaceId: string, options: TaskEditorSubmitOptions | undefined, baseRef: string) => {
 			if (options?.preserveFormUntilCreationConfirmed) return;
 			setNewTaskName("");
+			setNewTaskSubtitle("");
 			setNewTaskDescription("");
 			setNewBacklogTaskStartReadinessConditionsText("");
 			setNewTaskPrompt("");
@@ -1887,6 +1912,7 @@ export function useTaskEditor({
 						: undefined;
 				options.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation({
 					title,
+					taskSubtitle: options?.taskSubtitleOverride ?? newTaskSubtitle,
 					taskDescription: options?.taskDescriptionOverride ?? newTaskDescription,
 					backlogTaskStartReadinessConditionsText:
 						options?.backlogTaskStartReadinessConditionsTextOverride ??
@@ -1929,6 +1955,7 @@ export function useTaskEditor({
 					"backlog",
 					{
 						title,
+						taskSubtitle: options?.taskSubtitleOverride ?? newTaskSubtitle,
 						taskDescription: options?.taskDescriptionOverride ?? newTaskDescription,
 						backlogTaskStartReadinessConditionsText:
 							options?.backlogTaskStartReadinessConditionsTextOverride ??
@@ -1960,6 +1987,7 @@ export function useTaskEditor({
 						{
 							prompt,
 							title,
+							taskSubtitle: options?.taskSubtitleOverride ?? newTaskSubtitle,
 							taskDescription: options?.taskDescriptionOverride ?? newTaskDescription,
 							backlogTaskStartReadinessConditionsText:
 								options?.backlogTaskStartReadinessConditionsTextOverride ??
@@ -2003,6 +2031,7 @@ export function useTaskEditor({
 				"backlog",
 				{
 					title,
+					taskSubtitle: options?.taskSubtitleOverride ?? newTaskSubtitle,
 					taskDescription: options?.taskDescriptionOverride ?? newTaskDescription,
 					backlogTaskStartReadinessConditionsText:
 						options?.backlogTaskStartReadinessConditionsTextOverride ??
@@ -2052,6 +2081,7 @@ export function useTaskEditor({
 			});
 			if (options?.preserveFormUntilCreationConfirmed) return created.task.id;
 			setNewTaskName("");
+			setNewTaskSubtitle("");
 			setNewTaskDescription("");
 			setNewBacklogTaskStartReadinessConditionsText("");
 			setNewTaskPrompt("");
@@ -2102,6 +2132,7 @@ export function useTaskEditor({
 			// 用户在设置页切换后新建的卡仍被写成切换前的值。
 			ompAgentSessionTransportForNewTasks,
 			newTaskName,
+			newTaskSubtitle,
 			newTaskDescription,
 			newBacklogTaskStartReadinessConditionsText,
 			newTaskPrompt,
@@ -2257,6 +2288,7 @@ export function useTaskEditor({
 				});
 			}
 			setNewTaskName("");
+			setNewTaskSubtitle("");
 			setNewTaskDescription("");
 			setNewBacklogTaskStartReadinessConditionsText("");
 			setNewTaskPrompt("");
@@ -2372,6 +2404,7 @@ export function useTaskEditor({
 		taskEditorSessionIdentityRef.current = Symbol("reset-task-editor-session");
 		preservedTaskEditorSubmissionRef.current = null;
 		setNewTaskName("");
+		setNewTaskSubtitle("");
 		setNewTaskDescription("");
 		setNewBacklogTaskStartReadinessConditionsText("");
 		setIsInlineTaskCreateOpen(false);
@@ -2421,6 +2454,7 @@ export function useTaskEditor({
 		setTaskCreationTargetWorkspaceIdPinnedInBoardScope(seed.workspaceId);
 		const values = seed.formValues;
 		setNewTaskName(values.taskTitleOverride ?? "");
+		setNewTaskSubtitle(values.taskSubtitle ?? "");
 		setNewTaskDescription(values.taskDescription ?? "");
 		setNewBacklogTaskStartReadinessConditionsText(values.backlogTaskStartReadinessConditionsText ?? "");
 		setNewTaskPrompt(values.prompt);
@@ -2459,9 +2493,11 @@ export function useTaskEditor({
 		taskEditorSessionWorkspaceId,
 		taskEditorDefaultAgentId,
 		newTaskName,
+		newTaskSubtitle,
 		newTaskDescription,
 		newBacklogTaskStartReadinessConditionsText,
 		setNewTaskName,
+		setNewTaskSubtitle,
 		setNewTaskDescription,
 		setNewBacklogTaskStartReadinessConditionsText,
 		newTaskPrompt,
@@ -2491,9 +2527,11 @@ export function useTaskEditor({
 		setNewTaskAgentSessionInitialization,
 		editingTaskId,
 		editTaskName,
+		editTaskSubtitle,
 		editTaskDescription,
 		editBacklogTaskStartReadinessConditionsText,
 		setEditTaskName,
+		setEditTaskSubtitle,
 		setEditTaskDescription,
 		setEditBacklogTaskStartReadinessConditionsText,
 		editTaskPrompt,

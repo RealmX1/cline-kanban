@@ -2690,6 +2690,7 @@ function buildTaskEditorCreationRouter() {
 			.output(taskEditorCreationSubmissionStatusSchema)
 			.mutation(({ ctx, input }) => {
 				if (!ctx.taskEditorCreationSubmissionApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+				assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.newTaskCard.taskSubtitle);
 				return ctx.taskEditorCreationSubmissionApi.submit(
 					ctx.workspaceScope,
 					input,
@@ -3895,9 +3896,14 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				})
 				.transform(projectRuntimeTaskSessionActionResponse),
 		)
-		.mutation(({ ctx, input }) =>
-			ctx.runtimeApi.recordCurrentTaskProgress(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence),
-		),
+		.mutation(({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.taskSubtitle);
+			return ctx.runtimeApi.recordCurrentTaskProgress(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
+		}),
 	requestAutomaticTaskNameBackfill: workspaceProcedure
 		.input(runtimeAutomaticTaskNameBackfillRequestSchema)
 		.output(z.object({ ok: z.boolean() }))
@@ -4903,6 +4909,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.output(runtimeAddBacklogTaskResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.prompt);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.taskSubtitle);
 			return await ctx.workspaceApi.addBacklogTask(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence);
 		}),
 	// 浏览器建卡后、放行 agent 启动前调用：卡片落盘不再依赖 120ms 防抖的整板保存赢下 revision 竞争（cf427）。
@@ -4911,6 +4918,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.output(runtimeWorkspaceStateResponseSchema.transform(projectWorkspaceStateForBrowser))
 		.mutation(async ({ ctx, input }) => {
 			for (const card of input.newBacklogTaskCardsCreatedFromWebUi) {
+				assertOutboundWorkingAgentPromptQuotaBlind(ctx, card.taskSubtitle);
 				assertOutboundWorkingAgentPromptQuotaBlind(ctx, card.prompt);
 			}
 			return await ctx.workspaceApi.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart(
@@ -4927,6 +4935,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.output(peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.requested.prompt);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.requested.taskSubtitle);
 			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例转来的建卡请求。" });
 			return await createBacklogTaskCardForPeerKanbanInstance(
@@ -4952,6 +4961,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 			const fields = input.backlogTaskCardFieldValuesResolvedByKanbanCli;
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.prompt);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.title);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.taskSubtitle);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.taskDescription);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.backlogTaskStartReadinessConditionsText);
 			return await ctx.workspaceApi.applyKanbanCliTaskBoardMutation(
@@ -5249,6 +5259,7 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		.mutation(async ({ ctx, input }) => {
 			// R11：阻断非人类调用方通过改名将配额或 ResetCredit 信息写入卡片普通文本。
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.title);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.taskSubtitle);
 			return await ctx.taskCardActionApi.renameCurrentTask(
 				ctx.workspaceScope,
 				input,
@@ -5272,6 +5283,7 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 					: fieldUpdate.taskCardFieldValuePatch;
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.prompt);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.title);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.taskSubtitle);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.taskDescription);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.backlogTaskStartReadinessConditionsText);
 			return await ctx.taskCardActionApi.updateTaskCardFieldValues(

@@ -64,6 +64,7 @@ export function deriveSameRepositoryMemberBoardChangeHintFromProjectSummary(
 			entry.createdAt,
 			entry.columnId,
 			entry.title,
+			entry.taskSubtitle,
 			entry.turnOwner,
 			entry.liveness,
 			entry.userTurnKind,

@@ -24,6 +24,18 @@ const board = (): RuntimeBoardData => ({
 	],
 });
 describe("任务名称版本保护", () => {
+	it("副标题单独修改或清空均阻止旧命名请求回填，未传和未改变时保留", () => {
+		const fields = { prompt: "正文", baseRef: "main", title: "原名称" };
+		const set = updateTask(board(), "abcde", { ...fields, taskSubtitle: "  发现  " });
+		expect(set.task).toMatchObject({ title: "原名称", taskSubtitle: "发现", taskNameVersion: 3 });
+		const keep = updateTask(set.board, "abcde", fields);
+		expect(keep.task?.taskSubtitle).toBe("发现");
+		expect(updateTask(keep.board, "abcde", { ...fields, taskSubtitle: "发现" }).task?.taskNameVersion).toBe(3);
+		const clear = updateTask(keep.board, "abcde", { ...fields, taskSubtitle: null });
+		expect(clear.task?.taskNameVersion).toBe(4);
+		expect(clear.task?.taskSubtitle).toBeUndefined();
+		expect(clear.task?.prompt).toBe("正文");
+	});
 	it("改名后再改回原名仍递增版本，旧页面整板保存不能倒退", () => {
 		const original = board();
 		const renamed = updateTask(original, "abcde", { prompt: "正文", baseRef: "main", title: "人工名称" }).board;

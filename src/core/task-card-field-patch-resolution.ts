@@ -147,6 +147,7 @@ export function buildRuntimeUpdateTaskInputFromKanbanCliTaskCardFieldUpdateRawIn
 	});
 	return {
 		title: rawInput.title ?? currentTaskCard.title,
+		taskSubtitle: rawInput.taskSubtitle,
 		taskDescription: rawInput.taskDescription,
 		backlogTaskStartReadinessConditionsText: rawInput.backlogTaskStartReadinessConditionsText,
 		prompt: rawInput.prompt ?? currentTaskCard.prompt,
@@ -175,6 +176,7 @@ export function buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch
 		// null / 空白 = 不要显式标题，由 updateTask 按 prompt 派生。
 		title: patch.title === undefined ? currentTaskCard.title : (patch.title ?? undefined),
 		prompt: patch.prompt ?? currentTaskCard.prompt,
+		taskSubtitle: patch.taskSubtitle,
 		taskDescription: patch.taskDescription,
 		backlogTaskStartReadinessConditionsText: patch.backlogTaskStartReadinessConditionsText,
 		startInPlanMode: patch.startInPlanMode ?? currentTaskCard.startInPlanMode,

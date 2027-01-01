@@ -1184,6 +1184,7 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 				latest?.progressText ?? "",
 				latest?.outcomeExplanation ?? "",
 				card.prompt,
+				card.taskSubtitle ?? "",
 				card.taskDescription ?? "",
 				details?.reason ?? "",
 				next?.workspaceId ?? "",

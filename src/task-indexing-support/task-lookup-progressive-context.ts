@@ -41,6 +41,7 @@ export function buildTaskLookupScopedOverview(materials: readonly TaskIndexingMa
 				workspaceId: material.taskReference.workspaceId,
 				taskId: material.taskReference.taskId,
 				taskName: material.title.slice(0, 80),
+				...(material.taskSubtitle ? { taskSubtitle: material.taskSubtitle } : {}),
 				boardColumnId: material.columnId,
 				taskDescriptionSummaryText: material.taskDescription?.slice(0, 120) ?? "",
 				descriptionSource: material.taskDescription ? "task_description" : "task_description_unavailable",

@@ -45,6 +45,7 @@ import {
 } from "../../../src/core/api-contract";
 
 export interface TaskDraft {
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	codexReasoningEffortOverride?: string;
@@ -251,6 +252,7 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	independentTaskCreationProvenance: true,
 	title: true,
 	taskNameVersion: true,
+	taskSubtitle: true,
 	taskDescription: true,
 	taskDeliveryObjectivePhases: true,
 	backlogTaskStartReadinessConditionsText: true,
@@ -450,6 +452,7 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 					),
 				}
 			: {}),
+		...(typeof card.taskSubtitle === "string" ? { taskSubtitle: card.taskSubtitle } : {}),
 		...(typeof card.taskDescription === "string" ? { taskDescription: card.taskDescription } : {}),
 		...(Array.isArray(card.taskDeliveryObjectivePhases)
 			? (() => {
@@ -636,6 +639,7 @@ export function addTaskToColumnWithResult(
 		{
 			taskId: trimmedRuntimeAllocatedTaskId,
 			title: draft.title,
+			taskSubtitle: draft.taskSubtitle?.trim() || undefined,
 			taskDescription: draft.taskDescription,
 			backlogTaskStartReadinessConditionsText: draft.backlogTaskStartReadinessConditionsText,
 			prompt,
@@ -769,6 +773,7 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 			return {
 				...card,
 				title: title || card.title,
+				taskSubtitle: draft.taskSubtitle === undefined ? card.taskSubtitle : draft.taskSubtitle.trim() || undefined,
 				taskDescription:
 					draft.taskDescription === undefined ? card.taskDescription : draft.taskDescription.trim() || undefined,
 				backlogTaskStartReadinessConditionsText:
@@ -828,14 +833,16 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 export function updateTaskTitle(
 	board: BoardData,
 	taskId: string,
-	title: string,
+	title: string | undefined,
+	taskSubtitle?: string,
 ): { board: BoardData; updated: boolean } {
 	const selection = findCardSelection(board, taskId);
 	if (!selection) {
 		return { board, updated: false };
 	}
 	return updateTask(board, taskId, {
-		title,
+		title: title ?? selection.card.title,
+		taskSubtitle,
 		prompt: selection.card.prompt,
 		startInPlanMode: selection.card.startInPlanMode,
 		images: selection.card.images,

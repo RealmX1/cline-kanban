@@ -132,7 +132,14 @@ export function TaskSpotlightSearchResultRow({
 	// 主行有 title 展示 title，否则回退展示 prompt；高亮位置集必须与「实际展示的字段」保持一致，
 	// 否则 title 为空、主行回退展示 prompt 时会错用（必为空的）title 位置集，导致 prompt 命中在主行不高亮。
 	const hasTitle = document.title.length > 0;
-	const primaryText = hasTitle ? document.title : document.prompt;
+	const [mainTitle = "", subtitle] = document.title.split("\n", 2);
+	const primaryText = hasTitle ? mainTitle : document.prompt;
+	const subtitleOffset = mainTitle.length + 1;
+	const subtitlePositions = new Set(
+		[...result.titleMatchCharacterPositions]
+			.filter((index) => index >= subtitleOffset)
+			.map((index) => index - subtitleOffset),
+	);
 	const primaryMatchCharacterPositions = hasTitle
 		? result.titleMatchCharacterPositions
 		: result.promptMatchCharacterPositions;
@@ -267,6 +274,11 @@ export function TaskSpotlightSearchResultRow({
 						) : null}
 					</span>
 				</span>
+				{subtitle ? (
+					<span className="mt-0.5 block truncate text-xs text-text-secondary" title={subtitle}>
+						{renderFuzzyHighlightedText(subtitle, subtitlePositions, HIGHLIGHTED_TEXT_STYLE)}
+					</span>
+				) : null}
 				{notice ? <span className="mt-0.5 block text-xs text-text-secondary">{notice.text}</span> : null}
 				{fieldVisibility.session_activity_line && sessionActivity ? (
 					<span className="mt-0.5 flex items-center gap-1.5">

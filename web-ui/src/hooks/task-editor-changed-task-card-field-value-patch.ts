@@ -14,6 +14,7 @@ import type { BoardCard, TaskImage } from "@/types";
 export interface TaskEditorSubmittedTaskCardFieldValues {
 	codexReasoningEffortOverride?: string;
 	taskTitleOverride?: string;
+	taskSubtitle?: string;
 	taskDescription?: string;
 	backlogTaskStartReadinessConditionsText?: string;
 	prompt: string;
@@ -58,6 +59,8 @@ export function buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEdi
 		patch.title = submitted.taskTitleOverride.trim() || null;
 	}
 
+	if (submitted.taskSubtitle !== undefined && submitted.taskSubtitle.trim() !== (seed.taskSubtitle ?? ""))
+		patch.taskSubtitle = submitted.taskSubtitle.trim() || null;
 	if (submitted.taskDescription !== undefined && submitted.taskDescription.trim() !== (seed.taskDescription ?? ""))
 		patch.taskDescription = submitted.taskDescription.trim() || null;
 	if (

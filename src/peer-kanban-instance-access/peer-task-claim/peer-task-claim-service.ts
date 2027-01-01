@@ -242,6 +242,7 @@ const PERMISSION_MODE_RANK: Record<RuntimeTaskAgentPermissionMode, number> = {
 const PORTABLE_TASK_CARD_FIELD_NAMES = [
 	"title",
 	"taskNameVersion",
+	"taskSubtitle",
 	"taskDescription",
 	"taskDescriptionLastUpdatedAt",
 	"backlogTaskStartReadinessConditionsText",

@@ -45,7 +45,7 @@ import {
 	Undo2,
 } from "lucide-react";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import { AutomaticAgentFailureContinuationNotice } from "@/components/automatic-agent-failure-continuation-notice";
@@ -186,7 +186,7 @@ export interface TaskCardBusinessProps {
 	onMoveToReview?: (taskId: string) => void;
 	onRestoreFromTrash?: (taskId: string) => void;
 	onDeleteTask?: (taskId: string) => void;
-	onSaveTitle?: (taskId: string, title: string) => void;
+	onSaveTitle?: (taskId: string, title: string | undefined, taskSubtitle?: string) => void;
 	onOpenTaskEditor?: (card: BoardCardModel) => void;
 	// Task Pinboard（置顶板）：请求置顶（由上层弹原因对话框，确认后才真正写盘）与直接取消置顶。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
@@ -351,7 +351,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const [isHovered, setIsHovered] = useState(false);
 	const [isPromptViewerOpen, setIsPromptViewerOpen] = useState(false);
 	const [isEditingTitle, setIsEditingTitle] = useState(false);
-	const [draftTitle, setDraftTitle] = useState(card.title);
+	const [draftSubtitle, setDraftSubtitle] = useState<string>();
+	const [draftTitle, setDraftTitle] = useState<string>();
 	const titleInputRef = useRef<HTMLTextAreaElement | null>(null);
 	const titleEditCancelledRef = useRef(false);
 	const isTaskCardOwnedByOtherProject = historicalSnapshot != null || taskCardOwnedByOtherProjectWorkspaceId !== null;
@@ -561,19 +562,24 @@ export const TaskCardBody = memo(function TaskCardBody(
 		[],
 	);
 
+	// 未编辑的字段跟随推流，只有卡片身份变化才放弃输入。
 	useEffect(() => {
-		setDraftTitle(card.title);
 		setIsEditingTitle(false);
-	}, [card.id, card.title]);
+	}, [card.id, card.createdAt]);
+	const beginTitleEdit = () => {
+		setDraftTitle(undefined);
+		setDraftSubtitle(undefined);
+		titleEditCancelledRef.current = false;
+		setIsEditingTitle(true);
+	};
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (!isEditingTitle) {
 			return;
 		}
-		window.requestAnimationFrame(() => {
-			titleInputRef.current?.focus();
-			titleInputRef.current?.select();
-		});
+		// 输入框挂载后立即聚焦，避免延迟回调覆盖用户随后选中的副标题。
+		titleInputRef.current?.focus();
+		titleInputRef.current?.select();
 	}, [isEditingTitle]);
 
 	const stopEvent = (event: MouseEvent<HTMLElement>) => {
@@ -590,7 +596,12 @@ export const TaskCardBody = memo(function TaskCardBody(
 		if (!onSaveTitle) {
 			return;
 		}
-		const trimmed = draftTitle.trim();
+		const trimmed = draftTitle?.trim() ?? card.title;
+		const subtitle = draftSubtitle?.replaceAll(/\s+/gu, " ").trim() ?? card.taskSubtitle ?? "";
+		if (subtitle !== (card.taskSubtitle ?? "")) {
+			onSaveTitle(card.id, trimmed === card.title ? undefined : trimmed, subtitle);
+			return;
+		}
 		if (trimmed === card.title) {
 			return;
 		}
@@ -605,7 +616,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 		if (event.key === "Enter") {
 			event.preventDefault();
 			event.stopPropagation();
-			titleInputRef.current?.blur();
+			event.currentTarget.blur();
 			return;
 		}
 		if (event.key === "Escape") {
@@ -613,8 +624,9 @@ export const TaskCardBody = memo(function TaskCardBody(
 			event.stopPropagation();
 			titleEditCancelledRef.current = true;
 			setDraftTitle(card.title);
+			setDraftSubtitle(card.taskSubtitle ?? "");
 			setIsEditingTitle(false);
-			titleInputRef.current?.blur();
+			event.currentTarget.blur();
 		}
 	};
 
@@ -1171,8 +1183,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 								clearTimeout(clickActivationTimerRef.current);
 								clickActivationTimerRef.current = null;
 							}
-							setDraftTitle(card.title);
-							setIsEditingTitle(true);
+							beginTitleEdit();
 						}
 			}
 			style={{
@@ -1289,21 +1300,42 @@ export const TaskCardBody = memo(function TaskCardBody(
 						{agentBadge ? <span className="mt-[3px] inline-flex shrink-0 items-center">{agentBadge}</span> : null}
 						<div className={cn("relative min-w-0 flex-1", showTitleEditButton && "group/title")}>
 							{isEditingTitle ? (
-								// 标题语义上仍是单串；改 textarea 只为长标题视觉 wraparound + 随内容自增高
-								// （原生 field-sizing:content，目标运行环境是现代 Chrome）。Enter 仍保存、Esc 仍取消。
-								<textarea
-									data-mobile-focus-view-idle-collapse-suspension=""
-									ref={titleInputRef}
-									value={draftTitle}
-									rows={1}
-									onChange={(event) => setDraftTitle(event.currentTarget.value)}
-									onBlur={submitTitle}
-									onKeyDown={handleTitleKeyDown}
-									onMouseDown={(event) => {
-										event.stopPropagation();
+								<div
+									className="space-y-1"
+									onBlur={(event) => {
+										if (
+											!(event.relatedTarget instanceof Node) ||
+											!event.currentTarget.contains(event.relatedTarget)
+										)
+											submitTitle();
 									}}
-									className="w-full resize-none rounded-md border border-border-focus bg-surface-2 px-2 py-1 text-sm font-medium text-text-primary focus:outline-none [field-sizing:content]"
-								/>
+								>
+									<textarea
+										data-mobile-focus-view-idle-collapse-suspension=""
+										ref={titleInputRef}
+										aria-label="任务名称"
+										value={draftTitle ?? card.title}
+										rows={1}
+										onChange={(event) => setDraftTitle(event.currentTarget.value)}
+										onKeyDown={handleTitleKeyDown}
+										onMouseDown={(event) => {
+											event.stopPropagation();
+										}}
+										className="w-full resize-none rounded-md border border-border-focus bg-surface-2 px-2 py-1 text-sm font-medium text-text-primary focus:outline-none [field-sizing:content]"
+									/>
+									<textarea
+										data-mobile-focus-view-idle-collapse-suspension=""
+										aria-label="任务副标题"
+										value={draftSubtitle ?? card.taskSubtitle ?? ""}
+										maxLength={120}
+										rows={1}
+										placeholder="发现、方案或结果（可选）"
+										onChange={(event) => setDraftSubtitle(event.currentTarget.value)}
+										onKeyDown={handleTitleKeyDown}
+										onMouseDown={(event) => event.stopPropagation()}
+										className="w-full resize-none rounded-md border border-border bg-surface-2 px-2 py-1 text-xs text-text-secondary focus:border-border-focus focus:outline-none [field-sizing:content]"
+									/>
+								</div>
 							) : (
 								<>
 									<p
@@ -1332,6 +1364,20 @@ export const TaskCardBody = memo(function TaskCardBody(
 									>
 										{displayTitle}
 									</p>
+									{card.taskSubtitle && card.taskSubtitle !== displayTitle ? (
+										<p
+											data-task-card-subtitle=""
+											title={card.taskSubtitle}
+											className={cn(
+												"mt-0.5 break-words text-xs text-text-secondary",
+												isCompactRowInFocusViewLeftColumn || isCrossProjectTaskSwitcherRowCopy
+													? "line-clamp-1"
+													: "line-clamp-2",
+											)}
+										>
+											{card.taskSubtitle}
+										</p>
+									) : null}
 								</>
 							)}
 							{showTitleEditButton &&
@@ -1352,8 +1398,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 													onOpenTaskEditor(card);
 													return;
 												}
-												setDraftTitle(card.title);
-												setIsEditingTitle(true);
+												beginTitleEdit();
 											}}
 										/>
 									</Tooltip>
@@ -1382,8 +1427,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 									stopEvent(event);
 									if (onOpenTaskEditor) onOpenTaskEditor(card);
 									else {
-										setDraftTitle(card.title);
-										setIsEditingTitle(true);
+										beginTitleEdit();
 									}
 								}}
 							/>
@@ -1748,7 +1792,9 @@ export const TaskCardBody = memo(function TaskCardBody(
 							) : null}
 						</div>
 					) : null}
-					{card.taskDescription ? (
+					{card.taskDescription &&
+					card.taskDescription.trim() !== card.taskSubtitle &&
+					card.taskDescription.trim() !== displayTitle ? (
 						<p className="mt-1 line-clamp-2 break-words text-xs text-text-secondary" title={card.taskDescription}>
 							{card.taskDescription}
 						</p>

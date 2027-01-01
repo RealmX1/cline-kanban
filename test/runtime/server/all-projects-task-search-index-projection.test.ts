@@ -166,7 +166,7 @@ describe("projectAllProjectsTaskSearchIndex", () => {
 				projectId: "p1",
 				projectName: "One",
 				board: makeBoard({
-					backlog: [makeCard({ id: "a", title: "Alpha", prompt: "first" })],
+					backlog: [makeCard({ id: "a", title: "Alpha", taskSubtitle: "Solution", prompt: "first" })],
 					review: [makeCard({ id: "b", title: "Beta", prompt: "second" })],
 				}),
 			},
@@ -185,6 +185,7 @@ describe("projectAllProjectsTaskSearchIndex", () => {
 				{
 					taskId: "a",
 					title: "Alpha",
+					taskSubtitle: "Solution",
 					prompt: "first",
 					columnId: "backlog",
 					createdAt: 0,

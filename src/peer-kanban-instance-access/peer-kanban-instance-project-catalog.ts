@@ -226,6 +226,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 						supportsTaskWorkspaceFiles: handshakeResponse.supportsTaskWorkspaceFiles,
 						supportsTaskInterruptionDetails: handshakeResponse.supportsTaskInterruptionDetails,
 						supportsTaskEvidenceSearch: handshakeResponse.supportsTaskEvidenceSearch,
+						supportsTaskSubtitle: handshakeResponse.supportsTaskSubtitle,
 						supportsTaskEvidenceFilter: handshakeResponse.supportsTaskEvidenceFilter,
 						supportsTaskDeployment:
 							handshakeResponse.owningPersistentKanbanInstanceId === record.persistentKanbanInstanceId &&

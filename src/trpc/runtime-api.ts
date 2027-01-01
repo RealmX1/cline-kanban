@@ -1753,7 +1753,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				ok: true,
 				summary: updated,
 				taskMetadataReviewReminder:
-					"阶段目标兼容入口可继续使用；建议改用 record-current-task-progress 增量记录结果，并按需同步任务名称与独立简介。",
+					"阶段目标兼容入口可继续使用；建议改用 record-current-task-progress 增量记录结果，发现或方案可写入 --subtitle，主标题保留原始问题。",
 			};
 		},
 
@@ -1800,6 +1800,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					throw new TRPCError({ code: "FORBIDDEN", message: "Task 或当前对话身份已失效。" });
 				if (
 					(input.taskTitle !== undefined ||
+						input.taskSubtitle !== undefined ||
 						input.taskDescription !== undefined ||
 						(input.deliveryObjectiveMutations?.length ?? 0) > 0) &&
 					resolveMainTaskConversationSessionId(card) !== conversationId
@@ -1823,6 +1824,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 					return { board: state.board, value: { summary, progressEntryId, replayed: true }, save: false };
 				const hasCardUpdate =
 					input.taskTitle !== undefined ||
+					input.taskSubtitle !== undefined ||
 					input.taskDescription !== undefined ||
 					(input.deliveryObjectiveMutations?.length ?? 0) > 0;
 				if (hasCardUpdate && input.expectedTaskCardUpdatedAt !== card.updatedAt)
@@ -1861,12 +1863,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				}
 				const cardMutationTime = Math.max(Date.now(), card.updatedAt + 1);
 				let board: RuntimeBoardData =
-					input.taskTitle !== undefined || input.taskDescription !== undefined
+					input.taskTitle !== undefined || input.taskSubtitle !== undefined || input.taskDescription !== undefined
 						? updateTask(
 								state.board,
 								card.id,
 								buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch(card, {
 									title: input.taskTitle,
+									taskSubtitle: input.taskSubtitle,
 									taskDescription: input.taskDescription,
 								}),
 								cardMutationTime,
@@ -1909,7 +1912,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies) {
 				currentProgressEntryId:
 					findCurrentAgentWorkProgress(summary ?? result.value.summary)?.progressEntryId ?? null,
 				taskMetadataReviewReminder:
-					"若已批准目标、范围或方案有变化，请按需同步 Task Name 与独立 Description；不因换阶段机械改名。",
+					"保留主标题中的原始问题，仅在目标变化或原名失准时改名。发现、方案或结果可随进展用 --subtitle 更新，范围变化同步独立简介。",
 			};
 		},
 		getTaskLongRunningProgressSnapshot: async (
