@@ -4,7 +4,13 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AcpPendingUserDecisionBroker } from "../../../src/acp-client-session/acp-pending-user-decision-broker";
 import { createAcpTaskSessionService } from "../../../src/acp-client-session/acp-task-session-service";
+import { bindingDirectory } from "../../../src/agent-conversation/codex-native-chat-owner";
 import { CodexNativeConversationConnectionRuntime } from "../../../src/agent-conversation/codex-native-conversation-connection-runtime";
+import {
+	buildCodexQuestionHistoryEntries,
+	readCodexQuestionHistory,
+	saveCodexQuestionHistory,
+} from "../../../src/agent-conversation/codex-native-question-history";
 import type { RuntimeTaskAgentUserDecision } from "../../../src/core/api-contract";
 import { createPriorAgentConversationResumption } from "../../../src/core/prior-agent-conversation-resumption";
 import { createRuntimeApi } from "../../../src/trpc/runtime-api";
@@ -161,6 +167,7 @@ describe("本机 Codex 对话", () => {
 		try {
 			await service.startTaskSession({
 				...launch(),
+				taskCreatedAt: 42,
 				prompt: "",
 				workspaceTaskId: taskId,
 				beforeAgentProcessLaunch: async () => {},
@@ -175,6 +182,7 @@ describe("本机 Codex 对话", () => {
 			expect((await submit(scope, { ...request, outcome: "cancelled" })).ok).toBe(false);
 			expect((await submit(scope, { ...request, answers: { target: ["测试项目"] } })).ok).toBe(false);
 			expect(decision()?.resolvedOutcome).toBeNull();
+			expect(buildCodexQuestionHistoryEntries(taskId, service.listMessages(taskId))).toEqual([]);
 			await expect(submit(scope, { ...request, answers })).resolves.toEqual({ ok: true });
 			expect(decision()).toMatchObject({
 				resolvedOutcome: "selected",
@@ -188,10 +196,128 @@ describe("本机 Codex 对话", () => {
 				},
 			);
 			expect((await submit(scope, { ...request, answers })).ok).toBe(false);
+			const stopped = await service.stopTaskSession(taskId);
+			if (!stopped) throw new Error("未保留原生会话");
+			const restored = await readCodexQuestionHistory(scope.workspaceId, 42, stopped);
+			expect(restored).toHaveLength(1);
+			expect(buildCodexQuestionHistoryEntries(taskId, restored)).toMatchObject([
+				{
+					resolution: "answered_in_native_session",
+					answerDeliveryState: null,
+					questionAnswers: [
+						{ decisionQuestionId: "target", freeformAnswerText: "测试项目" },
+						{ decisionQuestionId: "actions", selectedOptionLabels: ["编译", "测试"] },
+					],
+				},
+			]);
+			expect(await readCodexQuestionHistory("other", 42, stopped)).toEqual([]);
+			expect(await readCodexQuestionHistory(scope.workspaceId, 43, stopped)).toEqual([]);
+			expect(await readCodexQuestionHistory(scope.workspaceId, 42, { ...stopped, taskId: "other" })).toEqual([]);
 		} finally {
 			await service.stopTaskSession(taskId);
 		}
 	});
+	it("原生问卷回收后保留只读题面，连续重启不重问、不重复记录、不接受旧答复", async () => {
+		vi.stubEnv("CODEX_HOME", join(cwd, ".codex"));
+		vi.stubEnv("KANBAN_COMPARISON_TEST_WS_MODULE_PATH", require.resolve("ws"));
+		for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"])
+			vi.stubEnv(k, undefined);
+		const workspaceId = "native-test";
+		const taskId = "task1";
+		const create = () => createAcpTaskSessionService({ workspaceId, workspaceRepositoryPath: cwd });
+		const start = {
+			...launch(),
+			taskCreatedAt: 42,
+			prompt: "",
+			workspaceTaskId: taskId,
+			beforeAgentProcessLaunch: async () => {},
+		};
+		let service = create();
+		const questions = () =>
+			service.listMessages(taskId).flatMap((m) => (m.meta?.userDecision?.questions ? [m.meta.userDecision] : []));
+		try {
+			await service.startTaskSession(start);
+			await service.sendTaskSessionInput(taskId, "native_questions", undefined, vi.fn(), "native_questions");
+			await vi.waitFor(() => expect(questions()).toHaveLength(1), { timeout: 5000 });
+			const original = questions()[0];
+			if (!original) throw new Error("缺少问卷");
+			expect(original.resolvedOutcome).toBeNull();
+			expect(service.getSummary(taskId)?.userTurnKind).toBe("question");
+			expect(service.listPendingCodexQuestions(taskId)).toHaveLength(1);
+			await service.stopTaskSessionForReclamation(taskId);
+			expect(service.listPendingCodexQuestions(taskId)).toEqual([]);
+			expect(service.getSummary(taskId)?.userTurnKind).not.toBe("question");
+			expect(questions()[0]?.resolvedOutcome).toBe("cancelled");
+			const ledger = JSON.parse(
+				await readFile(join(bindingDirectory(workspaceId, taskId, 42), "binding.json"), "utf8"),
+			);
+			vi.stubEnv("KANBAN_COMPARISON_TEST_RECEIPT", ledger.input.clientId);
+			vi.stubEnv("KANBAN_COMPARISON_TEST_QUESTION_PREFIX", "1");
+			// 模拟仅拿到部分记录的宿主保存另一题。两个回合同文，必须按真实请求分别保留。
+			await saveCodexQuestionHistory(workspaceId, taskId, 42, ledger.thread, [
+				{
+					id: "first",
+					role: "status",
+					createdAt: 100,
+					content: "Codex",
+					meta: {
+						source: "codex_app_server",
+						userDecision: {
+							...original,
+							decisionId: "first",
+							nativeTurnId: "first-turn",
+							resolvedOutcome: "selected",
+							resolvedAnswers: { target: ["旧项目"], actions: ["编译"] },
+						},
+					},
+				},
+			]);
+			for (let i = 0; i < 2; i++) {
+				service = create();
+				await service.startTaskSession(start);
+				const replay = service.listMessages(taskId);
+				expect(replay.findIndex((m) => m.meta?.userDecision?.decisionId === "first")).toBeLessThan(
+					replay.findIndex((m) => m.content.includes("历史输入")),
+				);
+				expect(questions()).toEqual([
+					expect.objectContaining({ decisionId: "first", resolvedOutcome: "selected" }),
+					expect.objectContaining({
+						decisionId: original.decisionId,
+						questions: original.questions,
+						resolvedOutcome: "cancelled",
+					}),
+				]);
+				expect(buildCodexQuestionHistoryEntries(taskId, service.listMessages(taskId))).toMatchObject([
+					{ resolution: "answered_in_native_session" },
+					{
+						resolution: "native_question_without_confirmed_answer",
+						questionAnswers: [],
+					},
+				]);
+				expect(
+					await service.answerUserDecision(taskId, original.decisionId, {
+						outcome: "selected",
+						optionId: null,
+						answers: { target: ["测试项目"], actions: ["编译"] },
+					}),
+				).toBe(false);
+				await service.stopTaskSession(taskId);
+			}
+			service = create();
+			vi.stubEnv("OPENAI_API_KEY", "test-only");
+			const failed = await service.startTaskSession(start);
+			expect(failed.userTurnKind).toBe("error");
+			expect(questions().map((q) => q.resolvedOutcome)).toEqual(["selected", "cancelled"]);
+			expect(
+				service
+					.listMessages(taskId)
+					.every((m) => m.projection?.generation === (failed.runtimeSessionIncarnationId ?? "cold")),
+			).toBe(true);
+			expect(service.listPendingCodexQuestions(taskId)).toEqual([]);
+		} finally {
+			await service.stopTaskSession(taskId);
+		}
+	}, 30000);
 	it("认证失效时不向原生宿主回写拒绝，恢复后仅允许一次明确答复", async () => {
 		const { runtime, broker, decisions, updates } = fixture();
 		const connection = await runtime.startTaskConnection(launch());

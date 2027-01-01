@@ -19,6 +19,8 @@ import { preserveAgentAuthoredLineBreaksAsMarkdownHardBreaks } from "@/utils/pre
 // 存在意义见 src/agent-session-history/agent-raised-user-decision-history-builder.ts 文件头。
 
 const HISTORY_RESOLUTION_LABEL: Record<RuntimeAgentRaisedUserDecisionHistoryResolution, string> = {
+	native_question_without_confirmed_answer: "提问已结束，未记录到确认的回答",
+	answered_in_native_session: "在原生会话作答",
 	interrupted_without_answer: "提问已中断，仍未作答",
 	failed_without_answer: "提问工具失败，仍未作答",
 	answered_in_kanban_panel: "在面板作答",
@@ -31,6 +33,8 @@ const HISTORY_RESOLUTION_LABEL: Record<RuntimeAgentRaisedUserDecisionHistoryReso
 };
 
 const HISTORY_RESOLUTION_TONE_CLASS: Record<RuntimeAgentRaisedUserDecisionHistoryResolution, string> = {
+	native_question_without_confirmed_answer: "bg-surface-2 text-text-secondary",
+	answered_in_native_session: "bg-status-green/10 text-status-green",
 	interrupted_without_answer: "bg-surface-2 text-text-secondary",
 	failed_without_answer: "bg-surface-2 text-text-secondary",
 	answered_in_kanban_panel: "bg-status-green/10 text-status-green",
@@ -44,6 +48,8 @@ const HISTORY_RESOLUTION_TONE_CLASS: Record<RuntimeAgentRaisedUserDecisionHistor
 
 // 卡头上了结时刻的前缀词：resolvedAt 对不同结局含义不同（作答 / 拒答 / 取消 / 被新问题取代的那一刻）。
 const HISTORY_RESOLVED_AT_PREFIX_LABEL: Record<RuntimeAgentRaisedUserDecisionHistoryResolution, string> = {
+	native_question_without_confirmed_answer: "结束于",
+	answered_in_native_session: "作答于",
 	interrupted_without_answer: "中断于",
 	failed_without_answer: "失败于",
 	answered_in_kanban_panel: "作答于",

@@ -851,6 +851,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					currentIdentity: summary?.agentNativeConversationSessionIdentity,
 				});
 			});
+			// 并发问卷增减时回合归属可保持不变，单靠摘要订阅不足以刷新驾驶舱。
+			service.onMessage((_taskId, message) => {
+				if (message.meta?.source === "codex_app_server" && message.meta.userDecision?.questions)
+					cockpit.invalidate();
+			});
 			acpTaskSessionServiceByWorkspaceId.set(scope.workspaceId, service);
 			acpWorkspacePathByWorkspaceId.set(scope.workspaceId, scope.workspacePath);
 			deps.runtimeStateHub.trackAcpTaskSessionService(scope.workspaceId, scope.workspacePath, service);
@@ -910,7 +915,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 	};
 	const cockpit = createCockpitService(
-		(target) => collectItems(listProjectRuntimeSessionSummaries, deps.cockpitProviders, target, managedQuestion),
+		(target) =>
+			collectItems(
+				listProjectRuntimeSessionSummaries,
+				deps.cockpitProviders,
+				target,
+				managedQuestion,
+				(workspaceId, sessionId) =>
+					acpTaskSessionServiceByWorkspaceId.get(workspaceId)?.listPendingCodexQuestions(sessionId) ?? [],
+			),
 		async (workspaceId, input, submission) => {
 			const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
 			if (!scope) throw new Error("项目不可用");
