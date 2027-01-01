@@ -99,6 +99,7 @@ interface TrainCliArgs {
 	runId: string | null;
 	workspaceId: string | null;
 	autoTriage: boolean;
+	rerunRootTests?: boolean;
 }
 
 /** 写错或漏写目标提交时必须报错退出，不能悄悄改为验证 baseRef 最新提交。 */
@@ -160,15 +161,19 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 			index += 1;
 		} else if (token.startsWith("--workspace-id=")) {
 			parsed.workspaceId = token.slice("--workspace-id=".length).trim() || null;
+		} else if (token === "--rerun-root-tests") {
+			parsed.rerunRootTests = true;
 		} else if (token === "--no-triage") {
 			parsed.autoTriage = false;
 		} else if (token === "--help" || token === "-h") {
 			process.stdout.write(
-				"用法：node --import tsx scripts/run-mainline-test-train.ts <run|status|triage> [--base-ref main] [--target-commit <40 位 SHA>] [--deployment-candidate-checkout <绝对路径>] [--run-id <id>] [--workspace-id <id>] [--no-triage]\n",
+				"用法：node --import tsx scripts/run-mainline-test-train.ts <run|status|triage> [--base-ref main] [--target-commit <40 位 SHA>] [--deployment-candidate-checkout <绝对路径>] [--run-id <id>] [--workspace-id <id>] [--no-triage] [--rerun-root-tests]\n",
 			);
 			process.exit(0);
 		}
 	}
+	if (parsed.rerunRootTests && (parsed.subcommand !== "run" || !parsed.targetCommit))
+		throw new Error("--rerun-root-tests 要求 run 和 --target-commit");
 	return parsed;
 }
 
@@ -787,6 +792,7 @@ export async function main(): Promise<void> {
 		repositoryPath: repoRoot,
 		baseRef: args.baseRef,
 		targetCommitRef: args.targetCommit ?? undefined,
+		rerunRootTests: args.rerunRootTests,
 		deploymentCandidateCheckoutPath: args.deploymentCandidateCheckout ?? undefined,
 		workspaceId: args.workspaceId,
 		autoTriage: args.autoTriage,
@@ -827,6 +833,7 @@ export async function main(): Promise<void> {
 		`${JSON.stringify(
 			{
 				outcome: result.outcome,
+				revalidationConfirmed: result.revalidationConfirmed,
 				...(followup && args.deploymentCandidateCheckout ? { requestDedicatedFollowup: true } : {}),
 				runId: result.runRecord.runId,
 				platformKey: result.runRecord.platformKey,
@@ -842,6 +849,10 @@ export async function main(): Promise<void> {
 		)}\n`,
 	);
 
+	if (result.revalidationConfirmed === false && (result.outcome === "passed" || result.outcome === "already_green")) {
+		process.stderr.write("复验过程完成，未能确认原验证环境的租约结论。\n");
+		process.exit(3);
+	}
 	if (result.outcome === "failed" || result.outcome === "aborted") {
 		process.exit(1);
 	}

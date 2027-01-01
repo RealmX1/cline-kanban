@@ -40,6 +40,7 @@ import {
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 } from "../../../src/deployment/local-redeployment-standard-execution";
 import * as preservation from "../../../src/deployment/local-redeployment-state-preservation";
+import { createLocalRedeploymentValidationPlans } from "../../../src/deployment/local-redeployment-validation";
 import {
 	type MainlineTrainRunRecord,
 	mainlineTrainStageNameSchema,
@@ -807,6 +808,114 @@ describe("部署修复分支接续", () => {
 		vi.stubEnv("RUN_PACKAGED_TESTS", undefined);
 		const withRequest = (overrides: Partial<typeof next>) =>
 			observeReverifiedTrain(directory, { ...bound, request: { ...next, ...overrides } }, budget);
+
+		// 完整前验引用旧红灯，执行记录须证明本次没有运行失败的测试。
+		const rejected = join(parent, "standard-command-originals", `source-validation-${randomUUID()}`);
+		const rejection = `LocalRedeploymentQualityFailure: 源码验证真实失败，读取 ${rejected}`;
+		const fullRequest = { ...request, sourceValidationProfile: "full_before_publication" as const };
+		const sha = localRedeploymentSha256(JSON.stringify(fullRequest));
+		const output = join(parent, "source-validation");
+		const path = join(output, filename);
+		const planFile = join(parent, "frozen-source-validation-plan.json");
+		const fullPlan = createLocalRedeploymentValidationPlans(frozen, { fast: false }).source;
+		await write(planFile, fullPlan);
+		const copied = join(output, `frozen-source-validation-preparer-${frozen.sourceValidationPreparerSha256}.mjs`);
+		await copyFile(join(parent, LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME), copied);
+		const report = {
+			gitCommonDirectory: red.receipt.gitCommonDirectory,
+			frozenSourceValidationPreparerSha256: frozen.sourceValidationPreparerSha256,
+			...original,
+			status: "quality_validation_failed",
+			kind: "local-deployment-source-validation-evidence-reuse",
+			availableSourceValidationChecks: full.availableSourceValidationChecks,
+			sourceValidationCheckResults: [
+				{ name: "runtime-typecheck", decision: "reused_source_evidence" },
+				{ name: "web-typecheck", decision: "reused_source_evidence" },
+				...full.sourceValidationCheckResults,
+			],
+		};
+		const command = [
+			request.deploymentNodeBinaryPath,
+			join(parent, "local-redeployment-source-validation-preparer.mjs"),
+			"--source-checkout-path",
+			sourceCheckoutPath,
+			"--candidate-source-commit",
+			request.candidateSourceCommit,
+			"--runtime-home-directory",
+			request.runtimeIdentity.runtimeHomeDirectoryPath,
+			"--output-directory",
+			output,
+			"--source-validation-evidence-file-path",
+			red.receiptPath,
+			"--validation-plan",
+			join(parent, "frozen-source-validation-plan.json"),
+		];
+		const intent = { command, cwd: sourceCheckoutPath, requestSha256: sha, startedAtEpochMs: 1600 };
+		await mkdir(rejected, { recursive: true });
+		await write(join(rejected, "intent.json"), intent);
+		const result = { ...intent, exitCode: 1, finishedAtEpochMs: 1700 };
+		await write(join(rejected, "result.json"), result);
+		await write(join(rejected, "stdout.txt"), {
+			...original,
+			status: "quality_validation_failed",
+			ok: false,
+			reportPath: path,
+			executedMissingSourceValidationCheckCount: 0,
+			unresolvedSourceValidationCheckCount: 1,
+		});
+		const state = join(output, "source-validation-execution-state.json");
+		const business = join(parent, "owned-command-business-result.json");
+		const evidence = {
+			disposition: "agent_review_ready",
+			deploymentExecutionId: request.executionId,
+			requestSha256: sha,
+			error: rejection,
+		};
+		await write(join(parent, "frozen-redeployment-request.json"), {
+			...frozen,
+			request: fullRequest,
+			requestSha256: sha,
+		});
+		await write(originalErrorReference, { stage, error: rejection, sourcePath: null });
+		await write(business, evidence);
+		await write(path, report);
+		await write(state, { attempts: [] });
+		const scopedRequest = { ...next, candidateSourceCommit: request.candidateSourceCommit };
+		const scopedFrozen = {
+			...bound,
+			request: scopedRequest,
+			requestSha256: localRedeploymentSha256(JSON.stringify(scopedRequest)),
+		};
+		await write(join(directory, "frozen-redeployment-request.json"), scopedFrozen);
+		const replay = () =>
+			observeReverifiedTrain(directory, scopedFrozen, {
+				...budget,
+				attempts: budget.attempts.map((a) => ({ ...a, reservedAtEpochMs: 1500 })),
+			});
+		const freshProof = await replay();
+		expect(freshProof).toMatchObject({ recoveryEvidenceReady: true });
+		expect(await freshProof?.revalidateEvidence?.()).toBe(true);
+		await write(planFile, { commands: [] });
+		expect(await freshProof?.revalidateEvidence?.()).toBe(false);
+		await write(planFile, fullPlan);
+		const priorLink = join(parent, "deployment-repair-continuation.json");
+		await write(priorLink, {});
+		expect(await replay()).toBeNull();
+		await unlink(priorLink);
+		expect(await withRequest({})).toBeNull();
+		await write(join(rejected, "result.json"), { ...result, finishedAtEpochMs: 2050 });
+		expect(await replay()).toBeNull();
+		await write(join(rejected, "result.json"), result);
+		await write(state, { attempts: [{ status: "failed" }] });
+		expect(await replay()).toBeNull();
+		await write(state, { attempts: [] });
+		await write(path, { ...report, availableSourceValidationChecks: [] });
+		expect(await replay()).toBeNull();
+		await write(join(directory, "frozen-redeployment-request.json"), bound);
+		await write(join(parent, "frozen-redeployment-request.json"), frozen);
+		await write(originalErrorReference, { stage, error, sourcePath: null });
+		await write(business, { ...evidence, requestSha256: frozen.requestSha256, error });
+		await write(path, { ...original, status: "passed" });
 		expect(await withRequest({ previousDeploymentExecution: undefined })).toBeNull();
 		expect(await withRequest({ serviceLaunch: { command: ["other"] } })).toBeNull();
 		expect(await withRequest({ authorization: { ...next.authorization, sourceReference: "other" } })).toBeNull();

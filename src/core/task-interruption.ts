@@ -216,7 +216,11 @@ export function resolveTaskInterruption(summary: RuntimeTaskSessionSummary): Run
 		return make(harnessFailureKind(report.failureType), report.observedAtMs);
 	}
 	// 已回收只允许由下面的完整证据链推出，拒绝直接采信外来的展示标签。
-	if (current && current.kind !== "idle_reclaimed") return make(current.kind, current.observedAtMs);
+	if (current && current.kind !== "idle_reclaimed") {
+		const kind =
+			current.kind === "unknown" && current.peerReportedKind === "routing_failed" ? "routing_failed" : current.kind;
+		return make(kind, current.observedAtMs);
+	}
 	if (facets.liveness === "failed")
 		return make(usesStructuredConversationService(summary.sessionTransport) ? "unknown" : "startup_failed", null);
 	if (facets.liveness === "exited") {

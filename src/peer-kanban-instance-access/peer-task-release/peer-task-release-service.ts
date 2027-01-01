@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { isLocalNativeChatSession } from "../../core/agent-catalog";
 import type { RuntimeBoardCard, RuntimeBoardColumnId, RuntimeTaskSessionSummary } from "../../core/api-contract";
+import { projectSessionSummaryForPeerV1 } from "../../core/peer-kanban-instance-ingress-request-and-response-safeguards";
 import type {
 	PeerInstanceTaskIncarnationReference,
 	RuntimeTaskPeerInstanceOwnershipTransfer,
@@ -1394,7 +1395,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const sessionSummaries = Object.values(persisted.sessions).filter((summary) => sessionIds.has(summary.taskId));
 		const sessionsBlob = await writePeerTaskReleaseMaterialBuffer(
 			record.claimId,
-			Buffer.from(JSON.stringify(sessionSummaries), "utf8"),
+			Buffer.from(JSON.stringify(sessionSummaries.map(projectSessionSummaryForPeerV1)), "utf8"),
 		);
 		blobs.push({ ...sessionsBlob, kind: "task_session_summaries" });
 		// 原生对话逐会话导出；某个会话导不出来只记提示（到 B 上该会话 fallback 成全新会话），不拦整张卡的迁出。

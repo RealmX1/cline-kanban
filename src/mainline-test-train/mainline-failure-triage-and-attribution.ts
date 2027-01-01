@@ -18,6 +18,7 @@ import { runOrReusePackagedBrowserAcceptance } from "../deployment/packaged-brow
 import { resolvePackagedBrowserHarnessRepositoryRoot } from "../validation-cache/core-commit-validation-suite-catalog";
 import {
 	resolveGitCommonDirectory,
+	rootTestExecutionEnvironment,
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 } from "../validation-cache/shared-validation-receipt-store";
 import { createCleanGitEnv, runGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
@@ -311,7 +312,7 @@ async function runProcessCollectingOutput(
 			settled = true;
 			resolvePromise(outcome);
 		};
-		const env = isolatedEnvironment ? {} : { ...process.env };
+		const env = isolatedEnvironment ? {} : rootTestExecutionEnvironment();
 		clearTestRunIdentity(env);
 		Object.assign(env, envOverrides);
 		normalizeTestColorEnvironment(env);
