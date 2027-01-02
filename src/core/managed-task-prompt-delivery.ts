@@ -74,9 +74,14 @@ const contextPolicy = {
 
 /**
  * 模型上下文白名单。只投影非真人自由文本的作者和来源卡；协议包装、命令以及跨机既有来源行保持原样。
+ * 有注入账本键时须传入，避免普通投递复述改口通知时被当成原通知。
  * 投递前冻结这几字，重试和历史回读不能根据之后的策略重算。
  */
-export function messageContextPrefix(text: string, origin: MessageProvenance): string | undefined {
+export function messageContextPrefix(
+	text: string,
+	origin: MessageProvenance,
+	idempotencyKey?: string,
+): string | undefined {
 	const policy = origin.purpose && contextPolicy[origin.purpose];
 	if (
 		!policy ||
@@ -84,7 +89,7 @@ export function messageContextPrefix(text: string, origin: MessageProvenance): s
 		(policy === "when_delegated" && origin.author !== "agent") ||
 		!text.trim() ||
 		/^\s*\//u.test(text) ||
-		(origin.author === "programmatic" && hasProgramNotificationHeader(text)) ||
+		(origin.author === "programmatic" && hasProgramNotificationHeader(text, idempotencyKey)) ||
 		origin.evidence === "forwarded" ||
 		(origin.author === "agent" && origin.initiator === "programmatic") ||
 		origin.method === "session_startup"
